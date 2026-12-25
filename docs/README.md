@@ -1,6 +1,6 @@
 # dsh-build 文档
 
-首次使用时，按[源码安装教程](../README.md#编译与打包)打包并打开模型选择器。已有安装包时，直接[在独立配置中试装](../packages/dsh-build-plugin/README.md)。
+首次使用时，按[源码安装教程](../README.md#编译与打包)打包并试装。输入 `/display` 打开**消息显示**面板，确认插件已加载。按 `Esc` 关闭面板，输入 `/quit` 退出。已有安装包时，直接[在独立配置中试装](../packages/dsh-build-plugin/README.md)。
 
 ## 日常操作
 
@@ -18,6 +18,7 @@
 
 ## 开发与维护
 
+- [变更记录](../CHANGELOG.md)列出项目改动。
 - [架构](architecture.md)说明插件如何对接宿主和恢复历史。
 - [来源与许可](Reference/01-source-ledger.md)列出依赖版本、上游提交和许可文件。
 - [参与开发](../CONTRIBUTING.md)列出构建检查和[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)。

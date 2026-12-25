@@ -8,10 +8,10 @@ dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官�
 
 | 想做什么 | 入口 | 界面反馈 |
 |---|---|---|
-| [继续对话](docs/Reference/sessions.md) | `Ctrl+R` 或 `/resume` | 会话列表保留输入框草稿，可按项目筛选。 |
-| [检查改动](docs/Reference/reading.md) | `/diff` | 文件列表中按 `s` 切换到暂存区。 |
+| [继续对话](docs/Reference/sessions.md) | 按 `Ctrl+R`，或在空输入框中输入 `/resume` | 打开会话列表，可按项目筛选。`Ctrl+R` 保留草稿。 |
+| [检查改动](docs/Reference/reading.md) | `/diff` | 文件列表中按 `s` 切换是否仅显示已暂存的文件。 |
 | [审批工具请求](docs/Reference/keyboard.md#工具审批) | 审批卡获得焦点后按 `Ctrl+F` | 有参数预览时展开或收起。按 `1` 立即允许一次，按 `2` 立即拒绝。 |
-| [选择模型](docs/Reference/settings.md) | `/model` | 选择器列出供应商和模型。 |
+| [选择模型](docs/Reference/settings.md) | `/model` | 授权后，选择器列出可用的供应商和模型。 |
 | [查看待发消息](docs/Reference/queue.md) | `/queue` | 显示队列或空队列提示。 |
 
 ## 运行环境
@@ -66,10 +66,12 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 启动前先看[安全说明](SECURITY.md)。
 
 - 应用内拖选或双击选词默认自动复制。远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板。插件不用该协议读取剪贴板。要关闭自动复制，在 `/display` 的**环境**中关闭**选中后自动复制**并保存。
-- 发送消息可能把内容传给模型服务并产生费用。首次检查只打开模型选择器。
+- 发送消息可能把内容传给模型服务并产生费用。首次检查只用 `/display` 打开显示设置，无需登录。
 - `DSH_HOME` 隔离配置和数据。工具仍能按你的权限读写文件和执行命令。不要在仓库根目录试跑有写入权限的任务。
 
 ### 首次安装
+
+`dsh plugin add` 可能需要联网从包注册表下载依赖。
 
 整段运行并记下打印的 `DSH_HOME`。每次执行都会创建新目录。安装失败时子 Shell 会停止，退出后当前终端的配置不变。
 
@@ -86,11 +88,13 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 )
 ```
 
-看到聊天输入框后，输入 `/model` 并按 `Enter`。**看到模型选择器就说明插件已加载。** 按 `Esc` 关闭选择器，输入 `/quit` 退出。
+在聊天输入框中输入 `/display` 并按 `Enter`。看到**消息显示**面板就说明插件已加载。按 `Esc` 关闭面板。要结束试装，输入 `/quit` 退出。
 
 ### 可选的首次对话
 
-在已打开的界面中，先核对工作目录、模型、计费和工具权限。需要授权时使用 [`/login`](docs/Reference/accounts.md)，只在遮罩输入框中填写密钥。确认可以发送后，再输入一条不含私人信息的消息。
+新配置没有可用凭据时，`/model` 会提示**模型目录为空**，不会打开选择器。先用 [`/login`](docs/Reference/accounts.md) 授权供应商。只在掩码输入框中填写密钥。授权后，输入 `/model` 查看可用模型。
+
+核对工作目录、模型、计费和工具权限后，再发送一条不含私人信息的消息。
 
 ### 重开
 
@@ -122,7 +126,7 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 
 ![宿主从会话日志恢复数据，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
 
-图示基于 `main` 的 DSH `0.3.0-rc.4`，展示组件关系和数据流。
+图示对应当前固定的 DSH `0.3.0-rc.4`，展示组件关系和数据流。
 
 - [操作索引](docs/README.md)收录[输入与附件](docs/Reference/input.md)、[计划与任务](docs/Reference/tasks.md)和[用户终端](docs/Reference/terminal.md)。
 - [架构](docs/architecture.md)解释会话恢复和终端交互。[来源与许可](docs/Reference/01-source-ledger.md)列出固定版本。

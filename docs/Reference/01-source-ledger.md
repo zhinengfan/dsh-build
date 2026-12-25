@@ -14,6 +14,8 @@
 
 插件清单把宿主提供的包声明为可选 peer。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
 
+下列命令的工作目录为 `packages/dsh-build-plugin/`。
+
 | 链接脚本的调用方式 | 作用范围 |
 |---|---|
 | `pnpm link:host` | 只更新开发目录 `packages/dsh-build-plugin/node_modules/` 下的链接。 |

@@ -45,7 +45,7 @@ env -u NO_COLOR cargo test --locked
 cargo build --release --locked
 ```
 
-回到仓库根目录。按[打包和试装步骤](README.md#编译与打包)准备与候选版本匹配的包和隔离配置。检查 Git 跟踪的 `packages/dsh-build-plugin/lib/` 与源码是否同步。
+回到仓库根目录。按[打包步骤](README.md#编译与打包)和[试装步骤](README.md#安装与卸载)准备与候选版本匹配的包和隔离配置。检查 Git 跟踪的 `packages/dsh-build-plugin/lib/` 与源码是否同步。
 
 ### 核对实际启动
 
