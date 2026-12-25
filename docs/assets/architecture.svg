@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="434" viewBox="0 0 1080 434" role="img" aria-labelledby="title">
+  <title id="title">DSH 进程内的事件与操作，宿主日志恢复和终端复制</title>
+  <rect width="1080" height="434" rx="18" fill="#101c2b"/>
+  <rect x="24" y="24" width="1032" height="235" rx="14" fill="#16293c" stroke="#506c89"/>
+  <g font-family="Arial, PingFang SC, Microsoft YaHei, sans-serif">
+    <text x="48" y="65" fill="#c2d2e7" font-size="21">DSH 进程</text>
+    <g fill="#101c2b" stroke="#6282a1" stroke-width="1.5">
+      <rect x="48" y="94" width="236" height="124" rx="10"/>
+      <rect x="350" y="94" width="192" height="124" rx="10"/>
+      <rect x="608" y="94" width="164" height="124" rx="10" stroke="#86e4cf"/>
+      <rect x="838" y="94" width="194" height="124" rx="10"/>
+    </g>
+    <g stroke="#86e4cf" stroke-width="2.5" stroke-linejoin="round" fill="none">
+      <path d="M294 146h45l-8-7m8 27h-45l8 7"/>
+      <path d="M552 146h45l-8-7m8 27h-45l8 7M782 146h45l-8-7m8 27h-45l8 7"/>
+      <path d="M166 322V228l-7 8m7-8 7 8M935 228v94l-7-8m7 8 7-8"/>
+    </g>
+    <g text-anchor="middle">
+      <g font-size="23" font-weight="bold" fill="#f4f8ff">
+        <text x="166" y="145">DeepSeek Harness</text>
+        <text x="446" y="145">TypeScript</text>
+        <text x="690" y="145" fill="#86e4cf">Node-API</text>
+        <text x="935" y="145">Rust · Ratatui</text>
+      </g>
+      <g font-size="20" fill="#c2d2e7">
+        <text x="166" y="184">会话与权限</text>
+        <text x="446" y="184">Cordis 插件</text>
+        <text x="690" y="184">DTO</text>
+        <text x="935" y="184">输入与绘制</text>
+      </g>
+      <g fill="#86e4cf" font-size="19">
+        <text x="540" y="304">向右传递事件，向左回送操作</text>
+        <text x="166" y="356">从会话日志恢复</text>
+        <text x="935" y="356">终端与剪贴板</text>
+      </g>
+      <g fill="#f4f8ff" font-size="19">
+        <text x="166" y="393">默认 JSONL，可选 SQLite</text>
+        <text x="935" y="393">OSC 52 请求写入</text>
+      </g>
+    </g>
+  </g>
+</svg>

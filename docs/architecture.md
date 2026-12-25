@@ -6,6 +6,8 @@ DSH 管会话、命令、权限和持久化。TypeScript 插件把宿主事件�
 
 ## 语言边界
 
+![DSH、Cordis 插件与 Rust 界面在同一进程中通过 Node-API 交换事件和操作](assets/architecture.svg)
+
 | 模块 | 负责的工作 |
 |---|---|
 | [index.ts](../packages/dsh-build-plugin/src/index.ts) | 注册 Cordis 插件，绑定入口与服务。 |

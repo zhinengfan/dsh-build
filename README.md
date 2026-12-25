@@ -1,5 +1,7 @@
 # dsh-build
 
+![dsh-build 终端插件，支持恢复会话、检查改动和审批命令](docs/assets/hero.svg)
+
 dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官方界面插件。项目与 DeepSeek、xAI 均无官方关联。
 
 回到昨天的项目，在输入框按 `Ctrl+R` 找回会话。输入 `/diff` 查看文件改动。下一次工具请求审批时，先核对参数，再决定允许或拒绝。
@@ -117,6 +119,10 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 ```
 
 ## 文档与开发
+
+![宿主从会话日志恢复数据，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
+
+图示基于 `main` 的 DSH `0.3.0-rc.4`，展示组件关系和数据流。
 
 - [操作索引](docs/README.md)收录[输入与附件](docs/Reference/input.md)、[计划与任务](docs/Reference/tasks.md)和[用户终端](docs/Reference/terminal.md)。
 - [架构](docs/architecture.md)解释会话恢复和终端交互。[来源与许可](docs/Reference/01-source-ledger.md)列出固定版本。
