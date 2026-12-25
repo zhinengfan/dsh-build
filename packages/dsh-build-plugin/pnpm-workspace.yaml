@@ -1,9 +1,3 @@
-# Exact registry versions pulled by dsh-file-reference-local. Host-only
-# symlinks need no exemption. Recheck this dependency chain on every repin.
-minimumReleaseAgeExclude:
-  - '@deepseek-ai/dsh-file-reference-local@0.3.0-rc.4'
-  - '@deepseek-ai/schemastery@3.20.1'
-  - '@deepseek-ai/cosmokit@1.10.1'
 # The plugin's consumed host packages are NOT installed here: they are symlinks
 # into the project-locked @deepseek-ai/dsh install (see docs/Reference/01-source-ledger.md
 # "本机 host 绑定与运行基线"). They are declared as optional peerDependencies so the

@@ -5,9 +5,9 @@
 | 组件 | 工作树使用的版本 | 版本依据 |
 |---|---|---|
 | Node.js | `24.22.3` | [.nvmrc](../../.nvmrc) 和[插件清单](../../packages/dsh-build-plugin/package.json) |
-| DeepSeek Harness | `@deepseek-ai/dsh@0.3.0-rc.4` | [宿主清单](../../scripts/host/package.json)和 [npm 锁文件](../../scripts/host/package-lock.json) |
+| DeepSeek Harness | `@deepseek-ai/dsh@0.3.0-rc.5` | [宿主清单](../../scripts/host/package.json)和 [npm 锁文件](../../scripts/host/package-lock.json) |
 | pnpm | `12.21.0` | 与 DSH 共用 npm 锁文件 |
-| 本地文件引用 | `@deepseek-ai/dsh-file-reference-local@0.3.0-rc.4` | [插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)和 [bundle 配置](../../packages/dsh-build-plugin/cordis.patch.yml) |
+| 本地文件引用 | `@deepseek-ai/dsh-file-reference-local@0.3.0-rc.5` | [插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)和 [bundle 配置](../../packages/dsh-build-plugin/cordis.patch.yml) |
 | 原生模块 | `dsh_build_tui.darwin-arm64.node` | 插件清单声明的平台为 Apple Silicon macOS |
 
 [宿主入口](../../scripts/host/run)用 mise 定位指定的 Node。首次使用或工具缺失、版本输入改变时，它用 Node 随附的 npm 在 `scripts/host/` 运行 `npm ci`。npm 12 由宿主清单的 `allowScripts` 精确放行 `pnpm@12.21.0` 的安装脚本，生成供 DSH 安装插件时直接执行的 pnpm。后续启动和构建复用同一工作树的安装。`scripts/host/run dsh --version` 显示该安装的版本。
@@ -30,12 +30,12 @@
 
 | 项目 | 版本和完整提交 | 用途 |
 |---|---|---|
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3) | `dsh-v0.3.0-rc.4` 对应 `22a53e17f6b4c38096bfa655da76c46f2f9887b3` | 核对 Cordis、会话、工具、模型、权限与配置。 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/42235f1263a2e7bd2e07617d27f498dcbb77a261) | `dsh-v0.3.0-rc.5` 对应 `42235f1263a2e7bd2e07617d27f498dcbb77a261` | 核对 Cordis、会话、工具、模型、权限与配置。 |
 | [Grok Build](https://github.com/xai-org/grok-build/tree/eb267feff13129e568df38fb6fdf0ceb65f735d6) | `eb267feff13129e568df38fb6fdf0ceb65f735d6` | 富输入、Markdown 源码和终端交互参考。 |
 
-历史迁移的起点为 [`dsh-v0.2.3-alpha.3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，目标为 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。当前固定在 `dsh-v0.3.0-rc.4`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
+历史迁移的起点为 [`dsh-v0.2.3-alpha.3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，目标为 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。当前固定在 `dsh-v0.3.0-rc.5`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
 
-共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/22a53e17f6b4c38096bfa655da76c46f2f9887b3/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../dsh-030-upgrade.md#启动和数据)。
+共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../dsh-030-upgrade.md#启动和数据)。
 
 ## 历史来源与许可边界
 

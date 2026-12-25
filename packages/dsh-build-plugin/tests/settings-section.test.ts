@@ -1,12 +1,12 @@
 /**
  * Host 设置缝契约钉子（`dsh-build` namespace 的注册面与 分层载体；
- * 判据按当前宿主 pin（`0.3.0-rc.4`，唯一权威见 docs/Reference/01-source-ledger.md）
+ * 判据按当前宿主 pin（`0.3.0-rc.5`，唯一权威见 docs/Reference/01-source-ledger.md）
  * 的 `SettingsForms` 缝；契约 owner 见
  * `docs/Reference/settings.md`）。
  *
  * 纯测试切片：零产品代码改动。本套件把「Host 半侧既有契约」钉成回归防线——
  * 两侧都是真实实现，只有装配胶水是假体：
- * - 宿主侧：真实装机 `@deepseek-ai/dsh-settings`（`0.3.0-rc.4`）的
+ * - 宿主侧：真实装机 `@deepseek-ai/dsh-settings`（`0.3.0-rc.5`）的
  *   `SettingsForms`（volatile 投影 volatileForm、value/base/user 三层、
  *   revision 台账、SETTINGS_CONFLICT 守卫、settings/document-updated 事件
  *   全部是真代码）；

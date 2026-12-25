@@ -1,12 +1,12 @@
 # @dsh-build/plugin
 
-这个 Cordis 插件为 DeepSeek Harness（DSH）提供终端界面。本地包包含 JavaScript 入口和 Apple Silicon Mac 的 Rust 原生模块。试装需要交互终端、Node.js `24.22.3` 和 DSH `0.3.0-rc.4`。DSH 提供宿主依赖。安装包清单中的其他依赖可能需要联网。
+这个 Cordis 插件为 DeepSeek Harness（DSH）提供终端界面。本地包包含 JavaScript 入口和 Apple Silicon Mac 的 Rust 原生模块。试装需要交互终端、Node.js `24.22.3` 和 DSH `0.3.0-rc.5`。DSH 提供宿主依赖。安装包清单中的其他依赖可能需要联网。
 
 ## 在独立 profile 中试装
 
 真实请求可能消耗配额或产生费用。不要在消息、终端输出或截图中暴露密钥。
 
-在 Bash 或 zsh 运行以下检查。第一条应输出 `darwin arm64 v24.22.3`，第二条应输出 `0.3.0-rc.4`。版本不符或命令失败时停止。
+在 Bash 或 zsh 运行以下检查。第一条应输出 `darwin arm64 v24.22.3`，第二条应输出 `0.3.0-rc.5`。版本不符或命令失败时停止。
 
 ```sh
 node -p "[process.platform, process.arch, process.version].join(' ')"
