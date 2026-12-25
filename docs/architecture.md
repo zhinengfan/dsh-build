@@ -70,6 +70,8 @@ Cordis 插件和 DSH 共用服务、事件和模块实例。由宿主判断命�
 
 启动时认领草稿与 `/resume` 共用进程内的 [SessionCatalog](../packages/dsh-build-plugin/src/runtime/session-catalog.ts) 和[摘要读取](../packages/dsh-build-plugin/src/runtime/resume-summary.ts)。活会话读取宿主列表元数据，历史会话用同一份只读日志取得宿主投影。只有宿主的 `blank` 决定草稿标记。自动接手还要检查输入、上下文、归档和写租约。输入框草稿独立保存。
 
+申请写租约前，插件复核候选草稿的日志版本。宿主以写入模式打开日志时可能修复中断的回合，因此插件取得租约后还要复查实际数据。
+
 | 操作 | 会话列表读取什么 |
 |---|---|
 | 首次打开 | 按项目和工作树划分会话。先读完当前项目涉及的整棵分支树，确定排序、父标题和未读数。无法判定当前项目时读完全部会话。 |
@@ -111,7 +113,7 @@ V4 摘要取决于自身文件修订。迁移 v0 至 v3 日志还要读取其他
 
 [目录缓存](../packages/dsh-build-plugin/src/runtime/session-catalog.ts)把摘要和格式错误分别存在 DSH 缓存目录的 `dsh-build/resume-summary-v3.json` 和 `dsh-build/resume-summary-v3-unreadable.json`。只有路径和修订吻合的 `SessionFormatUnsupportedError` 可缓存，迁移版本变化后失效。局部加载保留未访问项目，完整扫描后才清理旧键。写入失败或写入时数据又变，下一次 `flush()` 重试。
 
-Rust 按最近使用时间淘汰前缀，默认最多 8 项，估算总量 64 MiB。单项超出预算时跳过。专用历史批命中后只传 `seq > appliedSeq` 的增量。内联 Shell 仍有[输入历史重复的已知差异](#内联-shell-与用户终端)。
+Rust 按最近使用时间淘汰前缀，默认最多 8 项，估算总量 64 MiB。单项超出预算时跳过。专用历史批命中后只传 `seq > appliedSeq` 的增量。修改前缀帧结构或摘要编码时，须递增 `HISTORY_PROJECTION_VERSION`。内联 Shell 仍有[输入历史重复的已知差异](#内联-shell-与用户终端)。
 
 预览写入上限为 16 KiB，读取时拒绝超过 64 KiB 的文件。最多保留 24 项，总预算 32 MiB。只有 Fullscreen 在新窗口中先显示日志末尾。预览不推进已读位置或日志水位，正式重放会整体替换预览。
 
