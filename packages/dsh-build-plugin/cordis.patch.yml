@@ -1,0 +1,76 @@
+# @dsh-build/plugin bundle patch: one insert over the composed profile root.
+# The row's `name` is the module specifier the Loader imports from the profile
+# directory's node_modules; the module declares its own `inject`, so the patch
+# stays a minimal id + name row. `config` here is the composition base for the
+# plugin's z.object Config schema (empty = all defaults).
+- insert:
+    - id: workspace-changes
+      name: "@deepseek-ai/dsh-workspace-changes"
+    - id: dsh-build
+      name: '@dsh-build/plugin'
+      config: {}
+    - id: terminal-controller
+      name: '@deepseek-ai/dsh-api-terminal-controller'
+      config:
+        unattendedTimeoutMs: 0
+    # Session statistics projection. dsh-base already composes
+    # @deepseek-ai/dsh-token-meter (tokenUsage/contextPressure/contextBreakdown)
+    # and the session-projection registry, but NOT @deepseek-ai/dsh-session-stats;
+    # without this row the product profile has no sessionStats key, so the status
+    # lane can only read the token/context units. The unit registers on the same
+    # registry and adds nothing model-facing.
+    - id: session-stats
+      name: '@deepseek-ai/dsh-session-stats'
+    # The UI provider in dsh-build handles the question interaction, while
+    # DSH's official model-facing consumer owns the ask_user_question tool.
+    # Keep the consumer in this bundle so the minimal profile exposes the
+    # same seam that the plugin registers.
+    - id: tool-ask-user
+      name: '@deepseek-ai/dsh-tool-ask-user'
+    - id: session-reference
+      name: '@deepseek-ai/dsh-session-reference'
+    # Official cwd-bound file-reference provider.
+    - id: file-reference-local
+      name: '@deepseek-ai/dsh-file-reference-local'
+    # official workspace registry, used ONLY for `/resume` archiving.
+    # `ctx.workspaceRegistry.archiveSession` is the DSH-native archive seam
+    # (registry-global set; workspace accounting — or its absence — is
+    # irrelevant to it). The plugin still calls it with NO options: the
+    # plugin's content guard refuses zero-content drafts first, and an
+    # active session is refused by the host (`WorkspaceActiveSessionError`,
+    # nothing written), surfacing as a panel error. Since 0.1.7-rc.2 the host
+    # declares `unarchiveSession`/`pinSession`/`unpinSession`
+    # (index.d.ts:224/238/247) — archiving is no longer irreversible, but it
+    # drops the session's pin in the same durable write, and exposing
+    # unarchive/pin in `/resume` is not built here. The
+    # module declares its own `inject` (storageDomain + sessionPersistence,
+    # both already in dsh-base), so the patch stays a minimal id + name row.
+    - id: workspace
+      name: '@deepseek-ai/dsh-workspace'
+    # loopback OAuth callback carrier for the DeepSeek account
+    # sign-in arm (the webServer
+    # is an in-process Cordis service whose only auth consumer in the entire
+    # host install is the DeepSeek account flow; the only external HTTP party
+    # is the user's own browser — no TUI-internal or TUI-to-host boundary
+    # carries HTTP, and tokens never pass through the TUI). Three fences,
+    # pinned: this is the ONLY web row; host is the loopback literal with
+    # `port: 0` (OS-assigned); the callbackOrigin passed to startSignIn must
+    # be built from the POST-BIND `webServer.port` getter, never config port
+    # 0. This row must not be read as opening any other web surface (webhook,
+    # open-in-app, api-gateway, browser UI).
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: '127.0.0.1'
+        port: 0
+
+# 全文会话搜索使用 base 提供的扩展点。dsh-base 把这一行配成 `path: ':memory:'` +
+# `openAt: never`（搜索调用以 SESSION_QUERY_SEARCH_DISABLED 失败）；本 bundle
+# 是它之后的一层，按 row id 覆盖该行 config（顶层键整值替换，因此 `path`
+# 必须一并给出），换取跨会话全文搜索：索引落在 DSH_HOME，首次搜索才打开
+# （`first-search`），大语料下第一击会有一次建索引的等待 → TUI 侧以
+# `resume-search-results.building` 渲染 loading，不装作卡死。
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('session-query.sqlite')
+    openAt: first-search

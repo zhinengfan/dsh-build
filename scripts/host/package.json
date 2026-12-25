@@ -1,0 +1,11 @@
+{
+  "name": "dsh-build-host",
+  "private": true,
+  "allowScripts": {
+    "pnpm@12.21.0": true
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.3.0-rc.4",
+    "pnpm": "12.21.0"
+  }
+}

@@ -1,0 +1,78 @@
+[package]
+name = "dsh-build-tui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/zhinengfan/dsh-build"
+description = "dsh-build TUI: in-process napi binding + native terminal TUI (first-party terminal layer)"
+publish = false
+
+[lib]
+# cdylib = the napi addon (dsh_build_tui.*.node); rlib = lets `cargo test` link the same code (napi-rs convention).
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# --- napi in-process binding (current stable v3; N-API 8 covers Node 24) ---
+# compat-mode restores the classic prelude surface (JsFunction etc.) that
+# `#[napi(object)]` callback fields rely on in napi 3.12; dyn-symbols resolves
+# napi_* symbols at runtime (no libnode link step).
+napi = { version = "3", default-features = false, features = ["napi8", "serde-json", "compat-mode", "dyn-symbols"] }
+napi-derive = "3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# --- UX A5: base64 for clipboard image bytes crossing the TuiAction boundary
+# (lossless JSON carrier, red line 4). Plain crates.io dependency.
+base64 = "0.22"
+
+# --- Image-path paste: Grok's `file://` parsing (Url::parse + to_file_path) ---
+# Already locked transitively via xai-grok-markdown; promoting the locked 2.5.8
+# to a direct dependency adds no package/version (same pattern as
+# regex-automata/unicode-segmentation) and keeps Windows drive/UNC behavior
+# identical to Grok instead of hand-rolling platform parsing.
+url = "2"
+
+# --- xAI crates (repository snapshots at eb267fe; see docs/Reference/01-source-ledger.md) ---
+# tests/terminal_provenance.rs checks the resolved paths and the separate
+# first-party terminal layer in src/terminal/.
+# NOTE: the default build keeps ratatui's `scrolling-regions` feature OFF —
+# Grok's own pager builds WITHOUT it (upstream comment: that variant is an
+# unused-by-the-pager TODO path); we follow the pager's build so committed
+# content scrolls into native scrollback on screen-full growth (Grok UX). The
+# non-default `scrolling-regions` feature below exists to exercise the
+# official scrolling-regions insert_before branch in test builds.
+xai-ratatui-textarea = { path = "../../third_party/xai-ratatui-textarea" }
+xai-grok-markdown-core = { path = "../../third_party/xai-grok-markdown-core" }
+xai-grok-markdown = { path = "../../third_party/xai-grok-markdown" }
+# Already-locked parser types for the same Grok GFM config (table boundaries).
+pulldown-cmark = "0.13"
+
+# The terminal replay is anchored to ratatui-core 0.1.2. See provenance/README.md.
+ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
+crossterm = "=0.29.0"
+ratcn = { git = "https://github.com/kristoferlund/ratcn", rev = "f684a9042188a51d332e99a7ad435841513c8602", default-features = false, features = ["crossterm"] }
+alacritty_terminal = { version = "0.26", default-features = false } # bounded user-terminal emulator for snapshots and live output
+unicode-segmentation = "1" # extended grapheme boundaries; already locked transitively
+unicode-width = "0.2.2" # CJK-safe wrapping of committed lines (own code) + terminal diff wide-char skips
+# Literal reader search: reuse the already-locked engine + its escape helper
+# (Grok's regex::escape semantics) instead of a bespoke Unicode case-fold /
+# source-offset engine. No new package or version.
+regex-automata = "0.4"
+regex-syntax = "0.8"
+
+# MarkdownStyle fields are anstyle::Style (xai-grok-markdown's style module);
+# this crate builds its own effects-only theme (MarkdownStyle::default() is a
+# NO-OP style — markers would render literally).
+anstyle = "1"
+
+[features]
+# Extra entry point for the Node-API integration tests only.
+napi-tests = []
+# Non-default feature (Grok's pager builds WITHOUT it; production stays off):
+# enables the official scrolling-regions insert_before variant for testing.
+scrolling-regions = ["ratatui/scrolling-regions"]
+
+[lints.clippy]
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "warn"

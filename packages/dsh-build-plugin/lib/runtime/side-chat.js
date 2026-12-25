@@ -1,0 +1,448 @@
+import { parseCommand } from '@deepseek-ai/dsh-commands';
+import { randomUUID } from 'node:crypto';
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
+import { submitOrdinaryUserMessage } from '../actions/composer.js';
+import { t } from '../i18n.js';
+import { queryFileReferences } from '../pickers.js';
+import { settingsWritePending } from '../config/settings-commit.js';
+import { clearUnclaimedQueue, currentQueueItems } from './queue-actions.js';
+import { disposeChatBindings } from './live-entry.js';
+import { RESYNC_CONTROL_SEQ, SIDE_CLOSED_RECORD } from '../types.js';
+import { attachForkWorkspace, createOrResumeAgent, prepareAgentFork } from './session-startup.js';
+import { currentLiveEntryOf } from './state.js';
+import { pushControlNew } from './window-control.js';
+// Match the pinned host's omitted-atSeq rule, including standalone events
+// between the last turn/end (any reason) and the next admitted input.
+export function sideBoundary(events) {
+    let boundary;
+    for (let i = events.length - 1; i >= 0; i--) {
+        const event = events[i];
+        if (event?.type === 'turn/end') {
+            boundary = event.seq;
+            break;
+        }
+    }
+    if (boundary === undefined)
+        return;
+    for (const next of events.slice(boundary + 1)) {
+        if (next.type === 'turn/start' || next.type === 'agent/inbox/spliced'
+            || (next.type === 'user/message' && next.surfaceOp === 'append'))
+            break;
+        boundary = next.seq;
+    }
+    return boundary;
+}
+export class SideChats {
+    ctx;
+    config;
+    state;
+    logger;
+    bindPane;
+    sides = new Map();
+    constructor(ctx, config, state, logger, bindPane) {
+        this.ctx = ctx;
+        this.config = config;
+        this.state = state;
+        this.logger = logger;
+        this.bindPane = bindPane;
+    }
+    side(parent) {
+        let side = this.sides.get(parent.id);
+        if (!side) {
+            side = { lane: Promise.resolve() };
+            this.sides.set(parent.id, side);
+        }
+        return side;
+    }
+    window(parent) {
+        const window = this.state.deliveredWindow;
+        return !this.state.disposed && !this.state.inputStopped && window?.sessionId === parent.id
+            && currentLiveEntryOf(this.state)?.handle.agent === parent ? window : undefined;
+    }
+    push(parentId, kind, payload = {}) {
+        const active = currentLiveEntryOf(this.state)?.handle.agent;
+        const window = active?.id === parentId ? this.window(active) : undefined;
+        if (window)
+            pushControlNew(this.state, {
+                seq: RESYNC_CONTROL_SEQ, control: true, sessionId: parentId, kind,
+                payload: { ...payload, parent: parentId, generation: window.generation },
+            });
+    }
+    show(parent, side) {
+        const fresh = !side.opened && !side.handle;
+        side.opened = true;
+        const bridge = currentLiveEntryOf(this.state)?.commandBridge;
+        const registry = parent.ctx?.get('commands') ?? this.ctx.get('commands');
+        const commands = registry && bridge ? bridge.catalog(registry, parent, true, false) : [];
+        const unavailable = registry && bridge ? bridge.unavailable(registry, parent, false) : [];
+        this.push(parent.id, 'side_open', { commands, unavailable, fresh });
+    }
+    open(parent) {
+        const window = this.window(parent);
+        if (!window)
+            return;
+        const side = this.side(parent);
+        this.show(parent, side);
+        side.lane = side.lane.then(async () => {
+            if (this.window(parent) !== window || this.sides.get(parent.id) !== side)
+                return;
+            await this.restore(parent, side);
+            if (this.window(parent) !== window)
+                return;
+            this.snapshot(parent, side);
+            if (side.handle)
+                await this.mount(parent, side);
+        }).catch(error => {
+            if (this.window(parent) === window)
+                this.push(parent.id, 'side_notice', { message: String(error) });
+        });
+    }
+    command(parent, input, fromSide, line = '/btw ' + input) {
+        const window = this.window(parent);
+        if (!window)
+            return;
+        if (!input && !fromSide)
+            return this.open(parent);
+        const side = this.side(parent);
+        if (!input && fromSide) {
+            this.push(parent.id, 'side_hide');
+            return;
+        }
+        if (input !== 'new' && input !== 'close')
+            throw new Error(t('side.usage'));
+        side.lane = side.lane.then(async () => {
+            if (this.window(parent) !== window)
+                return;
+            await this.restore(parent, side);
+            if (this.window(parent) !== window || this.sides.get(parent.id) !== side)
+                return;
+            if (!side.opened && !side.handle) {
+                if (input === 'new')
+                    this.open(parent);
+                else
+                    this.push(parent.id, 'command_result', { text: t('side.absent'), outcome: 'warning' });
+                return;
+            }
+            const request = { id: randomUUID(), mode: input, line, generation: window.generation, fromSide };
+            side.pending = request;
+            this.push(parent.id, 'side_decision', { ...request, busy: this.hasWork(side) });
+        }).catch(error => this.push(parent.id, 'command_result', { text: String(error), outcome: 'error' }));
+    }
+    hasWork(side) {
+        return side.handle?.agent.status === 'running' || (!!side.pane && currentQueueItems(side.pane).length > 0);
+    }
+    decide(parent, id, choice) {
+        const window = this.window(parent);
+        const side = this.sides.get(parent.id);
+        if (!window || !side)
+            return;
+        side.lane = side.lane.then(async () => {
+            const request = side.pending;
+            if (!request || request.id !== id || request.generation !== window.generation || this.window(parent) !== window)
+                return;
+            if (choice === 'apply' && this.hasWork(side)) {
+                this.push(parent.id, 'side_decision', { ...request, busy: true });
+                return;
+            }
+            if (choice === 'cancel') {
+                side.pending = undefined;
+                return;
+            }
+            const handle = side.handle;
+            if (handle) {
+                if (side.pane) {
+                    clearUnclaimedQueue(side.pane, { agent: handle.agent });
+                    side.pane.inputStopped = true;
+                    await side.pane.submitLane.whenIdle();
+                }
+                handle.agent.cancel({ kind: 'user' });
+                await handle.agent.whenIdle();
+                await this.ctx.sessions.flush(handle.agent.session);
+                appendPluginRecord(parent.session, SIDE_CLOSED_RECORD, { child: handle.agent.id });
+                await this.ctx.sessions.flush(parent.session);
+                if (side.pane) {
+                    disposeChatBindings(side.pane);
+                    side.pane.disposed = true;
+                }
+                try {
+                    await handle.dispose();
+                }
+                catch (error) {
+                    this.logger.warn(`[dsh-build-tui] closed side session cleanup: ${String(error)}`);
+                }
+            }
+            side.draftQuery?.abort();
+            this.sides.delete(parent.id);
+            this.push(parent.id, 'side_closed');
+            if (request.mode === 'new' && this.window(parent) === window)
+                this.open(parent);
+        }).catch(error => {
+            side.pending = undefined;
+            if (side.pane && !side.pane.disposed)
+                side.pane.inputStopped = false;
+            this.push(parent.id, 'side_decision_failed', { message: String(error) });
+        });
+    }
+    snapshot(parent, side) {
+        const session = side.handle?.agent.session;
+        this.push(parent.id, 'side_snapshot', {
+            child: session?.id ?? null, receipt: side.receipt ?? null,
+        });
+    }
+    async restore(parent, side) {
+        if (side.handle)
+            return;
+        const query = this.ctx.get('sessionQuery');
+        if (!query)
+            throw new Error(t('side.unavailable'));
+        const closed = new Set(parent.session.snapshotEvents().slice(parent.session.inheritedEventCount)
+            .flatMap(event => {
+            const record = pluginRecordOf(event);
+            if (record?.type !== SIDE_CLOSED_RECORD)
+                return [];
+            const data = record.data;
+            return typeof data?.child === 'string' ? [data.child] : [];
+        }));
+        const existing = (await query.listSessions())
+            .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id))
+            .sort((a, b) => b.header.createdAt - a.header.createdAt)[0];
+        if (existing)
+            side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id, true);
+    }
+    async mount(parent, side) {
+        const handle = side.handle;
+        if (!handle || side.pane)
+            return;
+        side.draftQuery?.abort();
+        side.draftQuery = undefined;
+        side.pane = await this.bindPane(handle, events => {
+            if (this.sides.get(parent.id) !== side || side.pane?.disposed)
+                return;
+            // Keep the original view up to date even while a different parent owns the terminal.
+            const current = this.state.deliveredWindow;
+            if (!current || this.state.disposed)
+                return;
+            const local = events.filter(event => event.kind !== 'screen_mode');
+            for (const event of events) {
+                if (event.kind === 'screen_mode' && current.sessionId === parent.id) {
+                    pushControlNew(this.state, { ...event, sessionId: current.sessionId });
+                }
+            }
+            if (!local.length)
+                return;
+            pushControlNew(this.state, {
+                seq: RESYNC_CONTROL_SEQ, control: true, sessionId: current.sessionId, kind: 'side_update',
+                payload: { parent: parent.id, child: handle.agent.id, generation: current.generation, events: local },
+            });
+        });
+    }
+    async create(parent, prefix, current) {
+        if (parent.session.header.origin === 'subagent')
+            throw new Error(t('side.subagent'));
+        if (parent.session.header.origin === 'side')
+            throw new Error(t('side.main_action'));
+        const cut = sideBoundary(prefix);
+        if (cut === undefined)
+            throw new Error(t('side.no_turn'));
+        await this.ctx.sessions.flush(parent.session);
+        if (!current())
+            throw new Error(t('submit.expired'));
+        const fork = await prepareAgentFork(this.ctx, this.config, parent.session, cut, 'side');
+        if (!current()) {
+            await fork.close();
+            throw new Error(t('submit.expired'));
+        }
+        return fork.create();
+    }
+    async preparePane(parent, side, prefix, current) {
+        if (!current())
+            throw new Error(t('submit.expired'));
+        if (!side.handle)
+            side.handle = await this.create(parent, prefix, current);
+        if (!current())
+            throw new Error(t('submit.expired'));
+        const child = side.handle.agent;
+        if (!side.attached) {
+            await attachForkWorkspace(this.ctx, parent.session, child.session);
+            side.attached = true;
+        }
+        if (!current())
+            throw new Error(t('submit.expired'));
+        if (!side.pane) {
+            this.snapshot(parent, side);
+            await this.mount(parent, side);
+        }
+        if (!current())
+            throw new Error(t('submit.expired'));
+        return child;
+    }
+    submitFromMain(parent, action) {
+        const window = this.window(parent);
+        const side = this.side(parent);
+        const current = () => !!window && this.window(parent) === window && this.sides.get(parent.id) === side
+            && side.pending?.generation !== window.generation && !side.pane?.inputStopped && !side.pane?.disposed;
+        if (!current())
+            return Promise.reject(new Error(t('submit.expired')));
+        const prefix = side.handle ? [] : parent.session.snapshotEvents();
+        this.show(parent, side);
+        const ready = side.lane.then(async () => {
+            if (!current())
+                throw new Error(t('submit.expired'));
+            await this.restore(parent, side);
+            const child = await this.preparePane(parent, side, prefix, current);
+            const pane = side.pane;
+            if (!pane)
+                throw new Error(t('side.unavailable'));
+            submitOrdinaryUserMessage(this.ctx, pane, this.logger, child, action.text, action.images ?? [], action.submissionId, 'queue', action.files, { state: this.state, agent: parent, current });
+        });
+        side.lane = ready.catch(error => {
+            if (current())
+                this.push(parent.id, 'side_notice', { message: error instanceof Error ? error.message : String(error) });
+        });
+        return ready;
+    }
+    quotePane(parent, address) {
+        if (address.parent !== parent.id || this.window(parent)?.generation !== address.generation)
+            return;
+        const side = this.sides.get(parent.id);
+        if (!address.child || side?.handle?.agent.id !== address.child || side.pending)
+            return;
+        return side.pane;
+    }
+    interact(parent, action, address) {
+        if (!parent || parent.id !== address.parent)
+            return;
+        const window = this.window(parent);
+        if (!window || window.generation !== address.generation)
+            return;
+        const side = this.side(parent);
+        if (address.child && side.handle?.agent.id !== address.child)
+            return;
+        const { sideWindow: _address, ...inner } = action;
+        if (inner.type === 'file-reference-query' && !address.child) {
+            if (side.pane)
+                return;
+            side.draftQuery?.abort();
+            side.draftQuery = new AbortController();
+            queryFileReferences(this.ctx, this.logger, parent, inner.text, inner.revision, true, side.draftQuery.signal, event => {
+                if (this.window(parent) === window && this.sides.get(parent.id) === side && !side.pane) {
+                    this.push(parent.id, 'side_update', { child: null, events: [event] });
+                }
+            });
+            return;
+        }
+        if (inner.type === 'cancel' || inner.type === 'copy') {
+            side.pane?.callbacks?.onAction(inner);
+            return;
+        }
+        // A bound /copy N has no admission work. Reserve its write before later root actions.
+        if (inner.type === 'command-submit' && address.child && side.pane?.callbacks && !side.pending
+            && !inner.images?.length && !inner.files?.length && parseCommand(inner.line)?.name === 'copy') {
+            side.pane.callbacks.onAction({ ...inner, sessionId: address.child });
+            return;
+        }
+        // Fork/rewind replace the active session. A side drawer has exactly one child identity.
+        if (((inner.type === 'model-apply' || inner.type === 'model-pick-model') && inner.scope === 'profile')
+            || inner.type === 'config-save' || inner.type.startsWith('agent-preset-') || inner.type === 'team-mode'
+            || inner.type === 'quit' || inner.type.startsWith('resume-') || inner.type.startsWith('rewind-')
+            || inner.type === 'fork-apply' || inner.type.startsWith('user-terminal-') || inner.type === 'side-open') {
+            this.push(parent.id, 'side_notice', { message: t('side.main_action') });
+            return;
+        }
+        const submits = inner.type === 'command-submit' || inner.type === 'shell-execute' || inner.type === 'submit';
+        if (!side.handle && !submits)
+            return;
+        const id = submits ? inner.submissionId : undefined;
+        const receiptKind = inner.type === 'shell-execute' ? 'shell-submit-rejected'
+            : (inner.type === 'command-submit' || inner.type === 'submit') && (inner.files?.length || inner.images?.length)
+                ? 'image-submit-rejected' : 'submission-receipt';
+        const prefix = side.handle ? [] : parent.session.snapshotEvents();
+        side.lane = side.lane.then(async () => {
+            if (id && side.receipt?.submissionId === id) {
+                this.push(parent.id, 'side_receipt', side.receipt);
+                return;
+            }
+            const current = () => !!window && this.window(parent) === window;
+            try {
+                await this.restore(parent, side);
+                if (!current())
+                    throw new Error(t('submit.expired'));
+                if (this.sides.get(parent.id) !== side)
+                    throw new Error(t('submit.expired'));
+                if (inner.type === 'shell-execute')
+                    throw new Error(t('side.main_command', { name: 'shell' }));
+                if (!side.handle && inner.type === 'command-submit') {
+                    const registry = parent.ctx?.get('commands') ?? this.ctx.get('commands');
+                    const bridge = currentLiveEntryOf(this.state)?.commandBridge;
+                    if (!registry || !bridge)
+                        throw new Error(t('side.unavailable'));
+                    const operation = bridge.sideOperation(registry, parent, inner.line);
+                    if (operation !== undefined) {
+                        if (inner.files?.length || inner.images?.length)
+                            throw new Error(t('side.operation_attachments'));
+                        this.command(parent, operation, true, inner.line);
+                        if (id) {
+                            side.receipt = { submissionId: id, accepted: true, receiptKind: 'submission-receipt' };
+                            this.push(parent.id, 'side_receipt', side.receipt);
+                        }
+                        return;
+                    }
+                    const reason = await bridge.firstSideCommandError(registry, parent, inner.line);
+                    if (reason)
+                        throw new Error(reason);
+                }
+                const child = await this.preparePane(parent, side, prefix, current);
+                if (submits)
+                    inner.sessionId = child.id;
+                side.pane?.callbacks?.onAction(inner);
+                if (id)
+                    side.receipt = { submissionId: id, accepted: true };
+            }
+            catch (error) {
+                const reason = error instanceof Error ? error.message : String(error);
+                if (id)
+                    side.receipt = { submissionId: id, accepted: false, reason, receiptKind };
+                else if (current())
+                    this.push(parent.id, 'side_notice', { message: reason });
+            }
+            if (id && side.receipt)
+                this.push(parent.id, 'side_receipt', side.receipt);
+        });
+    }
+    refreshSharedSettings(source) {
+        for (const pane of [this.state, ...Array.from(this.sides.values(), side => side.pane)]) {
+            if (!pane || pane === source || pane.disposed)
+                continue;
+            const entry = currentLiveEntryOf(pane);
+            const store = entry?.configStore;
+            if (!store || settingsWritePending(store))
+                continue;
+            try {
+                if (store.adoptLatest())
+                    entry.recomputeConfigs?.();
+            }
+            catch (error) {
+                this.logger.warn(`[dsh-build-tui] shared settings refresh: ${String(error)}`);
+            }
+        }
+    }
+    async stopForExit(cause) {
+        await Promise.all([...this.sides.values()].map(async (side) => {
+            side.draftQuery?.abort();
+            await side.lane;
+            if (side.pane) {
+                side.pane.inputStopped = true;
+                await side.pane.submitLane.whenIdle();
+                disposeChatBindings(side.pane);
+                side.pane.disposed = true;
+            }
+            if (!side.handle)
+                return;
+            side.handle.agent.cancel(cause);
+            await side.handle.agent.whenIdle();
+            // Keep the live session in the host store for the common flush/read-back barrier.
+        }));
+        this.sides.clear();
+    }
+}
+//# sourceMappingURL=side-chat.js.map

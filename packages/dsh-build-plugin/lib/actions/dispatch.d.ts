@@ -1,0 +1,11 @@
+import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { PluginConfig, TuiAction } from '../types.js';
+import type { RuntimeState } from '../runtime/state.js';
+export declare function dispatchAction(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): void;
+export declare function handleActionStage1(ctx: Context, _config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): boolean;
+export declare function handleActionStage2(ctx: Context, _config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): boolean;
+export declare function handleActionStage3(_ctx: Context, _config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, _agent: Agent | null): boolean;
+export declare function handleActionStage4(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, _agent: Agent | null): boolean;
+export declare function handleActionStage5(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, _agent: Agent | null): boolean;
+export declare function handleActionStage6(ctx: Context, _config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): boolean;

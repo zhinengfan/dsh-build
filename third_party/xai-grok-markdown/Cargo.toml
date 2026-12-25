@@ -1,0 +1,64 @@
+# Upstream: https://github.com/xai-org/grok-build/blob/eb267feff13129e568df38fb6fdf0ceb65f735d6/crates/codegen/xai-grok-markdown/Cargo.toml
+# Modified by dsh-build to build outside the Grok workspace.
+# Workspace settings are explicit, and Grok dependencies use sibling paths.
+# Ratatui and the playground's Crossterm are aligned with dsh-build.
+# The pinned source and license records are listed in docs/Reference/01-source-ledger.md.
+
+[package]
+license = "Apache-2.0"
+name = "xai-grok-markdown"
+version = "0.1.0"
+edition = "2024"
+authors = ["xAI"]
+description = "Streaming markdown renderer for terminal UIs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[dependencies]
+anstyle = "1.0"
+anstyle-lossy = "1.1.4"
+anstyle-syntect = "1.0.4"
+html-escape = "0.2"
+linkify = "0.10"
+pulldown-cmark = "0.13"
+ratatui = "=0.30.2"
+supports-color = "3.0"
+syntect = "5.3"
+two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
+textwrap = "0.16"
+unicode-segmentation = "1.12.0"
+unicode-width = "0.2"
+url = "2"
+xai-grok-markdown-core = { path = "../xai-grok-markdown-core" }
+
+[dependencies.crossterm]
+version = "=0.29.0"
+features = ["event-stream", "bracketed-paste"]
+optional = true
+
+[dependencies.xai-ratatui-textarea]
+path = "../xai-ratatui-textarea"
+optional = true
+
+[dev-dependencies]
+criterion = "0.6"
+pretty_assertions = "1"
+
+[[bin]]
+name = "md-table-test"
+path = "bin/md_table_test.rs"
+required-features = ["playground"]
+
+[[bin]]
+name = "md-mermaid-test"
+path = "bin/md_mermaid_test.rs"
+required-features = ["playground"]
+
+[features]
+default = []
+playground = ["dep:crossterm", "dep:xai-ratatui-textarea"]
+
+[[bench]]
+name = "bench"
+harness = false

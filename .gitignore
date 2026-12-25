@@ -1,0 +1,38 @@
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Native artifacts from crates/dsh-build-tui
+**/native/*.node
+/packages/dsh-build-plugin/LICENSE
+/packages/dsh-build-plugin/NOTICE
+/packages/dsh-build-plugin/native/CARGO_LICENSES.txt
+/packages/dsh-build-plugin/native/COPYRIGHT-library.html
+
+# Rust
+target/
+
+# Python
+__pycache__/
+
+# Build and tool caches
+.pnpm-store/
+
+# OS
+.DS_Store
+
+# compiled TS test output (node --test)
+.test-dist/
+
+# Local build locks and packages
+.artifacts/
+
+.dsh-build/
+.env*
+.npmrc
+*.tgz
+*.log
+.venv/
+.pytest_cache/
+.zcode/

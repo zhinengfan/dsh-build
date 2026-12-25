@@ -1,0 +1,42 @@
+import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
+import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
+import { SIDE_CLOSED_RECORD, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
+import { type RuntimeState } from './state.js';
+declare module '@deepseek-ai/dsh-session/types' {
+    interface PluginRecordMap {
+        [SIDE_CLOSED_RECORD]: {
+            child: string;
+        };
+    }
+}
+export declare function sideBoundary(events: readonly SessionEvent[]): SessionSeq | undefined;
+export declare class SideChats {
+    private ctx;
+    private config;
+    private state;
+    private logger;
+    private bindPane;
+    private readonly sides;
+    constructor(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, bindPane: (handle: AgentHandle, publish: (events: PresentationEvent[]) => void) => Promise<RuntimeState>);
+    private side;
+    private window;
+    private push;
+    private show;
+    open(parent: Agent): void;
+    command(parent: Agent, input: string, fromSide: boolean, line?: string): void;
+    private hasWork;
+    decide(parent: Agent, id: string, choice: 'apply' | 'cancel' | 'confirmed'): void;
+    private snapshot;
+    private restore;
+    private mount;
+    private create;
+    private preparePane;
+    submitFromMain(parent: Agent, action: Extract<TuiAction, {
+        type: 'submit';
+    }>): Promise<void>;
+    quotePane(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): RuntimeState | undefined;
+    interact(parent: Agent | null, action: TuiAction, address: NonNullable<TuiAction['sideWindow']>): void;
+    refreshSharedSettings(source: RuntimeState): void;
+    stopForExit(cause: Parameters<Agent['cancel']>[0]): Promise<void>;
+}

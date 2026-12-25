@@ -1,0 +1,2224 @@
+//! Picker sheet content and pointer hit geometry
+//! unified onto `SheetFrameLayout`, `ListSheet`, and `DocDialog`.
+
+use super::*;
+use crate::config_picker::{ConfigPicker, PickerKind, PickerRow, scope_badge, scope_label};
+use crate::login_picker::{LoginHitRow, LoginPhase, LoginPickerHit, LoginPromptKind};
+use crate::model_picker::{ModelHitRow, ModelPickerScope, ModelStage};
+use crate::render::sheet::{
+    DocButton, DocDialog, DocDialogSource, FormFieldKind, FormRow, FormSheet, FormSheetSource,
+    ListSheet, ListSheetRow, ListSheetSource, SheetFrameLayout, SheetFrameSpec, SheetSearchSpec,
+    paint_sheet_frame,
+};
+use crate::resume_picker::{ResumeHitRow, ResumePickerHit};
+use crate::tui::modal_sheet::ModalLayer;
+use crate::tui::ui_runtime::{UiIntent, UiLeaf};
+
+struct StaticDoc {
+    title: String,
+    lines: Vec<Line<'static>>,
+    scroll: usize,
+    buttons: Vec<DocButton>,
+    footer: Option<String>,
+}
+
+impl StaticDoc {
+    fn visible_rows(&self, body: Rect) -> (usize, std::ops::Range<usize>) {
+        let total = self.lines(usize::from(body.width)).len();
+        let page = usize::from(body.height).min(total);
+        let start = self.scroll.min(total - page);
+        (total, start..start + page)
+    }
+}
+
+impl DocDialogSource for StaticDoc {
+    fn title(&self) -> String {
+        self.title.clone()
+    }
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        wrapped_rows(&self.lines, width.max(1))
+    }
+    fn scroll(&self) -> usize {
+        self.scroll
+    }
+    fn buttons(&self) -> Vec<DocButton> {
+        self.buttons.clone()
+    }
+    fn footer(&self) -> Option<String> {
+        self.footer.clone()
+    }
+}
+
+pub fn render_rewind_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    let Some(picker) = model.rewind_picker.as_ref() else {
+        model.rewind_picker_hit = None;
+        return;
+    };
+    if base.height < 4 || base.width < 12 {
+        model.rewind_picker_hit = None;
+        return;
+    }
+
+    if let Some(confirm) = picker.confirm.as_ref() {
+        let label = picker
+            .turns
+            .iter()
+            .find(|t| t.boundary == confirm.boundary)
+            .map(|t| t.label.as_str())
+            .unwrap_or("…");
+        let doc = StaticDoc {
+            title: tr(k::REWIND_PANEL_TITLE).to_string(),
+            lines: vec![Line::from(tw!(k::REWIND_CONFIRM_TITLE, "label" => label))],
+            scroll: 0,
+            buttons: vec![
+                DocButton {
+                    label: tr(k::REWIND_CONFIRM_YES).to_string(),
+                    selected: confirm.cursor == 0,
+                },
+                DocButton {
+                    label: tr(k::REWIND_CONFIRM_NO).to_string(),
+                    selected: confirm.cursor == 1,
+                },
+            ],
+            footer: Some(tr(k::REWIND_CONFIRM_FOOTER).to_string()),
+        };
+        let boundary = confirm.boundary;
+        let selected_btn = confirm.cursor;
+        let (layout, button_rects) = DocDialog::render(frame, base, &doc);
+        model.rewind_picker_hit = None;
+        model.sheet.layout = layout.clone();
+        model.sheet.panel = layout.panel;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Rewind,
+            |ctx| {
+                for (idx, &area) in button_rects.iter().enumerate() {
+                    if area.is_empty() {
+                        continue;
+                    }
+                    let leaf = UiLeaf::click(UiIntent::RewindConfirm(boundary, idx));
+                    let leaf = if idx == selected_btn {
+                        leaf
+                    } else {
+                        leaf.hover(area)
+                    };
+                    leaf.declare(ctx, format!("rewind-confirm:{idx}"), area);
+                }
+            },
+        );
+        return;
+    }
+
+    struct RewindList<'a> {
+        picker: &'a crate::rewind_picker::RewindPicker,
+    }
+    impl ListSheetSource for RewindList<'_> {
+        fn title(&self) -> String {
+            tr(k::REWIND_PANEL_TITLE).to_string()
+        }
+        fn rows(&self) -> Vec<ListSheetRow> {
+            self.picker
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(i, turn)| ListSheetRow {
+                    label: format!("{:<3} {}", turn.turn, turn.label),
+                    detail: None,
+                    badge: None,
+                    selected: i == self.picker.cursor,
+                    current: false,
+                    indent: 0,
+                })
+                .collect()
+        }
+        fn cursor(&self) -> usize {
+            self.picker.cursor
+        }
+        fn footer(&self) -> Option<String> {
+            Some(tr(k::REWIND_FOOTER).to_string())
+        }
+    }
+
+    let mut vp = crate::list_input::ListViewport::default();
+    let layout = ListSheet::render(frame, base, &RewindList { picker }, &mut vp);
+    let (start, end) = vp.rows().unwrap_or_default();
+    let hit_ids: Vec<usize> = (start..end).collect();
+    model.rewind_picker_hit = Some(crate::rewind_picker::RewindPickerHit {
+        inner: layout.body,
+        rows: hit_ids.clone(),
+    });
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    let selected = picker.cursor;
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Rewind,
+        |ctx| {
+            for (offset, &area) in layout.row_rects.iter().enumerate() {
+                let Some(&id) = hit_ids.get(offset) else {
+                    continue;
+                };
+                let Some(turn) = picker.turns.get(id) else {
+                    continue;
+                };
+                let leaf = UiLeaf::click(UiIntent::RewindTurn(turn.boundary));
+                let leaf = if id == selected {
+                    leaf
+                } else {
+                    leaf.hover(area)
+                };
+                leaf.declare(ctx, format!("rewind:{offset}"), area);
+            }
+        },
+    );
+}
+
+pub fn render_jump_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    let Some(picker) = model.jump_picker.as_ref() else {
+        return;
+    };
+    if base.height < 4 || base.width < 12 {
+        return;
+    }
+
+    struct JumpList<'a> {
+        picker: &'a crate::jump_picker::JumpPicker,
+    }
+    impl ListSheetSource for JumpList<'_> {
+        fn title(&self) -> String {
+            tr(k::JUMP_PANEL_TITLE).to_string()
+        }
+        fn rows(&self) -> Vec<ListSheetRow> {
+            self.picker
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| ListSheetRow {
+                    label: format!("{:<3} {}", row.turn, row.label),
+                    detail: None,
+                    badge: None,
+                    selected: i == self.picker.cursor,
+                    current: false,
+                    indent: 0,
+                })
+                .collect()
+        }
+        fn cursor(&self) -> usize {
+            self.picker.cursor
+        }
+        fn empty_message(&self) -> Option<String> {
+            Some(tr(k::JUMP_EMPTY).to_string())
+        }
+        fn footer(&self) -> Option<String> {
+            Some(tr(k::JUMP_FOOTER).to_string())
+        }
+    }
+
+    let mut vp = crate::list_input::ListViewport::default();
+    let layout = ListSheet::render(frame, base, &JumpList { picker }, &mut vp);
+    let (start, end) = vp.rows().unwrap_or_default();
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Jump,
+        |ctx| {
+            for (offset, &area) in layout.row_rects.iter().enumerate() {
+                let Some(row) = picker.rows.get(start + offset) else {
+                    continue;
+                };
+                UiLeaf::click(UiIntent::JumpTurn(row.turn))
+                    .hover(area)
+                    .declare(ctx, format!("jump:{offset}"), area);
+            }
+        },
+    );
+}
+
+pub fn render_resume_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    model.resume_picker_hit = None;
+    let base = base.intersection(frame.area());
+    if base.width < 12 || base.height < 4 {
+        return;
+    }
+    if model.resume_picker().is_none() {
+        return;
+    }
+
+    if model.sheet.help == Some(ModalLayer::Resume) {
+        let layout = super::overlays::render_help_doc_dialog(
+            frame,
+            model,
+            base,
+            ModalLayer::Resume,
+            tr(k::RESUME_TITLE),
+            &[
+                ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
+                ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
+                ("Ctrl+U · Ctrl+D", tr(k::SHEET_SCROLL_HALF)),
+                ("Tab", tr(k::SHEET_CHANGE_TAB)),
+                ("/", tr(k::MODEL_HELP_SEARCH)),
+                ("←/→", tr(k::SHEET_RESUME_TREE)),
+                ("Ctrl+T", tr(k::SHEET_RESUME_PIN)),
+                ("Ctrl+X ×2", tr(k::SHEET_RESUME_ARCHIVE_ACTION)),
+                ("Ctrl+R", tr(k::SHEET_RESUME_UNARCHIVE)),
+                ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+                ("Ctrl+Y", tr(k::SHEET_RESUME_COPY_ID)),
+                ("● / !N", tr(k::SHEET_RESUME_LEGEND)),
+            ],
+        );
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Resume,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "help-scroll", layout.panel);
+                UiLeaf::help().declare(ctx, "more", more);
+            },
+        );
+        return;
+    }
+
+    if let Some(lines) = model.resume_picker().and_then(|p| p.open_details_lines()) {
+        let doc = StaticDoc {
+            title: tr(k::RESUME_DETAILS_TITLE).to_string(),
+            lines,
+            scroll: 0,
+            buttons: Vec::new(),
+            footer: Some(format!("{} · Esc", tr(k::SHEET_BACK))),
+        };
+        let (layout, _) = DocDialog::render(frame, base, &doc);
+        model.sheet.layout = layout.clone();
+        model.sheet.panel = layout.panel;
+        model.sheet.more = layout.footer.unwrap_or_default();
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Resume,
+            |ctx| {
+                UiLeaf::help().declare(ctx, "more", more);
+            },
+        );
+        return;
+    }
+
+    let picker = model.resume_picker().expect("open resume picker");
+    let tabs = picker.scope_capsules();
+    let scope_badge = tabs
+        .iter()
+        .find(|(_, selected)| *selected)
+        .map(|(label, _)| label.clone());
+    let preferred_width = picker
+        .sessions
+        .iter()
+        .map(|row| {
+            let title = row.title.as_deref().unwrap_or(&row.session_id);
+            let snippet = row.snippet.as_deref().unwrap_or_default();
+            UnicodeWidthStr::width(title).max(UnicodeWidthStr::width(snippet)) + 24
+        })
+        .max()
+        .unwrap_or(42);
+    let mut spec = SheetFrameSpec {
+        title: tr(k::RESUME_TITLE).into(),
+        tabs,
+        scope_badge,
+        search: Some(SheetSearchSpec {
+            query: picker.query.text().into(),
+            editor: (!picker.query.is_empty()).then(|| picker.query.clone()),
+            placeholder: tr(k::RESUME_SEARCH_PLACEHOLDER).into(),
+            focused: true,
+        }),
+        footer: Some(if picker.archive_confirm.is_some() {
+            tr(k::RESUME_ARCHIVE_CONFIRM).into()
+        } else {
+            format!("{} · {}", tr(k::SHEET_RESUME_COMPACT), tr(k::SHEET_HELP))
+        }),
+        preferred_rows: picker.sessions.len().max(1) + 2,
+        preferred_width,
+        row_count: picker.row_count(),
+        ..SheetFrameSpec::default()
+    };
+    let mut layout = SheetFrameLayout::compute(base, &spec);
+    if picker.archive_confirm.is_none()
+        && let (Some(area), Some(footer)) = (layout.footer, &mut spec.footer)
+    {
+        let with_tab = format!(
+            "{} · Tab · {}",
+            tr(k::SHEET_RESUME_COMPACT),
+            tr(k::SHEET_HELP)
+        );
+        if UnicodeWidthStr::width(with_tab.as_str()) <= usize::from(area.width) {
+            *footer = with_tab;
+        }
+    }
+    let mut notes = picker.scope_unavailable_notes();
+    notes.extend(picker.status_line());
+    let note_area = layout.reserve_body_tail(notes.len() as u16, picker.row_count());
+    paint_sheet_frame(frame, &layout, &spec);
+    frame.render_widget(Paragraph::new(notes), note_area);
+    if layout.body.is_empty() {
+        return;
+    }
+    let content = picker.render_panel_with(layout.body.width as usize, base.height < 13);
+    let end = content.tracked.len().saturating_sub(content.footer_lines);
+    let candidates = &content.tracked[content.header_lines..end];
+    let mut entries: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut hits = Vec::new();
+    for (hit, line) in candidates {
+        if hits.last() != Some(hit) {
+            hits.push(*hit);
+            entries.push(Vec::new());
+        }
+        entries
+            .last_mut()
+            .expect("entry for row")
+            .push(line.clone());
+    }
+    let heights: Vec<_> = entries.iter().map(Vec::len).collect();
+    let ids: Vec<_> = picker
+        .visible_rows()
+        .map(|row| row.session_id.clone())
+        .collect();
+    let picker = model.resume_picker_mut().expect("open resume picker");
+    let target = if picker.view_following {
+        picker.cursor
+    } else {
+        picker.viewport_anchor
+    };
+    let (window, _) = settle_picker_window(
+        &heights,
+        &mut picker.viewport_anchor,
+        target,
+        layout.body.height as usize,
+    );
+    picker.viewport_rows = Some((window.start, window.end));
+    let painted: Vec<_> = entries[window.clone()]
+        .iter()
+        .zip(&hits[window.clone()])
+        .flat_map(|(lines, hit)| lines.iter().cloned().map(move |line| (*hit, line)))
+        .take(layout.body.height as usize)
+        .collect();
+    layout.row_rects = (0..painted.len())
+        .map(|index| {
+            Rect::new(
+                layout.body.x,
+                layout.body.y + index as u16,
+                layout.body.width,
+                1,
+            )
+        })
+        .collect();
+    let hit_rows: Vec<_> = painted.iter().map(|(hit, _)| *hit).collect();
+    frame.render_widget(
+        Paragraph::new(
+            painted
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>(),
+        ),
+        layout.body,
+    );
+    crate::render::sheet::paint_scroll_thumb(frame, layout.scrollbar, window, entries.len());
+    let inner = layout
+        .search
+        .map_or(layout.body, |search| search.union(layout.body));
+    let mut reported_hits = vec![ResumeHitRow::None; usize::from(inner.height)];
+    if let Some(search) = layout.search {
+        reported_hits[usize::from(search.y - inner.y)] = ResumeHitRow::Search;
+    }
+    for (&hit, area) in hit_rows.iter().zip(&layout.row_rects) {
+        reported_hits[usize::from(area.y - inner.y)] = hit;
+    }
+    model.resume_picker_hit = Some(ResumePickerHit {
+        inner,
+        rows: reported_hits,
+    });
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.tabs = layout.tabs.clone();
+    model.sheet.more = layout.footer.unwrap_or_default();
+
+    let selected = model.resume_picker().unwrap().cursor;
+    let tabs = &model.sheet.tabs;
+    let more = model.sheet.more;
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Resume,
+        |ctx| {
+            UiLeaf::help().declare(ctx, "more", more);
+            for (index, &tab) in tabs.iter().enumerate() {
+                UiLeaf::click(UiIntent::ScopeTab(index)).hover(tab).declare(
+                    ctx,
+                    format!("scope:{index}"),
+                    tab,
+                );
+            }
+            if let Some(search_rect) = layout.search {
+                UiLeaf::click(UiIntent::Search)
+                    .scrolling()
+                    .declare(ctx, "search", search_rect);
+            }
+            for (offset, (&area, hit)) in layout.row_rects.iter().zip(&hit_rows).enumerate() {
+                let ResumeHitRow::Row(row_idx) = *hit else {
+                    continue;
+                };
+                if let Some(id) = ids.get(row_idx) {
+                    let leaf = UiLeaf::click(UiIntent::ResumeRow(id.clone())).scrolling();
+                    let leaf = if row_idx == selected {
+                        leaf
+                    } else {
+                        leaf.hover(area)
+                    };
+                    leaf.declare(ctx, format!("session:{id}:{offset}"), area);
+                }
+            }
+        },
+    );
+}
+
+pub fn render_login_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    model.login_picker_hit = None;
+    let base = base.intersection(frame.area());
+    if base.width < 12 || base.height < 4 {
+        return;
+    }
+    let Some(modal) = model.login() else {
+        return;
+    };
+    let title = if modal.title.trim().is_empty() {
+        tr(k::LOGIN_PANEL_TITLE).to_string()
+    } else {
+        modal.title.trim().to_string()
+    };
+
+    if model.sheet.help == Some(ModalLayer::Login) {
+        let layout = super::overlays::render_help_doc_dialog(
+            frame,
+            model,
+            base,
+            ModalLayer::Login,
+            &title,
+            &[
+                ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
+                ("/", tr(k::MODEL_HELP_SEARCH)),
+                ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+                ("Enter", tr(k::MODEL_HELP_APPLY)),
+            ],
+        );
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Login,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "login-scroll", layout.panel);
+                UiLeaf::help().declare(ctx, "login-help", more);
+            },
+        );
+        return;
+    }
+
+    let listing = modal.phase == LoginPhase::Listing && modal.details.is_none();
+    let select = modal.phase == LoginPhase::Prompting
+        && modal
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.kind == LoginPromptKind::Select);
+    if !listing && !select {
+        let sections = modal.render_sections_width(None);
+        let doc = StaticDoc {
+            title,
+            lines: sections
+                .header
+                .into_iter()
+                .chain(sections.list)
+                .map(|(_, line)| line)
+                .collect(),
+            scroll: modal.details_viewport.anchor(),
+            buttons: Vec::new(),
+            footer: sections.tail.last().map(ToString::to_string),
+        };
+        let (layout, _) = DocDialog::render(frame, base, &doc);
+        if modal.details.is_some() {
+            let (total, rows) = doc.visible_rows(layout.body);
+            let modal = model.login_mut().unwrap();
+            modal.set_details_total(total);
+            modal.details_viewport.track(rows);
+        }
+        let can_help = model.sheet_can_open_help(ModalLayer::Login);
+        model.sheet.layout = layout.clone();
+        model.sheet.panel = layout.panel;
+        model.sheet.more = layout.footer.unwrap_or_default();
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Login,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "login-scroll", layout.panel);
+                if can_help {
+                    UiLeaf::help().declare(ctx, "login-help", model.sheet.more);
+                }
+            },
+        );
+        return;
+    }
+
+    let row_count = if listing {
+        modal.rows.len().max(1)
+    } else {
+        modal
+            .prompt
+            .as_ref()
+            .map_or(1, |prompt| prompt.options.len() + 1)
+    };
+    let mut spec = SheetFrameSpec {
+        title,
+        search: listing.then(|| SheetSearchSpec {
+            query: modal.filter.text().to_string(),
+            placeholder: tr(k::LOGIN_FILTER_PLACEHOLDER).to_string(),
+            focused: modal.filter_focused,
+            editor: modal.filter_focused.then(|| modal.filter.clone()),
+        }),
+        footer: Some(String::new()),
+        preferred_width: 60,
+        preferred_rows: row_count + usize::from(listing && base.height >= 8),
+        row_count,
+        ..SheetFrameSpec::default()
+    };
+    let mut layout = SheetFrameLayout::compute(base, &spec);
+    let width = usize::from(layout.body.width);
+    let sections = modal.render_sections_width(Some(width));
+    let mut tail = sections.tail;
+    spec.footer = if listing {
+        let help = tr(k::SHEET_HELP);
+        let short_help = " · ?";
+        let full_suffix = format!(" · {help}");
+        let controls = modal.listing_footer_fit(Some(if modal.filter_focused {
+            width
+        } else {
+            width.saturating_sub(UnicodeWidthStr::width(short_help))
+        }));
+        let suffix = if modal.filter_focused {
+            ""
+        } else if UnicodeWidthStr::width(controls.as_str())
+            + UnicodeWidthStr::width(full_suffix.as_str())
+            <= width
+        {
+            full_suffix.as_str()
+        } else {
+            short_help
+        };
+        tail.pop();
+        Some(format!("{controls}{suffix}"))
+    } else {
+        tail.pop().map(|line| line.to_string())
+    };
+    let legend = if listing
+        && base.height >= 8
+        && let Some(legend) = tail.pop()
+        && let Some(footer) = layout.footer
+    {
+        let reserved = layout.reserve_body_tail(1, sections.list.len());
+        if reserved.is_empty() {
+            None
+        } else {
+            layout.footer = Some(reserved);
+            Some((legend, footer))
+        }
+    } else {
+        None
+    };
+    layout.set_row_count(sections.list.len());
+    paint_sheet_frame(frame, &layout, &spec);
+    if let Some((legend, area)) = legend {
+        frame.render_widget(
+            Paragraph::new(crate::tui::truncate_line(legend, width)),
+            area,
+        );
+    }
+    let (hits, lines): (Vec<_>, Vec<_>) = sections.list.into_iter().unzip();
+    let mut viewport = modal.viewport;
+    if select {
+        viewport.follow();
+    }
+    ListSheet::paint_rows(frame, &layout, &lines, sections.cursor_line, &mut viewport);
+    let (start, end) = viewport.rows().unwrap_or_default();
+    let row_ids: Vec<_> = modal.visible_rows().map(|row| row.id.clone()).collect();
+    let option_ids: Vec<_> = modal
+        .prompt
+        .iter()
+        .flat_map(|prompt| &prompt.options)
+        .map(|option| option.id.clone())
+        .collect();
+    let revision = modal.revision;
+    let selected = sections.cursor_line;
+    let modal = model.login_mut().unwrap();
+    modal.viewport = viewport;
+    model.login_picker_hit = Some(LoginPickerHit {
+        inner: layout.body,
+        rows: hits[start..end].to_vec(),
+    });
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.more = layout.footer.unwrap_or_default();
+    let can_help = model.sheet_can_open_help(ModalLayer::Login);
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Login,
+        |ctx| {
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "login-scroll", layout.panel);
+            if can_help {
+                UiLeaf::help().declare(ctx, "login-help", model.sheet.more);
+            }
+            if let Some(search) = layout.search {
+                UiLeaf::click(UiIntent::Search)
+                    .scrolling()
+                    .declare(ctx, "login-search", search);
+            }
+            for (&hit, &area) in hits[start..end].iter().zip(&layout.row_rects) {
+                let intent = match hit {
+                    LoginHitRow::Row(index) => row_ids
+                        .get(index)
+                        .map(|id| UiIntent::LoginTarget(id.clone())),
+                    LoginHitRow::Option(index) => option_ids
+                        .get(index)
+                        .map(|id| UiIntent::LoginOption(id.clone(), revision)),
+                    _ => None,
+                };
+                if let Some(intent) = intent {
+                    let leaf = UiLeaf::click(intent).scrolling();
+                    let offset = usize::from(area.y - layout.body.y);
+                    let leaf = if start + offset == selected {
+                        leaf
+                    } else {
+                        leaf.hover(area)
+                    };
+                    leaf.declare(ctx, format!("login:{offset}"), area);
+                }
+            }
+        },
+    );
+}
+
+/// Settings pins the query and footer, with field and enum hits following the
+/// same physical list window.
+struct AppearanceForm<'a> {
+    picker: &'a ConfigPicker,
+    wallet_state: Option<&'a str>,
+}
+
+impl FormSheetSource for AppearanceForm<'_> {
+    fn title(&self) -> String {
+        tr(if self.picker.kind == PickerKind::Display {
+            k::CFG_DISPLAY_TITLE
+        } else {
+            k::CFG_STATUS_TITLE
+        })
+        .into()
+    }
+
+    fn scope_badge(&self) -> Option<String> {
+        Some(scope_badge(self.picker.scope()).into())
+    }
+
+    fn tabs(&self) -> Vec<(String, bool)> {
+        self.picker
+            .scopes
+            .iter()
+            .enumerate()
+            .map(|(i, scope)| (scope_label(scope), i == self.picker.scope_selected))
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<FormRow> {
+        let items = self.picker.items_snapshot();
+        self.picker
+            .rows()
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let (label, kind, overridden, locked) = match row {
+                    PickerRow::Preset => (
+                        tr(k::CFG_DISPLAY_PRESET).into(),
+                        FormFieldKind::Enum(self.picker.preset_label().into()),
+                        self.picker.overridden("preset"),
+                        None,
+                    ),
+                    PickerRow::Group(index) => (
+                        self.picker.groups[index].label.clone(),
+                        FormFieldKind::Heading,
+                        false,
+                        None,
+                    ),
+                    PickerRow::Item(index) => {
+                        let item = &self.picker.item_order[index];
+                        (
+                            item.label.clone(),
+                            FormFieldKind::Toggle(items.get(&item.id).copied().unwrap_or(false)),
+                            self.picker.overridden(&item.id),
+                            item.locked.then(|| tr(k::SETTINGS_LOCK_MARK).into()),
+                        )
+                    }
+                };
+                FormRow {
+                    label,
+                    kind,
+                    overridden,
+                    locked,
+                    selected: index == self.cursor(),
+                }
+            })
+            .collect()
+    }
+
+    fn cursor(&self) -> usize {
+        self.picker.cursor_line()
+    }
+
+    fn pinned_rows(&self) -> usize {
+        usize::from(self.picker.kind == PickerKind::Display)
+    }
+
+    fn explanation(&self) -> Option<String> {
+        self.picker
+            .selected_explanation(&self.picker.rows(), self.wallet_state)
+            .map(str::to_owned)
+            .or_else(|| {
+                self.has_overridden()
+                    .then(|| tr(k::CFG_OVERRIDE_LEGEND).to_string())
+            })
+    }
+
+    fn explanations(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = self.picker.explanations().collect();
+        if self.has_overridden() {
+            all.push(tr(k::CFG_OVERRIDE_LEGEND));
+        }
+        all
+    }
+
+    fn footer(&self) -> Option<String> {
+        Some(format!(
+            "{} · {}",
+            tr(self.picker.footer_hint_key()),
+            tr(k::SHEET_HELP)
+        ))
+    }
+}
+
+impl AppearanceForm<'_> {
+    fn has_overridden(&self) -> bool {
+        self.picker.rows().iter().any(|row| match row {
+            PickerRow::Preset => self.picker.overridden("preset"),
+            PickerRow::Item(index) => self.picker.overridden(&self.picker.item_order[*index].id),
+            PickerRow::Group(_) => false,
+        })
+    }
+}
+
+pub fn render_config_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    let base = base.intersection(frame.area());
+    let Some(picker) = model.picker.as_ref() else {
+        return;
+    };
+    let layer = ModalLayer::Config;
+    let mut viewport = picker.viewport;
+    let wallet_state = model
+        .status_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.values.get("deepseekBalanceState"))
+        .and_then(serde_json::Value::as_str);
+    let form = AppearanceForm {
+        picker,
+        wallet_state,
+    };
+    if model.sheet.help == Some(layer) {
+        let title = form.title();
+        let change = match picker.rows().get(picker.cursor_line()) {
+            Some(PickerRow::Preset) => Some(("←/→", tr(k::SETTINGS_CYCLE))),
+            Some(PickerRow::Item(i)) if !picker.item_order[*i].locked => {
+                Some(("Space · Enter", tr(k::SHEET_TOGGLE_VALUE)))
+            }
+            _ => None,
+        };
+        render_form_help(
+            frame,
+            model,
+            base,
+            layer,
+            title,
+            change.into_iter().collect(),
+        );
+        return;
+    }
+    let (layout, controls) = FormSheet::render(frame, base, &form, &mut viewport);
+    let rows = picker.rows();
+    let scopes = picker.scopes.clone();
+    let items = picker.item_order.clone();
+    model.picker.as_mut().expect("open picker").viewport = viewport;
+    install_form_layout(model, &layout);
+    model
+        .sheet
+        .runtime
+        .sheet(frame.buffer_mut(), base, layout.panel, layer, |ctx| {
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "form-scroll", layout.panel);
+            UiLeaf::help().declare(ctx, "form-help", layout.footer.unwrap_or_default());
+            for (scope, &tab) in scopes.iter().zip(&layout.tabs) {
+                UiLeaf::click(UiIntent::ConfigScope(scope.clone()))
+                    .hover(tab)
+                    .declare(ctx, format!("scope:{scope}"), tab);
+            }
+            for (&control, &area) in controls.iter().zip(&layout.row_rects) {
+                let row = &rows[control.row];
+                match row {
+                    PickerRow::Preset => {
+                        UiLeaf::click(UiIntent::ConfigPreset(None))
+                            .hover(area)
+                            .scrolling()
+                            .declare(ctx, "preset", area);
+                        for (side, arrow) in control.arrows.into_iter().enumerate() {
+                            UiLeaf::click(UiIntent::ConfigPreset(Some(side == 0)))
+                                .scrolling()
+                                .declare(ctx, format!("preset:{side}"), arrow);
+                        }
+                    }
+                    PickerRow::Item(index) => {
+                        let id = &items[*index].id;
+                        UiLeaf::click(UiIntent::ConfigItem(id.clone(), false))
+                            .hover(area)
+                            .scrolling()
+                            .declare(ctx, format!("item:{id}"), area);
+                        UiLeaf::click(UiIntent::ConfigItem(id.clone(), true))
+                            .scrolling()
+                            .declare(ctx, format!("toggle:{id}"), control.toggle);
+                    }
+                    PickerRow::Group(_) => {}
+                }
+            }
+        });
+}
+
+pub fn render_settings_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    let base = base.intersection(frame.area());
+    model.settings_picker_hit = None;
+    if model.preset_picker.is_some() {
+        return;
+    }
+    let Some(picker) = model.settings_picker() else {
+        return;
+    };
+    let layer = ModalLayer::Settings;
+    if model.sheet.help == Some(layer) {
+        let extra = if picker.details.is_some() {
+            vec![("Esc", tr(k::SHEET_BACK))]
+        } else {
+            vec![
+                ("←/→", tr(k::SETTINGS_CYCLE)),
+                ("Space / Enter", tr(k::SHEET_TOGGLE_VALUE)),
+                ("Enter", tr(k::SHEET_OPEN_ROW)),
+                ("/", tr(k::MODEL_HELP_SEARCH)),
+                ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+            ]
+        };
+        render_form_help(
+            frame,
+            model,
+            base,
+            layer,
+            tr(k::SETTINGS_TITLE).into(),
+            extra,
+        );
+        return;
+    }
+    let _locale = crate::i18n::LocaleOverride::new(picker.preview_locale());
+    if picker.details.is_some() {
+        let sections = picker.render_sections(None);
+        let lines = sections
+            .header
+            .into_iter()
+            .chain(sections.list)
+            .map(|(_, line)| line)
+            .collect();
+        let doc = StaticDoc {
+            title: tr(k::SETTINGS_TITLE).into(),
+            lines,
+            scroll: picker.details_viewport.anchor(),
+            buttons: Vec::new(),
+            footer: Some(tr(k::MODEL_DETAILS_FOOTER).into()),
+        };
+        let (layout, _) = DocDialog::render(frame, base, &doc);
+        let total = doc.lines(layout.body.width as usize).len();
+        let page = (layout.body.height as usize).min(total);
+        if let Some(picker) = model.settings_picker_mut() {
+            picker.set_details_total(total);
+            let start = doc.scroll.min(total.saturating_sub(page));
+            picker.details_viewport.track(start..start + page);
+        }
+        install_form_layout(model, &layout);
+        model
+            .sheet
+            .runtime
+            .sheet(frame.buffer_mut(), base, layout.panel, layer, |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "settings-details-scroll", layout.panel);
+            });
+        return;
+    }
+    let mut viewport = picker.viewport;
+    let (layout, controls) = FormSheet::render(frame, base, picker, &mut viewport);
+    let rows = picker.form_hits();
+    let rows = controls.iter().map(|control| rows[control.row]).collect();
+    model.settings_picker_mut().expect("open settings").viewport = viewport;
+    let hit = SettingsPickerHit {
+        inner: layout.body,
+        rows,
+        arrows: controls.iter().map(|control| control.arrows).collect(),
+        toggles: controls.iter().map(|control| control.toggle).collect(),
+        search: layout.search,
+    };
+    install_form_layout(model, &layout);
+    model
+        .sheet
+        .runtime
+        .sheet(frame.buffer_mut(), base, layout.panel, layer, |ctx| {
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "settings-scroll", layout.panel);
+            UiLeaf::help().declare(ctx, "settings-help", layout.footer.unwrap_or_default());
+            for (index, &tab) in layout.tabs.iter().enumerate() {
+                UiLeaf::click(UiIntent::ScopeTab(index)).hover(tab).declare(
+                    ctx,
+                    format!("scope:{index}"),
+                    tab,
+                );
+            }
+            if let Some(search) = layout.search {
+                UiLeaf::click(UiIntent::SettingsRow(SettingsHitRow::Search)).declare(
+                    ctx,
+                    "settings-search",
+                    search,
+                );
+            }
+            for (index, (&row, &area)) in hit.rows.iter().zip(&layout.row_rects).enumerate() {
+                if row != SettingsHitRow::None {
+                    UiLeaf::click(UiIntent::SettingsRow(row))
+                        .scrolling()
+                        .hover(area)
+                        .declare(ctx, format!("settings:{index}"), area);
+                }
+                if let SettingsHitRow::Field(field) = row {
+                    for (side, arrow) in hit.arrows[index].into_iter().enumerate() {
+                        UiLeaf::click(UiIntent::SettingsRow(SettingsHitRow::Cycle {
+                            field,
+                            reverse: side == 0,
+                        }))
+                        .scrolling()
+                        .declare(
+                            ctx,
+                            format!("cycle:{index}:{side}"),
+                            arrow,
+                        );
+                    }
+                    UiLeaf::click(UiIntent::SettingsRow(SettingsHitRow::Toggle(field)))
+                        .scrolling()
+                        .declare(ctx, format!("toggle:{index}"), hit.toggles[index]);
+                }
+            }
+        });
+    model.settings_picker_hit = Some(hit);
+}
+
+pub(super) fn render_settings_parent(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    if let Some(picker) = model.settings_picker() {
+        let mut viewport = picker.viewport;
+        FormSheet::render(
+            frame,
+            base.intersection(frame.area()),
+            picker,
+            &mut viewport,
+        );
+    }
+    model.settings_picker_hit = None;
+}
+
+fn install_form_layout(model: &mut TimelineModel, layout: &SheetFrameLayout) {
+    model.sheet.panel = layout.panel;
+    model.sheet.more = layout.footer.unwrap_or_default();
+    model.sheet.tabs.clone_from(&layout.tabs);
+    model.sheet.layout.clone_from(layout);
+}
+
+fn render_form_help(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+    layer: ModalLayer,
+    title: String,
+    extra: Vec<(&str, &str)>,
+) {
+    let lines = [
+        ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
+        ("Tab", tr(k::SHEET_CHANGE_TAB)),
+    ]
+    .into_iter()
+    .chain(extra)
+    .chain(
+        model
+            .result_help_available(crate::tui::ResultHelpSource::Sheet(layer))
+            .then_some(("D", tr(k::RESULT_READ_HELP))),
+    )
+    .map(|(key, value)| {
+        Line::from(vec![
+            Span::styled(key.to_owned(), crate::theme::info()),
+            Span::raw(format!("  {value}")),
+        ])
+    })
+    .collect();
+    let doc = StaticDoc {
+        title,
+        lines,
+        scroll: model.sheet.help_scroll,
+        buttons: Vec::new(),
+        footer: Some(tr(k::SHEET_HELP_BACK).into()),
+    };
+    let (layout, _) = DocDialog::render(frame, base, &doc);
+    model.sheet.help_page = layout.body.height.max(1) as usize;
+    model.sheet.help_last = doc.lines.len().saturating_sub(model.sheet.help_page);
+    model.sheet.help_scroll = model.sheet.help_scroll.min(model.sheet.help_last);
+    install_form_layout(model, &layout);
+    model
+        .sheet
+        .runtime
+        .sheet(frame.buffer_mut(), base, layout.panel, layer, |ctx| {
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "form-help-scroll", layout.panel);
+            UiLeaf::help().declare(ctx, "form-help-back", layout.footer.unwrap_or_default());
+        });
+}
+
+pub(crate) fn render_model_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    model.model_picker_hit = None;
+    let base = base.intersection(frame.area());
+    if base.width < 12 || base.height < 4 {
+        return;
+    }
+    if model.model_picker().is_none() {
+        return;
+    }
+
+    if model.sheet.help == Some(ModalLayer::Model) {
+        let mut keys = vec![
+            ("↑/↓ · PgUp/PgDn", tr(k::MODEL_HELP_MOVE)),
+            ("Enter", tr(k::MODEL_HELP_APPLY)),
+            ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+        ];
+        if model
+            .model_picker()
+            .is_some_and(|picker| picker.scope.is_some())
+        {
+            keys.push(("Tab / Shift+Tab", tr(k::MODEL_HELP_SCOPE)));
+        }
+        let layout = super::overlays::render_help_doc_dialog(
+            frame,
+            model,
+            base,
+            ModalLayer::Model,
+            tr(k::MODEL_SCOPE_TITLE),
+            &keys,
+        );
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Model,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "help-scroll", layout.panel);
+                UiLeaf::help().declare(ctx, "more", more);
+            },
+        );
+        return;
+    }
+
+    let details_open = model.model_picker().is_some_and(|p| p.details.is_some());
+    if details_open {
+        let (lines, scroll, footer) = {
+            let picker = model.model_picker().unwrap();
+            let sections = picker.render_sections(Some(base.width.saturating_sub(8) as usize));
+            (
+                sections
+                    .list
+                    .into_iter()
+                    .map(|(_, l)| l)
+                    .collect::<Vec<_>>(),
+                picker.details_viewport.anchor(),
+                sections.tail.last().map(|line| line.to_string()),
+            )
+        };
+        let doc = StaticDoc {
+            title: tr(k::MODEL_DETAILS_TITLE).to_string(),
+            lines,
+            scroll,
+            buttons: Vec::new(),
+            footer,
+        };
+        let (layout, _) = DocDialog::render(frame, base, &doc);
+        let (total, rows) = doc.visible_rows(layout.body);
+        let picker = model.model_picker_mut().unwrap();
+        picker.set_details_total(total);
+        picker.details_viewport.track(rows);
+        model.sheet.layout = layout.clone();
+        model.sheet.panel = layout.panel;
+        model.sheet.more = layout.footer.unwrap_or_default();
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Model,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "details-scroll", layout.body);
+                UiLeaf::help().declare(ctx, "more", more);
+            },
+        );
+        return;
+    }
+
+    let picker = model.model_picker().unwrap();
+    let flat = picker.stage == ModelStage::Flat;
+    let profile = picker.scope == Some(ModelPickerScope::Profile);
+    let footer = if picker.pending_pick.is_some() {
+        tr(k::MODEL_LOADING_EFFORT)
+    } else if !picker.can_confirm() {
+        tr(k::SHEET_CLOSE_HINT)
+    } else if profile {
+        if base.height > 9
+            && UnicodeWidthStr::width(tr(k::MODEL_SAVE_APPLY_FOOTER)) + 4 <= usize::from(base.width)
+        {
+            tr(k::MODEL_SAVE_APPLY_FOOTER)
+        } else {
+            tr(k::MODEL_SAVE_APPLY_EXIT)
+        }
+    } else if picker.previous_flat.is_some() {
+        tr(k::MODEL_EFFORT_BACK)
+    } else {
+        tr(k::SHEET_KEYS_SELECT)
+    };
+    let route_rows = usize::from(if profile {
+        !flat || picker.default_route_can_change()
+    } else {
+        !flat
+    });
+    let preview_rows = if base.height >= 12 && picker.explanations().next().is_some() {
+        3
+    } else {
+        0
+    };
+    let spec = SheetFrameSpec {
+        title: tr(if flat {
+            k::MODEL_SCOPE_TITLE
+        } else if picker.previous_flat.is_some() {
+            k::MODEL_STAGE_REASONING
+        } else {
+            k::EFFORT_PANEL_TITLE
+        })
+        .to_string(),
+        scope_badge: picker.scope.map(|_| {
+            tr(if profile {
+                k::SCOPE_SHORT_USER
+            } else {
+                k::SCOPE_SHORT_SESSION
+            })
+            .to_string()
+        }),
+        tabs: if picker.scope.is_some() && picker.pending_pick.is_none() {
+            vec![
+                (tr(k::SCOPE_CONVERSATION).to_string(), !profile),
+                (tr(k::SCOPE_DEFAULTS).to_string(), profile),
+            ]
+        } else {
+            Vec::new()
+        },
+        search: flat.then(|| SheetSearchSpec {
+            query: picker.filter.text().to_string(),
+            placeholder: tr(k::MODEL_SEARCH_EMPTY).to_string(),
+            focused: picker.filter_focused,
+            editor: picker.filter_focused.then(|| picker.filter.clone()),
+        }),
+        footer: Some(if picker.pending_pick.is_some() {
+            format!("{footer} · Esc")
+        } else if profile
+            && UnicodeWidthStr::width(footer) + UnicodeWidthStr::width(tr(k::SHEET_HELP)) + 7
+                > usize::from(base.width)
+        {
+            footer.to_string()
+        } else {
+            format!("{footer} · {}", tr(k::SHEET_HELP))
+        }),
+        preferred_rows: picker.list_capacity() + route_rows + preview_rows,
+        preferred_width: picker.natural_width().max(
+            [
+                k::SHEET_KEYS_SELECT,
+                k::MODEL_EFFORT_BACK,
+                k::MODEL_SAVE_APPLY_FOOTER,
+            ]
+            .into_iter()
+            .map(|key| UnicodeWidthStr::width(tr(key)))
+            .max()
+            .unwrap_or(0)
+                + UnicodeWidthStr::width(tr(k::SHEET_HELP))
+                + 3,
+        ),
+        row_count: picker.list_capacity(),
+        ..SheetFrameSpec::default()
+    };
+    let mut layout = SheetFrameLayout::compute(base, &spec);
+    paint_sheet_frame(frame, &layout, &spec);
+    let width = usize::from(layout.body.width);
+    let mut sections = picker.render_sections(Some(width));
+    sections.tail.pop();
+    let extras = (route_rows + preview_rows).min(usize::from(layout.body.height.saturating_sub(1)));
+    let route_rows = route_rows.min(extras);
+    let preview_rows = extras - route_rows;
+    if layout.body.is_empty() {
+        return;
+    }
+    let list = Rect::new(
+        layout.body.x,
+        layout.body.y,
+        layout.body.width,
+        layout.body.height - extras as u16,
+    );
+    let mut viewport = picker.viewport;
+    let target = if viewport.following() {
+        picker.cursor.cursor()
+    } else {
+        viewport.anchor()
+    };
+    let heights = vec![1; sections.list.len()];
+    let (window, _) = settle_picker_window(
+        &heights,
+        viewport.anchor_mut(),
+        target,
+        usize::from(list.height),
+    );
+    viewport.track(window.clone());
+    let rows = &sections.list[window.clone()];
+    frame.render_widget(
+        Paragraph::new(
+            rows.iter()
+                .map(|(_, line)| line.clone())
+                .collect::<Vec<_>>(),
+        ),
+        list,
+    );
+    if route_rows > 0 {
+        frame.render_widget(
+            Paragraph::new(sections.tail),
+            Rect::new(list.x, list.bottom(), list.width, route_rows as u16),
+        );
+    }
+    if preview_rows >= 2
+        && let Some(explanation) = picker.selected_explanation()
+    {
+        let lines: Vec<_> = wrapped_rows(
+            &[Line::styled(explanation.to_string(), crate::theme::muted())],
+            width,
+        )
+        .into_iter()
+        .take(preview_rows - 1)
+        .collect();
+        let line_y = layout.body.bottom() - lines.len() as u16 - 1;
+        frame.buffer_mut().set_stringn(
+            list.x,
+            line_y,
+            "─".repeat(width),
+            width,
+            crate::theme::muted(),
+        );
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(
+                list.x,
+                line_y + 1,
+                list.width,
+                layout.body.bottom() - line_y - 1,
+            ),
+        );
+    }
+    let thumb = (sections.list.len() > usize::from(list.height) && list.height >= 2).then(|| {
+        Rect::new(
+            layout.panel.right().saturating_sub(1),
+            list.y,
+            1,
+            list.height,
+        )
+    });
+    crate::render::sheet::paint_scroll_thumb(frame, thumb, window, sections.list.len());
+    layout.scrollbar = thumb;
+    layout.row_rects.truncate(rows.len());
+    let hit_rows: Vec<ModelHitRow> = rows.iter().map(|(hit, _)| *hit).collect();
+    let picker = model.model_picker_mut().unwrap();
+    picker.viewport = viewport;
+    if picker.filter_focused
+        && let Some(sr) = layout.search
+    {
+        let prefix = crate::i18n::tw!(k::RESUME_SEARCH, "q" => "");
+        let offset = UnicodeWidthStr::width(prefix.as_str()) as u16
+            + UnicodeWidthStr::width(picker.filter.text()) as u16;
+        let pos = Position::new((sr.x + offset).min(sr.right().saturating_sub(1)), sr.y);
+        model.sheet.search_cursor = Some(pos);
+        frame.set_cursor_position(pos);
+    }
+    let scopes = [
+        layout.tabs.first().copied().unwrap_or_default(),
+        layout.tabs.get(1).copied().unwrap_or_default(),
+    ];
+    let inner = layout.search.map_or(list, |search| search.union(list));
+    let mut reported_hits = vec![ModelHitRow::None; usize::from(inner.height)];
+    if let Some(search) = layout.search {
+        reported_hits[usize::from(search.y - inner.y)] = ModelHitRow::Filter;
+    }
+    for (&hit, area) in hit_rows.iter().zip(&layout.row_rects) {
+        reported_hits[usize::from(area.y - inner.y)] = hit;
+    }
+    model.model_picker_hit = Some(crate::model_picker::ModelPickerHit {
+        inner,
+        body: list,
+        scopes,
+        rows: reported_hits,
+    });
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.tabs = layout.tabs.clone();
+    model.sheet.more = layout.footer.unwrap_or_default();
+
+    let picker = model.model_picker.as_ref().unwrap();
+    let more = model.sheet.more;
+    let selected = picker.cursor.cursor();
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Model,
+        |ctx| {
+            UiLeaf::help().declare(ctx, "more", more);
+            for (index, &tab) in scopes.iter().enumerate() {
+                UiLeaf::click(UiIntent::ScopeTab(index)).hover(tab).declare(
+                    ctx,
+                    format!("scope:{index}"),
+                    tab,
+                );
+            }
+            if let Some(search_rect) = layout.search {
+                UiLeaf::click(UiIntent::Search).declare(ctx, "filter", search_rect);
+            }
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "model-list", layout.body);
+            for (&hit, &area) in hit_rows.iter().zip(&layout.row_rects) {
+                if let ModelHitRow::Row(row_idx) = hit
+                    && let Some(id) = picker.row_identity(row_idx)
+                {
+                    let leaf = UiLeaf::click(UiIntent::ModelRow(id)).scrolling();
+                    let leaf = if row_idx == selected {
+                        leaf
+                    } else {
+                        leaf.hover(area)
+                    };
+                    leaf.declare(ctx, format!("model:{row_idx}"), area);
+                }
+            }
+        },
+    );
+}
+
+pub(super) fn render_preset_picker(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    model.preset_picker_hit.clear();
+    let base = base.intersection(frame.area());
+    if base.height < 4 || base.width < 12 {
+        return;
+    }
+    if model.preset_picker.is_none() {
+        return;
+    }
+
+    if model.sheet.help == Some(ModalLayer::Preset) {
+        let picker = model.preset_picker.as_ref().expect("open preset picker");
+        let mut keys = vec![
+            ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
+            ("Esc", tr(k::SHEET_BACK)),
+        ];
+        if !picker.details_open() {
+            keys.push(("Enter", tr(k::MODEL_HELP_APPLY)));
+            if !picker.default_only {
+                keys.push(("Tab", tr(k::SHEET_CHANGE_TAB)));
+            }
+        }
+        if picker.can_toggle_details() && !picker.details_open() {
+            keys.push(("Ctrl+O", tr(k::SHEET_VIEW_DETAILS)));
+        }
+        let layout = super::overlays::render_help_doc_dialog(
+            frame,
+            model,
+            base,
+            ModalLayer::Preset,
+            tr(k::PRESET_TITLE),
+            &keys,
+        );
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Preset,
+            |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "preset-scroll", layout.panel);
+                UiLeaf::help().declare(ctx, "preset-help", more);
+            },
+        );
+        return;
+    }
+
+    let details_open = model
+        .preset_picker
+        .as_ref()
+        .is_some_and(|p| p.details_open());
+    if details_open {
+        let (lines, scroll) = {
+            let picker = model.preset_picker.as_ref().unwrap();
+            (
+                picker.detail_lines(),
+                picker.details.as_ref().unwrap().viewport.anchor(),
+            )
+        };
+        let doc = StaticDoc {
+            title: tr(k::PRESET_TITLE).to_string(),
+            lines,
+            scroll,
+            buttons: Vec::new(),
+            footer: Some(format!("{} · Esc", tr(k::SHEET_BACK))),
+        };
+        let (layout, _) = DocDialog::render(frame, base, &doc);
+        let (total, rows) = doc.visible_rows(layout.body);
+        if let Some(details) = model
+            .preset_picker
+            .as_mut()
+            .and_then(|picker| picker.details.as_mut())
+        {
+            details.rows = total;
+            details.viewport.track(rows);
+        }
+        model.sheet.layout = layout.clone();
+        model.sheet.panel = layout.panel;
+        model.sheet.more = layout.footer.unwrap_or_default();
+        let more = model.sheet.more;
+        model.sheet.runtime.sheet(
+            frame.buffer_mut(),
+            base,
+            layout.panel,
+            ModalLayer::Preset,
+            |ctx| {
+                UiLeaf::help().declare(ctx, "preset-help", more);
+            },
+        );
+        return;
+    }
+
+    struct PresetList<'a> {
+        picker: &'a crate::preset_picker::PresetPicker,
+        compact: bool,
+    }
+    impl ListSheetSource for PresetList<'_> {
+        fn title(&self) -> String {
+            tr(k::PRESET_TITLE).to_string()
+        }
+        fn preferred_width(&self) -> usize {
+            60
+        }
+        fn explanation_capacity(&self, width: usize) -> usize {
+            self.picker
+                .explanations()
+                .filter(|_| !self.picker.saving())
+                .map(|text| 1 + wrap_line(&Line::from(text.to_owned()), width).len().min(2))
+                .max()
+                .unwrap_or(0)
+        }
+        fn explanation(&self) -> Option<&str> {
+            self.picker.inline_help()
+        }
+        fn detail_on_own_line(&self) -> bool {
+            true
+        }
+        fn scope_badge(&self) -> Option<String> {
+            if self.picker.default_only && !self.compact {
+                return Some(tr(k::PRESET_FUTURE).into());
+            }
+            self.compact.then(|| {
+                tr(if self.picker.default_only || self.picker.save_default {
+                    k::SCOPE_SHORT_USER
+                } else {
+                    k::SCOPE_SHORT_SESSION
+                })
+                .to_string()
+            })
+        }
+        fn tabs(&self) -> Vec<(String, bool)> {
+            if self.picker.saving() {
+                Vec::new()
+            } else if self.picker.default_only {
+                vec![(tr(k::PRESET_FUTURE).to_string(), true)]
+            } else {
+                vec![
+                    (
+                        tr(k::SCOPE_CONVERSATION).to_string(),
+                        !self.picker.save_default,
+                    ),
+                    (
+                        tr(k::PRESET_SAVE_DEFAULT).to_string(),
+                        self.picker.save_default,
+                    ),
+                ]
+            }
+        }
+        fn rows(&self) -> Vec<ListSheetRow> {
+            self.picker
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| ListSheetRow {
+                    label: if self.picker.is_default(row) {
+                        format!("{} ●", row.name)
+                    } else {
+                        row.name.clone()
+                    },
+                    detail: Some(row.short_description())
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned),
+                    badge: None,
+                    selected: i == self.picker.cursor,
+                    current: self.picker.is_current(row),
+                    indent: 0,
+                })
+                .collect()
+        }
+        fn cursor(&self) -> usize {
+            self.picker.cursor
+        }
+        fn empty_message(&self) -> Option<String> {
+            Some(tr(k::PRESET_NO_ROWS).to_string())
+        }
+        fn footer(&self) -> Option<String> {
+            if self.picker.saving() {
+                return Some(tr(k::PRESET_SAVING_DEFAULT).into());
+            }
+            Some(format!(
+                "{} · {}",
+                tr(k::SHEET_KEYS_SHORT),
+                tr(k::SHEET_HELP)
+            ))
+        }
+    }
+
+    let compact = base.height <= 9 || base.width < 52;
+    let mut vp = model.preset_picker.as_ref().unwrap().viewport;
+    let layout = {
+        let picker = model.preset_picker.as_ref().unwrap();
+        ListSheet::render(frame, base, &PresetList { picker, compact }, &mut vp)
+    };
+    let saving = model.preset_picker.as_ref().unwrap().saving();
+    let (start, end) = vp.rows().unwrap_or_default();
+    {
+        let picker = model.preset_picker.as_mut().unwrap();
+        picker.viewport = vp;
+        for (offset, &area) in layout.row_rects.iter().enumerate() {
+            let idx = start + offset;
+            if idx < picker.rows.len() {
+                model.preset_picker_hit.push((idx, area));
+            }
+        }
+    }
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.tabs = layout.tabs.clone();
+    model.sheet.more = if saving {
+        Rect::default()
+    } else {
+        layout.footer.unwrap_or_default()
+    };
+
+    let picker = model.preset_picker.as_ref().unwrap();
+    let more = model.sheet.more;
+    let tabs = &model.sheet.tabs;
+    let hits = &model.preset_picker_hit;
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Preset,
+        |ctx| {
+            if saving {
+                return;
+            }
+            UiLeaf::default()
+                .scrolling()
+                .declare(ctx, "preset-scroll", layout.panel);
+            UiLeaf::help().declare(ctx, "preset-help", more);
+            for (index, &tab) in tabs.iter().enumerate() {
+                UiLeaf::click(UiIntent::ScopeTab(index)).hover(tab).declare(
+                    ctx,
+                    format!("scope:{index}"),
+                    tab,
+                );
+            }
+            for &(index, area) in hits {
+                let row = &picker.rows[index];
+                let leaf = UiLeaf::click(UiIntent::PresetRow(row.id.clone())).scrolling();
+                let leaf = if index == picker.cursor {
+                    leaf
+                } else {
+                    leaf.hover(area)
+                };
+                leaf.declare(ctx, format!("preset:{}", row.id), area);
+            }
+        },
+    );
+}
+
+pub(crate) fn render_permission_picker_overlay(
+    frame: &mut crate::terminal::Frame<'_>,
+    model: &mut TimelineModel,
+    base: Rect,
+) {
+    let Some(picker) = model.permission_picker.as_ref() else {
+        return;
+    };
+    if base.height < 4 || base.width < 12 {
+        return;
+    }
+
+    struct PermList<'a> {
+        picker: &'a crate::permission_picker::PermissionPicker,
+    }
+    impl ListSheetSource for PermList<'_> {
+        fn title(&self) -> String {
+            tr(k::PERMISSION_PANEL_TITLE).to_string()
+        }
+        fn rows(&self) -> Vec<ListSheetRow> {
+            self.picker
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, opt)| {
+                    let is_current =
+                        self.picker.current_value.as_deref() == Some(opt.value.as_str());
+                    let is_danger = self.picker.dangerous.contains(&opt.value);
+                    ListSheetRow {
+                        label: crate::permission_picker::preset_zh_label(&opt.value, &opt.name),
+                        detail: opt.description.clone(),
+                        badge: if is_danger {
+                            Some(Span::styled(
+                                "!",
+                                crate::theme::warning().add_modifier(Modifier::BOLD),
+                            ))
+                        } else if is_current {
+                            Some(Span::styled(tr(k::COMMON_CURRENT), crate::theme::muted()))
+                        } else {
+                            None
+                        },
+                        selected: i == self.picker.cursor,
+                        current: is_current,
+                        indent: 0,
+                    }
+                })
+                .collect()
+        }
+        fn cursor(&self) -> usize {
+            self.picker.cursor
+        }
+        fn empty_message(&self) -> Option<String> {
+            Some(tr(k::PERM_PICKER_EMPTY).to_string())
+        }
+        fn footer(&self) -> Option<String> {
+            Some(
+                if self.picker.confirm_danger {
+                    tr(k::PERM_DANGER_CONFIRM_COMPACT)
+                } else {
+                    tr(k::PERM_PICKER_FOOTER)
+                }
+                .to_string(),
+            )
+        }
+    }
+
+    let mut vp = crate::list_input::ListViewport::default();
+    let layout = ListSheet::render(frame, base, &PermList { picker }, &mut vp);
+    let (start, end) = vp.rows().unwrap_or_default();
+    model.sheet.layout = layout.clone();
+    model.sheet.panel = layout.panel;
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        base,
+        layout.panel,
+        ModalLayer::Permission,
+        |ctx| {
+            for (offset, &area) in layout.row_rects.iter().enumerate() {
+                if let Some(opt) = picker.options.get(start + offset)
+                    && opt.selectable
+                {
+                    UiLeaf::click(UiIntent::PermissionOption(opt.value.clone()))
+                        .hover(area)
+                        .declare(ctx, format!("permission:{offset}"), area);
+                }
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Locale, set_locale};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn draw(
+        model: &mut TimelineModel,
+        width: u16,
+        height: u16,
+        render: impl FnOnce(&mut crate::terminal::Frame<'_>, &mut TimelineModel, Rect),
+    ) -> Vec<String> {
+        let mut terminal = crate::terminal::Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render(frame, model, area);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    mod preview_budget;
+
+    #[test]
+    fn model_rows_keep_provider_and_identity_in_both_scopes() {
+        let description = "This model description stays readable";
+        for locale in [Locale::En, Locale::Zh] {
+            set_locale(locale);
+            let mut model = TimelineModel::new();
+            model.model_picker = crate::model_picker::ModelPicker::from_payload(&json!({
+                "stage": "flat",
+                "current": {"provider": "demo", "model": "flash"},
+                "saved": {"provider": "demo", "model": "flash"},
+                "models": [
+                    {"id": "flash", "provider": "demo", "name": "Demo 3.0 Flash"},
+                    {"id": "regular", "provider": "regular", "name": "Regular model", "description": description},
+                    {"id": "long", "provider": "overlong-provider".repeat(4), "name": "Very long model name ".repeat(4), "description": description.repeat(8)}
+                ],
+            }));
+            for _ in 0..2 {
+                let rows = draw(&mut model, 76, 22, render_model_picker_overlay);
+                let row = rows
+                    .iter()
+                    .find(|row| row.contains("Demo 3.0 Flash"))
+                    .unwrap();
+                assert!(
+                    row.contains("demo") && row.contains("Demo 3.0 Flash ●"),
+                    "{row}"
+                );
+                model.model_picker_mut().unwrap().toggle_scope();
+            }
+
+            let narrow = draw(&mut model, 52, 22, render_model_picker_overlay);
+            assert!(narrow.iter().any(|row| row.contains("Regular model")));
+            let wide = draw(&mut model, 120, 32, render_model_picker_overlay);
+            assert!(
+                wide.iter()
+                    .any(|row| row.contains("Regular model") && !row.contains(description))
+                    && !wide.iter().any(|row| row.contains(description))
+            );
+        }
+    }
+
+    #[test]
+    fn long_model_names_leave_provider_and_explanation_stable() {
+        set_locale(Locale::En);
+        let name = "超長名称".repeat(22);
+        let description = format!(
+            "Long model description {} end-of-description",
+            "word ".repeat(70)
+        );
+        let mut model = TimelineModel::new();
+        model.model_picker = crate::model_picker::ModelPicker::from_payload(&json!({
+            "stage": "flat",
+            "models": [
+                {"id": "one", "provider": "overlong-provider".repeat(4), "name": name, "description": description},
+                {"id": "two", "provider": "regular", "name": "Regular model", "description": "A readable description"}
+            ],
+        }));
+        let wide = draw(&mut model, 120, 32, render_model_picker_overlay);
+        assert_eq!(model.sheet.panel.width, 66);
+        assert!(
+            wide.iter()
+                .any(|row| row.contains("Regular model") && row.contains("regular"))
+                && !wide
+                    .iter()
+                    .any(|row| row.contains("A readable description"))
+        );
+        let narrow = draw(&mut model, 52, 18, render_model_picker_overlay);
+        let panel = model.sheet.panel;
+        let bounds = model.model_picker_hit.as_ref().unwrap().body;
+        assert!(
+            narrow
+                .iter()
+                .any(|row| row.contains("Long model description"))
+                && !narrow.iter().any(|row| row.contains("end-of-description"))
+        );
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let picker = model.model_picker_mut().unwrap();
+        picker.handle_key(&press(KeyCode::Down));
+        let short = draw(&mut model, 52, 18, render_model_picker_overlay);
+        assert!(short.iter().any(|row| row.contains("A readable description") && !row.contains("Regular model")));
+        assert_eq!(model.sheet.panel, panel);
+        assert_eq!(model.model_picker_hit.as_ref().unwrap().body, bounds);
+        let picker = model.model_picker_mut().unwrap();
+        picker.handle_key(&press(KeyCode::Up));
+        picker.handle_paste("one");
+        let selected = picker.cursor.cursor();
+        draw(&mut model, 52, 18, render_model_picker_overlay);
+        let picker = model.model_picker_mut().unwrap();
+        let viewport = picker.viewport;
+        picker.handle_key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        draw(&mut model, 52, 18, render_model_picker_overlay);
+        let picker = model.model_picker_mut().unwrap();
+        assert!(picker.handle_key(&press(KeyCode::Tab)).is_none());
+        assert!(picker.handle_key(&press(KeyCode::Enter)).is_none());
+        picker.handle_key(&press(KeyCode::End));
+        let details = draw(&mut model, 52, 18, render_model_picker_overlay);
+        assert!(details.iter().any(|row| row.contains("end-of-description")));
+        let picker = model.model_picker_mut().unwrap();
+        picker.handle_key(&press(KeyCode::Esc));
+        assert_eq!(picker.cursor.cursor(), selected);
+        assert_eq!(picker.viewport.rows(), viewport.rows());
+        assert_eq!(picker.filter.text(), "one");
+        draw(&mut model, 52, 18, render_model_picker_overlay);
+        assert_eq!(model.sheet.panel, panel);
+    }
+
+    #[test]
+    fn five_efforts_use_a_short_card_and_confirm_default_before_saving() {
+        for locale in [Locale::Zh, Locale::En] {
+            set_locale(locale);
+            let mut model = TimelineModel::new();
+            model.model_picker = crate::model_picker::ModelPicker::from_payload(&json!({
+                "stage": "reasoning",
+                "provider": "provider",
+                "model": "model",
+                "efforts": [
+                    {"id": "one", "name": "One"},
+                    {"id": "two", "name": "Two"},
+                    {"id": "three", "name": "Three"},
+                    {"id": "four", "name": "Four"}
+                ],
+            }));
+            let rows = draw(&mut model, 120, 32, render_model_picker_overlay);
+            let panel = model.sheet.panel;
+            assert!(
+                panel.width < 76 && panel.height <= 17,
+                "{panel:?} in {locale:?}"
+            );
+            assert!(rows.iter().any(|row| row.contains("Four")));
+            model.model_picker_mut().unwrap().toggle_scope();
+            let rows = draw(&mut model, 120, 32, render_model_picker_overlay);
+            assert_eq!(model.sheet.panel.width, panel.width);
+            assert_eq!(model.model_picker_hit.as_ref().unwrap().body.height, 5);
+            let confirmation = tr(k::MODEL_SAVE_APPLY_FOOTER).replace(' ', "");
+            assert!(
+                rows.iter()
+                    .any(|row| row.replace(' ', "").contains(&confirmation))
+            );
+        }
+    }
+
+    #[test]
+    fn preset_explanation_reserves_geometry_without_repeating_the_row_summary() {
+        set_locale(Locale::En);
+        let mut model = TimelineModel::new();
+        model.preset_picker = crate::preset_picker::PresetPicker::from_payload(&json!({
+            "current": "a", "defaultId": "a", "defaultOnly": true, "settingsRequest": "settings",
+            "window": {"sessionId": "fixture", "generation": 1},
+            "rows": [
+                {"id": "a", "name": "Standard", "summary": "Standard summary", "description": "Standard full description"},
+                {"id": "b", "name": "Creator", "summary": "Creator summary", "description": "Creator full description"},
+                {"id": "c", "name": "Minimal", "summary": "Minimal summary", "description": "Minimal full description"},
+                {"id": "d", "name": "PTC", "summary": "PTC summary", "description": "PTC full description",
+                 "error": "One two three four five six seven eight nine ten eleven twelve thirteen."}
+            ],
+        }));
+        for (width, height) in [(120, 40), (60, 20)] {
+            model.preset_picker.as_mut().unwrap().select_id("a");
+            let blank = draw(&mut model, width, height, render_preset_picker);
+            let rows = model.preset_picker_hit.clone();
+            let panel = model.sheet.panel;
+            let footer = model.sheet.more;
+            assert_eq!(rows.len(), 4);
+            assert!(rows.iter().all(|(_, area)| area.height == 2));
+            let preview_start = usize::from(rows.last().unwrap().1.bottom());
+            let preview_end = usize::from(footer.y);
+            let preview_text = |frame: &[String]| {
+                frame[preview_start..preview_end]
+                    .iter()
+                    .filter_map(|line| line.split('│').nth(1))
+                    .flat_map(str::split_whitespace)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            assert!(preview_text(&blank).is_empty());
+            model.preset_picker.as_mut().unwrap().select_id("b");
+            let explained = draw(&mut model, width, height, render_preset_picker);
+            assert_eq!(model.sheet.panel, panel);
+            assert_eq!(model.preset_picker_hit, rows);
+            assert_eq!(model.sheet.more, footer);
+            let preview = preview_text(&explained);
+            assert!(
+                preview.contains("──────") && preview.contains("Current session keeps its preset."),
+                "{preview}"
+            );
+            assert_eq!(
+                explained
+                    .iter()
+                    .filter(|line| line.contains("Creator summary"))
+                    .count(),
+                1
+            );
+            let row = &explained[rows[1].1.y as usize];
+            assert!(row.contains("▎") && row.contains("Creator"));
+            assert!(!row.contains('●'));
+            assert!(explained[rows[0].1.y as usize].contains("Standard ●"));
+
+            model.preset_picker.as_mut().unwrap().select_id("d");
+            let wrapped = draw(&mut model, width, height, render_preset_picker);
+            assert_eq!(model.sheet.panel, panel);
+            assert_eq!(model.preset_picker_hit, rows);
+            assert_eq!(model.sheet.more, footer);
+            let preview = preview_text(&wrapped);
+            assert!(
+                preview.contains(
+                    "One two three four five six seven eight nine ten eleven twelve thirteen."
+                ),
+                "{preview}"
+            );
+        }
+    }
+
+    #[test]
+    fn preset_details_keep_the_original_selection_and_swallow_submit_and_tab() {
+        set_locale(Locale::En);
+        let mut model = TimelineModel::new();
+        model.preset_picker = crate::preset_picker::PresetPicker::from_payload(&json!({
+            "current": "a",
+            "defaultId": "a",
+            "defaultOnly": false,
+            "window": {"sessionId": "fixture", "generation": 1},
+            "rows": [
+                {"id": "a", "name": "Standard mode", "description": format!("{} end-of-preset-description", "Description ".repeat(66))},
+                {"id": "b", "name": "Custom mode", "description": "User description"}
+            ],
+        }));
+        let list = draw(&mut model, 60, 20, render_preset_picker);
+        assert!(list.iter().any(|row| row.contains("Standard mode ●")));
+        assert!(
+            !list
+                .iter()
+                .any(|row| row.contains("end-of-preset-description"))
+        );
+        let panel = model.sheet.panel;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let picker = model.preset_picker.as_mut().unwrap();
+        let viewport = picker.viewport;
+        picker.key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        draw(&mut model, 60, 20, render_preset_picker);
+        let picker = model.preset_picker.as_mut().unwrap();
+        assert!(picker.key(&press(KeyCode::Enter)).is_none());
+        assert!(picker.key(&press(KeyCode::Tab)).is_none());
+        assert!(picker.pick(1).is_none());
+        picker.key(&press(KeyCode::End));
+        let details = draw(&mut model, 60, 20, render_preset_picker);
+        assert!(
+            details
+                .iter()
+                .any(|row| row.contains("end-of-preset-description"))
+        );
+        let picker = model.preset_picker.as_mut().unwrap();
+        picker.key(&press(KeyCode::Esc));
+        assert!(!picker.details_open());
+        assert_eq!(picker.cursor, 0);
+        assert!(!picker.save_default);
+        assert_eq!(picker.viewport.rows(), viewport.rows());
+        draw(&mut model, 60, 20, render_preset_picker);
+        assert_eq!(model.sheet.panel, panel);
+    }
+
+    #[test]
+    fn item16_preset_help_shows_details_when_the_selected_row_can_open_it() {
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let details_key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        for (locale, request) in [(Locale::En, None), (Locale::Zh, Some("settings-fixture"))] {
+            set_locale(locale);
+            let mut model = TimelineModel::new();
+            model.preset_picker = crate::preset_picker::PresetPicker::from_payload(&json!({
+                "current": "a",
+                "defaultId": "a",
+                "defaultOnly": request.is_some(),
+                "settingsRequest": request,
+                "window": {"sessionId": "fixture", "generation": 1},
+                "rows": [{"id": "a", "name": "Standard mode", "description": "A short complete preview"}],
+            }));
+            let list = draw(&mut model, 100, 24, render_preset_picker);
+            assert!(
+                list.iter()
+                    .any(|row| row.contains("A short complete preview"))
+            );
+            assert!(!list.iter().any(|row| row.contains("Ctrl+O")));
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Char('?'))));
+            let help = draw(&mut model, 100, 24, render_preset_picker);
+            let label = tr(k::SHEET_VIEW_DETAILS).replace(' ', "");
+            assert!(
+                help.iter()
+                    .any(|row| { row.contains("Ctrl+O") && row.replace(' ', "").contains(&label) }),
+                "{help:?}"
+            );
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Esc)));
+
+            let picker = model.preset_picker.as_mut().unwrap();
+            assert!(picker.key(&details_key).is_none());
+            assert!(picker.details_open());
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Char('?'))));
+            let details_help = draw(&mut model, 100, 24, render_preset_picker);
+            assert!(
+                !details_help
+                    .iter()
+                    .any(|row| row.replace(' ', "").contains(&label))
+            );
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Esc)));
+            let picker = model.preset_picker.as_mut().unwrap();
+            picker.key(&press(KeyCode::Esc));
+            assert!(!picker.details_open());
+            assert!(!picker.closed);
+
+            // A pending save suppresses help and Ctrl+O, even if the preview would overflow.
+            picker.rows[0].description = "A very long preview. ".repeat(40);
+            picker.begin_save("save".into());
+            let waiting = draw(&mut model, 60, 24, render_preset_picker);
+            assert!(
+                !waiting
+                    .iter()
+                    .any(|row| row.contains("Ctrl+O") || row.contains("Tab"))
+            );
+            assert!(model.sheet.more.is_empty());
+            assert!(!model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Char('?'))));
+            let picker = model.preset_picker.as_mut().unwrap();
+            picker.key(&details_key);
+            assert!(!picker.details_open());
+            model.apply(
+                &crate::dto::PresentationEvent::new(
+                    u32::MAX,
+                    crate::dto::kind::AGENT_PRESET_RESULT,
+                    json!({"requestId": "save", "saved": false, "message": "Fixture save error"}),
+                )
+                .with_control(true),
+            );
+            let failed = draw(&mut model, 60, 24, render_preset_picker);
+            assert!(!failed.iter().any(|row| row.contains("Fixture save error")));
+            assert_eq!(model.toast().unwrap().0.text, "Fixture save error");
+            assert!(!model.sheet.more.is_empty());
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Char('?'))));
+            let retry_help = draw(&mut model, 60, 24, render_preset_picker);
+            assert!(retry_help.iter().any(|row| row.contains("Ctrl+O")));
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Esc)));
+
+            model.preset_picker.as_mut().unwrap().rows.clear();
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Char('?'))));
+            let empty_help = draw(&mut model, 100, 24, render_preset_picker);
+            assert!(!empty_help.iter().any(|row| row.contains("Ctrl+O")));
+            assert!(model.handle_sheet_help_key(ModalLayer::Preset, &press(KeyCode::Esc)));
+            let picker = model.preset_picker.as_mut().unwrap();
+            picker.key(&details_key);
+            assert!(!picker.details_open());
+        }
+    }
+}

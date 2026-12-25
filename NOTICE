@@ -1,0 +1,119 @@
+dsh-build NOTICE
+================
+
+dsh-build is licensed under the Apache License, Version 2.0 (see the
+repository-root LICENSE file). Copyright and attribution for the components
+it consumes and vendors follows.
+
+First-party code
+----------------
+
+Copyright 2026 The dsh-build contributors.
+
+The project is a DeepSeek Harness (DSH) native Cordis bundle plus an
+in-process Rust TUI. It is independently maintained and is not affiliated with or endorsed by
+DeepSeek or xAI. The xAI open-source
+components listed below are consumed under the terms of their licenses.
+
+xAI components (in-repository path dependencies)
+-----------------------------------------------
+
+The three directories below contain source from `crates/codegen/` in
+https://github.com/xai-org/grok-build at revision
+`eb267feff13129e568df38fb6fdf0ceb65f735d6`.
+
+- `third_party/xai-ratatui-textarea`
+- `third_party/xai-grok-markdown`
+- `third_party/xai-grok-markdown-core`
+
+Each `Cargo.toml` marks the changes needed to build outside the Grok workspace.
+The textarea crate includes its upstream `NOTICE`.
+
+(2026-09-14: `xai-ratatui-inline` is no longer a dependency — the terminal
+layer is the first-party module `crates/dsh-build-tui/src/terminal/`, which
+still carries Ratatui-derived and xAI-upstream terminal logic; see the
+Ratatui-derived section below and `crates/dsh-build-tui/src/terminal/mod.rs`.)
+
+Copyright 2023-2026 SpaceXAI. Licensed under the Apache License, Version 2.0.
+Per-crate license/notice records live in `crates/dsh-build-tui/licenses/`
+(LICENSE-xai-grok-build-root, NOTICE-xai-*).
+
+Ratatui-derived code in the terminal layer
+-------------------------------------------
+
+The former `xai-ratatui-inline` dependency included — and the first-party
+terminal module `crates/dsh-build-tui/src/terminal/` now carries — a Terminal /
+viewport implementation derived from the Ratatui terminal UI library
+(published ratatui-core 0.1.2 terminal sources plus the reviewed patch in
+`crates/dsh-build-tui/provenance/`):
+
+- Upstream: https://github.com/ratatui/ratatui
+- Copyright (c) 2023-2024 The Ratatui Developers
+- Copyright (c) Florian Dehau (original tui-rs lineage, where applicable)
+
+Ratatui is dual-licensed under the MIT License and the Apache License,
+Version 2.0. Full texts are present in the upstream repository and the
+resolved cargo registries.
+
+Tokyo Night syntax-highlighting theme
+-------------------------------------
+
+`crates/dsh-build-tui/assets/tokyo-night.tmTheme` and
+`third_party/xai-grok-markdown/assets/tokyo-night.tmTheme` share the theme
+from xai-org/grok-build at the revision above (Apache-2.0). The palette lineage
+(tokyonight.nvim port, Apache-2.0; original Tokyo Night VS Code palette, MIT)
+is recorded in `crates/dsh-build-tui/licenses/NOTICE-tokyo-night.md`.
+
+ratcn tab painting
+------------------
+
+The scoped sheets adapt the selected-tab painting from ratcn 0.1.0,
+Copyright (c) 2026 Kristofer Lund, under the MIT License. See
+`crates/dsh-build-tui/licenses/NOTICE-ratcn-tabs.md` for the exact source and
+`crates/dsh-build-tui/licenses/LICENSE-ratcn` for the license text.
+
+ratcn runtime and widgets
+-------------------------
+
+The Rust TUI depends on ratcn 0.1.0 at commit
+f684a9042188a51d332e99a7ad435841513c8602 from
+https://github.com/kristoferlund/ratcn. The MIT license and copyright
+are in crates/dsh-build-tui/licenses/LICENSE-ratcn.
+
+ratcn resolves the MIT-licensed ratatui-textarea 0.9.4. Its license and
+copyright are in crates/dsh-build-tui/licenses/LICENSE-ratatui-textarea.
+The TUI reuses the xAI text editor listed above for its own input fields.
+The resolved Unicode width library is unicode-width 0.2.3, licensed under
+MIT or Apache-2.0. The MIT text for unicode-width and the published MIT
+text for ratatui-core 0.1.2 are included in the same license directory.
+
+Full license texts for third-party dependencies also appear in the upstream
+repositories and the resolved cargo registries.
+
+Additional source and asset notes
+---------------------------------
+
+A read-only GitHub API check of xai-org/grok-build on 2026-12-25 confirmed
+that both revisions below carry the same Apache-2.0 root LICENSE (Copyright
+2023-2026 SpaceXAI). Git blob 90b1793cf8eb2d6444863591e8405ecc707dc62d
+matches `crates/dsh-build-tui/licenses/LICENSE-xai-grok-build-root` byte for byte.
+
+- 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8 (2026-09-29)
+  `crates/dsh-build-tui/src/fullscreen/sticky.rs` adapts the sticky header
+  algorithm. In `crates/dsh-build-tui/src/fullscreen.rs`,
+  `user_prompt_is_foldable` adapts `is_foldable` from `scrollback/blocks/user.rs`.
+  `crates/dsh-build-tui/src/tui/paste_path.rs` ports the path classifier from
+  `xai-grok-pager-render/src/prompt_images.rs` and applies DSH attachment
+  limits. It preserves paths as text when images cannot be attached.
+- d71f6e0c1f5acc5469e503e192fe14824e6f8c90 (2026-08-17)
+  The former inline terminal fork adapted scroll redraw logic. See the
+  archived attribution in `crates/dsh-build-tui/licenses/NOTICE-xai-ratatui-inline`.
+  `clipboard.rs`, `crates/dsh-build-tui/src/tui/input/route/composer.rs`,
+  `model.rs` and `paste.rs` cite this revision as a behavioral reference.
+  Source copying in these four files has not been established. The tests
+  `crates/dsh-build-tui/tests/batch2_input_conveniences.rs` and
+  `crates/dsh-build-tui/tests/ux_a5_paste.rs` also cite this revision.
+
+The author generated and exported the twelve whale animation PNGs in
+`crates/dsh-build-tui/assets/whale/` with AI tools and supplies them under
+Apache-2.0.

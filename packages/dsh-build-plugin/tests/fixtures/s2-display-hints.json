@@ -1,0 +1,864 @@
+{
+  "note": "Generated from the real PresentationProjector (0.2.1-rc.2 event shapes); consumed by TS consistency + Rust JSON tests.",
+  "events": [
+    {
+      "type": "system/message",
+      "seq": 1,
+      "time": 1000,
+      "data": {
+        "message": {
+          "id": "s1",
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "SYSTEM-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "system-prompt"
+          }
+        }
+      }
+    },
+    {
+      "type": "developer/message",
+      "seq": 2,
+      "time": 2000,
+      "data": {
+        "message": {
+          "id": "d1",
+          "role": "developer",
+          "content": [
+            {
+              "type": "text",
+              "text": "DEV-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "tool-registry"
+          }
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 3,
+      "time": 3000,
+      "data": {
+        "id": "u3",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "AGENTS-TEXT"
+          }
+        ],
+        "source": {
+          "kind": "agent-instructions",
+          "form": "instructions",
+          "changes": [
+            {
+              "path": "/w/AGENTS.md"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 4,
+      "time": 4000,
+      "data": {
+        "id": "u4",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "CATALOG-TEXT"
+          }
+        ],
+        "source": {
+          "kind": "skill-catalog",
+          "form": "catalog",
+          "entries": [
+            {
+              "name": "alpha",
+              "description": "A"
+            },
+            {
+              "name": "beta",
+              "description": "B"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 5,
+      "time": 5000,
+      "data": {
+        "id": "u5",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "NOTICE-BODY"
+          }
+        ],
+        "source": {
+          "kind": "mystery-producer",
+          "form": "notice",
+          "summary": "something happened"
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 6,
+      "time": 6000,
+      "data": {
+        "id": "u6",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+          }
+        ],
+        "source": {
+          "kind": "subagent-settled",
+          "form": "notice",
+          "summary": "child finished",
+          "senderSessionId": "child-abcdef123456"
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 7,
+      "time": 7000,
+      "data": {
+        "id": "u7",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "JOB-NOTICE-BODY"
+          }
+        ],
+        "source": {
+          "kind": "tool-jobs",
+          "form": "notice",
+          "summary": "bash sleep done"
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 8,
+      "time": 8000,
+      "data": {
+        "id": "u8",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "HUMAN-TEXT"
+          }
+        ],
+        "source": {
+          "kind": "user"
+        }
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 9,
+      "time": 9000,
+      "data": {
+        "id": "u9",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "PLUGIN-CONTENT"
+          }
+        ],
+        "source": {
+          "kind": "mystery-producer"
+        }
+      }
+    },
+    {
+      "type": "request/context",
+      "seq": 10,
+      "time": 10000,
+      "data": {
+        "provider": "sample-host",
+        "model": "example-model-small",
+        "contextWindow": 128000
+      }
+    },
+    {
+      "type": "request/header",
+      "seq": 11,
+      "time": 11000,
+      "data": {
+        "reason": "change",
+        "header": {
+          "config": {
+            "provider": "p",
+            "model": "m"
+          }
+        }
+      }
+    },
+    {
+      "type": "session/title",
+      "seq": 12,
+      "time": 12000,
+      "data": {
+        "title": "Real Session Title"
+      }
+    },
+    {
+      "type": "workspace/changes",
+      "seq": 13,
+      "time": 13000,
+      "data": {
+        "turn": 3
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 14,
+      "time": 14000,
+      "data": {
+        "target": "next-turn",
+        "start": 0,
+        "inserted": [
+          {}
+        ],
+        "removedCount": 2
+      }
+    },
+    {
+      "type": "plugin/custom",
+      "seq": 15,
+      "time": 15000,
+      "data": {
+        "intact": true,
+        "text": "RAW-TEXT"
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 16,
+      "time": 16000,
+      "data": {
+        "id": "u16",
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "NO-SOURCE"
+          }
+        ]
+      }
+    }
+  ],
+  "projected": [
+    {
+      "seq": 1,
+      "kind": "system_message",
+      "payload": {
+        "text": "SYSTEM-TEXT",
+        "original": {
+          "message": {
+            "id": "s1",
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "SYSTEM-TEXT"
+              }
+            ],
+            "source": {
+              "kind": "system-prompt"
+            }
+          }
+        }
+      },
+      "time": 1000,
+      "display": {
+        "item": "contextInjection",
+        "label": "System instructions",
+        "body": "SYSTEM-TEXT",
+        "raw": {
+          "message": {
+            "id": "s1",
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "SYSTEM-TEXT"
+              }
+            ],
+            "source": {
+              "kind": "system-prompt"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 2,
+      "kind": "developer_message",
+      "payload": {
+        "text": "DEV-TEXT",
+        "original": {
+          "message": {
+            "id": "d1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "DEV-TEXT"
+              }
+            ],
+            "source": {
+              "kind": "tool-registry"
+            }
+          }
+        }
+      },
+      "time": 2000,
+      "display": {
+        "item": "contextInjection",
+        "label": "System instructions · tool-registry",
+        "body": "DEV-TEXT",
+        "raw": {
+          "message": {
+            "id": "d1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "DEV-TEXT"
+              }
+            ],
+            "source": {
+              "kind": "tool-registry"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 3,
+      "kind": "user_message",
+      "payload": {
+        "content": "AGENTS-TEXT",
+        "raw": {
+          "id": "u3",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "AGENTS-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "agent-instructions",
+            "form": "instructions",
+            "changes": [
+              {
+                "path": "/w/AGENTS.md"
+              }
+            ]
+          }
+        },
+        "id": "u3",
+        "source": {
+          "kind": "agent-instructions",
+          "form": "instructions",
+          "changes": [
+            {
+              "path": "/w/AGENTS.md"
+            }
+          ]
+        }
+      },
+      "time": 3000,
+      "display": {
+        "item": "contextInjection",
+        "label": "Workspace rules · AGENTS.md",
+        "body": "AGENTS-TEXT",
+        "raw": {
+          "id": "u3",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "AGENTS-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "agent-instructions",
+            "form": "instructions",
+            "changes": [
+              {
+                "path": "/w/AGENTS.md"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "seq": 4,
+      "kind": "user_message",
+      "payload": {
+        "content": "CATALOG-TEXT",
+        "raw": {
+          "id": "u4",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "CATALOG-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "skill-catalog",
+            "form": "catalog",
+            "entries": [
+              {
+                "name": "alpha",
+                "description": "A"
+              },
+              {
+                "name": "beta",
+                "description": "B"
+              }
+            ]
+          }
+        },
+        "id": "u4",
+        "source": {
+          "kind": "skill-catalog",
+          "form": "catalog",
+          "entries": [
+            {
+              "name": "alpha",
+              "description": "A"
+            },
+            {
+              "name": "beta",
+              "description": "B"
+            }
+          ]
+        }
+      },
+      "time": 4000,
+      "display": {
+        "item": "contextInjection",
+        "label": "Skill catalog · 2 items",
+        "body": "alpha — A\nbeta — B",
+        "raw": {
+          "id": "u4",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "CATALOG-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "skill-catalog",
+            "form": "catalog",
+            "entries": [
+              {
+                "name": "alpha",
+                "description": "A"
+              },
+              {
+                "name": "beta",
+                "description": "B"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "seq": 5,
+      "kind": "user_message",
+      "payload": {
+        "content": "NOTICE-BODY",
+        "raw": {
+          "id": "u5",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "NOTICE-BODY"
+            }
+          ],
+          "source": {
+            "kind": "mystery-producer",
+            "form": "notice",
+            "summary": "something happened"
+          }
+        },
+        "id": "u5",
+        "source": {
+          "kind": "mystery-producer",
+          "form": "notice",
+          "summary": "something happened"
+        }
+      },
+      "time": 5000,
+      "display": {
+        "item": "user",
+        "label": "Notice · something happened",
+        "body": "NOTICE-BODY",
+        "raw": {
+          "id": "u5",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "NOTICE-BODY"
+            }
+          ],
+          "source": {
+            "kind": "mystery-producer",
+            "form": "notice",
+            "summary": "something happened"
+          }
+        }
+      }
+    },
+    {
+      "seq": 6,
+      "kind": "user_message",
+      "payload": {
+        "content": "CHILD-OUTPUT\nStructured result: {\"ok\":true}",
+        "raw": {
+          "id": "u6",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+            }
+          ],
+          "source": {
+            "kind": "subagent-settled",
+            "form": "notice",
+            "summary": "child finished",
+            "senderSessionId": "child-abcdef123456"
+          }
+        },
+        "id": "u6",
+        "source": {
+          "kind": "subagent-settled",
+          "form": "notice",
+          "summary": "child finished",
+          "senderSessionId": "child-abcdef123456"
+        }
+      },
+      "time": 6000,
+      "display": {
+        "item": "user",
+        "label": "Subagent settled · child-ab · child finished",
+        "body": "CHILD-OUTPUT\nStructured result: {\"ok\":true}",
+        "raw": {
+          "id": "u6",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+            }
+          ],
+          "source": {
+            "kind": "subagent-settled",
+            "form": "notice",
+            "summary": "child finished",
+            "senderSessionId": "child-abcdef123456"
+          }
+        }
+      }
+    },
+    {
+      "seq": 7,
+      "kind": "user_message",
+      "payload": {
+        "content": "JOB-NOTICE-BODY",
+        "raw": {
+          "id": "u7",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "JOB-NOTICE-BODY"
+            }
+          ],
+          "source": {
+            "kind": "tool-jobs",
+            "form": "notice",
+            "summary": "bash sleep done"
+          }
+        },
+        "id": "u7",
+        "source": {
+          "kind": "tool-jobs",
+          "form": "notice",
+          "summary": "bash sleep done"
+        }
+      },
+      "time": 7000,
+      "display": {
+        "item": "sessionLifecycle",
+        "label": "Job notice",
+        "body": "JOB-NOTICE-BODY",
+        "raw": {
+          "id": "u7",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "JOB-NOTICE-BODY"
+            }
+          ],
+          "source": {
+            "kind": "tool-jobs",
+            "form": "notice",
+            "summary": "bash sleep done"
+          }
+        }
+      }
+    },
+    {
+      "seq": 8,
+      "kind": "user_message",
+      "payload": {
+        "content": "HUMAN-TEXT",
+        "raw": {
+          "id": "u8",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "HUMAN-TEXT"
+            }
+          ],
+          "source": {
+            "kind": "user"
+          }
+        },
+        "id": "u8",
+        "source": {
+          "kind": "user"
+        }
+      },
+      "time": 8000
+    },
+    {
+      "seq": 9,
+      "kind": "user_message",
+      "payload": {
+        "content": "PLUGIN-CONTENT",
+        "raw": {
+          "id": "u9",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "PLUGIN-CONTENT"
+            }
+          ],
+          "source": {
+            "kind": "mystery-producer"
+          }
+        },
+        "id": "u9",
+        "source": {
+          "kind": "mystery-producer"
+        }
+      },
+      "time": 9000,
+      "display": {
+        "item": "unknownFallback",
+        "label": "Undeclared source · mystery-producer",
+        "body": "PLUGIN-CONTENT",
+        "raw": {
+          "id": "u9",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "PLUGIN-CONTENT"
+            }
+          ],
+          "source": {
+            "kind": "mystery-producer"
+          }
+        }
+      }
+    },
+    {
+      "seq": 10,
+      "kind": "request_context",
+      "payload": {
+        "provider": "sample-host",
+        "model": "example-model-small",
+        "contextWindow": 128000
+      },
+      "time": 10000,
+      "display": {
+        "item": "requestRoute",
+        "label": "Route · sample-host/example-model-small · ctx 128000",
+        "raw": {
+          "provider": "sample-host",
+          "model": "example-model-small",
+          "contextWindow": 128000
+        }
+      }
+    },
+    {
+      "seq": 11,
+      "kind": "request_header",
+      "payload": {
+        "reason": "change",
+        "header": {
+          "config": {
+            "provider": "p",
+            "model": "m"
+          }
+        }
+      },
+      "time": 11000,
+      "display": {
+        "item": "requestRoute",
+        "label": "Model/config change · p/m",
+        "raw": {
+          "reason": "change",
+          "header": {
+            "config": {
+              "provider": "p",
+              "model": "m"
+            }
+          }
+        }
+      }
+    },
+    {
+      "seq": 12,
+      "kind": "session/title",
+      "payload": {
+        "title": "Real Session Title"
+      },
+      "time": 12000,
+      "display": {
+        "node": false,
+        "title": "Real Session Title"
+      }
+    },
+    {
+      "seq": 13,
+      "kind": "workspace_changes",
+      "payload": {
+        "turn": 3
+      },
+      "time": 13000,
+      "display": {
+        "item": "contextInjection",
+        "label": "Workspace changes · turn 3",
+        "raw": {
+          "turn": 3
+        }
+      }
+    },
+    {
+      "seq": 14,
+      "kind": "session_meta",
+      "payload": {
+        "target": "next-turn",
+        "start": 0,
+        "inserted": [
+          {}
+        ],
+        "removedCount": 2
+      },
+      "time": 14000,
+      "display": {
+        "item": "sessionLifecycle",
+        "label": "Queue · next-turn +1 -2",
+        "raw": {
+          "target": "next-turn",
+          "start": 0,
+          "inserted": [
+            {}
+          ],
+          "removedCount": 2
+        }
+      }
+    },
+    {
+      "seq": 15,
+      "kind": "plugin/custom",
+      "payload": {
+        "intact": true,
+        "text": "RAW-TEXT"
+      },
+      "time": 15000,
+      "display": {
+        "item": "unknownFallback",
+        "label": "Unknown event · plugin/custom",
+        "body": "RAW-TEXT",
+        "raw": {
+          "intact": true,
+          "text": "RAW-TEXT"
+        }
+      }
+    },
+    {
+      "seq": 16,
+      "kind": "user_message",
+      "payload": {
+        "content": "NO-SOURCE",
+        "raw": {
+          "id": "u16",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "NO-SOURCE"
+            }
+          ]
+        },
+        "id": "u16"
+      },
+      "time": 16000,
+      "display": {
+        "item": "unknownFallback",
+        "label": "Undeclared source · user/message",
+        "raw": {
+          "id": "u16",
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "NO-SOURCE"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

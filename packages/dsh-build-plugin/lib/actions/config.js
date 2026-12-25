@@ -1,0 +1,290 @@
+import { normalizeThemeSetting } from "../config/theme.js";
+import { normalizeLanguageSection, normalizeStartupModeSection, normalizeSessionStartupSection, normalizeJobOutputThrottleSection, normalizeDisplaySection, normalizeStatusSection } from '../config/schema.js';
+import { LOCKED_DISPLAY_ITEM_IDS } from '../config/display-catalog.js';
+import { SCOPE_LABELS } from '../config/scopes.js';
+import { advanceBaseline, bindSettingsDestination, commitSettings, isSettingsConflict, settingsSurfaceToken } from '../config/settings-commit.js';
+import { t } from '../i18n.js';
+import { pushConfigSettlement, refreshConfigSurface } from '../pickers.js';
+import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
+import { bindDefaultPresetSave } from '../runtime/agent-preset.js';
+const SAVE_ORDER = ['user', 'project', 'session'];
+function scalarSetting(id, field, scope) {
+    const value = field.desired;
+    switch (id) {
+        case "theme": {
+            const theme = normalizeThemeSetting(value);
+            return theme === undefined ? {} : { theme };
+        }
+        case 'language': return normalizeLanguageSection(value);
+        case 'jobOutputThrottle': return normalizeJobOutputThrottleSection(value);
+        case 'startupMode': return scope === 'session' ? {} : normalizeStartupModeSection(value);
+        case 'sessionStartup': return scope === 'session' ? {} : normalizeSessionStartupSection(value);
+        case 'presentEnabled': return scope === 'user' && typeof value === 'boolean' ? { presentEnabled: value } : {};
+        default: return {};
+    }
+}
+function validField(field) {
+    return field !== null && typeof field === 'object'
+        && Object.hasOwn(field, 'base')
+        && (typeof field.desired === 'string' || typeof field.desired === 'boolean');
+}
+function appearanceSetting(save, surface, id, field) {
+    if (!field.base || typeof field.base !== 'object' || Array.isArray(field.base))
+        return false;
+    let key;
+    if (surface === 'status') {
+        const item = normalizeStatusSection({ items: { [id]: field.desired } }).items;
+        if (!item)
+            return false;
+        save.patch.status = { items: { ...save.patch.status?.items, ...item } };
+        key = `status.items.${id}`;
+    }
+    else if (id === 'preset') {
+        const { preset } = normalizeDisplaySection({ preset: field.desired });
+        if (!preset || preset === 'custom')
+            return false;
+        save.patch.display = { preset };
+        key = 'display.preset';
+    }
+    else {
+        if (LOCKED_DISPLAY_ITEM_IDS.some(locked => locked === id))
+            return false;
+        const item = normalizeDisplaySection({ overrides: { [id]: field.desired } }).overrides;
+        if (!item || save.patch.display?.preset)
+            return false;
+        save.patch.display = { overrides: { ...save.patch.display?.overrides, ...item } };
+        key = `display.overrides.${id}`;
+    }
+    save.baselines.set(key, field.base);
+    return true;
+}
+function scopeSave(surface, scope, values) {
+    const save = { scope, patch: {}, baseline: {}, baselines: new Map(), rejected: false };
+    for (const [id, field] of Object.entries(values)) {
+        if (!validField(field)) {
+            save.rejected = true;
+        }
+        else if (surface !== 'settings') {
+            if (!appearanceSetting(save, surface, id, field))
+                save.rejected = true;
+        }
+        else if (id === 'presetDefault' && scope === 'user'
+            && typeof field.desired === 'string' && (field.base === null || typeof field.base === 'string')) {
+            save.preset = { base: field.base, desired: field.desired };
+        }
+        else if (field.base === null || typeof field.base === 'string' || typeof field.base === 'boolean') {
+            const entry = Object.entries(scalarSetting(id, field, scope)).find(([, value]) => value !== undefined);
+            if (entry === undefined) {
+                save.rejected = true;
+            }
+            else {
+                Object.assign(save.patch, { [entry[0]]: entry[1] });
+                save.baseline[entry[0]] = field.base ?? undefined;
+            }
+        }
+        else {
+            save.rejected = true;
+        }
+    }
+    return save;
+}
+const lanes = new WeakMap();
+function settingsTargets(patch) {
+    const { display, status, ...scalar } = patch;
+    return {
+        ...scalar,
+        ...display?.overrides,
+        ...status?.items,
+        ...(display?.preset !== undefined && { preset: display.preset }),
+    };
+}
+export function handleConfigSave(ctx, state, action) {
+    const token = settingsSurfaceToken(state, action);
+    const origin = { sessionId: action.sessionId, generation: action.generation };
+    if (token === null) {
+        const visible = deliveryToken(state);
+        if (visible.generation !== action.generation || visible.identity.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
+            pushConfigSettlement(state, origin, { requestId: action.requestId, saved: {}, pending: false,
+                text: t('settings.source_closed'), outcome: 'error' });
+        }
+        return;
+    }
+    const saved = {};
+    const unverified = {};
+    const failures = [];
+    const reply = (pending, extra) => {
+        const results = extra ? [...failures, extra] : failures;
+        const scopes = Object.keys(saved).filter((scope) => SAVE_ORDER.some(id => id === scope));
+        const success = scopes.map(scope => SCOPE_LABELS[scope]).join(' · ');
+        const describe = (error) => error instanceof Error ? error.message : String(error);
+        const shortReason = (error) => {
+            if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+                return error.code;
+            }
+            return describe(error);
+        };
+        const partial = (reason) => success ? t('settings.partial_short', { reason }) : reason;
+        const receipts = results.map(failure => {
+            const scope = SCOPE_LABELS[failure.scope];
+            if (failure.kind === 'unconfirmed') {
+                const reason = failure.reason === undefined ? undefined : shortReason(failure.reason);
+                const single = reason === undefined
+                    ? t('settings.unconfirmed')
+                    : t('settings.unconfirmed_short', { reason });
+                const compact = success
+                    ? t('settings.partial_unconfirmed_short', { detail: reason ? ` ${reason}` : '' })
+                    : single;
+                return failure.reason === undefined
+                    ? { text: t('settings.unconfirmed_scope', { scope }), compact }
+                    : {
+                        text: t('settings.unconfirmed_scope_reason', { scope, reason: describe(failure.reason) }),
+                        compact,
+                    };
+            }
+            if (isSettingsConflict(failure.error)) {
+                return { text: t('settings.conflict_scope', { scope }), compact: partial(t('settings.conflict')) };
+            }
+            return {
+                text: t('settings.failed_scope', { scope, error: describe(failure.error) }),
+                compact: partial(t('settings.failed_short', { reason: shortReason(failure.error) })),
+            };
+        });
+        const messages = receipts.map(receipt => receipt.text);
+        if (success)
+            messages.unshift(t('settings.saved_scope', { scope: success }));
+        if (messages.length === 0) {
+            messages.push(t('settings.invalid_value'));
+        }
+        const compact = receipts[0]?.compact;
+        let refreshFailed = false;
+        if (!pending) {
+            try {
+                refreshConfigSurface(state, action.scope);
+            }
+            catch (error) {
+                messages.push(t('settings.refresh_failed', { reason: describe(error) }));
+                refreshFailed = true;
+            }
+        }
+        pushConfigSettlement(state, origin, {
+            requestId: action.requestId, saved: { ...saved }, pending,
+            ...(Object.keys(unverified).length !== 0 && { unverified: { ...unverified } }),
+            text: messages.join(' · '),
+            ...(compact !== undefined && { compact }),
+            outcome: !refreshFailed && results.length === 0 && success ? 'success' : (pending || success ? 'warning' : 'error'),
+            ...(pending && extra && { waitingScope: extra.scope }),
+        });
+    };
+    if (action.scope !== 'settings' && action.scope !== 'display' && action.scope !== 'status')
+        return;
+    const store = token.entry?.configStore;
+    if (!store) {
+        reply(false, { kind: 'failed', scope: state.settingsScope, error: t('settings.invalid_value') });
+        return;
+    }
+    const lane = lanes.get(state) ?? { tail: Promise.resolve(), stores: new WeakMap() };
+    lanes.set(state, lane);
+    const history = lane.stores.get(store) ?? { confirmed: [], unverified: new Map() };
+    lane.stores.set(store, history);
+    const request = Number(action.requestId);
+    const saves = SAVE_ORDER.flatMap(scope => {
+        const submission = action.values?.[scope];
+        const fields = submission?.fields;
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields))
+            return [];
+        const first = submission.pendingFrom;
+        if (first !== undefined && (!Number.isSafeInteger(first) || first < 1 || first >= request)) {
+            failures.push({ kind: 'failed', scope, error: t('settings.invalid_value') });
+            return [];
+        }
+        const save = scopeSave(action.scope, scope, fields);
+        try {
+            const destination = bindSettingsDestination(store, scope);
+            const persistPreset = save.preset && bindDefaultPresetSave(ctx, state);
+            return [{ ...save, destination, persistPreset, pendingFrom: submission.pendingFrom }];
+        }
+        catch (error) {
+            failures.push({ kind: 'failed', scope, error });
+            return [];
+        }
+    });
+    const session = saves.find(save => save.scope === 'session');
+    const preserveSession = new Set(session ? [...Object.keys(session.baseline), ...session.baselines.keys()] : []);
+    let timedOut = false;
+    const markUnknown = (scope) => {
+        timedOut = true;
+        if (!failures.some(failure => failure.kind === 'unconfirmed'))
+            reply(true, { kind: 'unconfirmed', scope });
+    };
+    const run = async () => {
+        for (const [index, save] of saves.entries()) {
+            if (state.disposed)
+                return;
+            const { scope, patch, baseline } = save;
+            const dest = save.destination.key;
+            const prior = history.unverified.get(dest) ?? new Map();
+            const first = save.pendingFrom ?? request;
+            history.confirmed = history.confirmed.filter(edit => edit.generation === action.generation && edit.request >= first);
+            const effects = history.confirmed.filter(edit => edit.destination === dest && edit.request < request).flatMap(edit => edit.changes);
+            const confirmed = [];
+            const adopted = [];
+            const settled = {};
+            let failure = save.rejected ? { kind: 'failed', scope, error: t('settings.invalid_value') } : undefined;
+            if (Object.keys(patch).length > 0) {
+                const result = await new Promise((resolve) => {
+                    commitSettings(state, { ...action, scope, patch, baseline: advanceBaseline(baseline, effects),
+                        batch: { preserveSession, destination: save.destination, confirmed, adopted,
+                            baselines: new Map([...save.baselines].map(([key, base]) => [key, advanceBaseline(base, effects)])), unverified: prior },
+                    }, token, result => result.pending ? markUnknown(scope) : resolve(result));
+                });
+                Object.assign(settled, settingsTargets(result.saved));
+                if (result.unverified)
+                    unverified[scope] = settingsTargets(result.unverified);
+                if (prior.size)
+                    history.unverified.set(dest, prior);
+                else
+                    history.unverified.delete(dest);
+                if (result.unconfirmed)
+                    failure = { kind: 'unconfirmed', scope, reason: result.error };
+                else if (result.error !== undefined)
+                    failure = { kind: 'failed', scope, error: result.error };
+            }
+            if (save.preset && save.persistPreset && !timedOut) {
+                const wait = setTimeout(() => markUnknown(scope), 5000);
+                wait.unref();
+                try {
+                    const before = advanceBaseline({ presetDefault: save.preset.base }, effects);
+                    const base = before.presetDefault;
+                    await save.persistPreset(save.preset.desired, { explicit: typeof base === 'string' ? base : null }, () => !state.disposed, () => timedOut);
+                    confirmed.push({ key: 'presetDefault', before, after: { presetDefault: save.preset.desired } });
+                    settled.presetDefault = save.preset.desired;
+                }
+                catch (error) {
+                    failure = timedOut ? { kind: 'unconfirmed', scope } : { kind: 'failed', scope, error };
+                }
+                finally {
+                    clearTimeout(wait);
+                }
+            }
+            if (Object.keys(settled).length > 0) {
+                saved[scope] = settled;
+                if (action.scope === 'settings' && deliveryAllowed(state, token))
+                    state.settingsScope = scope;
+            }
+            if (confirmed.length)
+                history.confirmed.push({ request, generation: action.generation, destination: dest, changes: confirmed });
+            if (adopted.length)
+                history.confirmed.push({ request, generation: action.generation, destination: store, changes: adopted });
+            if (failure !== undefined)
+                failures.push(failure);
+            if (timedOut) {
+                failures.push(...saves.slice(index + 1).map(({ scope }) => ({ kind: 'unconfirmed', scope })));
+                break;
+            }
+        }
+        reply(false);
+    };
+    lane.tail = lane.tail.then(run)
+        .catch(error => reply(false, { kind: 'failed', scope: state.settingsScope, error }));
+}
+//# sourceMappingURL=config.js.map

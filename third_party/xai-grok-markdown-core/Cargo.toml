@@ -1,0 +1,23 @@
+# Upstream: https://github.com/xai-org/grok-build/blob/eb267feff13129e568df38fb6fdf0ceb65f735d6/crates/codegen/xai-grok-markdown-core/Cargo.toml
+# Modified by dsh-build to build outside the Grok workspace.
+# Workspace settings are explicit, and Grok dependencies use sibling paths.
+# The pinned source and license records are listed in docs/Reference/01-source-ledger.md.
+
+[package]
+license = "Apache-2.0"
+name = "xai-grok-markdown-core"
+version = "0.1.0"
+edition = "2024"
+description = "Headless markdown analysis sharing Grok Build's exact pulldown-cmark config."
+
+[dependencies]
+pulldown-cmark = "0.13"
+
+[lints.clippy]
+doc_lazy_continuation = "allow"
+doc_overindented_list_items = "allow"
+needless_lifetimes = "allow"
+single_range_in_vec_init = "allow"
+too_many_arguments = "allow"
+uninlined_format_args = "allow"
+useless_format = "allow"

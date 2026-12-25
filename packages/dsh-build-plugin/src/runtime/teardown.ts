@@ -1,0 +1,342 @@
+import { stopInlineShells } from './inline-shell.js';
+//! 单一有序退出链与 fatal 入口关闭。
+//!
+//! teardown 只注册一次（`index.ts` 的单个 effect），所有并发调用者共享同一
+//! 个 promise；本模块不拆成多个独立 effect —— Cordis 卸载时 `Promise.all`
+//! 并发执行 async disposer，注册顺序不构成完成顺序。fatal 路径只做同步
+//! ingress 关闭 + 委托同一 teardown，不新增第二套收尾逻辑。
+
+import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent';
+import type { Session } from '@deepseek-ai/dsh-session';
+import { savePendingShellResults } from './shell-exit.js';
+import { name } from '../identity.js';
+import type { TuiAction } from '../types.js';
+import { releaseConsoleCapture } from './diagnostics.js';
+import { disposeEntrySurfaces, dropLiveEntry } from './live-entry.js';
+import { stopResumePickerWatch } from './session-startup.js';
+import {
+  clearSessionWatermark,
+  currentLiveEntryOf,
+  liveTableOf,
+  type RuntimeState,
+  type SessionPersistenceLike,
+  type TeardownResult,
+} from './state.js';
+
+/** A fatal action arrives after Rust has returned the terminal. End ingress
+ * synchronously before awaiting agent cancellation or persistence. */
+export async function handleTuiFatal(
+  ctx: Context,
+  state: RuntimeState,
+  logger: Logger,
+  action: Extract<TuiAction, { type: 'fatal' }>,
+): Promise<void> {
+  if (state.disposed || (state.inputStopped && !state.tuiReady)) return;
+  state.tuiReady = false;
+  state.inputStopped = true;
+  const entry = currentLiveEntryOf(state);
+  entry?.batcher?.stop();
+  // Fatal must close ingress synchronously, before the teardown barrier can
+  // await an in-flight bootstrap/transition.
+  try {
+    entry?.disposeListener?.();
+  } catch (error) {
+    logger.error(`[${name}] fatal listener dispose: ${String(error)}`);
+  }
+  if (entry !== null) entry.disposeListener = null;
+  try {
+    state.native?.dispose();
+  } catch (error) {
+    logger.error(`[${name}] fatal dispose: ${String(error)}`);
+  }
+  state.native = null;
+  // Rust 已归还终端所有权：先把 console 归还给进程，下面这行 fatal 才可见。
+  releaseConsoleCapture(state);
+  const line = `[dsh-build-tui] fatal (${action.values?.stage ?? 'run_tui'}/${action.values?.kind ?? 'IO'}): ${action.text}`;
+  logger.error(line);
+  // This is a terminal-returned failure diagnostic, never raw-mode output.
+  process.stderr.write(`${line}\n`);
+  await teardown(state, { kind: 'disposed' }, logger);
+  const exit = ctx.get('appExit') as ((code?: number) => void) | undefined;
+  if (typeof exit === 'function') exit(1);
+}
+
+/**
+ * Every session this process still owns: the store's live entries (the
+ * authoritative enumeration, including fork children and sessions the window
+ * table no longer mirrors) unioned with the current window and the live table.
+ * `proven` is false when that enumeration cannot be trusted; a non-empty
+ * process state then cannot claim complete flush coverage.
+ */
+function teardownSessions(state: RuntimeState): { sessions: Session[]; proven: boolean; reason: string } {
+  const store = state.sessions;
+  const byId = new Map<string, Session>();
+  let proven = true;
+  let reason = '';
+  if (store === null) {
+    // Legal empty composition: no session store means no agent could exist.
+    proven = false;
+    reason = 'session store unavailable';
+  } else if (typeof store.list !== 'function') {
+    proven = false;
+    reason = 'session store cannot enumerate live sessions';
+  } else {
+    try {
+      for (const session of store.list()) byId.set(String(session.id), session);
+    } catch (error) {
+      proven = false;
+      reason = `session store list failed: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
+  for (const entry of liveTableOf(state).values()) byId.set(entry.sessionId, entry.session);
+  if (store === null && byId.size === 0) proven = true;
+  return { sessions: [...byId.values()], proven, reason };
+}
+
+/**
+ * Ordered teardown (idempotent). Runs on plugin unload (fiber disposal,
+ * launcher SIGINT/SIGTERM) and on TUI quit. One shared run serves every
+ * concurrent caller: the second quit cannot resolve early and report a clean
+ * exit while the first teardown is still flushing.
+ */
+export function teardown(state: RuntimeState, cause: AgentCancelCause, logger: Logger): Promise<TeardownResult> {
+  return state.teardownRun ??= runTeardown(state, cause, logger);
+}
+
+async function stopAgentForExit(agent: Agent, cause: AgentCancelCause): Promise<void> {
+  try {
+    if (cause.kind === 'user') savePendingShellResults(agent);
+  } finally {
+    try {
+      agent.cancel(cause);
+    } finally {
+      await agent.whenIdle();
+    }
+  }
+}
+
+async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger: Logger): Promise<TeardownResult> {
+  state.mcpDiagnostics?.close();
+  state.thinkingSetting?.dispose();
+  state.disposed = true;
+  state.claimController?.abort();
+  state.inputStopped = true;
+  const failures: string[] = [];
+  const fail = (detail: string): void => {
+    failures.push(detail);
+  };
+  try {
+    await stopInlineShells(state);
+  } catch (error) {
+    fail(`inline shell cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // Quiesce the producers that can create live sessions after teardown starts:
+  // finish the one bootstrap and an already-running fork/switch transition.
+  // New transitions are rejected by state.disposed guards in their entry points.
+  try {
+    await state.bootstrapRun;
+  } catch (error) {
+    fail(`bootstrap barrier failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    const coordinator = state.transitionCoordinator as unknown as { whenIdle?: () => Promise<void> };
+    if (typeof coordinator?.whenIdle === 'function') await coordinator.whenIdle();
+  } catch (error) {
+    fail(`transition idle wait failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // Sessions detached from the store/table by this teardown itself still need
+  // their final flush; keep the exact objects until the coverage pass.
+  const detachedSessions = new Map<string, Session>();
+  // A throwing surface disposer must not skip the later cancel/drain/flush
+  // barrier: record it as a failure and continue with the remaining surfaces.
+  const safeSurface = (label: string, action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      fail(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  // 1) 活会话表是唯一 enumerator：逐条目全量拆（带 clear，既有 teardown 语义）。
+  // 先保存 Session 对象再摘表，保证后面的 cancel/flush/readback 仍有确定目标。
+  // 当前窗口的选择器只用来排序（先停它，再停后台条目），不再是资源来源。
+  const table = liveTableOf(state);
+  const windowEntry = currentLiveEntryOf(state);
+  const entries = [...table.values()];
+  const orderedEntries = windowEntry === null
+    ? entries
+    : [windowEntry, ...entries.filter((entry) => entry !== windowEntry)];
+  let handle = windowEntry?.handle ?? null;
+  // `/resume` 打开期的 1s watch 与会话/模态寿命无关的
+  // 退出路径也必须确定性停止；不能只靠 interval 里的 `disposed` 自查。
+  safeSurface('stopResumePickerWatch', () => stopResumePickerWatch(state));
+  state.resumePickerWatch = null;
+  for (const entry of orderedEntries) {
+    detachedSessions.set(entry.sessionId, entry.session);
+    safeSurface(`surface dispose (${entry.sessionId})`, () => {
+      const failures = disposeEntrySurfaces(entry, { clear: true });
+      for (const failure of failures) {
+        logger.error(`[dsh-build-tui] surface cleanup (${entry.sessionId}): ${failure}`);
+      }
+      if (failures.length > 0) {
+        // Preserve the established teardown failure text (without the new
+        // face-label prefix); the named details are logged above.
+        const details = failures.map((failure) => {
+          const separator = failure.indexOf(': ');
+          return separator >= 0 ? failure.slice(separator + 2) : failure;
+        });
+        fail(`background surface dispose (${entry.sessionId}) failed: ${details.join('; ')}`);
+      }
+    });
+    dropLiveEntry(state, entry);
+    safeSurface(`clear watermark (${entry.sessionId})`, () => clearSessionWatermark(state, entry.sessionId));
+    if (entry === windowEntry) continue;
+    try {
+      await stopAgentForExit(entry.handle.agent, cause);
+    } catch (error) {
+      fail(`live-session cancel/wait failed (${entry.sessionId}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // 2) Close the user terminals and cancel / wait the live agent.
+  try {
+    await state.sideChats?.stopForExit(cause);
+  } catch (error) {
+    fail(`side conversation cleanup failed: ${String(error)}`);
+  }
+  try {
+    if (state.userTerminal !== undefined) await state.userTerminal.dispose();
+  } catch (error) {
+    fail(`user terminal cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (handle !== null) {
+    try {
+      await stopAgentForExit(handle.agent, cause);
+    } catch (error) {
+      fail(`agent cancel/wait failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  // 2.5) Drain the submit lane before flushing the sessions.
+  try {
+    await state.submitLane.whenIdle();
+  } catch (error) {
+    fail(`submitLane.whenIdle failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // 3) flush EVERY session this process still owns (turn/end does not
+  // guarantee persistence). A throw or `false` means durability is unproven:
+  // the quit funnel must not report success in that case. Keep flushing the
+  // remaining sessions so one failure does not hide the rest.
+  {
+    // Single enumeration after the transition barrier. A session that appears
+    // later is unproven and fails closed -- never retried in a loop.
+    const coverage = teardownSessions(state);
+    const byId = new Map<string, Session>(coverage.sessions.map((session) => [String(session.id), session]));
+    for (const [sessionId, session] of detachedSessions) byId.set(sessionId, session);
+    if (!coverage.proven) fail(`live-session coverage unproven: ${coverage.reason}`);
+    const flushed = new Set<string>();
+    for (const session of byId.values()) {
+      const sessionId = String(session.id);
+      flushed.add(sessionId);
+      const store = state.sessions;
+      if (store === null || typeof store.flush !== 'function') {
+        fail(`flush unavailable for session ${sessionId}`);
+        continue;
+      }
+      try {
+        const participated = await store.flush(session);
+        if (!participated) fail(`no durability listener participated for session ${sessionId}`);
+      } catch (error) {
+        fail(`flush failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // `SessionStore.flush()` true only proves a listener participated, and a
+    // `stat()` can see an old/unmaterialized snapshot. The public persistence
+    // read handle proves the stored tail: flush active writers, then open each
+    // live session read-only and require the event at its last live seq.
+    const persistence = state.sessionPersistence ?? state.persistenceLookup?.() ?? null;
+    if (persistence === null) {
+      if (byId.size > 0) fail('session persistence unavailable; live-session durability unproven');
+    } else {
+      try {
+        await persistence.flush();
+      } catch (error) {
+        fail(`persistence.flush failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      for (const session of byId.values()) {
+        const sessionId = String(session.id);
+        const snapshotEvents = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : [];
+        const snapshotSeq = snapshotEvents.length > 0
+          ? (typeof snapshotEvents[snapshotEvents.length - 1]?.seq === 'number'
+            ? snapshotEvents[snapshotEvents.length - 1]!.seq! + 1
+            : snapshotEvents.length)
+          : 0;
+        const liveSeq = Math.max(typeof session.seq === 'number' ? session.seq : 0, snapshotSeq);
+        const expectedLast = liveSeq > 0 ? liveSeq - 1 : -1;
+        let handle: Awaited<ReturnType<SessionPersistenceLike['open']>> | null = null;
+        try {
+          handle = await persistence.open(sessionId, 'read');
+          const storedHeader = handle.header as unknown as Record<string, unknown> | undefined;
+          const liveHeader = session.header as unknown as Record<string, unknown> | undefined;
+          if (storedHeader !== undefined && liveHeader !== undefined) {
+            const headerValue = (value: unknown): unknown =>
+              value === undefined || value === null ? null : value;
+            for (const field of ['version', 'id', 'cwd', 'createdAt', 'isSeeded',
+                                 'parentSession']) {
+              if (JSON.stringify(headerValue(storedHeader[field])) !== JSON.stringify(headerValue(liveHeader[field]))) {
+                fail(`stored header ${field} differs from live session ${sessionId}`);
+                break;
+              }
+            }
+          }
+          if (expectedLast >= 0) {
+            const stored = await handle.read(expectedLast, 1);
+            const storedSeq = stored.events[0]?.seq;
+            if (typeof storedSeq !== 'number' || storedSeq !== expectedLast) {
+              fail(`stored log tail ${String(storedSeq)} behind live session ${sessionId} (expected seq ${expectedLast})`);
+            }
+          } else {
+            // An empty live session is invisible in the event tail; require a
+            // public materialization marker. A pending create() has neither
+            // formatStatus nor sizeBytes, so existence/read-empty is not proof.
+            const snapshot = persistence.stat === undefined
+              ? undefined
+              : await persistence.stat(sessionId);
+            const materialized = snapshot !== undefined
+              && (snapshot.formatStatus === 'current' || typeof snapshot.sizeBytes === 'number');
+            if (!materialized) fail(`empty live session ${sessionId} has no materialization marker`);
+          }
+        } catch (error) {
+          fail(`persistence read-back failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          if (handle !== null) {
+            try {
+              await handle.close();
+            } catch (error) {
+              fail(`persistence read-handle close failed for session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+        }
+      }
+    }
+    // No producer may add a live session after the barrier; if one appears,
+    // report it instead of flushing in a retry loop.
+    const after = teardownSessions(state);
+    for (const session of after.sessions) {
+      const sessionId = String(session.id);
+      if (!flushed.has(sessionId) && !detachedSessions.has(sessionId)) {
+        fail(`live session appeared during flush and was not covered: ${sessionId}`);
+      }
+    }
+  }
+  // 4) restore the terminal via native.dispose (Rust owns terminal mode)
+  if (state.native !== null) {
+    try {
+      state.native.dispose();
+    } catch (error) {
+      logger.error(`teardown: native.dispose failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    state.native = null;
+  }
+  // 终端已归还：放回进程 console（此后 stderr 诊断才允许可见）。
+  releaseConsoleCapture(state);
+  return { ok: failures.length === 0, failures };
+}

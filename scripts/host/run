@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run a command with this checkout's locked host, pnpm and Node.
+set -euo pipefail
+host_dir="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$host_dir/../.." && pwd)"
+bin="$host_dir/node_modules/.bin"
+stamp="$host_dir/node_modules/.dsh-build-toolchain"
+signature="$(cat "$root/.nvmrc" "$host_dir/package.json" "$host_dir/package-lock.json" | shasum -a 256)"
+if [[ ! -x "$bin/node" || ! -x "$bin/dsh" || ! -x "$bin/pnpm" || "$(cat "$stamp" 2>/dev/null)" != "$signature" ]]; then
+  source "$root/scripts/lib/lock.sh"
+  lock="$root/.artifacts/.host-install.lock"
+  host_lock_acquire "$lock" 'host install' || exit $?
+  trap 'host_lock_release "$lock"' EXIT
+  node_dir="$(mise where "node@$(cat "$root/.nvmrc")")/bin"
+  PATH="$node_dir:$PATH" "$node_dir/npm" ci --prefix "$host_dir" --no-audit --no-fund >&2
+  ln -sf "$node_dir/node" "$bin/node"
+  printf '%s\n' "$signature" > "$stamp"
+  host_lock_release "$lock"
+  trap - EXIT
+fi
+export PATH="$bin:$PATH"
+if [[ "${1:-}" == --bin ]]; then
+  printf '%s\n' "$bin"
+else
+  exec "$@"
+fi

@@ -1,0 +1,2 @@
+# Blank unified-diff context lines begin with a space. Keep the pinned patch bytes.
+crates/dsh-build-tui/provenance/ratatui-core-0.1.2-terminal.patch whitespace=-blank-at-eol

@@ -1,0 +1,608 @@
+diff --git a/src/terminal/backend.rs b/src/terminal/backend.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e621c3df966a3aebe9d0489c0338fe8e79b41e10
+--- /dev/null
++++ b/src/terminal/backend.rs
+@@ -0,0 +1,132 @@
++//! Backend wrapper providing the atomic batched LF append used by the inline
++//! terminal's scroll paths. Independent first-party component — not a
++//! `terminal.rs` delta.
++//!
++//! Why: queueing one `\n` per line through the writer gets swallowed by
++//! `io::Stdout`'s line buffering, so the terminal never scrolls (PTY
++//! byte-capture evidence; grok-pager-path note 2026-08-18). One multi-byte LF
++//! write followed by one flush reaches the terminal and scrolls, pushing
++//! committed content into the native scrollback. Unlike the retired fork
++//! patch — which wrote the process stdout directly and dropped errors — this
++//! wrapper keeps the write inside the [`Backend`] (observable by recording
++//! test backends) and propagates write/flush errors.
++
++use std::io::{self, Write};
++
++use ratatui::backend::{Backend, ClearType, WindowSize};
++use ratatui::buffer::Cell;
++use ratatui::layout::{Position, Size};
++
++/// Wraps any `Backend + Write` so [`Backend::append_lines`] becomes one
++/// multi-byte LF write plus one flush.
++///
++/// Registered intentional behavioral delta vs the retired stack (2026-09-14
++/// review, owner-noted): the retired `AnyBackend` never overrode
++/// `append_lines`, so every append — including the boot-time inline anchor in
++/// `Terminal::with_options(Inline(_))` (`compute_inline_size` appends
++/// `height - 1` LFs) — was the trait-default no-op and wrote nothing. Under
++/// this wrapper the boot anchor reaches the terminal as one real batched LF
++/// write (exactly what the real CrosstermBackend/ upstream path does; the
++/// historical silence was an artifact of the wrapper never forwarding). The
++/// byte shape is pinned by `production_boot_anchor_appends_one_batched_lf`
++/// in tests/terminal_module.rs.
++#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
++pub struct BatchAppendBackend<B> {
++    inner: B,
++}
++
++impl<B> BatchAppendBackend<B> {
++    /// Wraps `inner`.
++    pub fn new(inner: B) -> Self {
++        Self { inner }
++    }
++
++    /// Unwraps the inner backend.
++    pub fn into_inner(self) -> B {
++        self.inner
++    }
++
++    /// Borrows the inner backend.
++    pub fn inner(&self) -> &B {
++        &self.inner
++    }
++}
++
++impl<B: Backend<Error = io::Error> + Write> Backend for BatchAppendBackend<B> {
++    type Error = io::Error;
++
++    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
++    where
++        I: Iterator<Item = (u16, u16, &'a Cell)>,
++    {
++        self.inner.draw(content)
++    }
++
++    fn hide_cursor(&mut self) -> io::Result<()> {
++        self.inner.hide_cursor()
++    }
++
++    fn show_cursor(&mut self) -> io::Result<()> {
++        self.inner.show_cursor()
++    }
++
++    fn get_cursor_position(&mut self) -> io::Result<Position> {
++        self.inner.get_cursor_position()
++    }
++
++    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
++        self.inner.set_cursor_position(position)
++    }
++
++    fn clear(&mut self) -> io::Result<()> {
++        self.inner.clear()
++    }
++
++    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
++        self.inner.clear_region(clear_type)
++    }
++
++    fn size(&self) -> io::Result<Size> {
++        self.inner.size()
++    }
++
++    fn window_size(&mut self) -> io::Result<WindowSize> {
++        self.inner.window_size()
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Backend::flush(&mut self.inner)
++    }
++
++    /// Atomic batch append: exactly ONE multi-byte LF write + ONE flush;
++    /// write/flush errors propagate. `n == 0` is a no-op (matching the
++    /// terminal's own guard).
++    fn append_lines(&mut self, n: u16) -> io::Result<()> {
++        if n == 0 {
++            return Ok(());
++        }
++        let lfs = vec![b'\n'; n as usize];
++        Write::write_all(&mut self.inner, &lfs)?;
++        Write::flush(&mut self.inner)
++    }
++
++    #[cfg(feature = "scrolling-regions")]
++    fn scroll_region_up(&mut self, region: std::ops::Range<u16>, n: u16) -> io::Result<()> {
++        self.inner.scroll_region_up(region, n)
++    }
++
++    #[cfg(feature = "scrolling-regions")]
++    fn scroll_region_down(&mut self, region: std::ops::Range<u16>, n: u16) -> io::Result<()> {
++        self.inner.scroll_region_down(region, n)
++    }
++}
++
++impl<B: Write> Write for BatchAppendBackend<B> {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        Write::write(&mut self.inner, buf)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Write::flush(&mut self.inner)
++    }
++}
+diff --git a/src/terminal/mod.rs b/src/terminal/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..535dd95a0a7bbf6369f6c4ca0e42caa9d4daaada
+--- /dev/null
++++ b/src/terminal/mod.rs
+@@ -0,0 +1,14 @@
++//! First-party terminal layer, replayed from the published ratatui-core terminal.
++//! The source hashes and local changes are recorded in provenance/README.md.
++//! BatchAppendBackend, synchronized output, and Kitty support are local.
++
++mod backend;
++mod frame;
++pub mod kitty;
++mod sync;
++mod terminal;
++
++pub use backend::BatchAppendBackend;
++pub use frame::Frame;
++pub use sync::with_synchronized_output;
++pub use terminal::Terminal;
+diff --git a/src/terminal/terminal/backend.rs b/src/terminal/terminal/backend.rs
+index e68f7b6837bd4a2e855b5f746473eae6c7817767..d6e414d358322d2155bfdb718bd2e94bad890eaf 100644
+--- a/src/terminal/terminal/backend.rs
++++ b/src/terminal/terminal/backend.rs
+@@ -1,6 +1,6 @@
+-use crate::backend::Backend;
+-use crate::layout::Size;
+-use crate::terminal::Terminal;
++use super::Terminal;
++use ratatui::backend::Backend;
++use ratatui::layout::Size;
+ 
+ impl<B: Backend> Terminal<B> {
+     pub const fn backend(&self) -> &B {
+diff --git a/src/terminal/terminal/buffers.rs b/src/terminal/terminal/buffers.rs
+index 3df79c4d7e1cc76d08226c46fe917f1935d44acd..442a852ae414d4114b85f681c3cf7fe8a92f3027 100644
+--- a/src/terminal/terminal/buffers.rs
++++ b/src/terminal/terminal/buffers.rs
+@@ -1,16 +1,17 @@
+-use crate::backend::{Backend, ClearType};
+-use crate::buffer::{Buffer, Cell};
+-use crate::layout::{Position, Rect};
+-use crate::terminal::{Frame, Terminal, Viewport};
++use ratatui::Viewport;
++use ratatui::backend::{Backend, ClearType};
++use ratatui::buffer::Buffer;
++use ratatui::layout::Position;
++
++use super::{super::Frame, Terminal};
+ 
+ impl<B: Backend> Terminal<B> {
++    // DELTA-D02 (dsh-build): construct the local frame from public types.
+     pub const fn get_frame(&mut self) -> Frame<'_> {
+-        let count = self.frame_count;
+         Frame {
+             cursor_position: None,
+             viewport_area: self.viewport_area,
+             buffer: self.current_buffer_mut(),
+-            count,
+         }
+     }
+ 
+@@ -18,6 +19,7 @@ impl<B: Backend> Terminal<B> {
+         &mut self.buffers[self.current]
+     }
+ 
++    // DELTA-D07 (Grok): upstream uses usize indices, skip and cell-width rules.
+     pub fn flush(&mut self) -> Result<(), B::Error> {
+         let previous_buffer = &self.buffers[1 - self.current];
+         let current_buffer = &self.buffers[self.current];
+@@ -42,14 +44,8 @@ impl<B: Backend> Terminal<B> {
+         self.current = 1 - self.current;
+     }
+ 
++    /// Clear the terminal and force a full redraw on the next draw call.
+     pub fn clear(&mut self) -> Result<(), B::Error> {
+-        let original_cursor = self.backend.get_cursor_position()?;
+-        self.clear_viewport()?;
+-        self.backend.set_cursor_position(original_cursor)?;
+-        Ok(())
+-    }
+-
+-    pub(super) fn clear_viewport(&mut self) -> Result<(), B::Error> {
+         match self.viewport {
+             Viewport::Fullscreen => self.backend.clear_region(ClearType::All)?,
+             Viewport::Inline(_) => {
+@@ -59,44 +55,14 @@ impl<B: Backend> Terminal<B> {
+             }
+             Viewport::Fixed(_) => {
+                 let area = self.viewport_area;
+-                self.clear_fixed_viewport(area)?;
++                for y in area.top()..area.bottom() {
++                    self.backend.set_cursor_position(Position { x: 0, y })?;
++                    self.backend.clear_region(ClearType::AfterCursor)?;
++                }
+             }
+         }
+         // Reset the back buffer to make sure the next update will redraw everything.
+         self.buffers[1 - self.current].reset();
+         Ok(())
+     }
+-
+-    fn clear_fixed_viewport(&mut self, area: Rect) -> Result<(), B::Error> {
+-        if area.is_empty() {
+-            return Ok(());
+-        }
+-        let size = self.backend.size()?;
+-        let is_full_width = area.x == 0 && area.width == size.width;
+-        let ends_at_bottom = area.bottom() == size.height;
+-        if is_full_width && ends_at_bottom {
+-            self.backend.set_cursor_position(area.as_position())?;
+-            self.backend.clear_region(ClearType::AfterCursor)?;
+-        } else if is_full_width {
+-            self.clear_full_width_rows(area)?;
+-        } else {
+-            self.clear_region_cells(area)?;
+-        }
+-        Ok(())
+-    }
+-
+-    fn clear_full_width_rows(&mut self, area: Rect) -> Result<(), B::Error> {
+-        for y in area.top()..area.bottom() {
+-            self.backend.set_cursor_position(Position { x: 0, y })?;
+-            self.backend.clear_region(ClearType::CurrentLine)?;
+-        }
+-        Ok(())
+-    }
+-
+-    fn clear_region_cells(&mut self, area: Rect) -> Result<(), B::Error> {
+-        let clear_cell = Cell::default();
+-        let updates = area.positions().map(|pos| (pos.x, pos.y, &clear_cell));
+-        self.backend.draw(updates)?;
+-        Ok(())
+-    }
+ }
+diff --git a/src/terminal/terminal/cursor.rs b/src/terminal/terminal/cursor.rs
+index ec7e8e73fbec822ca5ec337155bdc04986015f36..36c3d4851d47254d3f10030f8123bc0eca1f485b 100644
+--- a/src/terminal/terminal/cursor.rs
++++ b/src/terminal/terminal/cursor.rs
+@@ -1,6 +1,6 @@
+-use crate::backend::Backend;
+-use crate::layout::Position;
+-use crate::terminal::Terminal;
++use super::Terminal;
++use ratatui::backend::Backend;
++use ratatui::layout::Position;
+ 
+ impl<B: Backend> Terminal<B> {
+     pub fn hide_cursor(&mut self) -> Result<(), B::Error> {
+@@ -15,17 +15,6 @@ impl<B: Backend> Terminal<B> {
+         Ok(())
+     }
+ 
+-    #[deprecated = "use `get_cursor_position()` instead which returns `Result<Position>`"]
+-    pub fn get_cursor(&mut self) -> Result<(u16, u16), B::Error> {
+-        let Position { x, y } = self.get_cursor_position()?;
+-        Ok((x, y))
+-    }
+-
+-    #[deprecated = "use `set_cursor_position((x, y))` instead which takes `impl Into<Position>`"]
+-    pub fn set_cursor(&mut self, x: u16, y: u16) -> Result<(), B::Error> {
+-        self.set_cursor_position(Position { x, y })
+-    }
+-
+     pub fn get_cursor_position(&mut self) -> Result<Position, B::Error> {
+         self.backend.get_cursor_position()
+     }
+diff --git a/src/terminal/terminal/init.rs b/src/terminal/terminal/init.rs
+index f244b5840a0009061e5e1f361322d419bcc89b8f..ab172fce287b7189eb23fc5e9abc54d76d85863b 100644
+--- a/src/terminal/terminal/init.rs
++++ b/src/terminal/terminal/init.rs
+@@ -1,8 +1,10 @@
+-use crate::backend::Backend;
+-use crate::buffer::Buffer;
+-use crate::layout::Position;
+-use crate::terminal::inline::compute_inline_size;
+-use crate::terminal::{Terminal, TerminalOptions, Viewport};
++use super::inline::compute_inline_size;
++use ratatui::backend::Backend;
++use ratatui::buffer::Buffer;
++use ratatui::layout::Position;
++use ratatui::{TerminalOptions, Viewport};
++
++use super::Terminal;
+ 
+ impl<B: Backend> Terminal<B> {
+     pub fn new(backend: B) -> Result<Self, B::Error> {
+diff --git a/src/terminal/terminal/inline.rs b/src/terminal/terminal/inline.rs
+index 48129b17316ba88cd663a5dc400b68b961f742b3..7645628615f8793b7aad7609cf0f984a236912de 100644
+--- a/src/terminal/terminal/inline.rs
++++ b/src/terminal/terminal/inline.rs
+@@ -1,7 +1,9 @@
+-use crate::backend::Backend;
+-use crate::buffer::{Buffer, Cell};
+-use crate::layout::{Position, Rect, Size};
+-use crate::terminal::{Terminal, Viewport};
++use ratatui::Viewport;
++use ratatui::backend::Backend;
++use ratatui::buffer::{Buffer, Cell};
++use ratatui::layout::{Position, Rect, Size};
++
++use super::Terminal;
+ 
+ impl<B: Backend> Terminal<B> {
+     pub fn insert_before<F>(&mut self, height: u16, draw_fn: F) -> Result<(), B::Error>
+@@ -17,6 +19,74 @@ impl<B: Backend> Terminal<B> {
+         }
+     }
+ 
++    /// Sets the height of an inline viewport and resizes it accordingly.
++    ///
++    /// This method only works with inline viewports. For other viewport types, it has no effect.
++    pub fn set_viewport_height(&mut self, new_height: u16) -> Result<(), B::Error> {
++        if !matches!(self.viewport, Viewport::Inline(_)) {
++            return Ok(());
++        }
++        // DELTA-D05 (Grok and dsh-build): compare the actual viewport height.
++        // The renderer may first move or shrink it with set_viewport_area.
++        let old_height = self.viewport_area.height;
++        if let Viewport::Inline(height) = &mut self.viewport {
++            *height = new_height;
++        }
++        if old_height == new_height {
++            return Ok(());
++        }
++
++        self.clear()?;
++
++        // Keep the bottom edge in place when releasing live rows.
++        let screen_height = self.last_known_area.height;
++        let new_y = match new_height.cmp(&old_height) {
++            std::cmp::Ordering::Greater => {
++                let overflow =
++                    (self.viewport_area.y + new_height).saturating_sub(self.last_known_area.height);
++                if overflow > 0 {
++                    // Scroll the rows the taller viewport will cover up into
++                    // the terminal's native scrollback *before* moving the
++                    // viewport origin up, so committed content is preserved
++                    // instead of overwritten. Minimal mode (and any inline
++                    // consumer) relies on this when growing the viewport for
++                    // an overlay near the bottom of the screen. The pager
++                    // builds without the `scrolling-regions` feature; that
++                    // variant is a separate (unused-by-the-pager) path left
++                    // as a TODO.
++                    #[cfg(not(feature = "scrolling-regions"))]
++                    self.scroll_up(overflow)?;
++                    self.viewport_area.y.saturating_sub(overflow)
++                } else {
++                    self.viewport_area.y
++                }
++            }
++            // Shrink: keep the BOTTOM edge (clamped to the screen), so the
++            // inline viewport never lifts off the screen bottom. The vacated
++            // top strip is erased by the `clear()` above (it ran from the old
++            // viewport origin, covering the strip) — the strip only ever held
++            // live-tail pixels that the next frame re-renders inside the
++            // smaller viewport (or that are already committed via
++            // `insert_before`).
++            std::cmp::Ordering::Less => {
++                let bottom = self
++                    .viewport_area
++                    .y
++                    .saturating_add(old_height)
++                    .min(screen_height);
++                bottom.saturating_sub(new_height)
++            }
++            std::cmp::Ordering::Equal => self.viewport_area.y,
++        };
++
++        self.set_viewport_area(Rect {
++            height: new_height,
++            y: new_y,
++            ..self.viewport_area
++        });
++        self.clear()
++    }
++
+     #[cfg(not(feature = "scrolling-regions"))]
+     fn insert_before_no_scrolling_regions(
+         &mut self,
+@@ -201,7 +271,7 @@ impl<B: Backend> Terminal<B> {
+         let width: usize = self.last_known_area.width.into();
+         let (to_draw, remainder) = cells.split_at(width * lines_to_draw as usize);
+         if lines_to_draw > 0 {
+-            let area = Rect::new(0, y_offset, width as u16, y_offset + lines_to_draw);
++            let area = Rect::new(0, y_offset, width as u16, lines_to_draw);
+             let old = Buffer::empty(area);
+             let new = Buffer {
+                 area,
+diff --git a/src/terminal/terminal/render.rs b/src/terminal/terminal/render.rs
+index 9381d01b4b0bc72598104f259344552f2885b594..90ee13e68b42cfc152a13f06d5311483ffa9ca2c 100644
+--- a/src/terminal/terminal/render.rs
++++ b/src/terminal/terminal/render.rs
+@@ -1,6 +1,8 @@
+-use crate::backend::Backend;
+-use crate::layout::Position;
+-use crate::terminal::{CompletedFrame, Frame, Terminal};
++use ratatui::CompletedFrame;
++use ratatui::backend::Backend;
++use ratatui::layout::Position;
++
++use super::{super::Frame, Terminal};
+ 
+ impl<B: Backend> Terminal<B> {
+     pub fn draw<F>(&mut self, render_callback: F) -> Result<CompletedFrame<'_>, B::Error>
+@@ -31,11 +33,7 @@ impl<B: Backend> Terminal<B> {
+         self.apply_buffer_with_cursor(cursor_position)
+     }
+ 
+-    pub fn apply_buffer(&mut self) -> Result<CompletedFrame<'_>, B::Error> {
+-        self.apply_buffer_with_cursor(None)
+-    }
+-
+-    pub fn apply_buffer_with_cursor(
++    fn apply_buffer_with_cursor(
+         &mut self,
+         cursor_position: Option<Position>,
+     ) -> Result<CompletedFrame<'_>, B::Error> {
+diff --git a/src/terminal/terminal/resize.rs b/src/terminal/terminal/resize.rs
+index d0d39c7a39c0047a0af83ad004945a8cf9451303..0d6c76eb90776b74d879d72a2ac7ff1da6bbcee2 100644
+--- a/src/terminal/terminal/resize.rs
++++ b/src/terminal/terminal/resize.rs
+@@ -1,39 +1,30 @@
+-use crate::backend::{Backend, ClearType};
+-use crate::layout::Rect;
+-use crate::terminal::inline::compute_inline_size;
+-use crate::terminal::{Terminal, Viewport};
++use ratatui::Viewport;
++use ratatui::backend::Backend;
++use ratatui::layout::Rect;
++
++use super::Terminal;
+ 
+ impl<B: Backend> Terminal<B> {
++    /// Resizes the viewport while preserving the product's inline anchor.
+     pub fn resize(&mut self, area: Rect) -> Result<(), B::Error> {
+-        let (mut next_area, cursor_to_restore) = match self.viewport {
+-            Viewport::Inline(height) => {
+-                let offset_in_previous_viewport = self
+-                    .last_known_cursor_pos
+-                    .y
+-                    .saturating_sub(self.viewport_area.top());
+-                let (next_area, cursor_position) = compute_inline_size(
+-                    &mut self.backend,
+-                    height,
+-                    area.as_size(),
+-                    offset_in_previous_viewport,
+-                )?;
+-                (next_area, Some(cursor_position))
++        let next_area = match self.viewport {
++            // DELTA-D03 (Grok): full-height inline is the product's Fullscreen.
++            Viewport::Inline(_)
++                if self.viewport_area.y == 0
++                    && self.viewport_area.height >= self.last_known_area.height =>
++            {
++                area
++            }
++            // DELTA-D04 (dsh-build): keep committed rows out of the clear region,
++            // even when the backend reports different sizes across screen modes.
++            Viewport::Inline(_) => {
++                let height = self.viewport_area.height.min(area.height);
++                Rect::new(0, area.height.saturating_sub(height), area.width, height)
+             }
+-            Viewport::Fixed(_) | Viewport::Fullscreen => (area, None),
++            Viewport::Fixed(_) | Viewport::Fullscreen => area,
+         };
+-
+-        // clear screen on horizontal shrink to avoid line wrapping issues
+-        if next_area.width < self.viewport_area.width {
+-            next_area.y = 0;
+-            self.backend.clear_region(ClearType::All)?;
+-        }
+-
+         self.set_viewport_area(next_area);
+-        self.clear_viewport()?;
+-        if let Some(cursor_position) = cursor_to_restore {
+-            self.backend.set_cursor_position(cursor_position)?;
+-        }
+-
++        self.clear()?;
+         self.last_known_area = area;
+         Ok(())
+     }
+@@ -49,7 +40,16 @@ impl<B: Backend> Terminal<B> {
+         Ok(())
+     }
+ 
+-    pub(crate) fn set_viewport_area(&mut self, area: Rect) {
++    // DELTA-D06 (Grok): the product moves the inline viewport around commits.
++    pub fn viewport_area(&self) -> Rect {
++        self.viewport_area
++    }
++
++    pub fn last_known_area(&self) -> Rect {
++        self.last_known_area
++    }
++
++    pub fn set_viewport_area(&mut self, area: Rect) {
+         self.buffers[self.current].resize(area);
+         self.buffers[1 - self.current].resize(area);
+         self.viewport_area = area;
+diff --git a/src/terminal/terminal.rs b/src/terminal/terminal.rs
+index 8b186eb42744c0eefd63db9ede2a8356af9805b4..e9134fa3c3192a28e7b3a6cf287d95d42d91c920 100644
+--- a/src/terminal/terminal.rs
++++ b/src/terminal/terminal.rs
+@@ -1,20 +1,32 @@
++// Derived from crates.io ratatui-core 0.1.2, src/terminal.rs and src/terminal/.
++// Copyright (c) The Ratatui Developers. Licensed under MIT or Apache-2.0.
++// See provenance/README.md for the source hashes and the reviewed patch.
++//
++// - D01 (dsh-build): local imports and the existing narrow terminal API.
++// - D02 (dsh-build): safe local Frame, with no dependency on its private layout.
++// - D03 (Grok): full-height inline resize tracks the entire screen.
++// - D04 (dsh-build): shorter inline viewport stays pinned to the screen bottom.
++// - D05 (Grok and dsh-build): actual-height growth/shrink and native scrollback.
++// - D06 (Grok): public viewport geometry for the product renderer.
++// - D07 (Grok): large-buffer diff is covered by upstream Buffer::diff_iter.
++
+ mod backend;
+ mod buffers;
+ mod cursor;
+-mod frame;
+ mod init;
+ mod inline;
+ mod render;
+ mod resize;
+-mod viewport;
+-
+-pub use frame::{CompletedFrame, Frame};
+-pub use viewport::Viewport;
+ 
+-use crate::backend::Backend;
+-use crate::buffer::Buffer;
+-use crate::layout::{Position, Rect};
++// DELTA-D01 (dsh-build): use public Ratatui types and keep the local API.
++use ratatui::{
++    Viewport,
++    backend::Backend,
++    buffer::Buffer,
++    layout::{Position, Rect},
++};
+ 
++/// Backend, viewport, and double-buffer state for this terminal.
+ #[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
+ pub struct Terminal<B>
+ where
+@@ -31,11 +43,6 @@ where
+     frame_count: usize,
+ }
+ 
+-#[derive(Debug, Default, Clone, Eq, PartialEq, Hash)]
+-pub struct TerminalOptions {
+-    pub viewport: Viewport,
+-}
+-
+ impl<B> Drop for Terminal<B>
+ where
+     B: Backend,
+@@ -43,10 +50,8 @@ where
+     fn drop(&mut self) {
+         // Attempt to restore the cursor state
+         if self.hidden_cursor {
+-            #[allow(unused_variables)]
+             if let Err(err) = self.show_cursor() {
+-                #[cfg(feature = "std")]
+-                std::eprintln!("Failed to show the cursor: {err}");
++                eprintln!("Failed to show the cursor: {err}");
+             }
+         }
+     }

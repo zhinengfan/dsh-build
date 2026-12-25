@@ -1,0 +1,480 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
+import { teardown } from '../src/runtime/teardown.js';
+import { requestQuit } from '../src/pickers.js';
+import { SubmitLane } from '../src/runtime/submit-lane.js';
+import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
+import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+
+const logger = { info() {}, warn() {}, debug() {}, error() {} } as unknown as Logger;
+
+function sessionOf(id: string): Session {
+  return { id, header: { id } } as unknown as Session;
+}
+
+function stateOf(overrides: Partial<RuntimeState> & { sessions?: SessionStore | null; session?: Session | null }): RuntimeState {
+  const state = {
+    disposed: false,
+    inputStopped: false,
+    resyncRequested: false,
+    sessions: null,
+    sessionPersistence: { flush: async () => {}, open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }), stat: async () => ({ formatStatus: 'current' }) },
+    session: null,
+    handle: null,
+    native: null,
+    batcher: null,
+    disposeListener: null,
+    disposeVisibilityWatch: null,
+    toolPresenter: null,
+    approvalAnswerer: null,
+    disposeApproval: null,
+    questionBridge: null,
+    disposeQuestions: null,
+    commandBridge: null,
+    disposeCommands: null,
+    disposeQueueWatch: null,
+    configStore: null,
+    displayEffective: null,
+    statusEffective: null,
+    languageEffective: null,
+    startupModeEffective: null,
+    sessionStartupEffective: null,
+    jobOutputThrottleEffective: null,
+    settingsScope: 'user',
+    settingsRevision: 0,
+    resumePickerRevision: 0,
+    resumePickerFrameRevision: 0,
+    resumePickerWatch: null,
+    resumeSearch: null,
+    lastScreenMode: null,
+    thinkingCollapsed: true,
+    recomputeConfigs: null,
+    restartBusy: false,
+    inputLockRequestId: null,
+    tuiReady: false,
+    modelSelectionRef: { current: undefined, assembled: undefined },
+    modelCatalogRevision: 0,
+    disposeAdaptersWatch: null,
+    permissionCatalogRevision: 0,
+    disposePermissionCatalogWatch: null,
+    lastSeq: -1,
+    snapshotBuilder: null,
+    disposeSnapshotTimer: null,
+    workSurfaces: null,
+    submitLane: new SubmitLane(),
+    queueProjection: { snapshot: () => [] } as unknown as RuntimeState['queueProjection'],
+    fileReferenceQuery: null,
+    transitionCoordinator: {} as RuntimeState['transitionCoordinator'],
+    deliveredWindow: null,
+    durableTurnLoadWatermark: 0,
+    ...overrides,
+  } as RuntimeState;
+  adoptLegacyWindow(state);
+  return state;
+}
+
+async function quit(state: RuntimeState): Promise<number[]> {
+  const codes: number[] = [];
+  let resolveExit!: () => void;
+  const exited = new Promise<void>((resolve) => { resolveExit = resolve; });
+  const ctx = {
+    get: (key: string) => key === 'appExit'
+      ? (code?: number) => { codes.push(code ?? 0); resolveExit(); }
+      : undefined,
+  } as unknown as Context;
+  requestQuit(ctx, state, logger);
+  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error('quit did not exit')), 2000))]);
+  return codes;
+}
+
+test('a rejected public flush is not a clean quit: exit code 1', async () => {
+  const current = sessionOf('s-current');
+  const state = stateOf({
+    sessions: {
+      list: () => [current],
+      flush: async () => { throw new Error('disk full'); },
+    } as unknown as SessionStore,
+  });
+  assert.deepEqual(await quit(state), [1]);
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /flush failed for session s-current: disk full/);
+});
+
+test('flush returning false (no durability listener participated) exits 1', async () => {
+  const state = stateOf({
+    sessions: {
+      list: () => [sessionOf('s1')],
+      flush: async () => false,
+    } as unknown as SessionStore,
+  });
+  assert.deepEqual(await quit(state), [1]);
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /no durability listener participated for session s1/);
+});
+
+test('legal empty teardown exits 0 without pretending a flush happened', async () => {
+  const state = stateOf({ sessions: null, session: null });
+  assert.deepEqual(await quit(state), [0]);
+});
+
+test('missing session coverage cannot exit 0 even when every known flush succeeds', async () => {
+  const current = sessionOf('known');
+  const state = stateOf({
+    session: current,
+    sessions: {
+      // Enumeration is unavailable: sessions beyond the current window cannot
+      // be ruled out, so coverage is unproven.
+      flush: async () => true,
+    } as unknown as SessionStore,
+  });
+  assert.deepEqual(await quit(state), [1]);
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /live-session coverage unproven/);
+});
+
+test('concurrent quit reuses one teardown run and cannot exit before the flush settles', async () => {
+  let releaseFlush!: (value: boolean) => void;
+  let flushCalls = 0;
+  const flush = new Promise<boolean>((resolve) => { releaseFlush = resolve; });
+  const state = stateOf({
+    sessions: {
+      list: () => [sessionOf('s1')],
+      flush: async () => { flushCalls += 1; return flush; },
+    } as unknown as SessionStore,
+  });
+  const first = teardown(state, { kind: 'user' }, logger);
+  const second = teardown(state, { kind: 'user' }, logger);
+  assert.equal(first, second, 'both quit paths must share the same completion');
+  for (let tick = 0; tick < 100 && flushCalls === 0; tick += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  assert.equal(flushCalls, 1, 'concurrent teardown must not flush twice');
+  let settled = false;
+  void first.then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(settled, false, 'teardown must not resolve while flush is in flight');
+  releaseFlush(true);
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(flushCalls, 1);
+});
+
+test('current window, background table and store child sessions are all flushed', async () => {
+  const current = sessionOf('current');
+  const background = sessionOf('background');
+  const child = sessionOf('child');
+  const flushed: string[] = [];
+  const state = stateOf({
+    session: current,
+    handle: { agent: { session: current, inbox: { nextStep: [] }, cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    sessions: {
+      list: () => [current, child],
+      flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
+    } as unknown as SessionStore,
+  });
+  state.liveSessions = new Map([[
+    'background',
+    {
+      sessionId: 'background',
+      session: background,
+      handle: { agent: { inbox: { nextStep: [] }, cancel() {}, whenIdle: async () => {} } },
+      durableTurnLoadWatermark: 0,
+    },
+  ]]) as unknown as RuntimeState['liveSessions'];
+  assert.deepEqual(await quit(state), [0]);
+  assert.deepEqual(flushed.sort(), ['background', 'child', 'current']);
+});
+
+test('one failed flush does not hide the rest and still exits 1', async () => {
+  const flushed: string[] = [];
+  const state = stateOf({
+    sessions: {
+      list: () => [sessionOf('a'), sessionOf('b')],
+      flush: async (session: Session) => {
+        flushed.push(String(session.id));
+        if (String(session.id) === 'a') throw new Error('write rejected');
+        return true;
+      },
+    } as unknown as SessionStore,
+  });
+  assert.deepEqual(await quit(state), [1]);
+  assert.deepEqual(flushed, ['a', 'b']);
+});
+
+test('a live handle without a session store is never a legal empty teardown', async () => {
+  let cancelled = 0;
+  const state = stateOf({
+    sessions: null,
+    session: null,
+    handle: { agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.equal(cancelled, 1, 'the live handle must still be cancelled');
+  assert.match(result.failures.join('\n'), /coverage unproven|flush unavailable for session/);
+  assert.deepEqual(await quit(stateOf({
+    sessions: null,
+    session: null,
+    handle: { agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+  })), [1]);
+});
+
+test('a live handle session is included even when the window mirror is null', async () => {
+  const handleSession = sessionOf('handle-session');
+  const state = stateOf({
+    sessions: null,
+    session: null,
+    handle: {
+      agent: { session: handleSession, cancel() {}, whenIdle: async () => {} },
+    } as unknown as RuntimeState['handle'],
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /coverage unproven|flush unavailable for session handle-session/);
+});
+
+test('a throwing top-level disposer is recorded but does not skip cancel/flush', async () => {
+  let flushCalls = 0;
+  const current = sessionOf('current');
+  let cancelled = 0;
+  const state = stateOf({
+    session: current,
+    handle: { agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    sessions: {
+      list: () => [current],
+      flush: async () => { flushCalls += 1; return true; },
+    } as unknown as SessionStore,
+    disposeListener: () => { throw new Error('surface boom'); },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.equal(cancelled, 1);
+  assert.equal(flushCalls, 1);
+  assert.match(result.failures.join('\n'), /surface dispose \(current\) failed: surface boom/);
+});
+
+test('a throwing background surface is recorded but the other sessions still flush', async () => {
+  const current = sessionOf('current');
+  const background = sessionOf('background');
+  const flushed: string[] = [];
+  const state = stateOf({
+    session: current,
+    handle: { agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    sessions: {
+      list: () => [current, background],
+      flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
+    } as unknown as SessionStore,
+  });
+  state.liveSessions = new Map([[
+    'background',
+    {
+      sessionId: 'background',
+      session: background,
+      handle: { agent: { cancel() {}, whenIdle: async () => {} } },
+      snapshotBuilder: { dispose() { throw new Error('background surface boom'); } },
+    },
+  ]]) as unknown as RuntimeState['liveSessions'];
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.deepEqual(flushed.sort(), ['background', 'current']);
+  assert.match(result.failures.join('\n'), /background surface dispose \(background\) failed: background surface boom/);
+});
+
+test('a synthetic throwing entry accessor is contained: the entry is dropped and cancel/drain/flush/native cleanup continue', async () => {
+  // Product LiveSessionEntry objects are plain mutable data, so this throwing
+  // getter is synthetic. It pins the baseline boundary: an unexpected throw
+  // while disposing an entry must not leave the entry or the window selector
+  // behind, and must not abort the rest of the ordered exit chain.
+  let cancelled = 0;
+  let drained = 0;
+  let flushCalls = 0;
+  let nativeDisposed = 0;
+  const current = sessionOf('current');
+  const state = stateOf({
+    session: current,
+    handle: { agent: { session: current, cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    sessions: {
+      list: () => [current],
+      flush: async () => { flushCalls += 1; return true; },
+    } as unknown as SessionStore,
+    submitLane: { whenIdle: async () => { drained += 1; } } as unknown as SubmitLane,
+    native: { dispose() { nativeDisposed += 1; } } as unknown as RuntimeState['native'],
+  });
+  const entry = windowOf(state)!;
+  Object.defineProperty(entry, 'disposeListener', {
+    configurable: true,
+    get() { throw new Error('synthetic entry accessor boom'); },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /surface dispose \(current\) failed: synthetic entry accessor boom/);
+  assert.equal(state.activeSessionId, null, 'window selector is cleared even after the entry read throws');
+  assert.equal(liveTableOf(state).has('current'), false, 'the throwing entry is still removed from the live table');
+  assert.equal(cancelled, 1, 'the window agent is still cancelled');
+  assert.equal(drained, 1, 'the submit lane is still drained');
+  assert.equal(flushCalls, 1, 'the session is still flushed');
+  assert.equal(nativeDisposed, 1, 'native cleanup still runs');
+});
+
+test('the public persistence read handle must cover the live tail', async () => {
+  const events = [{ seq: 0 }, { seq: 1 }];
+  const current = {
+    id: 'current',
+    seq: 2,
+    snapshotEvents: () => events,
+  } as unknown as Session;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => [current],
+      flush: async () => true,
+    } as unknown as SessionStore,
+    sessionPersistence: {
+      flush: async () => {},
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+      stat: async () => ({ formatStatus: 'current' }),
+    },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /stored log tail undefined behind live session current \(expected seq 1\)/);
+});
+
+test('a stored tail at the live seq is accepted', async () => {
+  const events = [{ seq: 0 }, { seq: 1 }];
+  const current = {
+    id: 'current',
+    seq: 2,
+    snapshotEvents: () => events,
+  } as unknown as Session;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => [current],
+      flush: async () => true,
+    } as unknown as SessionStore,
+    sessionPersistence: {
+      flush: async () => {},
+      open: async () => ({
+        read: async (offset?: number) => ({ events: offset === 1 ? [{ seq: 1 }] : [] }),
+        close: async () => {},
+      }),
+    },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, true);
+});
+
+test('a session appearing during the flush pass fails closed without a retry', async () => {
+  const current = sessionOf('current');
+  const late = sessionOf('late');
+  let list = [current];
+  let created = false;
+  let flushCalls = 0;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => list,
+      flush: async () => {
+        flushCalls += 1;
+        if (!created) {
+          created = true;
+          list = [...list, late];
+        }
+        return true;
+      },
+    } as unknown as SessionStore,
+    sessionPersistence: {
+      flush: async () => {},
+      open: async () => ({ read: async () => ({ events: [] }), close: async () => {} }),
+    },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.equal(flushCalls, 1, 'late sessions are not retried in a loop');
+  assert.match(result.failures.join('\n'), /live session appeared during flush and was not covered: late/);
+});
+
+test('teardown waits for an in-progress transition before flushing', async () => {
+  const current = sessionOf('current');
+  let release!: () => void;
+  const transitionIdle = new Promise<void>((resolve) => { release = resolve; });
+  let flushCalls = 0;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => [current],
+      flush: async () => { flushCalls += 1; return true; },
+    } as unknown as SessionStore,
+    transitionCoordinator: { whenIdle: () => transitionIdle } as unknown as RuntimeState['transitionCoordinator'],
+  });
+  const pending = teardown(state, { kind: 'disposed' }, logger);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(flushCalls, 0, 'flush must wait for the transition barrier');
+  release();
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(flushCalls, 1);
+});
+
+test('a stored header from an old artifact does not prove the live empty session', async () => {
+  const current = {
+    id: 'current',
+    seq: 0,
+    header: { version: 4, id: 'current', createdAt: 2, isSeeded: false },
+    snapshotEvents: () => [],
+  } as unknown as Session;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => [current],
+      flush: async () => true,
+    } as unknown as SessionStore,
+    sessionPersistence: {
+      flush: async () => {},
+      open: async () => ({
+        header: { version: 4, id: 'current', createdAt: 1, isSeeded: false },
+        read: async () => ({ events: [] }),
+        close: async () => {},
+      }),
+      stat: async () => ({ formatStatus: 'current' }),
+    },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /stored header createdAt differs from live session current/);
+});
+
+test('a pending empty live session without a materialization marker fails closed', async () => {
+  const current = {
+    id: 'current',
+    seq: 0,
+    header: { version: 4, id: 'current', createdAt: 1, isSeeded: false },
+    snapshotEvents: () => [],
+  } as unknown as Session;
+  const state = stateOf({
+    session: current,
+    sessions: {
+      list: () => [current],
+      flush: async () => true,
+    } as unknown as SessionStore,
+    sessionPersistence: {
+      flush: async () => {},
+      open: async () => ({
+        header: { version: 4, id: 'current', createdAt: 1, isSeeded: false },
+        read: async () => ({ events: [] }),
+        close: async () => {},
+      }),
+      stat: async () => ({}),
+    },
+  });
+  const result = await teardown(state, { kind: 'disposed' }, logger);
+  assert.equal(result.ok, false);
+  assert.match(result.failures.join('\n'), /empty live session current has no materialization marker/);
+});

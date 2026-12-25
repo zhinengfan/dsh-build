@@ -1,0 +1,21 @@
+xai-ratatui-inline includes code derived from the Ratatui terminal UI library.
+
+Ratatui is dual-licensed under the MIT License and the Apache License, Version 2.0.
+The former crate forked the Ratatui Terminal and viewport implementation.
+
+Upstream: https://github.com/ratatui/ratatui
+Copyright (c) 2023-2024 The Ratatui Developers
+Copyright (c) Florian Dehau (original tui-rs lineage, where applicable)
+
+The remainder of this crate is Copyright 2023-2026 xAI and licensed under the
+Apache License, Version 2.0 (see the repository root LICENSE).
+
+Lineage status (2026-09-14): the crate is no longer a dependency. Its
+terminal implementation lives on as the first-party module
+`crates/dsh-build-tui/src/terminal/` (Ratatui 0.30.2, using ratatui-core 0.1.2 source plus the
+reviewed delta patch in `crates/dsh-build-tui/provenance/`); this record is
+kept for the xAI-upstream attribution the module still carries.
+
+Full license texts for third-party dependencies also appear in the upstream
+repositories and the resolved cargo registries (see the repository root
+NOTICE).

@@ -1,0 +1,511 @@
+/**
+ * user-message submits are serialized through ONE
+ * lane so `agent.followup` call order equals action order.
+ *
+ * - `SubmitLane` unit contract: FIFO serialization (a slow task delays the
+ *   next), stale-task drop (disposed/stopped/replaced session), and a throwing
+ *   task never wedges the lane.
+ * - `handleAction` wiring: an image submit whose DSH admission is slow must
+ *   NOT be overtaken by a later plain-text submit (the old detached promise
+ *   let the later followup land first — the defect itself); two image submits
+ *   keep chip order across admission latencies.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { AgentHandle } from '@deepseek-ai/dsh-agent';
+
+import { handleAction } from '../src/index.js';
+import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+import type { RuntimeState } from '../src/index.js';
+import type { PresentationEvent } from '../src/types.js';
+import { SubmitLane } from '../src/runtime/submit-lane.js';
+import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
+import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
+import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
+
+const REF_A: AdmittedImageRefLike = {
+  attachmentId: 'sha256:aaa',
+  mediaType: 'image/png',
+  bytes: 70,
+  width: 1,
+  height: 1,
+};
+const REF_B: AdmittedImageRefLike = {
+  attachmentId: 'sha256:bbb',
+  mediaType: 'image/png',
+  bytes: 71,
+  width: 2,
+  height: 2,
+};
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('lane serializes tasks in enqueue order even when the first is slow', async () => {
+  const lane = new SubmitLane();
+  const events: string[] = [];
+  lane.enqueue(
+    () => true,
+    async () => {
+      await sleep(20);
+      events.push('slow');
+    },
+    () => assert.fail('no error expected'),
+  );
+  lane.enqueue(
+    () => true,
+    () => { events.push("fast"); },
+    () => assert.fail('no error expected'),
+  );
+  await sleep(80);
+  assert.deepEqual(events, ['slow', 'fast'], 'the later task waits for the first');
+});
+
+test('lane waits for an async task before releasing the slot', async () => {
+  const lane = new SubmitLane();
+  const events: string[] = [];
+  lane.enqueue(
+    () => true,
+    async () => {
+      await sleep(20);
+      events.push('admitted');
+    },
+    () => assert.fail('no error expected'),
+  );
+  lane.enqueue(
+    () => true,
+    () => { events.push("next"); },
+    () => assert.fail('no error expected'),
+  );
+  await sleep(5);
+  assert.deepEqual(events, [], 'the slot is held while the async task runs');
+  await sleep(40);
+  assert.deepEqual(events, ['admitted', 'next']);
+});
+
+test('a task whose session is no longer live is dropped, not fired', async () => {
+  const lane = new SubmitLane();
+  let live = true;
+  const fired: string[] = [];
+  lane.enqueue(
+    () => live,
+    () => { fired.push("stale"); },
+    () => assert.fail('no error expected'),
+  );
+  live = false;
+  await sleep(10);
+  assert.deepEqual(fired, [], 'stale tasks never touch the agent');
+});
+
+test('a throwing task is reported and never wedges the lane', async () => {
+  const lane = new SubmitLane();
+  const errors: unknown[] = [];
+  const fired: string[] = [];
+  lane.enqueue(
+    () => true,
+    () => {
+      throw new Error('admission blew up');
+    },
+    (error) => errors.push(error),
+  );
+  lane.enqueue(
+    () => true,
+    () => { fired.push("after"); },
+    () => assert.fail('no error expected'),
+  );
+  await sleep(10);
+  assert.equal(errors.length, 1, 'the failure is reported');
+  assert.deepEqual(fired, ['after'], 'the lane keeps going');
+});
+
+
+function stateWithAgent(agent: { followup: (message: unknown) => void }): RuntimeState {
+  const state = {
+    disposed: false,
+    activeSessionId: null,
+    inputStopped: false,
+    resyncRequested: false,
+    sessions: null,
+    session: null,
+    handle: { agent } as unknown as AgentHandle,
+    native: null,
+    batcher: null,
+    disposeListener: null,
+    disposeVisibilityWatch: null,
+    approvalAnswerer: null,
+    questionBridge: null,
+    commandBridge: null,
+    disposeCommands: null,
+    configStore: null,
+    displayEffective: null,
+    statusEffective: null,
+      languageEffective: null,
+      startupModeEffective: null,
+      sessionStartupEffective: null,
+      jobOutputThrottleEffective: null,
+      settingsScope: 'user',
+      settingsRevision: 0,
+      resumePickerRevision: 0,
+      resumePickerFrameRevision: 0,
+      resumePickerWatch: null,
+      resumeSearch: null,
+      lastScreenMode: null,
+    thinkingDefault: 'auto',
+    thinkingRevision: 0,
+    thinkingSetting: null,
+    recomputeConfigs: null,
+    restartBusy: false,
+    inputLockRequestId: null,
+    tuiReady: false,
+    // current 已设定为图片能力模型，避免图片提交命中 capability 预检
+    // （fixture 验证 lane 顺序，不验证能力路由；见 llmStub）。
+    modelSelectionRef: { current: { provider: 'test-llm', model: 'test-image-model' }, assembled: undefined },
+    modelCatalogRevision: 0,
+    permissionCatalogRevision: 0,
+    lastSeq: -1,
+    snapshotBuilder: null,
+    disposeSnapshotTimer: null,
+    submitLane: new SubmitLane(),
+    queueProjection: new SubmissionQueueProjection(),
+    transitionCoordinator: new AgentTransitionCoordinator(),
+    deliveredWindow: null,
+    workSurfaces: null,
+  } as unknown as RuntimeState;
+  adoptLegacyWindow(state);
+  return state;
+}
+
+function loggerStub(): Logger {
+  const stub = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
+  return stub as unknown as Logger;
+}
+
+function slowStore(delayMs: number): AttachmentStoreLike & {
+  saveImages: (inputs: readonly unknown[]) => Promise<readonly AdmittedImageRefLike[]>;
+} {
+  return {
+    saveImages: async () => {
+      await sleep(delayMs);
+      return [REF_A];
+    },
+  };
+}
+
+/** 图片能力预检所用的 llm repo（fixture 声明 image-capable）。 */
+const llmStub = {
+  resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+};
+
+test('a slow image admission is never overtaken by a later text submit', async () => {
+  const followups: unknown[] = [];
+  const agent = { followup: (message: unknown) => followups.push(message) };
+  const state = stateWithAgent(agent);
+  const ctx = {
+    get: (key: string): unknown =>
+      key === 'attachments' ? slowStore(30) : key === 'llm' ? llmStub : undefined,
+  } as unknown as Context;
+
+  const config = {} as Parameters<typeof handleAction>[1];
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '[Image #1] 看看这张图',
+    images: [{ mediaType: 'image/png', data: 'aGk=' }],
+  });
+  // The text submit arrives BEFORE admission finished: without the lane it
+  // would call followup first (DSH queues followups in call order).
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '第二个问题',
+  });
+  await sleep(120);
+
+  assert.equal(followups.length, 2, `both messages submitted: ${followups.length}`);
+  const first = followups[0] as { content: unknown[] };
+  const second = followups[1] as { content: unknown[] };
+  assert.equal(
+    (first.content?.filter((block) => (block as { type?: string })?.type === 'image').length ?? 0),
+    1,
+    'the image message lands FIRST, in action order',
+  );
+  assert.deepEqual(second.content, [{ type: 'text', text: '第二个问题' }]);
+});
+
+test('image submits keep chip order across admission latencies', async () => {
+  const followups: unknown[] = [];
+  const agent = { followup: (message: unknown) => followups.push(message) };
+  const state = stateWithAgent(agent);
+  let admitCalls = 0;
+  const store: AttachmentStoreLike = {
+    saveImages: async () => {
+      admitCalls += 1;
+      // The FIRST admission is the slowest: an un-ordered implementation
+      // would deliver `second` first.
+      await sleep(admitCalls === 1 ? 30 : 5);
+      return admitCalls === 1 ? [REF_A] : [REF_B];
+    },
+  };
+  const ctx = {
+    get: (key: string): unknown => (key === 'attachments' ? store : key === 'llm' ? llmStub : undefined),
+  } as unknown as Context;
+  const config = {} as Parameters<typeof handleAction>[1];
+
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '[Image #1] 第一张',
+    images: [{ mediaType: 'image/png', data: 'QQ==' }],
+  });
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '[Image #1] 第二张',
+    images: [{ mediaType: 'image/jpeg', data: 'Qg==' }],
+  });
+  await sleep(120);
+
+  assert.equal(followups.length, 2);
+  const first = followups[0] as { content: unknown[] };
+  const second = followups[1] as { content: unknown[] };
+  const firstRef = (first.content?.[0] as { attachment?: AdmittedImageRefLike })?.attachment;
+  const secondRef = (second.content?.[0] as { attachment?: AdmittedImageRefLike })?.attachment;
+  assert.equal(firstRef?.attachmentId, 'sha256:aaa', 'the first chip keeps its slot');
+  assert.equal(secondRef?.attachmentId, 'sha256:bbb', 'the second chip keeps its slot');
+});
+
+test('submits after teardown are dropped instead of firing at a stale agent', async () => {
+  const followups: unknown[] = [];
+  const agent = { followup: (message: unknown) => followups.push(message) };
+  const state = stateWithAgent(agent);
+  const ctx = {
+    get: (): unknown => undefined,
+  } as unknown as Context;
+  const config = {} as Parameters<typeof handleAction>[1];
+
+  state.disposed = true;
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '晚期消息',
+  });
+  await sleep(20);
+  assert.deepEqual(followups, [], 'a disposed session never submits');
+});
+
+test('teardown during admission drops the submit instead of firing at a stale agent', async () => {
+  // The race: `live` is checked when the lane slot starts, but admission
+  // is async — teardown (dispose/cancel/whenIdle/flush) can happen WHILE the
+  // admission is in flight. Without the delivery-time re-check the followup
+  // still fires and starts a new turn after teardown.
+  const followups: unknown[] = [];
+  const agent = { followup: (message: unknown) => followups.push(message) };
+  const state = stateWithAgent(agent);
+  const ctx = {
+    get: (key: string): unknown => (key === 'attachments' ? slowStore(40) : undefined),
+  } as unknown as Context;
+  const config = {} as Parameters<typeof handleAction>[1];
+
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '[Image #1] 看图',
+    images: [{ mediaType: 'image/png', data: 'aGk=' }],
+  });
+  await sleep(5); // admission still in flight
+  state.disposed = true; // teardown during admission
+  await sleep(120);
+
+  assert.deepEqual(followups, [], 'no followup may fire after teardown');
+});
+
+
+test('onDrop is called exactly once when the task is dropped', async () => {
+  const lane = new SubmitLane();
+  let live = false;
+  const drops: number[] = [];
+  lane.enqueue(
+    () => live,
+    () => { assert.fail('task should not fire'); },
+    () => assert.fail('no error expected'),
+    () => { drops.push(Date.now()); },
+  );
+  await sleep(10);
+  assert.equal(drops.length, 1, 'onDrop called exactly once');
+});
+
+test('onDrop is NOT called when the task runs normally', async () => {
+  const lane = new SubmitLane();
+  const drops: number[] = [];
+  lane.enqueue(
+    () => true,
+    () => { /* runs fine */ },
+    () => assert.fail('no error expected'),
+    () => { drops.push(Date.now()); },
+  );
+  await sleep(10);
+  assert.equal(drops.length, 0, 'onDrop not called for a live task');
+});
+
+test('onDrop does not block subsequent tasks', async () => {
+  const lane = new SubmitLane();
+  let live = false;
+  const events: string[] = [];
+  lane.enqueue(
+    () => live,
+    () => { events.push('dropped-task'); },
+    () => assert.fail('no error expected'),
+    () => { events.push('drop'); },
+  );
+  lane.enqueue(
+    () => true,
+    () => { events.push('next'); },
+    () => assert.fail('no error expected'),
+  );
+  await sleep(10);
+  assert.deepEqual(events, ['drop', 'next'], 'the lane keeps flowing after a drop');
+});
+
+test('onDrop is optional: 3-arg enqueue still works', async () => {
+  const lane = new SubmitLane();
+  const events: string[] = [];
+  lane.enqueue(
+    () => true,
+    () => { events.push('three-arg'); },
+    () => assert.fail('no error expected'),
+  );
+  await sleep(5);
+  assert.deepEqual(events, ['three-arg']);
+});
+
+test('tracked onSettled runs once after removal for success, drop and error', async () => {
+  for (const outcome of ['success', 'drop', 'error'] as const) {
+    const lane = new SubmitLane();
+    const snapshots: string[][] = [];
+    let settled = 0;
+    lane.enqueue(
+      () => outcome !== 'drop',
+      () => {
+        if (outcome === 'error') throw new Error('expected');
+      },
+      (error) => {
+        if (outcome !== 'error') assert.fail(String(error));
+      },
+      () => {
+        if (outcome !== 'drop') assert.fail('unexpected drop');
+      },
+      {
+        id: outcome,
+        onChange: () => snapshots.push(lane.snapshot().map((item) => item.id)),
+        onSettled: () => {
+          settled += 1;
+          assert.deepEqual(lane.snapshot(), [], 'item leaves the snapshot before onSettled');
+        },
+      },
+    );
+    await lane.whenIdle();
+    assert.equal(settled, 1, `${outcome} settles exactly once`);
+    assert.deepEqual(snapshots.at(-1), [], `${outcome} publishes final removal`);
+  }
+});
+
+test('a queued image dropped by an input freeze gets one source rejection before idle', async () => {
+  const followups: unknown[] = [];
+  const agent = { followup: (message: unknown) => followups.push(message) };
+  const state = stateWithAgent(agent);
+  const events: PresentationEvent[] = [];
+  state.native = { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) } as never;
+  state.tuiReady = true;
+
+  // Hold the lane exactly like a first submit still admitting; the image task
+  // queued behind it is what a fork/rewind freeze can strand.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  state.submitLane.enqueue(() => true, () => held, () => assert.fail('no error expected'));
+
+  const ctx = {
+    get: (key: string): unknown => (key === 'llm' ? llmStub : undefined),
+  } as unknown as Context;
+  const config = {} as Parameters<typeof handleAction>[1];
+  handleAction(ctx, config, state, loggerStub(), {
+    type: 'submit',
+    text: '[Image #1] 冻结前排队的图片',
+    images: [{ mediaType: 'image/png', data: 'aGk=' }],
+    submissionId: 'img-fork-freeze-queued',
+  });
+  // `freezeInput` sets inputStopped before it awaits `submitLane.whenIdle()`.
+  state.inputStopped = true;
+  release();
+  await state.submitLane.whenIdle();
+
+  assert.deepEqual(followups, [], 'the dropped image never admits or follows up');
+  const rejected = events.filter((event) => event.kind === 'image-submit-rejected');
+  assert.equal(rejected.length, 1, 'exactly one rejection receipt');
+  const payload = rejected[0]!.payload as { submissionId: string; reason?: string; history?: boolean };
+  assert.equal(payload.submissionId, 'img-fork-freeze-queued', 'exact submission id');
+  assert.ok((payload.reason ?? '').length > 0, 'a visible reason is carried');
+  assert.equal(payload.history, undefined, 'an ordinary image submit is not history-eligible');
+  assert.deepEqual(state.submitLane.snapshot(), [], 'tracking drains after the receipt');
+  assert.equal(
+    events.filter((event) => event.kind === 'submission_queue').length > 0,
+    true,
+    'queue projection still publishes its drained snapshot',
+  );
+});
+
+
+test('staged prompt text edits stay in place and only before handoff', async () => {
+  const lane = new SubmitLane();
+  let releaseBlocker!: () => void;
+  const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve; });
+  lane.enqueue(() => true, () => blocker, () => {});
+  let edited = '';
+  lane.enqueue(
+    () => true,
+    () => {},
+    () => assert.fail('no error expected'),
+    undefined,
+    {
+      id: 'p1',
+      text: '原始',
+      onTextEdit: (text) => { edited = text; },
+    },
+  );
+  lane.enqueue(
+    () => true,
+    () => {},
+    () => assert.fail('no error expected'),
+    undefined,
+    { id: 'p2', text: '第二条' },
+  );
+
+  assert.deepEqual(lane.snapshot().map((item) => `${item.id}:${item.text}`), [
+    'p1:原始',
+    'p2:第二条',
+  ]);
+  assert.equal(lane.editText('p1', '已编辑'), true);
+  assert.equal(edited, '已编辑', 'the task closure receives the live draft');
+  assert.equal(lane.textOf('p1'), '已编辑');
+  assert.deepEqual(
+    lane.snapshot().map((item) => `${item.id}:${item.text}`),
+    ['p1:已编辑', 'p2:第二条'],
+    'the FIFO position does not move',
+  );
+  assert.equal(lane.editText('missing', 'x'), false);
+  assert.equal(lane.editText('p2', ''), true, 'empty text is the caller\'s gate');
+  assert.equal(lane.textOf('p2'), '');
+
+  // A started task no longer accepts in-place text edits.
+  releaseBlocker();
+  await lane.whenIdle();
+  assert.equal(lane.textOf('p1'), undefined);
+  assert.equal(lane.editText('p1', 'too late'), false);
+});
+
+test('the submit lane preserves expanded quote lines and literal labels exactly once', async () => {
+  const messages: unknown[] = [];
+  const state = stateWithAgent({ followup: (message: unknown) => messages.push(message) });
+  const text = 'L\n\n> a\n>   b\n> \n> \n> c\n\nR[@1][引用 a]';
+  handleAction({} as Context, { batchDelayMs: 0 }, state, loggerStub(), { type: 'submit', text });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(messages.length, 1);
+  const [message] = messages;
+  assert.ok(message && typeof message === 'object' && 'content' in message);
+  assert.deepEqual(message.content, [{ type: 'text', text }]);
+});

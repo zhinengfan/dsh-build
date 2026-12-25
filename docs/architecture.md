@@ -1,0 +1,214 @@
+# 架构
+
+DSH 管会话、命令、权限和持久化。TypeScript 插件把宿主事件整理成终端能显示的内容。Rust 管输入和画面。三者在同一进程里运行。
+
+切换会话时，窗口可以换目标，已经发出的操作仍属于原会话。界面能从会话日志（Session Log）重建历史。草稿、焦点和正在等待的审批各有自己的保存位置。
+
+## 语言边界
+
+| 模块 | 负责的工作 |
+|---|---|
+| [index.ts](../packages/dsh-build-plugin/src/index.ts) | 注册 Cordis 插件，绑定入口与服务。 |
+| [lifecycle.ts](../packages/dsh-build-plugin/src/lifecycle.ts) | 启动会话，重放日志，建立终端界面。 |
+| [actions.ts](../packages/dsh-build-plugin/src/actions.ts) | 将用户动作转换为宿主操作。 |
+| [runtime/](../packages/dsh-build-plugin/src/runtime/) | 管理活会话、会话切换、退出和诊断。 |
+| [bridge.rs](../crates/dsh-build-tui/src/bridge.rs) | 在 Node-API 边界接收展示事件，回传用户动作。 |
+| [tui/](../crates/dsh-build-tui/src/tui/) | 管理窗口、输入焦点、面板和界面状态。 |
+| [terminal/](../crates/dsh-build-tui/src/terminal/) | 管理终端状态、屏幕和绘制输出。 |
+
+TypeScript 通过 Cordis 公开接口调用宿主服务，向 Rust 发送 `PresentationEvent`。Rust 返回 `TuiAction`，不访问 Cordis Context。双方的字段定义见 [types.ts](../packages/dsh-build-plugin/src/types.ts) 和 [dto.rs](../crates/dsh-build-tui/src/dto.rs)。
+
+终端与宿主之间只通过进程内 Node-API 通信。内部连接禁止使用 HTTP、JSON-RPC、`dsh web` 或 `dsh-headless`。账号登录的本机回调由宿主另行处理。
+
+### 保持进程内接入
+
+Cordis 插件和 DSH 共用服务、事件和模块实例。由宿主判断命令能否执行、谁能批准、结果写到哪里，Rust 就无需再实现一套权限检查、命令解释和持久化逻辑。
+
+## 时间线数据流
+
+### 从同一日志恢复
+
+工具结果会先在当前窗口出现，恢复会话时又会重放。两次显示要认出同一次调用，也要分清内容相同的两次执行。Session Log 保留事件身份和先后顺序，切换、回放和分支都能找到原调用。运行状态只补充当前画面。调整显示级别后，展开详情或切到调试视图仍可核对原事件。[缓存](#复用历史)只减少重读和重绘。
+
+1. TypeScript 从 Session Log 读取持久事件，通过公开订阅接收运行状态。[event-fold.ts](../packages/dsh-build-plugin/src/event-fold.ts) 和 [projection.ts](../packages/dsh-build-plugin/src/projection.ts) 把两类输入转成展示事件。工具调用和结果按调用 ID 配对。相同命令可以有多次执行。
+2. [batcher.ts](../packages/dsh-build-plugin/src/batcher.ts) 合并实时投递。持久消息带会话 ID 和日志序号。序号出现缺口时，Rust 请求同一会话重新同步。
+3. Rust 排除其他会话和过期窗口的数据。[TimelineModel](../crates/dsh-build-tui/src/tui/timeline/) 按固定顺序处理控制与持久事件。会话模块重置和绑定画面，回合模块管理计时与重试，滚动历史模块记录待写行和已写位置。
+4. [绘制层](../crates/dsh-build-tui/src/render/frame/)按显示设置绘制可见节点。布局模块给两种显示模式分配空间，浮层模块决定覆盖顺序。文字行共用 [primitives.rs](../crates/dsh-build-tui/src/render/primitives.rs)，样式角色来自 [theme.rs](../crates/dsh-build-tui/src/theme.rs)。
+
+### 临时输出与持久消息
+
+`agent/assistant-stream` 是临时增量。Rust 可以合并增量，但要保留最新内容。已处理的持久日志最高序号称为水位。临时帧不能推进这个序号。持久的 `assistant/attempt` 单独装配，取代同一次尝试的临时内容。审批、提问和取消优先于绘制增量。
+
+输入历史和时间线消费同一组实时与重放事件。聊天和队列只认日志中实际送达的人类 `user/message`。内联 Shell 从收件箱记录恢复。`Ctrl+C` 暂存的草稿按会话留在进程内。
+
+### 初始重放和实时投递
+
+[投递实现](../packages/dsh-build-plugin/src/lifecycle.ts)按重放事件数和截止序号选择通道。实时持久事件的环形队列可容纳 4,096 条。
+
+| 重放条件 | 投递方式 |
+|---|---|
+| 不超过 2,048 条，或没有非零持久截止序号 | 采用 `direct`。直接启动时，`startTui` 先交付控制事件，随后 `pushEvents` 交付短重放。重绑时才可用一次 `pushEvents` 合发两者。 |
+| 超过 2,048 条且有持久截止序号 | 先发控制事件，再用专用历史批分片交付，绕过实时队列。 |
+| 大批没有可用的历史通道 | 直接报错。不能退回 `direct` 或塞进实时队列。 |
+
+专用批次用 `(sessionId, generation)` 标识窗口。`generation` 是窗口代次，用来区分同一会话先后两次绑定。
+
+1. `beginHistoryBatch` 声明截止序号。`pushHistoryChunk` 分片传送历史。同窗口的实时帧先缓冲。
+2. 只有 `sealHistoryBatch` 确认接收后，整批历史才可交付，水位推进到声明的截止序号。Rust 在批末重建一次展示数据，再交付历史没有覆盖的实时帧。
+3. `session_reset`、新批次开始或代次变化会取消未封批的数据。被替换的发送方迟到时，旧的封批请求会被拒绝，不能取消新批次。
+4. 开批、分片或封批被拒时，插件通过同一专用通道完整重试一次。再次被拒则报错，不发布目标窗口或更新已读进度。见[投递测试](../packages/dsh-build-plugin/tests/history-batch-transport.test.ts)和[原生边界测试](../packages/dsh-build-plugin/tests/history-batch-contract-napi.test.ts)。
+
+直接启动先检查通道，再接管终端。启动后若投递失败，插件释放原生绑定，撤销就绪状态。两种失败都移除本次新建的活会话条目，清理监听和定时器。
+
+## 会话交接与恢复
+
+[活会话表](../packages/dsh-build-plugin/src/runtime/state.ts)按会话 ID 保存 Agent 句柄、模型选择、订阅、待确认状态和资源。主时间线一次只显示一个会话。切走时，后台任务仍由原会话持有。异步回调开始时记下来源会话和窗口代次，完成后再核对，防止旧回包改动新画面。
+
+### 打开会话列表
+
+启动时认领草稿与 `/resume` 共用进程内的 [SessionCatalog](../packages/dsh-build-plugin/src/runtime/session-catalog.ts) 和[摘要读取](../packages/dsh-build-plugin/src/runtime/resume-summary.ts)。活会话读取宿主列表元数据，历史会话用同一份只读日志取得宿主投影。只有宿主的 `blank` 决定草稿标记。自动接手还要检查输入、上下文、归档和写租约。输入框草稿独立保存。
+
+| 操作 | 会话列表读取什么 |
+|---|---|
+| 首次打开 | 按项目和工作树划分会话。先读完当前项目涉及的整棵分支树，确定排序、父标题和未读数。无法判定当前项目时读完全部会话。 |
+| 停留在**当前项目**或**当前工作树** | 普通搜索和轻量刷新不补读其他树。置顶或归档存储发生变化时，[全量刷新](design/session-cache.md#首开和刷新)可能读取其他项目。 |
+| 首次切到**全部**或**已归档** | 若列表仍不完整，Rust 发出带本次打开标识的 `resume-load-all`。插件读取剩余内容并发送完整列表。加载中的重复请求和其他打开周期的请求无效。 |
+| 延后加载失败 | 显示失败状态。离开后再次进入上述范围可重试。重试先显示加载中，若再失败则重新显示失败。 |
+| 光标停留 80 ms | 宿主[只读预读](../packages/dsh-build-plugin/src/runtime/resume-prewarm.ts)当前行。JSONL 通过 `readColdSessionLog` 调用 `persistence.open(sessionId, 'read', options)`。修订未变时，按 `Enter` 可复用解码结果。预读不取写锁，一次只读一项。移动、关闭或切换会取消预读，失败不打扰用户。 |
+
+### 确认切换
+
+恢复、分支和重绕共用[切换协调器](../packages/dsh-build-plugin/src/runtime/session-transition.ts)。以 `/resume` 为例，切换在当前进程内完成。
+
+1. 通过切换条件检查后，先锁定输入，再异步校验目标。当前会话无需重开。已在运行却不在本进程活会话表中的目标不能接管。拒绝切换时释放输入锁。
+2. 把源日志刷到存储。解除源窗口的显示绑定，保留源句柄、会话订阅和任务。活目标直接重绑，冷目标由宿主恢复。
+3. 先交付 `session_reset` 等控制事件，再处理重放内容。原生端接受后，插件才发布目标 ID 和代次。只有切换提交后才更新目标的打开时间。
+4. Rust 应用控制事件，按会话换回进程内的草稿。TypeScript 协调器决定何时冻结和恢复输入。Rust 输入锁随 `session_reset` 重绑或释放，不等待历史批封批。
+
+切换失败时，插件按窗口地址撤销预览。源窗口尚未解绑时只恢复输入。已经解绑时重新绑定仍存活的源句柄，重放源历史并恢复草稿。源窗口也无法恢复时，执行退出清理并归还终端。
+
+补齐缺失事件的请求、应答和宿主主动同步都携带同一个窗口地址。重置会清除旧窗口的请求和延迟事件。Rust 应用快照后只更新匹配窗口的接收水位。
+
+### 复用历史
+
+- 切回进程内已打开的会话时，Rust 可以复用从日志计算出的历史。只有边界事件、前缀内容和展示版本都匹配，才只传后续增量。
+- 冷恢复时，Fullscreen 可以先显示已落盘的末尾几行。正式重放会整体替换预览。预览不能推进日志水位。
+- Minimal 把内容写进真实终端历史。它按会话记录已经确认写入的块，切回时补回已打印的前缀，再次返回时去重。它拒绝预览，收到增量批会请求完整重放。终端已写到哪里只能按实际写入计算，不能从日志序号推断。
+
+[会话缓存的有效条件](design/session-cache.md)列出文件身份、容量、失效和回退规则。内联 Shell 另有[输入历史重复的已知差异](#内联-shell-与用户终端)。
+
+### 分支、模型和推理档位
+
+`/fork`、`/rewind`、`/undo` 和双 Esc 以已结束回合的 `turn/end` 为截点，包含该事件。时间线 `f` 另要求回合成功结束。回退切到独立的普通分支，原会话保留在恢复列表中。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
+
+[创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](dsh-030-upgrade.md#原生-side-的边界)单独记录父 ID 和 `side` 来源。
+
+`/model` 与 `/effort` 共用选择和保存逻辑。保存到 profile 时，Cordis 先更新当前会话，再交给宿主保存完整默认组合。新会话应用启动配置覆盖。只有供应商和模型都匹配时才继承已保存档位。恢复时，宿主 Agent 从日志取回模型和显式推理档位。选**自动**时省略档位，由供应商适配器逐步决定默认值。
+
+## 设置编辑
+
+**设置**、**消息显示**和**状态栏**面板共用保存流程。TypeScript 给出各层显示值、显式设置的比较基线、宿主版本和中英文标签。Rust 负责预览，插件负责确认实际写入。
+
+| 时机 | 谁决定结果 |
+|---|---|
+| 用户修改字段 | Rust 立即发 `config-save`，携带来源会话、窗口代次、请求编号、范围、字段基线和目标值。连续修改无需等上一笔回执。 |
+| 接收请求 | [动作处理器](../packages/dsh-build-plugin/src/actions/config.ts)核对来源和递增编号，固定会话存储、项目文件路径或 profile 写入服务。关闭面板不取消已接收的写入。 |
+| 保存 | 同一窗口按收到的顺序处理。[写入逻辑](../packages/dsh-build-plugin/src/config/settings-commit.ts)按目标排队，用项目文件锁和宿主版本检查并发修改。可合并无关字段。同一目标字段被别处改动时报告冲突。 |
+| 连续编辑 | 只把本窗口前序预览中已确认、属于同一目标的字段变化计入比较基线。共享写入替换了来源会话的显式覆盖时，后续会话编辑也可按已采用的变化继续。 |
+| 超时或回读失败 | 超时可以先显示等待提示。写入完成才继续队列。无法确认的字段单独保留，下一次写入前先读取目标。 |
+| 返回结果 | `config_save_result` 按来源地址和编号结束对应预览。仍存活的来源会话采用已确认的修改。当前窗口单独读取面板数据，只重绘可见会话。 |
+
+切换设置范围或重开面板时，Rust 把同一队列里未结算的选择叠加到显示值上。切换会话则清除旧会话的界面预览。已经写入的字段不会因刷新画面失败而变成未保存。
+
+固定版 `@deepseek-ai/dsh-settings` 的 [SettingsForms.write](https://github.com/deepseek-ai/deepseek-harness/blob/22a53e17f6b4c38096bfa655da76c46f2f9887b3/packages/settings/settings/src/index.ts#L380-L425) 在完成配置编辑后还会调用 `describe()`。若这一步抛错，插件仍回读实际 profile，按字段确认结果。读不到时继续保留待核对记录。相关场景见[设置测试](../packages/dsh-build-plugin/tests/settings-contract.test.ts)。
+
+## 控制事件和工作区面板
+
+读取宿主的 [Session 投影](../packages/dsh-build-plugin/src/runtime/projection-read.ts)时，逐项核对 `getProjections` 返回的 `meta[key]`。某项停止更新时，宿主仍可能返回最后一次成功的值。只采用已注册、没有错误且序号与本次快照一致的项，其余项单独降级。
+
+TypeScript 生产者与 Rust 消费者用同一组实际样例核对控制事件。消费端集中解析稳定字段，保留原始信封和未知字段。测试覆盖真实生产者、合法字段和可降级处理的畸形字段。
+
+| 界面 | 状态来源和操作归属 |
+|---|---|
+| Todo | 从 Session Log 的 `todo/write` 与回合边界恢复。[todo.rs](../crates/dsh-build-tui/src/work_surfaces/todo.rs) 管交互，[render.rs](../crates/dsh-build-tui/src/work_surfaces/todo/render.rs) 管绘制。 |
+| Team 工作台 | 宿主提供当前会话的 Team、后台命令和子代理快照。[snapshot.rs](../crates/dsh-build-tui/src/work_surfaces/snapshot.rs) 校验会话、代次和修订号。通过后，后台命令进入执行列表，子代理 ID 用来核对转写归属。 |
+| 成员会话 | 子会话有独立日志、消息 ID 和工具调用 ID。宿主处理可继续成员的用户输入和停止。 |
+| 队列 | 已交付条目属于 DSH Inbox，尚未提交的条目保留在本地。编辑按原 ID 替换宿主条目或更新本地条目。只按最新动作序号处理反馈。失败保留原草稿，消费后的退出由宿主状态决定。 |
+| 状态与用量 | 读取活会话、宿主状态和宿主提供的用量。 |
+
+列表查询和过滤状态由 [list_input.rs](../crates/dsh-build-tui/src/work_surfaces/list_input.rs) 管理。
+
+### 内联 Shell 与用户终端
+
+| 输入 | 执行方式 | 离开时发生什么 |
+|---|---|---|
+| 裸 `!` 或 `/shell` | 同进程 TerminalController 打开用户终端。输入、尺寸、屏幕和确认均绑定会话、终端和本次连接。模型按宿主规则读取有界屏幕。 | 切走视图释放输入连接，终端随会话继续。 |
+| `!<命令>` | [内联执行](../packages/dsh-build-plugin/src/runtime/inline-shell.ts)调用 DSH Shell 服务。插件按会话登记执行，切回时补发运行状态。 | 关闭会话句柄或退出前取消相关执行并等待结算。结果经宿主收件箱写入 Session Log。 |
+
+正常退出时，[shell-exit.ts](../packages/dsh-build-plugin/src/runtime/shell-exit.ts) 把已完成但尚待领取的 Shell 消息 ID 记入原会话日志。宿主随后清空收件箱。冷恢复时，插件按原顺序和原 ID 放回仍待领取的消息。后续插入记录和收件箱中的现有 ID 可防止再次放入。
+
+产品约定按执行 ID 识别写入收件箱和模型领取的同一条结果。命令文本相同、执行 ID 不同的两次执行应各留一条。
+
+已复现的差异发生在输入历史。若同一次执行的两条记录分居缓存前缀和增量两侧，切回后按 `↑` 可能重复取到同一条命令。[重置逻辑](../crates/dsh-build-tui/src/tui/timeline/session.rs)清空 `shell_history_ids`，[缓存恢复](../crates/dsh-build-tui/src/tui/timeline/events.rs)恢复了输入文本，却没有恢复[去重所用的执行 ID 集合](../crates/dsh-build-tui/src/tui/timeline/composer.rs)。这项差异仍存在。是否重复执行或重复投递给模型，需要另查执行记录和模型请求。
+
+## 界面主题
+
+TypeScript 按会话、项目、profile 的优先级解析主题。Rust 显示尚待保存的选择或宿主确认的值。输入、面板和 Markdown 共用 ratcn 的颜色角色。主题变化会刷新时间线和阅读器缓存。Minimal 已写入终端历史的行保留原色。
+
+可续聊成员优先用自己已采用的设置。需要加载时，宿主用进入成员会话时的有效目录解析项目和 profile。目录来自 Session Query 的 `workingDirectory` 和后续会话事件。宿主在发布成员前把公开的 `subagent.cwd` 写入日志。
+
+打开期间发生目录变化或外部文件写入时，成员保留已采用的主题。首批内容和后续更新携带同一成员身份与对应版本。回到主会话时恢复主会话主题。
+
+### 跟随用户终端
+
+跟随终端主题时，正文和背景沿用终端配色。选中底色标明操作对象，用户气泡区分发言者，鲸尾表示回合是否仍在运行。图像、色深和显示模式影响[实际呈现](Reference/terminal.md#两种界面的显示差别)。
+
+## 终端交互
+
+### 共享交互，保留各自行为
+
+同类交互沿用[固定版 Grok Build](Reference/01-source-ledger.md#固定的上游源码)的做法。选择面板共用光标移动和列表排版。各面板决定确认动作、关闭后的焦点和要清理的状态。DSH 专属操作遵循宿主接口，只在有差异处增加本地处理。
+
+| 界面 | 设计原因 |
+|---|---|
+| 设置 | 说明放在列表与底栏之间。没有说明时也预留相同行数，移动光标时列表和底栏不会跳动。 |
+| 模型、推理档位和 Agent 预设 | 分开标记当前值、默认值和待选值，方便判断选择会影响哪个会话。 |
+| 会话树 | 活动状态与未读数需要同时可见，各占独立位置。 |
+| 用量 | 先显示上下文和钱包，方便判断能否继续工作。向下浏览可查完整统计。 |
+
+### 布局与命中区域
+
+[FormSheet、ListSheet 和 DocDialog](../crates/dsh-build-tui/src/render/sheet/) 分别绘制编辑行、选择列表、阅读器与详情。`SheetFrameLayout` 统一计算标题、页签、搜索、正文和底栏位置。[modal_sheet.rs](../crates/dsh-build-tui/src/tui/modal_sheet.rs) 保存面板交互状态。鼠标命中使用绘制时生成的矩形。
+
+每帧只保留当前工作区或浮层的 ratcn 输入声明。模型和会话树、Markdown 阅读器及富输入绘制各自内容。浮层把本地 Frame 的 Buffer 交给 ratcn，背景只减亮一次。鼠标移动只更新悬停，点击还要核对业务对象 ID。
+
+Fullscreen 在工作区声明完成后，用最近的指针坐标检查当前帧。ratcn 返回字段位置、条目身份和可见矩形。状态提示根据矩形定位，根据状态快照生成摘要。底部操作区留给输入、状态栏和操作目标。
+
+### 输入路由
+
+- 主输入保留 xAI TextArea 的元素、选区、撤销和显示映射。单行查询和短答案共用 xAI EditBuffer。ratcn 声明树决定谁接收按键、粘贴和鼠标事件。
+- 启动时缓存的输入在首帧前顺序回放。活动层、屏幕模式或尺寸变化后，事件循环先重绘，再接收下一条终端事件。
+- [面板控制器](../crates/dsh-build-tui/src/tui/sheet_controller.rs)把通用按键转为操作。每页决定可用动作、焦点、查询和返回位置。只有单独按 `Enter` 才返回确认动作。
+- 应用处理退出组合键。独占终端直接接收原始事件。极小窗口只开放关闭手势。
+
+### 结果提示
+
+阅读器按实际编辑、滚动和选择结果报告有效动作。公共反馈层清除动作前的提示。Rust 展示模型管理提示的到期与清除。
+
+卡片按 ratcn 的显示宽度换行。产品绘制层提供左色条和状态标记。边框和色条保留主题状态色。文字色按真彩或 256 色输出选择。跟随终端时，文字使用终端默认前景与背景。
+
+提示优先放在面板上方或右侧，按当前可覆盖区域裁切。紧凑窗口限制折行，保留操作目标和底栏。Minimal 只用现有内联视口或已打开的整屏浮层。提示不会要求增加可绘行，也不会写入原生滚动历史。
+
+## 终端与诊断
+
+Raw mode 下 Rust 独占终端。插件暂存宿主控制台输出，归还终端后再写入 stderr。退出时先停止输入和投递，再归还终端。终端恢复后可显示一次无法继续运行的错误。
+
+每项资源安装后立即登记清理动作。清理时先取走自己持有的资源，再逐项释放。某项失败时其余清理仍继续。主错误和后续清理错误各自保留名称。
+
+仓内终端层基于 `ratatui-core 0.1.2` 发布源码。刷新脚本按多文件布局重放补丁，保留内联视口锚定和原生滚屏。哈希与重放方法见[终端来源说明](../crates/dsh-build-tui/provenance/README.md)。
+
+## 宿主升级
+
+[固定版本和模块绑定](Reference/01-source-ledger.md)使构建、测试与运行使用相同宿主。插件通过声明的 DSH 接口调用服务。会话索引还依赖 JSONL 的物理布局。宿主升级可能改变文件选择和重复 ID 处理，即使接口类型没有变化，也要[复核缓存依据](design/session-cache.md#日志身份)。
+
+接口或行为改变后，按[升级复验步骤](guides/upgrade-host.md)重新准备隔离 profile，检查相关探针、启动和终端行为。
