@@ -22,4 +22,3 @@
 - [架构](architecture.md)说明插件如何对接宿主和恢复历史。
 - [来源与许可](Reference/01-source-ledger.md)列出依赖版本、上游提交和许可文件。
 - [参与开发](../CONTRIBUTING.md)列出构建检查和[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)。
-- [DSH 0.3.0-rc.1 备份与恢复](dsh-030-upgrade.md)仅适用于该次历史迁移。
