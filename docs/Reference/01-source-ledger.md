@@ -33,9 +33,9 @@
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/42235f1263a2e7bd2e07617d27f498dcbb77a261) | `dsh-v0.3.0-rc.5` 对应 `42235f1263a2e7bd2e07617d27f498dcbb77a261` | 核对 Cordis、会话、工具、模型、权限与配置。 |
 | [Grok Build](https://github.com/xai-org/grok-build/tree/eb267feff13129e568df38fb6fdf0ceb65f735d6) | `eb267feff13129e568df38fb6fdf0ceb65f735d6` | 富输入、Markdown 源码和终端交互参考。 |
 
-历史迁移的起点为 [`dsh-v0.2.3-alpha.3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，目标为 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。当前固定在 `dsh-v0.3.0-rc.5`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
+当前固定在 `dsh-v0.3.0-rc.5`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
 
-共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../dsh-030-upgrade.md#启动和数据)。
+共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../../CONTRIBUTING.md#保护和恢复会话数据)。
 
 ## 历史来源与许可边界
 
