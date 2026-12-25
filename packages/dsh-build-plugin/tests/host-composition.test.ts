@@ -1,5 +1,5 @@
 /**
- * 真实产品组合门（pinned host 0.3.0-rc.4）：
+ * 真实产品组合门（pinned host 0.3.0-rc.5）：
  * - 产品 profile 的 bundle 列表仍是 `dsh-base` + `@dsh-build/plugin`；
  * - 本仓库 bundle 的 cordis.patch.yml 必须插入官方 `sessionStats` 投影；
  * - 宿主 loader 的 profile 装载 / patch 合成 / 运行时解析必须把

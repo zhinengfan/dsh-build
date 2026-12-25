@@ -1,6 +1,6 @@
 # 为 DSH 0.3.0-rc.1 备份和恢复会话
 
-仅在复查 `0.2.3-alpha.3` 升级到 `0.3.0-rc.1` 时使用本页的版本号和 SQL。当前源码固定在 [DSH 0.3.0-rc.4](Reference/01-source-ledger.md)。首次安装见[源码教程](../README.md)。其他版本按[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)核对存储格式。
+仅在复查 `0.2.3-alpha.3` 升级到 `0.3.0-rc.1` 时使用本页的版本号和 SQL。当前源码固定在 [DSH 0.3.0-rc.5](Reference/01-source-ledger.md)。首次安装见[源码教程](../README.md)。其他版本按[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)核对存储格式。
 
 ## 启动和数据
 

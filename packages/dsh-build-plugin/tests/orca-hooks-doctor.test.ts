@@ -10,7 +10,7 @@ import { readDoctorReport } from '../src/runtime/doctor.js';
 import { probeOrcaHooks, readOrcaHooks, type ProbeOptions } from '../src/runtime/orca-hooks.js';
 
 const name = '@deepseek-ai/dsh-hooks-claude-code';
-const version = '0.3.0-rc.4';
+const version = '0.3.0-rc.5';
 
 async function fixture(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'orca probe-'));

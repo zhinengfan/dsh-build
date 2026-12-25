@@ -142,7 +142,7 @@ Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行
 
 切换设置范围或重开面板时，Rust 把同一队列里未结算的选择叠加到显示值上。切换会话则清除旧会话的界面预览。已经写入的字段不会因刷新画面失败而变成未保存。
 
-固定版 `@deepseek-ai/dsh-settings` 的 [SettingsForms.write](https://github.com/deepseek-ai/deepseek-harness/blob/22a53e17f6b4c38096bfa655da76c46f2f9887b3/packages/settings/settings/src/index.ts#L380-L425) 在完成配置编辑后还会调用 `describe()`。若这一步抛错，插件仍回读实际 profile，按字段确认结果。读不到时继续保留待核对记录。相关场景见[设置测试](../packages/dsh-build-plugin/tests/settings-contract.test.ts)。
+固定版 `@deepseek-ai/dsh-settings` 的 [SettingsForms.write](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/settings/settings/src/index.ts#L380-L425) 在完成配置编辑后还会调用 `describe()`。若这一步抛错，插件仍回读实际 profile，按字段确认结果。读不到时继续保留待核对记录。相关场景见[设置测试](../packages/dsh-build-plugin/tests/settings-contract.test.ts)。
 
 ## 控制事件和工作区面板
 

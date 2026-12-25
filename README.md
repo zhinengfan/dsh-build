@@ -18,7 +18,7 @@ dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官�
 
 目前只公开源码，GitHub 暂无 Release 或 Tag。已有可信的本地安装包和匹配的 DSH 时，按[插件试装说明](packages/dsh-build-plugin/README.md)操作。
 
-- 仅支持 Apple Silicon Mac (`darwin arm64`)、Node.js `24.22.3` 和 DSH `0.3.0-rc.4`。
+- 仅支持 Apple Silicon Mac (`darwin arm64`)、Node.js `24.22.3` 和 DSH `0.3.0-rc.5`。
 - 使用交互终端。标准输出不是 TTY 时，插件以状态码 `1` 退出。不支持 Intel Mac、Linux、Windows 或无头运行。
 
 ## 编译与打包
@@ -31,7 +31,7 @@ dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官�
 git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 ```
 
-构建会联网安装锁定的依赖，并更新 Git 跟踪的 `packages/dsh-build-plugin/lib/`。宿主脚本会准备 DSH 和 pnpm。先确认版本输出为 `0.3.0-rc.4`，不符时停止。
+构建会联网安装锁定的依赖，并更新 Git 跟踪的 `packages/dsh-build-plugin/lib/`。宿主脚本会准备 DSH 和 pnpm。先确认版本输出为 `0.3.0-rc.5`，不符时停止。
 
 ```sh
 (
@@ -126,7 +126,7 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 
 ![宿主从会话日志恢复数据，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
 
-图示对应当前固定的 DSH `0.3.0-rc.4`，展示组件关系和数据流。
+图示对应当前固定的 DSH `0.3.0-rc.5`，展示组件关系和数据流。
 
 - [操作索引](docs/README.md)收录[输入与附件](docs/Reference/input.md)、[计划与任务](docs/Reference/tasks.md)和[用户终端](docs/Reference/terminal.md)。
 - [架构](docs/architecture.md)解释会话恢复和终端交互。[来源与许可](docs/Reference/01-source-ledger.md)列出固定版本。
