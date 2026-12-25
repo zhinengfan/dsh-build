@@ -8,9 +8,9 @@ Cordis 在 DSH 进程内加载此插件。插件从会话日志（Session Log）
 
 ## 构建与启动
 
-在 Apple Silicon Mac 上[准备工具链](../../docs/start.md#先准备环境)。构建可能联网安装依赖，还会更新 Git 跟踪的 `lib/`。先保存需要保留的改动。打包需要 `lipo`、`codesign`、Cargo、rustc 和工具链随附的 Rust 标准库版权清单。
+在 Apple Silicon Mac 上[准备工具链](../../README.md#编译与打包)。构建会更新 Git 跟踪的 `lib/`。先保存需要保留的改动。
 
-在仓库内构建，让 Cargo 读取 `.cargo/config.toml`。若设置了 `RUSTC_WRAPPER`，须确保仍执行 `scripts/remap-rustc.sh`。切换构建环境后请用新的构建目录，避免复用带本机路径的旧依赖。
+在仓库内构建，让 Cargo 读取 `.cargo/config.toml`。若设置了 `RUSTC_WRAPPER`，须确保仍执行 `scripts/remap-rustc.sh`。切换构建环境后用新的构建目录，避免复用带本机路径的旧依赖。
 
 [编译与打包](../../README.md#编译与打包)列出完整命令。`pnpm pack` 调用[打包脚本](scripts/pack-notices.py)检查架构和签名，并准备[许可声明](../../docs/Reference/01-source-ledger.md#依赖和许可证)。
 
