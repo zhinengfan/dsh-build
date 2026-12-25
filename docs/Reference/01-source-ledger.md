@@ -12,7 +12,17 @@
 
 [宿主入口](../../scripts/host/run)用 mise 定位指定的 Node。首次使用或工具缺失、版本输入改变时，它用 Node 随附的 npm 在 `scripts/host/` 运行 `npm ci`。npm 12 由宿主清单的 `allowScripts` 精确放行 `pnpm@12.21.0` 的安装脚本，生成供 DSH 安装插件时直接执行的 pnpm。后续启动和构建复用同一工作树的安装。`scripts/host/run dsh --version` 显示该安装的版本。
 
-插件清单把宿主提供的包声明为可选 peer。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)核对版本，把开发目录和 profile 中的插件分别链接到同一组宿主模块。即使版本相同，Node 载入两份模块也可能使插件和宿主使用不同的服务实例。
+插件清单把宿主提供的包声明为可选 peer。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
+
+下列命令的工作目录为 `packages/dsh-build-plugin/`。
+
+| 链接脚本的调用方式 | 作用范围 |
+|---|---|
+| `pnpm link:host` | 只更新开发目录 `packages/dsh-build-plugin/node_modules/` 下的链接。 |
+| `node scripts/link-host-packages.mjs --profile <插件目录>` | 更新指定插件目录中的链接。目标必须是开发目录本身或本工作树 `.artifacts/` 下的目录。 |
+| `node scripts/link-host-packages.mjs --check-profile <插件目录>` | 只检查同样的目标。链接不匹配时返回错误。 |
+
+两个带参数的模式都要求目标 `package.json` 与开发目录的清单文本一致。若目标的 `node_modules` 或其下的 `@deepseek-ai` 是符号链接，脚本拒绝操作。
 
 本地文件引用随插件 bundle 安装。`@deepseek-ai/dsh-workspace` 由宿主加载。DeepSeek 登录使用 `@deepseek-ai/dsh-host-webserver` 接收本机回环回调。
 
@@ -23,7 +33,7 @@
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/22a53e17f6b4c38096bfa655da76c46f2f9887b3) | `dsh-v0.3.0-rc.4` 对应 `22a53e17f6b4c38096bfa655da76c46f2f9887b3` | 核对 Cordis、会话、工具、模型、权限与配置。 |
 | [Grok Build](https://github.com/xai-org/grok-build/tree/eb267feff13129e568df38fb6fdf0ceb65f735d6) | `eb267feff13129e568df38fb6fdf0ceb65f735d6` | 富输入、Markdown 源码和终端交互参考。 |
 
-上次从 [`dsh-v0.2.3-alpha.3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)（`841f76d3c51966375ebed9b25512ebce4ac02079`）升级到 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。本次从该版本升级到 `dsh-v0.3.0-rc.4`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
+历史迁移的起点为 [`dsh-v0.2.3-alpha.3`](https://github.com/deepseek-ai/deepseek-harness/tree/841f76d3c51966375ebed9b25512ebce4ac02079)，目标为 [`dsh-v0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/tree/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87)。当前固定在 `dsh-v0.3.0-rc.4`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
 
 共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/22a53e17f6b4c38096bfa655da76c46f2f9887b3/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../dsh-030-upgrade.md#启动和数据)。
 
@@ -32,7 +42,7 @@
 2026-12-25 通过 GitHub API 只读核对了 `xai-org/grok-build` 的两次提交。
 
 - `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8`（2026-09-29，`Source-Revision: 559751fdcec02d413e4c57c8832ab275e4f44980`）。[固定标题计算](../../crates/dsh-build-tui/src/fullscreen/sticky.rs)改编了该版本的算法。[折叠估算](../../crates/dsh-build-tui/src/fullscreen.rs)中的 `user_prompt_is_foldable` 改编自 `scrollback/blocks/user.rs` 的 `is_foldable`。[粘贴路径识别](../../crates/dsh-build-tui/src/tui/paste_path.rs)移植自 `xai-grok-pager-render/src/prompt_images.rs`，按 DSH 附件限制调整，无法附加图片时保留路径文本。
-- `d71f6e0c1f5acc5469e503e192fe14824e6f8c90`（2026-08-17，`Source-Revision: c2dab005c2b53c99209dc6faf82153d782f76ee4`）。历史 inline 终端的滚动重绘逻辑改编自该版本，归属见[终端声明](../../crates/dsh-build-tui/licenses/NOTICE-xai-ratatui-inline)。历史提交 `90518176` 的父提交保留该组件的 UPSTREAM.toml、Cargo.toml、Apache-2.0 许可正文和补丁。`clipboard.rs`、`crates/dsh-build-tui/src/tui/input/route/composer.rs`、`model.rs` 和 `paste.rs` 参考了该版本的行为，未证实这四个文件复制了上游源码。测试文件 `crates/dsh-build-tui/tests/batch2_input_conveniences.rs` 和 `crates/dsh-build-tui/tests/ux_a5_paste.rs` 也引用了该版本。
+- `d71f6e0c1f5acc5469e503e192fe14824e6f8c90`（2026-08-17，`Source-Revision: c2dab005c2b53c99209dc6faf82153d782f76ee4`）。历史 inline 终端的滚动重绘逻辑改编自该版本，归属见[终端声明](../../crates/dsh-build-tui/licenses/NOTICE-xai-ratatui-inline)。`clipboard.rs`、`crates/dsh-build-tui/src/tui/input/route/composer.rs`、`model.rs` 和 `paste.rs` 参考了该版本的行为，未证实这四个文件复制了上游源码。测试文件 `crates/dsh-build-tui/tests/batch2_input_conveniences.rs` 和 `crates/dsh-build-tui/tests/ux_a5_paste.rs` 也引用了该版本。
 
 两次提交的根 `LICENSE` 均为 Apache-2.0（`Copyright 2023-2026 SpaceXAI`），Git blob SHA 均为 `90b1793cf8eb2d6444863591e8405ecc707dc62d`，共 11,388 字节，与[归档许可](../../crates/dsh-build-tui/licenses/LICENSE-xai-grok-build-root)逐字节一致。两次提交及 `eb267fef` 均无根 `NOTICE`（HTTP 404）。
 

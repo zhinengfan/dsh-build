@@ -1,26 +1,25 @@
 # dsh-build 文档
 
-dsh-build 是 DeepSeek Harness（DSH）的终端界面。在 Apple Silicon Mac 上[准备构建环境](start.md)。
+首次使用时，按[源码安装教程](../README.md#编译与打包)打包并试装。输入 `/display` 打开**消息显示**面板，确认插件已加载。英文界面的面板标题为 **Message display**。按 `Esc` 关闭面板，输入 `/quit` 退出。已有安装包时，直接[在独立配置中试装](../packages/dsh-build-plugin/README.md)。
 
-已有本地安装包时，按[独立 profile 试装说明](../packages/dsh-build-plugin/README.md)操作。要自己打包，见[插件开发](../packages/dsh-build-plugin/DEVELOPMENT.md#构建与启动)。
+## 日常操作
 
-## 处理手边的问题
-
-| 你想做什么 | 直接查看 |
+| 需要查什么 | 参考页 |
 |---|---|
-| 判断按键会作用在哪里 | [快捷键与焦点](Reference/keyboard.md) · [审批与提问](Reference/keyboard.md#审批与提问) |
-| 找回旧对话或切换会话 | [用 `/resume` 查找和切换](Reference/sessions.md#查找和切换会话) |
-| 回复失败后处理暂停队列 | [继续发送或清空未发项](Reference/queue.md#错误后继续发送) |
-| 保存设置，确认其他窗口何时生效 | [会话、项目和用户默认值](Reference/settings.md#保存范围与生效时间) |
-| 构建或启动失败 | [构建环境](start.md) |
-| 升级宿主 | [当前基线 0.3.0-rc.4](Reference/01-source-ledger.md) · [历史迁移与数据保护（0.3.0-rc.1）](dsh-030-upgrade.md) · [复验下一版](guides/upgrade-host.md) |
+| 登录供应商、登出、核对用量 | [账号与用量](Reference/accounts.md) |
+| 切换模型、调整权限、保存显示选项 | [模型与设置](Reference/settings.md) |
+| 换行、补全、粘贴图片 | [输入与附件](Reference/input.md) |
+| 切换焦点、审批、退出 | [快捷键与焦点](Reference/keyboard.md) |
+| 排队、插话、修改待发消息 | [提交队列](Reference/queue.md) |
+| 查看工具结果、复制回复、检查文件改动 | [时间线与阅读器](Reference/reading.md) |
+| 恢复会话、回退、创建分支 | [会话与分支](Reference/sessions.md) |
+| 查看目标、待办和团队进度 | [计划与任务](Reference/tasks.md) |
+| 执行单条命令、保留终端环境 | [Shell 与用户终端](Reference/terminal.md) |
 
-## 理解实现
+## 开发与维护
 
-- [架构与设计取舍](architecture.md)说明为何[在同一进程接入](architecture.md#保持进程内接入)、[从会话日志恢复](architecture.md#从同一日志恢复)，以及[哪些交互可以共用](architecture.md#共享交互保留各自行为)。
-- [会话缓存](design/session-cache.md)解释何时可以复用历史。
-- [来源台账](Reference/01-source-ledger.md)列出固定版本、上游提交和第三方许可。
-
-## 追溯历史
-
-[版本记录](../CHANGELOG.md)列出历次变化。
+- [变更记录](../CHANGELOG.md)列出项目改动。
+- [架构](architecture.md)说明插件如何对接宿主和恢复历史。
+- [来源与许可](Reference/01-source-ledger.md)列出依赖版本、上游提交和许可文件。
+- [参与开发](../CONTRIBUTING.md)列出构建检查和[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)。
+- [DSH 0.3.0-rc.1 备份与恢复](dsh-030-upgrade.md)仅适用于该次历史迁移。

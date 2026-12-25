@@ -1,15 +1,15 @@
-# DSH 0.3.0-rc.1 迁移与复验
+# 为 DSH 0.3.0-rc.1 备份和恢复会话
 
-这次升级的起点是 `0.2.3-alpha.3`。每个工作树单独安装 DSH、pnpm 和插件产物，Node 版本由 [.nvmrc](../.nvmrc) 指定。首次使用空工作树时，直接看[启动教程](start.md)。已有数据时，先保护原件。
+仅在复查 `0.2.3-alpha.3` 升级到 `0.3.0-rc.1` 时使用本页的版本号和 SQL。当前源码固定在 [DSH 0.3.0-rc.4](Reference/01-source-ledger.md)。首次安装见[源码教程](../README.md)。其他版本按[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)核对存储格式。
 
 ## 启动和数据
 
 ### 第一次打开前
 
-1. 停止读写同一会话目录的所有进程。保留原始日志、附件、设置和 profile。让共享该目录的读写端一起升级。
+1. 停止读写同一会话目录的所有进程。把日志、附件、设置和 profile 分别复制到备份目录和试迁移目录。确认两个目录与原件互相独立。让共享该目录的读写端一起升级。
 2. 确认存储类型。默认存储为 JSONL。旧 V4 读取器可能拒绝打开新版普通分支，原因是分支继承了投递确认，却没有父会话字段。不要改旧日志头或删投递记录。见[上游普通分支迁移说明](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)。
 3. 若曾在 `0.3.0-alpha.1` 试装 `@deepseek-ai/dsh-client-ui-rewind`，先按[上游移除指南](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/docs/upgrade-guide/v0.3.0-alpha.1/client-ui-rewind-removed/guide.zh.md)清理对应的 bundle 和 overlay。不要改写已有 `origin: 'rewind'` 会话。项目自带的回退命令无需安装该 bundle。
-4. 若自行启用了 SQLite，先按下节备份并记录原会话 ID。默认 JSONL 用户直接[验证副本](#验证副本)。
+4. 若自行启用了 SQLite，按下节检查完整备份并记录原会话 ID。默认 JSONL 用户直接[验证副本](#验证副本)。
 
 ### 仅限 SQLite
 
@@ -17,9 +17,9 @@
 
 在 schema 3 中，[冷归档会话](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/session/session-persistence-sqlite/README.zh.md#archiving-idle-sessions)的正文可能只保存在归档文件中。只复制数据库，即使会话列表和 ID 齐全，也可能打不开正文。
 
-1. 停止所有读写。把完整存储根目录和相关附件复制成两份独立副本，一份备份，一份试迁移。确认两份都包含 `.segments/sessions.sqlite`、同目录下已有的 `sessions.sqlite-wal`、`sessions.sqlite-shm` 和已有的 `.segments/sessions.sqlite.cold/` 归档目录。
+1. 两份副本都要覆盖完整存储根目录和相关附件。确认两份都包含 `.segments/sessions.sqlite`、同目录下已有的 `sessions.sqlite-wal`、`sessions.sqlite-shm` 和已有的 `.segments/sessions.sqlite.cold/` 归档目录。
 2. 确认试迁移副本与原件、备份不共享可写文件或归档路径。无法确认时停止。试迁移期间不要再打开原件或备份。在试用配置中把存储路径指向试迁移副本，移除提供方配置中已退役的 `frameEvents`。
-3. 确认副本已停写。进入**试迁移副本的存储根目录**。以下命令只对副本运行。先查版本，再按版本查询会话 ID。把迁移前的完整列表单独保存在本机，不要公开 ID。
+3. 确认副本已停写。进入**试迁移副本的存储根目录**。只对该副本运行查询。先查版本，再按版本查询会话 ID。把迁移前的完整列表单独保存在本机，不要公开 ID。
 
    ```sh
    sqlite3 -readonly ".segments/sessions.sqlite" 'PRAGMA user_version;'
@@ -50,7 +50,7 @@
 恢复旧会话后，`header.cwd` 仍可能指向原项目。普通分支也可能继承它。更换启动目录不会改写这个字段。保存**当前项目**设置会写入该目录下的 `.dsh-build/settings.yaml`，工具也可能操作原文件。
 
 1. 在专用工作树根目录运行 `scripts/host/run dsh --version`。复验本次历史迁移时输出应为 `0.3.0-rc.1`。当前工作树的预期版本见[版本台账](Reference/01-source-ledger.md)。
-2. 确认插件指向本工作树、存储路径指向副本。
+2. 确认插件来自该历史工作树。把存储和附件路径指向试迁移副本。路径不明或仍指向原件时停止。
 3. 在隔离的 `DSH_HOME` 中启动副本，确认实际加载的配置和数据目录。
 4. 使用 SQLite 时，首次启动后不要切换会话或试写。先退出，停止副本上的所有读写。在同一副本的存储根目录重复[只读查询](#仅限-sqlite)。确认版本为 `3`，再查 `sessions`。
 
@@ -61,41 +61,10 @@
 5. 只在试迁移副本中恢复旧会话。打开冷归档会话可能把正文写回副本的数据库，并移除副本中已还原的归档文件。若原来有冷归档，按记录的 ID 逐一打开并核对正文。目录无法确认、会话打不开或正文缺失时，停止并保留备份。
 
    旧会话只核对消息、附件和设置。不要续聊、执行命令、保存项目设置或用旧会话及其分支试写。
-6. 真实请求可能消耗配额或产生费用。另在隔离测试目录新建会话，核对模型和计费。先[核对会话目录](Reference/sessions.md#核对会话目录)，再发送消息。创建普通测试分支，重启后再核对分支目录。路径不明或指向原项目时停止。
-7. 在测试分支续聊。确认它可独立使用，没有新增父字段，也没有产生 `subagent.started`。真正的子代理仍保留创建者关系和通知。
 
-副本符合预期后，再决定是否迁移原件。
+## 迁移失败时恢复备份
 
-## 分支和回退
-
-`/fork` 复制到最近一个 `turn/end`。`/rewind`、`/undo` 和空输入框双 Esc 可选择已结束的回合，确认后保留所选回合。已中止或失败的回合只要有有效的 `turn/end` 也可选。时间线 `f` 只接受成功结束的回合。正在进行的回合不可选。
-
-这些操作都创建独立会话，保留原会话供 `/resume` 恢复。普通分支没有 `parentSession` 或 `origin`，也不会归档原会话。曾由上游实验功能生成的 `origin: 'rewind'` 仍在普通会话列表中显示。
-
-## 本次接口变更
-
-| 功能 | 固定版的接口与结果 |
-|---|---|
-| 会话与存储 | `@deepseek-ai/dsh-session` 提供类型、ID 和序号。[会话存储包](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/docs/upgrade-guide/v0.2.3-alpha.3/session-store-package/guide.zh.md)提供 Session 实现、日志校验和插件记录的读写接口。 |
-| 创建分支 | [只读会话视图](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/core/session-data/src/data.ts#L229)的 `fork(childId, { at, meta })` 由宿主数据服务保存前缀。交接前由插件负责关闭，调用 [`agents.createFromData`](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/core/agent/src/index.ts#L481-L502) 起归宿主管理。 |
-| 消息与状态 | 按宿主当前消息投影校验日志。对[停止更新的投影](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/docs/upgrade-guide/v0.2.3-alpha.4/session-projection-stopped-units/guide.zh.md)逐项检查 `meta[key].error`，其余正常项继续显示。 |
-| Agent 预设 | 分支沿用来源的有效预设。已有会话的声明和工作目录按宿主规则读取。内建预设的名称与说明跟随语言，自定义文字保持原样。 |
-
-## 原生 /side 的边界
-
-[上游实验 Web 客户端](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/client-ui-sidechat/src/client/control.ts#L414)通过 `sidechat.fork` 请求按[最新事件](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/experimental/client-ui-sidechat/src/fork.ts#L1-L6)分出侧聊，可包含进行中的回合。[宿主会话控制器](https://github.com/deepseek-ai/deepseek-harness/blob/bb6cdc38265d7e445b9ae6e18ff025cc918a9b87/packages/api/session-controller/src/commands.ts#L74-L83)省略 `atSeq` 时使用最近一个已结束的回合。R0 的 `side-fork` 探针验证后者。控制器的内部文件只用于探针。
-
-[本项目的侧栏](../packages/dsh-build-plugin/src/runtime/side-chat.ts)用进程内公开接口处理 `/side` 和 `/btw`。
-
-| 时机 | TUI 如何处理 |
-|---|---|
-| 打开或编辑 | 尝试找回已有子会话。空侧栏只保留草稿，浏览文件和命令不会新建子会话。 |
-| 首次提交消息或可用的会话命令 | 取提交时最近的 `turn/end`。保留其后的独立事件，遇到 `turn/start`、`agent/inbox/spliced` 或追加的 `user/message` 即停止。没有已结束回合、来源为子代理或已经是侧聊时拒绝创建。 |
-| 创建 | 刷新父日志，通过 `readonlyView().fork` 和 `agents.createFromData` 创建侧聊。记录父 ID、来源和继承边界，沿用预设并关联工作区。 |
-| 输入与回执 | Rust 共用主聊输入框、选择器和回执处理。动作携带父会话、窗口代次和已知的子 ID。输入、取消、流式帧和日志归对应 Agent。 |
-| 发现与执行命令 | 通过 `agent.ctx.get('commands')` 注册插件命令。用 `list(agent)`、`commands/change` 和 `execute(agent, line, attachments, signal)` 发现、刷新和执行。[菜单和直接输入](../packages/dsh-build-plugin/src/commands.ts)都核对命令定义的作用域。技能按目标 Agent 的预设和目录解析。 |
-| 结束与重开 | 明确结束后，`appendPluginRecord` 将子 ID 写入父日志。冷恢复用 `sessionQuery.listSessions` 按父 ID 和来源过滤，跳过已结束段，再用 `agents.resume` 恢复。 |
-
-## 后续版本
-
-升级到其他版本时，按[宿主升级复验步骤](guides/upgrade-host.md)重新核对接口、构建、数据和终端结果。当前版本的准备回执不能证明下一版可用。
+1. 停止访问试迁移目录的所有进程。保留原件、备份和失败的副本。
+2. 将升级前的完整备份复制到新的恢复目录。使用与备份匹配的旧版宿主和插件。不要用旧版打开已升级的库。
+3. 检查恢复配置中的存储、附件和冷归档路径。任何路径仍指向原件或备份时，不要启动宿主。
+4. 只在恢复目录核对会话 ID、消息和附件。打开会话后再次核对 `header.cwd`，不要试写。遇到空库、缺失记录或归档正文无法读取时，保留备份并停止写入。

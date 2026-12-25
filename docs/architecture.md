@@ -6,6 +6,8 @@ DSH 管会话、命令、权限和持久化。TypeScript 插件把宿主事件�
 
 ## 语言边界
 
+![DSH、Cordis 插件与 Rust 界面在同一进程中通过 Node-API 交换事件和操作](assets/architecture.svg)
+
 | 模块 | 负责的工作 |
 |---|---|
 | [index.ts](../packages/dsh-build-plugin/src/index.ts) | 注册 Cordis 插件，绑定入口与服务。 |
@@ -68,10 +70,12 @@ Cordis 插件和 DSH 共用服务、事件和模块实例。由宿主判断命�
 
 启动时认领草稿与 `/resume` 共用进程内的 [SessionCatalog](../packages/dsh-build-plugin/src/runtime/session-catalog.ts) 和[摘要读取](../packages/dsh-build-plugin/src/runtime/resume-summary.ts)。活会话读取宿主列表元数据，历史会话用同一份只读日志取得宿主投影。只有宿主的 `blank` 决定草稿标记。自动接手还要检查输入、上下文、归档和写租约。输入框草稿独立保存。
 
+申请写租约前，插件复核候选草稿的日志版本。宿主以写入模式打开日志时可能修复中断的回合，因此插件取得租约后还要复查实际数据。
+
 | 操作 | 会话列表读取什么 |
 |---|---|
 | 首次打开 | 按项目和工作树划分会话。先读完当前项目涉及的整棵分支树，确定排序、父标题和未读数。无法判定当前项目时读完全部会话。 |
-| 停留在**当前项目**或**当前工作树** | 普通搜索和轻量刷新不补读其他树。置顶或归档存储发生变化时，[全量刷新](design/session-cache.md#首开和刷新)可能读取其他项目。 |
+| 停留在**当前项目**或**当前工作树** | 普通搜索和轻量刷新不补读其他树。置顶或归档存储发生变化时，全量刷新可能读取其他项目。 |
 | 首次切到**全部**或**已归档** | 若列表仍不完整，Rust 发出带本次打开标识的 `resume-load-all`。插件读取剩余内容并发送完整列表。加载中的重复请求和其他打开周期的请求无效。 |
 | 延后加载失败 | 显示失败状态。离开后再次进入上述范围可重试。重试先显示加载中，若再失败则重新显示失败。 |
 | 光标停留 80 ms | 宿主[只读预读](../packages/dsh-build-plugin/src/runtime/resume-prewarm.ts)当前行。JSONL 通过 `readColdSessionLog` 调用 `persistence.open(sessionId, 'read', options)`。修订未变时，按 `Enter` 可复用解码结果。预读不取写锁，一次只读一项。移动、关闭或切换会取消预读，失败不打扰用户。 |
@@ -89,19 +93,37 @@ Cordis 插件和 DSH 共用服务、事件和模块实例。由宿主判断命�
 
 补齐缺失事件的请求、应答和宿主主动同步都携带同一个窗口地址。重置会清除旧窗口的请求和延迟事件。Rust 应用快照后只更新匹配窗口的接收水位。
 
+### 日志身份
+
+同一个会话 ID 可能对应多代文件。为避免逐行遍历所有项目，[JSONL 索引](../packages/dsh-build-plugin/src/runtime/resume-log-index.ts)先扫描日志根目录。第 0 代是 `session.jsonl`，其余为 `session.vN.jsonl`，`N` 是无前导零的正整数。索引按配置识别 `.zstd`，选最高代。
+
+每次读取目录前后都要比较修订。再次打开时，插件复查清单中的路径、目录和文件。任一变化都会触发重扫。目录不可读、扫描不完整或无法取得修订时，插件放弃复用清单。跨项目重复 ID、大小写别名、旧平铺文件或编码冲突都交给宿主 `stat(id)` 核对。
+
+V4 摘要取决于自身文件修订。迁移 v0 至 v3 日志还要读取其他文件，所以旧行的键另含全部旧文件的集合摘要和每个直接子代理所选文件的修订。集合包括已有 V4 替代的旧文件。无关 V4 变化只需重扫。旧文件改写，或直接子代理新增、改写或换代，会使相关摘要失效。缺少身份依据时由宿主核对。
+
 ### 复用历史
 
-- 切回进程内已打开的会话时，Rust 可以复用从日志计算出的历史。只有边界事件、前缀内容和展示版本都匹配，才只传后续增量。
-- 冷恢复时，Fullscreen 可以先显示已落盘的末尾几行。正式重放会整体替换预览。预览不能推进日志水位。
-- Minimal 把内容写进真实终端历史。它按会话记录已经确认写入的块，切回时补回已打印的前缀，再次返回时去重。它拒绝预览，收到增量批会请求完整重放。终端已写到哪里只能按实际写入计算，不能从日志序号推断。
+三种缓存都可从日志重建。缓存命中不能授予会话写入权。
 
-[会话缓存的有效条件](design/session-cache.md)列出文件身份、容量、失效和回退规则。内联 Shell 另有[输入历史重复的已知差异](#内联-shell-与用户终端)。
+| 缓存 | 复用条件 | 失效时的处理 |
+|---|---|---|
+| [列表摘要](../packages/dsh-build-plugin/src/runtime/resume-summary.ts) | 读取前后的文件、目录和迁移依赖修订一致，返回修订与枚举相符。宿主已确认 `blank`，草稿还要查清待处理输入。 | 读取期间出现新一代日志时，结果只用于当前画面。下次重新读取。 |
+| [Rust 历史前缀](../crates/dsh-build-tui/src/tui/history_cache.rs) | 按会话 ID 保存纯历史和输入记录。边界序号、事件类型、时间、展示版本和[前缀摘要](../packages/dsh-build-plugin/src/history-prefix.ts)都匹配，后续事件不会改写前文。 | 日志截断、正文改写或前缀缺失时完整重放。混入临时帧时不缓存该前缀，下次完整重放。草稿、焦点、审批和终端状态不随前缀恢复。 |
+| [磁盘预览](../packages/dsh-build-plugin/src/runtime/resume-viewport.ts) | 宿主确认写入后再次核对日志身份。会话、路径、修订、展示版本和工具指纹一致。持久帧序号递增，首尾匹配，用户正文非空。 | 损坏或超限时放弃整份预览。绑定失败只清除对应窗口的画面。宿主拒绝冷打开时删除对应文件。 |
+
+[目录缓存](../packages/dsh-build-plugin/src/runtime/session-catalog.ts)把摘要和格式错误分别存在 DSH 缓存目录的 `dsh-build/resume-summary-v3.json` 和 `dsh-build/resume-summary-v3-unreadable.json`。只有路径和修订吻合的 `SessionFormatUnsupportedError` 可缓存，迁移版本变化后失效。局部加载保留未访问项目，完整扫描后才清理旧键。写入失败或写入时数据又变，下一次 `flush()` 重试。
+
+Rust 按最近使用时间淘汰前缀，默认最多 8 项，估算总量 64 MiB。单项超出预算时跳过。专用历史批命中后只传 `seq > appliedSeq` 的增量。修改前缀帧结构或摘要编码时，须递增 `HISTORY_PROJECTION_VERSION`。内联 Shell 仍有[输入历史重复的已知差异](#内联-shell-与用户终端)。
+
+预览写入上限为 16 KiB，读取时拒绝超过 64 KiB 的文件。最多保留 24 项，总预算 32 MiB。只有 Fullscreen 在新窗口中先显示日志末尾。预览不推进已读位置或日志水位，正式重放会整体替换预览。
+
+Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行。它按会话记录实际写入的块，切回时补回前缀并去重。收到增量批时，它从序号 0 请求完整重放。
 
 ### 分支、模型和推理档位
 
 `/fork`、`/rewind`、`/undo` 和双 Esc 以已结束回合的 `turn/end` 为截点，包含该事件。时间线 `f` 另要求回合成功结束。回退切到独立的普通分支，原会话保留在恢复列表中。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
 
-[创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](dsh-030-upgrade.md#原生-side-的边界)单独记录父 ID 和 `side` 来源。
+[创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](Reference/sessions.md#侧栏对话)单独记录父 ID 和 `side` 来源。
 
 `/model` 与 `/effort` 共用选择和保存逻辑。保存到 profile 时，Cordis 先更新当前会话，再交给宿主保存完整默认组合。新会话应用启动配置覆盖。只有供应商和模型都匹配时才继承已保存档位。恢复时，宿主 Agent 从日志取回模型和显式推理档位。选**自动**时省略档位，由供应商适配器逐步决定默认值。
 
@@ -209,6 +231,6 @@ Raw mode 下 Rust 独占终端。插件暂存宿主控制台输出，归还终�
 
 ## 宿主升级
 
-[固定版本和模块绑定](Reference/01-source-ledger.md)使构建、测试与运行使用相同宿主。插件通过声明的 DSH 接口调用服务。会话索引还依赖 JSONL 的物理布局。宿主升级可能改变文件选择和重复 ID 处理，即使接口类型没有变化，也要[复核缓存依据](design/session-cache.md#日志身份)。
+[固定版本和模块绑定](Reference/01-source-ledger.md)使构建、测试与运行使用相同宿主。插件通过声明的 DSH 接口调用服务。会话索引还依赖 JSONL 的物理布局。宿主升级可能改变文件选择和重复 ID 处理，即使接口类型没有变化，也要[复核日志身份](#日志身份)。
 
-接口或行为改变后，按[升级复验步骤](guides/upgrade-host.md)重新准备隔离 profile，检查相关探针、启动和终端行为。
+[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)涵盖版本锁定、隔离启动和跨会话检查。

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="252" viewBox="0 0 1080 252" role="img" aria-labelledby="title">
+  <title id="title">dsh-build · 在终端里恢复会话、检查改动、审批命令</title>
+  <rect width="1080" height="252" rx="18" fill="#101c2b"/>
+  <g font-family="Menlo, Consolas, monospace">
+    <text x="52" y="93" font-size="66" font-weight="bold" fill="#f4f8ff">dsh-build</text>
+    <text x="54" y="151" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="29" fill="#86e4cf">在终端里恢复会话、检查改动、审批命令</text>
+    <text x="55" y="205" font-size="19" fill="#c2d2e7">Rust Ratatui · TypeScript / Cordis · macOS arm64</text>
+  </g>
+  <g fill="none" stroke-width="2" stroke-linejoin="round">
+    <rect x="788" y="40" width="232" height="172" rx="14" fill="#16293c" stroke="#486482"/>
+    <path d="M788 78H1020" stroke="#486482"/>
+    <path d="M825 116l33 27-33 27M879 170h43" stroke="#86e4cf" stroke-width="9" stroke-linecap="round"/>
+  </g>
+  <g fill="#9ab6d4">
+    <circle cx="810" cy="59" r="4"/><circle cx="826" cy="59" r="4"/><circle cx="842" cy="59" r="4"/>
+  </g>
+</svg>
