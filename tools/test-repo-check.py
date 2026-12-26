@@ -139,6 +139,22 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         self.assertIn('secret', gate['sensitive']('sk-' + tail, binding))
         self.assertIn('license-contacts', gate['sensitive']('fixture', 'native/CARGO_LICENSES.txt'))
 
+    def test_native_email_boundaries(self):
+        binding = binding_path('darwin-x64')
+        labels = b'providerThinkingfs.routedecisionexitCodechannels'
+        pool = (struct.pack('<d', 100.0) + labels).decode('ascii')
+        scan = gate['sensitive']
+        self.assertEqual(list(scan(pool + '  │   thinking', binding)), [])
+        self.assertIn('email', scan(pool[1:], binding))
+        self.assertIn('email', scan(pool, 'a.ts'))
+        self.assertIn('email', scan(pool + '.com', binding))
+        self.assertNotIn('email', scan('alice@example.com', 'a.ts'))
+        self.assertIn('email', scan(pool + '\0alice@example.com\0', binding))
+        self.assertIn('email', scan('\0' * 6 + 'Y@example.com', binding))
+        self.assertIn('email', scan('alice%40example.com', binding))
+        self.assertIn('private-reference', scan(pool + '\0/{}/runner/build'.format('home'), binding))
+        self.assertIn('secret', scan(pool + '\0sk-' + 'x' * 20, binding))
+
     def test_metadata(self):
         def rejects(files, rule):
             self.assertIn(rule, [r for _, r in gate['metadata'](files)])

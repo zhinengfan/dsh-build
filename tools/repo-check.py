@@ -59,6 +59,9 @@ SECRET = re.compile(
 PRIVATE = re.compile(r'/(?:Users|Volumes)/[^/\s]+|/(?:home/[^/\s]+|__w|root/\.(?:cargo|rustup)|github/workspace)/'
                      r'|(?:^|[/~])\.agents/|(?:task_|ctx_)[a-f0-9]{10,}|dispatch:[\w-]{6,}|apihub\.agnes-ai\.com|AGNES[_]API[_]KEY|Agnes[ ]AI', re.I)
 EMAIL = re.compile(r'(?<!ssh://)(?<![\w.+-])[\w.+-]+@([a-z0-9.-]+\.[a-z]{2,})\b', re.I)
+# The little-endian f64 100.0 ends in b'Y@' immediately before six adjacent 8-byte Rust literals.
+NATIVE_LITERAL_POOL = struct.pack('<d', 100.0).decode('ascii') + (
+    'provider' 'Thinking' 'fs.route' 'decision' 'exitCode' 'channels')
 RANDOM = re.compile(r'(?<![\w./+-])[A-Za-z0-9+/_-]{32,}={0,2}(?![\w/+_-])')
 SOURCE = re.compile(r'\.(?:rs|js|mjs|ts|py|sh)$')
 LOCAL_REFS = {'96654d7', 'bf3e03e', '197778e', 'f99587a3', '54773e2', '04cb325',
@@ -100,6 +103,10 @@ def sensitive(text, name):
     if SECRET.search(decoded) or SECRET.search(compact) or SECRET.search(
             re.sub(r'(?<=[\w-])/(?=[\w-])', '', compact)):
         yield 'secret'
+    if name in BINDINGS:
+        if any(not decoded.endswith(NATIVE_LITERAL_POOL, 0, m.end()) for m in EMAIL.finditer(decoded)):
+            yield 'email'
+        return
     if name in CONTACT_SETS:
         contacts = sorted({m[0].lower() for m in EMAIL.finditer(decoded)})
         if hashlib.sha256('\n'.join(contacts).encode()).hexdigest() != CONTACT_SETS[name]:
@@ -108,8 +115,6 @@ def sensitive(text, name):
         if match[1].lower() not in {'example.com', 'example.org', 'example.net', 'example.test', 'test.invalid', 'example.invalid'}:
             yield 'email'
             break
-    if name in BINDINGS:
-        return
     for match in RANDOM.finditer(text):
         word = match[0]
         if not all(re.search(pattern, word) for pattern in ('[A-Z]', '[a-z]', '[0-9]')):
