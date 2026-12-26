@@ -2,14 +2,12 @@ name: npm package CI
 
 on:
   pull_request:
-    # The plugin README and Markdown license notices ship in the package.
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - 'packages/dsh-build-plugin/DEVELOPMENT.md'
-      - 'packages/dsh-build-plugin/native/README.md'
-      - '.github/workflows/repo-check.yml'
-  workflow_dispatch: {}
+  'workflow_dispatch':
+    inputs:
+      full:
+        description: Build all supported targets
+        type: boolean
+        default: true
 
 permissions: { contents: read }
 
@@ -17,85 +15,235 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  package:
-    runs-on: macos-15
-    timeout-minutes: 20
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      builds: ${{ steps.select.outputs.builds }}
+      scope: ${{ steps.select.outputs.scope }}
     steps:
-      - name: Require Apple Silicon
-        run: test "$(uname -m)" = arm64
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.13'
+      - id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FULL: ${{ inputs.full }}
+        run: |
+          python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+          from tools.native_targets import TARGETS, shipping_targets
+
+          plugin = 'packages/dsh-build-plugin/'
+          text = {'LICENSE', 'NOTICE', '.github/workflows/repo-check.yml', plugin + 'lib/THIRD_PARTY_LICENSES.txt'}
+          full = os.environ['FULL'] == 'true'
+          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
+              changes = subprocess.check_output(['git', 'diff', '--name-only', '--no-renames', '-z',
+                                                 os.environ['BASE_SHA'], 'HEAD', '--'])
+              paths = [os.fsdecode(p) for p in changes.split(b'\0') if p]
+              if all(p in text or p.startswith(('docs/', 'crates/dsh-build-tui/licenses/'))
+                     or (p.endswith('.md') and not p.startswith(plugin + 'lib/')) for p in paths):
+                  print('scope=text')
+                  raise SystemExit
+              full = any(p.startswith(('tools/', 'scripts/', '.cargo/', '.github/workflows/', plugin + 'scripts/',
+                                       plugin + 'src/native.', plugin + 'lib/native.'))
+                         or Path(p).name in {'.nvmrc', 'package.json', 'package-lock.json', 'pnpm-lock.yaml',
+                                             'pnpm-workspace.yaml', 'Cargo.toml', 'Cargo.lock', 'build.rs'} for p in paths)
+          shipping = shipping_targets(json.loads(Path(plugin + 'package.json').read_bytes()))
+          keys = TARGETS if full else {'darwin-arm64', 'linux-x64-gnu'}
+          print('scope=package' if set(shipping) <= set(keys) else 'scope=native')
+          print('builds=' + json.dumps([dict(key=k, runner=t.runner) for k, t in TARGETS.items() if k in keys]))
+          PY
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.builds != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
+    container: >-
+      ${{ matrix.key == 'linux-x64-gnu' && 'rust:1.100.1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6' ||
+          matrix.key == 'linux-arm64-gnu' && 'rust:1.100.1-bookworm@sha256:473256b9578fb4bfcd7fd1b6b9d1793e0eb1349dcf168f3c7d1217fb85644aa2' || '' }}
+    timeout-minutes: 35
+    env:
+      KEY: ${{ matrix.key }}
+    steps:
+      - &architecture
+        name: Check runner architecture
+        run: test "${{ runner.arch }}" = "${{ contains(matrix.key, '-arm64') && 'ARM64' || 'X64' }}"
+      - if: runner.os == 'Linux'
+        run: |
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          apt-get update
+          apt-get install -y --no-install-recommends binutils procps zstd
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ matrix.key }}-${{ hashFiles('.github/workflows/npm-package-ci.yml', '.nvmrc', '**/Cargo.lock', '**/pnpm-lock.yaml', '**/package-lock.json') }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            ~/.npm/_cacache
+            ${{ runner.temp }}/pnpm-store
+      - &mise
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
           version: 2026.12.11
           install: false
           cache: false
-      - name: Prepare build tools and locked host
-        env:
-          PYTHON_VERSION: '3.12.13'
+      - &host
+        name: Prepare locked host
         run: |
-          mise install "node@$(cat .nvmrc)" "python@$PYTHON_VERSION"
-          python_bin="$(mise where "python@$PYTHON_VERSION")/bin"
-          test "$("$python_bin/python3" -c 'import platform, tomllib; print(platform.python_version())')" = "$PYTHON_VERSION"
-          echo "$python_bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.100.1 --profile minimal --component rust-docs
-          rustup default 1.100.1
+          mise install node@24.22.3 python@3.12.13
+          python_bin="$(mise where python@3.12.13)/bin"
+          test "$("$python_bin/python3" -V)" = 'Python 3.12.13'
           test "$(scripts/host/run node -v)" = v24.22.3
           test "$(scripts/host/run dsh --version)" = 0.3.0-rc.5
           test "$(scripts/host/run pnpm -v)" = 12.21.0
+          echo "$python_bin" >> "$GITHUB_PATH"
+          echo "$(mise where node@24.22.3)/bin" >> "$GITHUB_PATH"
           scripts/host/run --bin >> "$GITHUB_PATH"
-      - name: Build and test plugin
+      - &rust
+        name: Prepare Rust and library notices
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rust-docs
+          rustup default 1.100.1
+          test "$(rustc -V | cut -d' ' -f2)" = 1.100.1
+      - name: Test plugin and native binding
         working-directory: packages/dsh-build-plugin
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: |
           pnpm install --frozen-lockfile
           pnpm link:host
           pnpm build
-          pnpm test
-      - name: Test native binding
+          ../../scripts/host/run pnpm test
+      - name: Test Rust
         working-directory: crates/dsh-build-tui
-        run: TERM=xterm-256color COLORTERM=truecolor cargo test --locked
-      - name: Build, sign and pack
-        working-directory: packages/dsh-build-plugin
+        run: env -u NO_COLOR TERM=xterm-256color COLORTERM=truecolor cargo test --locked
+      - name: Build and check release exports
         run: |
-          export DSH_NATIVE_GRAPHS="$RUNNER_TEMP/native-graphs"
-          scripts/build-native.sh release --key darwin-arm64 > "$RUNNER_TEMP/binding.txt"
-          mkdir "$RUNNER_TEMP/package"
-          pnpm pack --pack-destination "$RUNNER_TEMP/package"
-      - name: Verify package and record checksums
-        run: |
-          git diff --exit-code
-          python3 -B tools/test-repo-check.py
-          set -- "$RUNNER_TEMP/package/"*.tgz
-          test "$#" = 1
-          TGZ=$1
-          NODE_FILE=packages/dsh-build-plugin/native/dsh_build_tui.darwin-arm64.node
-          NODE_SHA=$(sed -n 's/^sha256=//p' "$RUNNER_TEMP/binding.txt")
-          test -n "$NODE_SHA"
-          python3 -B tools/repo-check.py --tgz "$TGZ" --node-sha256 "darwin-arm64=$NODE_SHA"
-          python3 - "$TGZ" "$NODE_FILE" "$NODE_SHA" <<'PY'
-          import base64, hashlib, json, platform, subprocess, sys
-          from pathlib import Path
-          def output(*args):
-              return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True).strip()
-          tgz = Path(sys.argv[1])
-          data = tgz.read_bytes()
-          signature = output('codesign', '-dv', '--verbose=4', sys.argv[2])
-          manifest = {
-              'commit': output('git', 'rev-parse', 'HEAD'),
-              'tools': {name: output(name, '--version') for name in ('node', 'npm', 'pnpm', 'dsh', 'rustc', 'cargo', 'mise')},
-              'python': platform.python_version(),
-              'tgz': {'name': tgz.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
-                      'integrity': 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()},
-              'binding': {'sha256': sys.argv[3], 'CDHash': next(line.split('=')[1] for line in signature.splitlines() if line.startswith('CDHash='))}
-          }
-          tgz.with_name('manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-          PY
-          cd "$RUNNER_TEMP/package"
-          shasum -a 256 *.tgz manifest.json > SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          export DSH_NATIVE_GRAPHS="$RUNNER_TEMP/native"
+          packages/dsh-build-plugin/scripts/build-native.sh release --key "$KEY" \
+            --output "$DSH_NATIVE_GRAPHS/dsh_build_tui.$KEY.node"
+          python3 -B tools/package-manifest.py "$DSH_NATIVE_GRAPHS" --record "$KEY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dsh-build-tui-darwin-arm64
+          name: native-${{ matrix.key }}
+          path: ${{ runner.temp }}/native/
+          if-no-files-found: error
+
+  pack:
+    needs: [plan, native]
+    if: needs.plan.outputs.scope == 'package'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      smoke: ${{ steps.pack.outputs.smoke }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+    steps:
+      - *checkout
+      - *mise
+      - *host
+      - *rust
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm binutils
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: ${{ runner.temp }}/builds
+          merge-multiple: false
+      - id: pack
+        name: Verify builds, pack once and check archive
+        env:
+          BUILD_MATRIX: ${{ needs.plan.outputs.builds }}
+        run: python3 -B tools/package-manifest.py "$RUNNER_TEMP/builds" --pack "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-build-tui
           path: ${{ runner.temp }}/package/
           if-no-files-found: error
+
+  smoke:
+    needs: pack
+    if: needs.pack.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.pack.outputs.smoke) }}
+    runs-on: ${{ matrix.runner }}
+    container: >-
+      ${{ matrix.key == 'linux-x64-gnu' && 'node:24.22.3-bookworm-slim@sha256:e0e989b967dacc279681ed81774b2ce9eeebbb0efb8e0c427573235bebf1eda1' ||
+          matrix.key == 'linux-arm64-gnu' && 'node:24.22.3-bookworm-slim@sha256:221646a62126710eec41d5acdb3e220ce1f16fa0a5ae223ebe339853a78b4824' || '' }}
+    timeout-minutes: 12
+    steps:
+      - *architecture
+      - if: runner.os == 'Linux'
+        run: |
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git curl xz-utils zstd
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - *checkout
+      - *mise
+      - if: runner.os == 'Linux'
+        run: mise link node@24.22.3 /usr/local
+      - *host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-build-tui
+          path: ${{ runner.temp }}/package
+      - name: Install and exercise the verified archive
+        env:
+          TGZ_SHA: ${{ needs.pack.outputs.sha256 }}
+          TGZ_SRI: ${{ needs.pack.outputs.integrity }}
+          KEY: ${{ matrix.key }}
+          NODE_SHA: ${{ matrix.sha256 }}
+        run: |
+          # Only the loader that returns null on failure lacks controlled error exits.
+          set --
+          if [[ "$(git hash-object packages/dsh-build-plugin/lib/native.js)" == 72e60dd8502f66ca3e90f88a8b308a326d100fa8 ]]; then
+            set -- --skip-negative-loader
+          fi
+          python3 -B tools/test-installed-package.py --tgz "$RUNNER_TEMP/package/"*.tgz --expected-sha256 "$TGZ_SHA" \
+            --expected-integrity "$TGZ_SRI" --target-key "$KEY" --node-sha256 "$NODE_SHA" \
+            --dsh-bin "$(command -v dsh)" "$@"
+
+  package:
+    needs: [plan, native, pack, smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all selected checks
+        env:
+          SCOPE: ${{ needs.plan.outputs.scope }}
+          RESULTS: ${{ needs.native.result }} ${{ needs.pack.result }} ${{ needs.smoke.result }}
+        run: |
+          test "${{ needs.plan.result }}" = success
+          case "$SCOPE" in
+            text) test "$RESULTS" = 'skipped skipped skipped' ;;
+            native) test "$RESULTS" = 'success skipped skipped' ;;
+            package) test "$RESULTS" = 'success success success' ;;
+            *) exit 1 ;;
+          esac
