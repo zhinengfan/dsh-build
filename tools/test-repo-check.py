@@ -10,10 +10,14 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from native_targets import TARGETS, binding_path, shipping_targets
 
 CHECK = Path(__file__).resolve().with_name('repo-check.py')
 gate = runpy.run_path(str(CHECK))
 CRATE = gate['CRATE']
+pack = runpy.run_path(str(CHECK.parents[1] / gate['PLUGIN'] / 'scripts/pack-notices.py'))
 
 
 def package(data=b'good', name='package/a', **overrides):
@@ -171,6 +175,82 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             with self.subTest(hook=hook):
                 self.assertIn('install-hook', rules({**plugin, 'scripts': {hook: 'run'}}))
 
+    def test_native_targets(self):
+        self.assertEqual(TARGETS, {
+            'darwin-arm64': ('aarch64-apple-darwin', 'Mach-O', 0x0100000C, 'macos-15', '11.0'),
+            'darwin-x64': ('x86_64-apple-darwin', 'Mach-O', 0x01000007, 'macos-26-intel', '13.5'),
+            'linux-x64-gnu': ('x86_64-unknown-linux-gnu', 'ELF64 LE', 62, 'ubuntu-24.04', '2.36'),
+            'linux-arm64-gnu': ('aarch64-unknown-linux-gnu', 'ELF64 LE', 183, 'ubuntu-24.04-arm', '2.36'),
+        })
+        files = [binding_path(key) for key in TARGETS]
+        manifest = dict(files=files, os=['darwin', 'linux'], cpu=['arm64', 'x64'])
+        self.assertEqual(shipping_targets(manifest), list(TARGETS))
+        single = dict(files=['lib/**/*.js', 'native/dsh_build_tui.linux-x64-gnu.node'],
+                      os=['linux'], cpu=['x64'], dsh={'bundle': {'platforms': ['linux']}})
+        self.assertEqual(shipping_targets(single), ['linux-x64-gnu'])
+        for bad in [[], files * 2, files + [binding_path('linux-arm64')], files + ['native'],
+                    files + ['native/*.node'], files + ['**/*'], files + ['native/dsh_build_tui.*.node']]:
+            with self.subTest(files=bad), self.assertRaises(ValueError):
+                shipping_targets({**manifest, 'files': bad})
+        for bad in [dict(os=['darwin']), dict(cpu=['x64']), dict(cpu=['arm64', 'x64', 'x64']),
+                    dict(os=['darwin', 'linux', 'linux']), dict(dsh={'bundle': {'platforms': ['linux']}})]:
+            with self.subTest(**bad), self.assertRaises(ValueError):
+                shipping_targets({**manifest, **bad})
+
+    def test_cargo_notices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def dependency(source, name, version, text):
+                directory = Path(tmp) / source / name / version
+                directory.mkdir(parents=True)
+                if text:
+                    (directory / 'LICENSE').write_text(text)
+                return dict(name=name, version=version, source=source, repository=None,
+                            manifest_path=str(directory / 'Cargo.toml'), license_file=None)
+
+            a = dependency('one', 'a', '1', 'Shared')
+            b = dependency('two', 'b', '1', 'Shared')
+            newer = dependency('one', 'a', '2', 'New')
+            fork = dependency('two', 'a', '1', 'Fork')
+            extra = dependency('copy', 'b', '1', 'Shared')
+            extra['source'] = b['source']
+            (Path(extra['manifest_path']).parent / 'NOTICE').write_text('Other')
+            graphs = [[b, a], [newer, extra, a, fork]]
+            expected = ('a 1 / LICENSE\nb 1 / LICENSE\n\nShared\n\n'
+                        'a 1 / LICENSE\n\nFork\n\na 2 / LICENSE\n\nNew\n\nb 1 / NOTICE\n\nOther\n\n')
+            self.assertEqual(pack['cargo_notices'](graphs), expected)
+            self.assertEqual(pack['cargo_notices'](reversed(graphs)), expected)
+            (Path(extra['manifest_path']).parent / 'LICENSE').write_text('Conflict')
+            with self.assertRaises(ValueError):
+                pack['cargo_notices'](graphs)
+            missing = dependency('one', 'c', '1', '')
+            with self.assertRaises(ValueError):
+                pack['cargo_notices']([[a], [missing]])
+            (Path(missing['manifest_path']).parent / 'LICENSE').symlink_to(Path(a['manifest_path']).parent / 'LICENSE')
+            with self.assertRaises(ValueError):
+                pack['cargo_notices']([[missing]])
+
+    def test_native_package_graphs(self):
+        graphs = pack['package_graphs']
+        with self.assertRaises(ValueError):
+            list(graphs(['darwin-arm64', 'linux-x64-gnu'], None))
+        key = 'linux-x64-gnu'
+        packages = [dict(source='registry', name='a', version='1')]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+                graphs.__globals__, plugin=Path(tmp), cargo_packages=lambda _: packages, output=lambda *_: 'rustc'):
+            binding = Path(tmp) / binding_path(key)
+            binding.parent.mkdir()
+            binding.write_bytes(b'node')
+            saved = Path(tmp) / f'{key}.json'
+            saved.write_text(json.dumps(pack['graph'](key, packages, binding)))
+            self.assertEqual(list(graphs([key], tmp)), [packages])
+            packages[0]['source'] = 'git'
+            with self.assertRaises(ValueError):
+                list(graphs([key], tmp))
+            packages[0]['source'] = 'registry'
+            binding.write_bytes(b'other')
+            with self.assertRaises(ValueError):
+                list(graphs([key], tmp))
+
     def test_source(self):
         def rules(code):
             return list(gate['source_rules']('src/config/a.ts', code, ''))
@@ -209,7 +289,6 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             gate['archive'](package(name='package/' + gate['NODE']), {'package/' + gate['NODE']: b'good'})
 
     def test_size_limit(self):
-        from unittest.mock import patch
         with patch.dict(gate['archive'].__globals__, LIMIT=8192):
             data = b'0' * 8193
             with self.assertRaisesRegex(ValueError, 'tar-size'):
