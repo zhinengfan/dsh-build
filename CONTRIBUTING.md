@@ -8,7 +8,7 @@
 | 插件源码与生成文件一致，跨语言测试通过 | 在 `packages/dsh-build-plugin` 运行 `../../scripts/host/run pnpm build` 和 `../../scripts/host/run pnpm test` |
 | 提交文件、许可、来源和代码规则符合要求 | 在干净的仓库根目录运行 `python3 -B tools/repo-check.py` |
 | 检查器能拒绝错误样例 | 在仓库根目录运行 `python3 -B tools/test-repo-check.py` |
-| 包内容、权限和时间戳正确 | 构建后运行 `python3 -B tools/repo-check.py --tgz .artifacts/release/dsh-build-tui-0.1.0-alpha.0.tgz`，有独立的原生文件摘要时加 `--node-sha256 <摘要>` |
+| 包内容、权限和时间戳正确 | [CI 合包](docs/development.md#ci-合包)时运行 `python3 -B tools/repo-check.py --tgz <包路径> --node-sha256 key=sha256`。按目标重复传入 `--node-sha256`，每个目标恰好一次。`key` 为目标键，`sha256` 为对应构建记录中的 64 位十六进制摘要。 |
 
 运行 `tools/repo-check.py` 和 `tools/test-repo-check.py` 需要 Python `3.11+`。如果 macOS 自带的 `python3` 是 `3.9.6`，会因缺少 `tomllib` 报错。可改用已安装的 Python 3.12 或更新版本，也可通过 `mise` 运行。
 
@@ -43,13 +43,13 @@ mise exec python@3.12.13 -- python3 -B tools/test-repo-check.py
 ../../scripts/host/run pnpm typecheck
 ../../scripts/host/run pnpm build
 ../../scripts/host/run pnpm test
+../../scripts/host/run scripts/build-native.sh release
 ```
 
 在 `crates/dsh-build-tui` 运行以下命令。
 
 ```sh
 env -u NO_COLOR cargo test --locked
-cargo build --release --locked
 ```
 
 回到仓库根目录。按[打包步骤](docs/development.md#编译与打包)和[试装步骤](docs/development.md#安装与卸载)准备与候选版本匹配的包和隔离配置。检查 Git 跟踪的 `packages/dsh-build-plugin/lib/` 与源码是否同步。
@@ -60,7 +60,7 @@ cargo build --release --locked
 
 按目标版本的迁移指南、实际存储后端和 schema 选择检查方法。按[保护和恢复会话数据](#保护和恢复会话数据)的步骤备份，只用试迁移副本启动。
 
-记录进程实际使用的 Node、DSH、插件和原生模块路径。比较构建与载入模块的 CDHash。
+记录进程实际使用的 Node、DSH、插件和原生模块路径。按目标核对构建、打包和实际载入的同一份 `.node` 的 SHA-256。仅 macOS 产物另比对 CDHash。GNU Linux 产物所需的最高 glibc 符号版本不能超过 `2.36`，运行环境的 glibc 至少为 `2.36`。
 
 ### 保护和恢复会话数据
 

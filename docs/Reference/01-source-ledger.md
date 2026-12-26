@@ -8,7 +8,7 @@
 | DeepSeek Harness | `@deepseek-ai/dsh@0.3.0-rc.5` | [宿主清单](../../scripts/host/package.json)和 [npm 锁文件](../../scripts/host/package-lock.json) |
 | pnpm | `12.21.0` | 与 DSH 共用 npm 锁文件 |
 | 本地文件引用 | `@deepseek-ai/dsh-file-reference-local@0.3.0-rc.5` | [插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)和 [bundle 配置](../../packages/dsh-build-plugin/cordis.patch.yml) |
-| 原生模块 | `dsh_build_tui.darwin-arm64.node` | 插件清单声明的平台为 Apple Silicon macOS |
+| 原生模块 | `dsh_build_tui.<key>.node` | [插件清单](../../packages/dsh-build-plugin/package.json)的 `files` 字段决定随包分发的目标 |
 
 [宿主入口](../../scripts/host/run)用 mise 定位指定的 Node。首次使用或工具缺失、版本输入改变时，它用 Node 随附的 npm 在 `scripts/host/` 运行 `npm ci`。npm 12 由宿主清单的 `allowScripts` 精确放行 `pnpm@12.21.0` 的安装脚本，生成供 DSH 安装插件时直接执行的 pnpm。后续启动和构建复用同一工作树的安装。`scripts/host/run dsh --version` 显示该安装的版本。
 
@@ -25,6 +25,17 @@
 两个带参数的模式都要求目标 `package.json` 与开发目录的清单文本一致。若目标的 `node_modules` 或其下的 `@deepseek-ai` 是符号链接，脚本拒绝操作。
 
 本地文件引用随插件 bundle 安装。`@deepseek-ai/dsh-workspace` 由宿主加载。DeepSeek 登录使用 `@deepseek-ai/dsh-host-webserver` 接收本机回环回调。
+
+## 原生目标
+
+[目标表](../../tools/native_targets.py)记录 Rust 构建目标、二进制格式和版本下限。macOS 列出模块的部署目标，Linux 列出运行时所需的 glibc 版本。
+
+| 目标键 | Rust 构建目标 | 格式 | 版本下限 |
+|---|---|---|---|
+| `darwin-arm64` | `aarch64-apple-darwin` | Mach-O | macOS 11.0 |
+| `darwin-x64` | `x86_64-apple-darwin` | Mach-O | macOS 13.5 |
+| `linux-arm64-gnu` | `aarch64-unknown-linux-gnu` | ELF64 LE | glibc 2.36 |
+| `linux-x64-gnu` | `x86_64-unknown-linux-gnu` | ELF64 LE | glibc 2.36 |
 
 ## 固定的上游源码
 
@@ -79,6 +90,8 @@
 | 生成阶段 | 随插件分发的文件 |
 |---|---|
 | [构建插件](../../packages/dsh-build-plugin/scripts/bundle-licenses.mjs) | `packages/dsh-build-plugin/lib/THIRD_PARTY_LICENSES.txt` 合并项目许可、来源声明和本地许可文本。 |
-| [打包 Apple Silicon 原生模块](../../packages/dsh-build-plugin/scripts/pack-notices.py) | `packages/dsh-build-plugin/native/CARGO_LICENSES.txt` 收录 Cargo 依赖许可。`packages/dsh-build-plugin/native/COPYRIGHT-library.html` 收录 Rust 标准库声明。 |
+| [合并原生模块许可](../../packages/dsh-build-plugin/scripts/pack-notices.py) | `packages/dsh-build-plugin/native/CARGO_LICENSES.txt` 收录四个目标的外部 Cargo 依赖许可。`packages/dsh-build-plugin/native/COPYRIGHT-library.html` 来自同版 Rust 工具链的 `rust-docs`。 |
+
+[构建脚本](../../packages/dsh-build-plugin/scripts/build-native.sh)按目标记录锁定的普通依赖、构建依赖、`rustc` 版本和模块 SHA-256。[CI 合包](../development.md#ci-合包)时，打包脚本用 `cargo tree` 和 `cargo metadata` 重算各目标依赖图，与 `DSH_NATIVE_GRAPHS` 下的记录逐一核对。相同的许可正文只收录一次，保留各自的包名、版本和文件名。本地 crate 的许可归入 `THIRD_PARTY_LICENSES.txt`。
 
 napi-rs 的五个 crate 和 tui-scrollbar 的发布归档缺少仓库级许可文本。本地副本取自发布时记录的源码提交，分别见 [napi-rs](https://github.com/napi-rs/napi-rs/blob/956e4525fea6a676ea3680b711382f167b899af9/LICENSE)、[napi-sys](https://github.com/napi-rs/napi-rs/blob/679eb79f5cf3c7c6b2850f4ab46092126f23dc5c/LICENSE) 和 [tui-scrollbar](https://github.com/ratatui/tui-widgets/blob/f6da48a4804176d5a0966dea613a7cd78bd5fd5f/LICENSE-MIT)。

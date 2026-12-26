@@ -14,13 +14,24 @@ dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官�
 
 ## 支持环境
 
-- 目前仅支持 Apple Silicon Mac（`darwin arm64`）。暂不提供 Intel Mac、Linux 或 Windows 的原生模块。
-- 使用原生 arm64 版 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
-- 只在交互终端中使用。标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。**请勿装入 Web 或后台服务使用的 profile。**
+**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码构建的完整候选包沿用同一版本号，按 Node.js 的平台和架构选择以下模块。
+
+| 运行环境 | 原生模块 |
+|---|---|
+| Apple Silicon Mac | `darwin-arm64` |
+| Intel Mac | `darwin-x64` |
+| Linux x64（Debian、Ubuntu、Arch Linux、Omarchy），glibc ≥ 2.36 | `linux-x64-gnu` |
+| Linux arm64，glibc ≥ 2.36 | `linux-arm64-gnu` |
+
+Windows 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，按架构使用 `linux-*-gnu` 模块。暂不支持原生 PowerShell、cmd 或使用 musl 的 Linux（如 Alpine）。
+
+在 Linux 或 WSL 中运行 `node -p "process.report.getReport().header.glibcVersionRuntime"`，确认 Node.js 检测到的 glibc 版本至少为 `2.36`。
+
+使用与目标架构一致的 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。只在交互终端中使用。标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。**请勿装入 Web 或后台服务使用的 profile。**
 
 ## 通过 npm 安装并启动
 
-公开试用版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 已发布到 npm。GitHub 暂无 Release 或 Tag，请按 npm 上的精确版本安装。
+以下命令仅适用于 Apple Silicon Mac 上的 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui)。Intel Mac 和 Linux 用户如有可信的四目标候选包，可按[隔离试装说明](docs/development.md#安装与卸载)安装。
 
 ### 安装 DSH 和 pnpm
 
@@ -67,9 +78,11 @@ dsh dshbuild
 
 ## 升级与卸载
 
-先退出 DSH。升级时，将[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
+先退出 DSH。升级时，确认目标版本包含当前平台的模块，再替换[安装命令](#安装插件并启动)中的版本号。保留原 profile 名和 `--save-exact`。
 
-以下命令只卸载插件，保留数据目录。
+Intel Mac 和 Linux 首次试装没有旧版可回退。要撤销试装，[从隔离 profile 卸载插件](docs/development.md#卸载)或恢复原来的隔离 profile。
+
+以下命令只从 `dshbuild` 卸载插件，保留数据目录。
 
 ```sh
 dsh plugin --profile dshbuild remove @dsh-build/tui
@@ -77,7 +90,8 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 
 ## 安全与隐私
 
-- 应用内拖选或双击选词默认自动复制。远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板，不会通过该协议读取剪贴板。
+- Linux 默认用[终端粘贴文本](docs/Reference/input.md#粘贴文本)。应用直接收到 `Ctrl+V` 时不会读取剪贴板中的文本或图片。
+- 应用内拖选或双击选词默认自动复制。Linux 本机依次尝试 `wl-copy`、`xclip`。在 SSH 或 tmux 中，或本机复制不可用时，插件通过 [OSC 52](docs/Reference/reading.md#复制指定回合或选区) 请求终端写入剪贴板，不通过它读取剪贴板。
 - 要关闭自动复制，打开 `/display`，在**环境**中关闭**选中后自动复制**并保存。英文界面对应 **Terminal** 下的 **Copy on select**。
 - 发送消息可能把内容传给模型服务并产生费用。
 - `DSH_HOME` 只隔离配置和数据。工具仍能按你的权限读写项目文件和执行命令。详见[安全说明](SECURITY.md)。
@@ -90,5 +104,5 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 
 - [操作索引](docs/README.md)收录[输入与附件](docs/Reference/input.md)、[计划与任务](docs/Reference/tasks.md)和[用户终端](docs/Reference/terminal.md)。
 - [架构](docs/architecture.md)解释会话恢复和终端交互。[来源与许可](docs/Reference/01-source-ledger.md)列出固定版本。
-- [开发指南](docs/development.md)介绍源码编译、本地打包和 `.tgz` 试装。
+- [开发指南](docs/development.md)介绍本机构建、CI 合包和 `.tgz` 试装。
 - [参与开发](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [安全说明](SECURITY.md) · [Apache-2.0 许可证](LICENSE)
