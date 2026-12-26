@@ -18,17 +18,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
         with:
           version: 2026.12.11
           install: false
           cache: false
       - name: Prepare build tools and locked host
+        env:
+          PYTHON_VERSION: '3.12.13'
         run: |
-          mise install "node@$(cat .nvmrc)"
+          mise install "node@$(cat .nvmrc)" "python@$PYTHON_VERSION"
+          python_bin="$(mise where "python@$PYTHON_VERSION")/bin"
+          test "$("$python_bin/python3" -c 'import platform, tomllib; print(platform.python_version())')" = "$PYTHON_VERSION"
+          echo "$python_bin" >> "$GITHUB_PATH"
           rustup toolchain install 1.100.1 --profile minimal --component rust-docs
           rustup default 1.100.1
           test "$(scripts/host/run node -v)" = v24.22.3

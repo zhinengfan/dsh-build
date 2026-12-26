@@ -127,6 +127,15 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         self.assertEqual(list(gate['links']({'a.md': b'[a](b.md) [b](#missing)'})),
                          [('a.md', 'broken-link'), ('a.md', 'broken-anchor')])
 
+    def test_crate_publish(self):
+        def rules(data):
+            return [rule for _, rule in gate['metadata']({CRATE + 'Cargo.toml': data})]
+
+        self.assertNotIn('publishable-crate', rules(b'[package]\npublish = false # local only'))
+        for data in (b'[package]\npublish = true\n[package.metadata]\npublish = false',
+                     b'[package.metadata]\npublish = false', b'[package]\npublish = 0'):
+            self.assertIn('publishable-crate', rules(data))
+
     def test_public_package(self):
         path = gate['PLUGIN'] + 'package.json'
         plugin = json.loads((CHECK.parents[1] / path).read_bytes())
@@ -135,8 +144,21 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             return [rule for _, rule in gate['metadata']({name: json.dumps(manifest).encode()})]
 
         self.assertEqual(rules(plugin), [])
-        self.assertIn('public-package', rules(plugin, 'scripts/host/package.json'))
+        self.assertEqual(rules({**plugin, 'version': '1.2.3-rc.0+build.1'}), [])
+        for name in ('scripts/host/package.json', gate['PLUGIN'] + 'lib/nested/package.json',
+                     'third_party/example/package.json'):
+            self.assertIn('public-package', rules({}, name))
+            self.assertIn('public-package', rules({'private': 1}, name))
+            self.assertEqual(rules({'private': True}, name), [])
+        for value in (True, False, None, 0):
+            self.assertIn('public-package', rules({**plugin, 'private': value}))
         for key, value in [('name', 'other'), ('os', ['linux']), ('cpu', ['arm64', 'x64']),
+                           ('homepage', 'https://example.org'), ('bugs', {'url': 'https://example.org'}),
+                           ('license', 'MIT'), ('engines', {'node': '>=24'}),
+                           ('keywords', []), ('keywords', [' ']), ('keywords', 'dsh'),
+                           ('version', ''), ('version', 1), ('version', '1.2'), ('version', '1.2.3-01'),
+                           ('repository', {**plugin['repository'], 'extra': True}),
+                           ('publishConfig', {**plugin['publishConfig'], 'tag': 'latest'}),
                            ('repository', {**plugin['repository'], 'directory': 'other'}),
                            ('repository', {**plugin['repository'], 'url': 'https://example.org'}),
                            ('publishConfig', {**plugin['publishConfig'], 'access': 'restricted'}),
@@ -144,7 +166,8 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             with self.subTest(key=key, value=value):
                 self.assertIn('public-package', rules({**plugin, key: value}))
                 self.assertIn('public-package', rules({k: v for k, v in plugin.items() if k != key}))
-        for hook in ('preinstall', 'install', 'postinstall', 'prepare'):
+        for hook in ('preinstall', 'install', 'postinstall', 'prepare', 'prepublish', 'prepublishOnly',
+                     'publish', 'postpublish', 'prepack', 'postpack', 'pnpm:preinstall', 'pnpm:devPreinstall'):
             with self.subTest(hook=hook):
                 self.assertIn('install-hook', rules({**plugin, 'scripts': {hook: 'run'}}))
 
@@ -171,9 +194,12 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
                         dict(mtime=0), dict(mode=0o755), dict(type=tarfile.SYMTYPE),
                         dict(pax_headers={'comment': 'fixture'}), dict(data=b'evil'),
                         dict(data=b'more data'), dict(name='../a'), dict(name='package/extra'),
-                        dict(name='package/node_modules/a'), dict(mode=0o600)]:
+                        dict(mode=0o600)]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 gate['archive'](package(**changes), expected)
+        for name in ('package/node_modules/a', 'package/lib/node_modules/a.js'):
+            with self.assertRaisesRegex(ValueError, '^tar-node-modules$'):
+                gate['archive'](package(name=name), {name: b'good'})
         for bad in [blob[:4] + b'\x01' + blob[5:], blob + blob, blob[:-1]]:
             with self.assertRaises(ValueError):
                 gate['archive'](bad, expected)
