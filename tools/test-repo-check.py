@@ -225,6 +225,47 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             with self.subTest(**bad), self.assertRaises(ValueError):
                 shipping_targets({**manifest, **bad})
 
+    def test_native_build_records(self):
+        collect = runpy.run_path(str(CHECK.with_name('package-manifest.py')))['collect']
+        source = dict(commit='1' * 40, run_id='42', tools={'rustc': 'fixture'})
+        keys = list(TARGETS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for key in keys:
+                folder = root / ('native-' + key)
+                folder.mkdir()
+                path = folder / Path(binding_path(key)).name
+                path.write_bytes(key.encode())
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                graph = json.dumps(dict(target=key, sha256=digest, rustc='fixture', packages=[key])).encode()
+                (folder / f'{key}.json').write_bytes(graph)
+                record = dict(source, target=key, name=path.name, bytes=len(key), sha256=digest,
+                              graph_sha256=hashlib.sha256(graph).hexdigest())
+                if key.startswith('darwin-'):
+                    record['CDHash'] = 'a' * 40
+                (folder / 'build.json').write_text(json.dumps(record))
+
+            self.assertEqual(list(collect(root, keys, source)), keys)
+            for invalid in [keys[:-1], keys * 2, ['unknown']]:
+                with self.subTest(keys=invalid), self.assertRaises(ValueError):
+                    collect(root, invalid, source)
+            file = root / 'native-darwin-arm64/build.json'
+            meta = json.loads(file.read_bytes())
+            for field in meta:
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    file.write_text(json.dumps({**meta, field: 'wrong'}))
+                    collect(root, keys, source)
+            file.write_text('{"target": "wrong", ' + json.dumps(meta)[1:])
+            with self.assertRaisesRegex(ValueError, 'duplicate-field'):
+                collect(root, keys, source)
+            file.write_text(json.dumps(meta))
+            (file.parent / meta['name']).write_bytes(b'wrong')
+            with self.assertRaisesRegex(ValueError, 'wrong-graph'):
+                collect(root, keys, source)
+            file.unlink()
+            with self.assertRaisesRegex(ValueError, 'artifact-files'):
+                collect(root, keys, source)
+
     def test_cargo_notices(self):
         with tempfile.TemporaryDirectory() as tmp:
             def dependency(source, name, version, text):
