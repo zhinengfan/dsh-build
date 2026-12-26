@@ -210,14 +210,9 @@ jobs:
           KEY: ${{ matrix.key }}
           NODE_SHA: ${{ matrix.sha256 }}
         run: |
-          # Only the loader that returns null on failure lacks controlled error exits.
-          set --
-          if [[ "$(git hash-object packages/dsh-build-plugin/lib/native.js)" == 72e60dd8502f66ca3e90f88a8b308a326d100fa8 ]]; then
-            set -- --skip-negative-loader
-          fi
           python3 -B tools/test-installed-package.py --tgz "$RUNNER_TEMP/package/"*.tgz --expected-sha256 "$TGZ_SHA" \
             --expected-integrity "$TGZ_SRI" --target-key "$KEY" --node-sha256 "$NODE_SHA" \
-            --dsh-bin "$(command -v dsh)" "$@"
+            --dsh-bin "$(command -v dsh)"
 
   package:
     needs: [plan, native, pack, smoke]

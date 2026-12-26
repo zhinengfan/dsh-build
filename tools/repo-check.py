@@ -104,8 +104,13 @@ def sensitive(text, name):
             re.sub(r'(?<=[\w-])/(?=[\w-])', '', compact)):
         yield 'secret'
     if name in BINDINGS:
-        if any(not decoded.endswith(NATIVE_LITERAL_POOL, 0, m.end()) for m in EMAIL.finditer(decoded)):
+        for match in EMAIL.finditer(decoded):
+            if (name == binding_path('darwin-x64')
+                    and decoded.endswith(NATIVE_LITERAL_POOL, 0, match.end())
+                    and decoded.startswith('  │', match.end())):
+                continue
             yield 'email'
+            break
         return
     if name in CONTACT_SETS:
         contacts = sorted({m[0].lower() for m in EMAIL.finditer(decoded)})

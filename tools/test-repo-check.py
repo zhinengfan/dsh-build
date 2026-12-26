@@ -143,17 +143,25 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         binding = binding_path('darwin-x64')
         labels = b'providerThinkingfs.routedecisionexitCodechannels'
         pool = (struct.pack('<d', 100.0) + labels).decode('ascii')
+        bounded = pool + '  │'
         scan = gate['sensitive']
-        self.assertEqual(list(scan(pool + '  │   thinking', binding)), [])
-        self.assertIn('email', scan(pool[1:], binding))
-        self.assertIn('email', scan(pool, 'a.ts'))
-        self.assertIn('email', scan(pool + '.com', binding))
+        self.assertEqual(list(scan(bounded, binding)), [])
+        self.assertEqual(list(scan(bounded + '   thinking', binding)), [])
+        for key in ('darwin-arm64', 'linux-x64-gnu', 'linux-arm64-gnu'):
+            with self.subTest(key=key):
+                self.assertIn('email', scan(bounded, binding_path(key)))
+        for text in (bounded[1:], pool, pool + '   thinking', pool + '.com',
+                     pool[:-8] + 'channels@example.org', pool + '+alias@' + 'sample.test',
+                     pool + '%40sample.test', bounded + 'channels@example.org'):
+            with self.subTest(text=text):
+                self.assertIn('email', scan(text, binding))
+        self.assertIn('email', scan(bounded, 'a.ts'))
         self.assertNotIn('email', scan('alice@example.com', 'a.ts'))
-        self.assertIn('email', scan(pool + '\0alice@example.com\0', binding))
+        self.assertIn('email', scan(bounded + '\0alice@example.com\0', binding))
         self.assertIn('email', scan('\0' * 6 + 'Y@example.com', binding))
         self.assertIn('email', scan('alice%40example.com', binding))
-        self.assertIn('private-reference', scan(pool + '\0/{}/runner/build'.format('home'), binding))
-        self.assertIn('secret', scan(pool + '\0sk-' + 'x' * 20, binding))
+        self.assertIn('private-reference', scan(bounded + '\0/{}/runner/build'.format('home'), binding))
+        self.assertIn('secret', scan(bounded + '\0sk-' + 'x' * 20, binding))
 
     def test_metadata(self):
         def rejects(files, rule):
