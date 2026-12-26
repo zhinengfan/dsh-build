@@ -1,40 +1,31 @@
 # @dsh-build/plugin
 
-这个 Cordis 插件为 DeepSeek Harness（DSH）提供终端界面。本地包包含 JavaScript 入口和 Apple Silicon Mac 的 Rust 原生模块。试装需要交互终端、Node.js `24.22.3` 和 DSH `0.3.0-rc.5`。DSH 提供宿主依赖。安装包清单中的其他依赖可能需要联网。
+为 DeepSeek Harness（DSH）提供交互式终端界面，内置 Apple Silicon Mac 的原生模块。仅用于独立的终端 profile。请勿装入 Web 或后台服务使用的 profile，标准输出重定向时插件会退出宿主。
 
-## 在独立 profile 中试装
+## 安装和启动
 
-真实请求可能消耗配额或产生费用。不要在消息、终端输出或截图中暴露密钥。
-
-在 Bash 或 zsh 运行以下检查。第一条应输出 `darwin arm64 v24.22.3`，第二条应输出 `0.3.0-rc.5`。版本不符或命令失败时停止。
+在可信项目目录的交互终端中检查环境。需要 Apple Silicon macOS、原生 arm64 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
 
 ```sh
-node -p "[process.platform, process.arch, process.version].join(' ')"
+node -p "[process.platform, process.arch, process.version].join(' ')"  # darwin arm64 v24.22.3
 dsh --version
+pnpm --version
 ```
 
-进入保存 `.tgz` 的目录，整段运行以下命令。记下打印的 `DSH_HOME`。子 Shell 退出后，当前窗口的原配置不变。
+如果 npm 安装 pnpm 时拦截了安装脚本，`pnpm --version` 可能仍能运行，但 DSH 添加插件会报 `spawn ENOEXEC`。使用 npm 独立前缀安装时，确认 `$PREFIX` 指向该前缀后，用 `npm rebuild --global --prefix "$PREFIX" --allow-scripts=pnpm pnpm` 修复。
+
+确认版本匹配后，选择一个未使用的 profile 名称（以下用 `demo`）。试用版发布到 npm 后，按精确版本安装。
 
 ```sh
-(
-	test -f dsh-build-plugin-0.0.1.tgz || exit 1
-	DSH_HOME=$(mktemp -d) || exit 1
-	test -n "$DSH_HOME" && test -d "$DSH_HOME" || exit 1
-	export DSH_HOME || exit 1
-	printf 'DSH_HOME=%s\n' "$DSH_HOME" || exit 1
-	dsh plugin --profile demo add "file:$PWD/dsh-build-plugin-0.0.1.tgz" || exit 1
-	dsh --profile demo
-)
+dsh plugin --profile demo add --save-exact @dsh-build/plugin@0.1.0-alpha.0
+dsh --profile demo
 ```
 
-试装使用新建的 DSH 配置。进入界面后，用 `/model` 核对供应商和模型。需要授权时用 `/login`。独立数据目录不能限制工具对当前项目的访问。
+如已有可信的本地安装包，可在包所在目录将安装命令换成 `dsh plugin --profile demo add "file:$PWD/dsh-build-plugin-0.1.0-alpha.0.tgz"`，再回到项目目录启动。
 
-## 重开或卸载
+输入 `/display` 打开“消息显示”，按 Esc 返回，输入 `/quit` 退出。真实模型请求可能产生费用。再次启动时使用相同的 `DSH_HOME` 和 `dsh --profile demo`。
 
-临时目录可能被系统清理。先确认上次打印的目录和其中的 `profiles/demo` 仍在。把下列命令中的路径换成该目录的绝对路径。不要重新创建临时目录，也不要省略 `DSH_HOME`，否则会操作另一份配置。
-
-- 通过上面的环境检查后，用 `DSH_HOME="/上次的目录" dsh --profile demo` 重开。
-- 退出界面，确认无需保留的只是插件后，用 `DSH_HOME="/上次的目录" dsh plugin --profile demo remove @dsh-build/plugin` 卸载。删除数据目录前另行保存需要的会话和设置。
+退出后可用 `dsh plugin --profile demo remove @dsh-build/plugin` 卸载插件。
 
 ## 许可
 

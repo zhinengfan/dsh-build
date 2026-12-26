@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import io
+import json
 from pathlib import Path
 import runpy
 import struct
@@ -126,6 +127,27 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         self.assertEqual(list(gate['links']({'a.md': b'[a](b.md) [b](#missing)'})),
                          [('a.md', 'broken-link'), ('a.md', 'broken-anchor')])
 
+    def test_public_package(self):
+        path = gate['PLUGIN'] + 'package.json'
+        plugin = json.loads((CHECK.parents[1] / path).read_bytes())
+
+        def rules(manifest, name=path):
+            return [rule for _, rule in gate['metadata']({name: json.dumps(manifest).encode()})]
+
+        self.assertEqual(rules(plugin), [])
+        self.assertIn('public-package', rules(plugin, 'scripts/host/package.json'))
+        for key, value in [('name', 'other'), ('os', ['linux']), ('cpu', ['arm64', 'x64']),
+                           ('repository', {**plugin['repository'], 'directory': 'other'}),
+                           ('repository', {**plugin['repository'], 'url': 'https://example.org'}),
+                           ('publishConfig', {**plugin['publishConfig'], 'access': 'restricted'}),
+                           ('publishConfig', {**plugin['publishConfig'], 'registry': 'https://example.org'})]:
+            with self.subTest(key=key, value=value):
+                self.assertIn('public-package', rules({**plugin, key: value}))
+                self.assertIn('public-package', rules({k: v for k, v in plugin.items() if k != key}))
+        for hook in ('preinstall', 'install', 'postinstall', 'prepare'):
+            with self.subTest(hook=hook):
+                self.assertIn('install-hook', rules({**plugin, 'scripts': {hook: 'run'}}))
+
     def test_source(self):
         def rules(code):
             return list(gate['source_rules']('src/config/a.ts', code, ''))
@@ -148,7 +170,8 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         for changes in [dict(uid=501), dict(gid=501), dict(uname='fixture'), dict(gname='fixture'),
                         dict(mtime=0), dict(mode=0o755), dict(type=tarfile.SYMTYPE),
                         dict(pax_headers={'comment': 'fixture'}), dict(data=b'evil'),
-                        dict(data=b'more data'), dict(name='../a'), dict(name='package/extra')]:
+                        dict(data=b'more data'), dict(name='../a'), dict(name='package/extra'),
+                        dict(name='package/node_modules/a'), dict(mode=0o600)]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 gate['archive'](package(**changes), expected)
         for bad in [blob[:4] + b'\x01' + blob[5:], blob + blob, blob[:-1]]:

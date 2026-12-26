@@ -1,0 +1,95 @@
+name: npm package CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions: { contents: read }
+
+jobs:
+  package:
+    runs-on: macos-15
+    permissions: { contents: read }
+    steps:
+      - name: Require Apple Silicon
+        run: test "$(uname -m)" = arm64
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          version: 2026.12.11
+          install: false
+          cache: false
+      - name: Prepare build tools and locked host
+        run: |
+          mise install "node@$(cat .nvmrc)"
+          rustup toolchain install 1.100.1 --profile minimal --component rust-docs
+          rustup default 1.100.1
+          test "$(scripts/host/run node -v)" = v24.22.3
+          test "$(scripts/host/run dsh --version)" = 0.3.0-rc.5
+          test "$(scripts/host/run pnpm -v)" = 12.21.0
+          scripts/host/run --bin >> "$GITHUB_PATH"
+      - name: Build and test plugin
+        working-directory: packages/dsh-build-plugin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm link:host
+          pnpm typecheck
+          pnpm build
+          pnpm test
+      - name: Test and build native binding
+        working-directory: crates/dsh-build-tui
+        run: |
+          cargo check --locked
+          TERM=xterm-256color COLORTERM=truecolor cargo test --locked
+          cargo build --release --locked
+      - name: Sign and pack
+        working-directory: packages/dsh-build-plugin
+        run: |
+          binding=native/dsh_build_tui.darwin-arm64.node
+          cp ../../crates/dsh-build-tui/target/release/libdsh_build_tui.dylib "$binding"
+          codesign -f -s - "$binding"
+          mkdir "$RUNNER_TEMP/package"
+          pnpm pack --pack-destination "$RUNNER_TEMP/package"
+      - name: Verify package and record checksums
+        run: |
+          git diff --exit-code
+          python3 -B tools/test-repo-check.py
+          python3 -B tools/repo-check.py
+          set -- "$RUNNER_TEMP/package/"*.tgz
+          test "$#" = 1
+          TGZ=$1
+          NODE_FILE=packages/dsh-build-plugin/native/dsh_build_tui.darwin-arm64.node
+          NODE_SHA=$(shasum -a 256 "$NODE_FILE" | cut -d ' ' -f1)
+          python3 -B tools/repo-check.py --tgz "$TGZ" --node-sha256 "$NODE_SHA"
+          python3 - "$TGZ" "$NODE_FILE" "$NODE_SHA" <<'PY'
+          import base64, hashlib, json, platform, subprocess, sys
+          from pathlib import Path
+          def output(*args):
+              return subprocess.check_output(args, stderr=subprocess.STDOUT, text=True).strip()
+          tgz = Path(sys.argv[1])
+          data = tgz.read_bytes()
+          signature = output('codesign', '-dv', '--verbose=4', sys.argv[2])
+          manifest = {
+              'commit': output('git', 'rev-parse', 'HEAD'),
+              'tools': {name: output(name, '--version') for name in ('node', 'npm', 'pnpm', 'dsh', 'rustc', 'cargo', 'mise')},
+              'python': platform.python_version(),
+              'tgz': {'name': tgz.name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
+                      'integrity': 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()},
+              'binding': {'sha256': sys.argv[3], 'CDHash': next(line.split('=')[1] for line in signature.splitlines() if line.startswith('CDHash='))}
+          }
+          tgz.with_name('manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+          PY
+          cd "$RUNNER_TEMP/package"
+          shasum -a 256 *.tgz manifest.json > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dsh-build-plugin-darwin-arm64
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error

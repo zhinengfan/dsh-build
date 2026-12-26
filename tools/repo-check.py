@@ -219,7 +219,14 @@ def metadata(files):
             obj = json.loads(data)
             if set(obj.get('scripts', {})) & {'preinstall', 'install', 'postinstall', 'prepare', 'pnpm:devPreinstall'}:
                 yield name, 'install-hook'
-            if name == PLUGIN + 'package.json' and obj.get('private') is not True:
+            if name == PLUGIN + 'package.json':
+                if (obj.get('private', False) is not False or obj.get('name') != '@dsh-build/plugin'
+                        or obj.get('publishConfig') != {'access': 'public', 'registry': 'https://registry.npmjs.org/'}
+                        or obj.get('repository') != {'type': 'git', 'directory': PLUGIN.rstrip('/'),
+                                                     'url': 'git+https://github.com/zhinengfan/dsh-build.git'}
+                        or obj.get('os') != ['darwin'] or obj.get('cpu') != ['arm64']):
+                    yield name, 'public-package'
+            elif obj.get('private') is not True:
                 yield name, 'public-package'
             repo = str(obj.get('repository', ''))
         elif name.endswith('Cargo.toml'):
