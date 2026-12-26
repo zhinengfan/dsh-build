@@ -39,7 +39,7 @@ import { applyModelSelection, runEffortCommand, runModelDirectSwitch } from '../
 import { buildModelPickerFlatEvent } from '../src/pickers.js';
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { setUiLocale, t } from '../src/i18n.js';
+import { setUiLocale, t, uiLocale } from '../src/i18n.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
@@ -200,7 +200,10 @@ test('/model <name>：目录外且无当前 provider 可沿用 → 拒绝（无�
   assert.equal(activeModelSelectionOf(state)?.provider, 'a-demo');
 });
 
-test('/effort 无参：reasoning 当前模型 → effort 子阶段载荷；非 reasoning → 中性提示', async () => {
+test('/effort 无参：reasoning 当前模型 → effort 子阶段载荷；非 reasoning → 中性提示', async context => {
+  const locale = uiLocale();
+  context.after(() => setUiLocale(locale));
+  setUiLocale('en');
   const reasoningState = makeState({ ref: { current: { provider: 'deepseek-official', model: 'deepseek-reasoner', reasoningEffort: 'low' }, assembled: undefined }, revision: 2 });
   const ok = await runEffortCommand(catalogCtx(), reasoningState.state, loggerStub(), undefined);
   assert.equal(ok.status, 'applied', '浮层即反馈，applied 臂结算空手');
