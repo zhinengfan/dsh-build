@@ -157,40 +157,52 @@ pub(crate) fn shell_state(state: &str) -> &'static str {
 /// 动态点帧数（测试与相位断言共用）。
 pub(crate) const RUNNING_FRAME_COUNT: usize = RUNNING_UNICODE.len();
 
+#[derive(Clone, Copy)]
+enum Frame {
+    Clock,
+    Snapshot(usize),
+    Pinned(usize),
+}
+
 thread_local! {
-    /// 本线程当前渲染帧的相位。渲染入口每帧写一次，所有状态点读取同一值。
-    static FRAME: Cell<Option<usize>> = const { Cell::new(None) };
+    static FRAME: Cell<Frame> = const { Cell::new(Frame::Clock) };
+    #[cfg(test)]
+    static ELAPSED_MS_FOR_TESTS: Cell<Option<u128>> = const { Cell::new(None) };
 }
 
 fn current_frame() -> usize {
-    FRAME.with(|frame| match frame.get() {
-        Some(frame) => frame % RUNNING_FRAME_COUNT,
-        None => clock_frame(),
-    })
+    match FRAME.get() {
+        Frame::Clock => clock_frame(),
+        Frame::Snapshot(phase) | Frame::Pinned(phase) => phase,
+    }
 }
 
 fn clock_frame() -> usize {
     static START: OnceLock<Instant> = OnceLock::new();
-    let start = *START.get_or_init(Instant::now);
-    ((start.elapsed().as_millis() / RUNNING_FRAME_MS) as usize) % RUNNING_FRAME_COUNT
+    let elapsed_ms = START.get_or_init(Instant::now).elapsed().as_millis();
+    #[cfg(test)]
+    let elapsed_ms = ELAPSED_MS_FOR_TESTS.get().unwrap_or(elapsed_ms);
+    ((elapsed_ms / RUNNING_FRAME_MS) as usize) % RUNNING_FRAME_COUNT
 }
 
 /// 渲染入口调用：为本帧确定一个统一相位。所有随后绘制的动态点共享它，
 /// 不会因为跨过 132ms 边界而在同一屏里出现两种帧。
 pub(crate) fn begin_frame() {
-    FRAME.with(|frame| frame.set(Some(clock_frame())));
+    if !matches!(FRAME.get(), Frame::Pinned(_)) {
+        FRAME.set(Frame::Snapshot(clock_frame()));
+    }
 }
 
 /// 测试接缝：固定当前线程的动态点相位，让帧断言确定（不依赖执行速度）。
 #[doc(hidden)]
 pub fn set_frame_for_tests(frame: usize) {
-    FRAME.with(|slot| slot.set(Some(frame % RUNNING_FRAME_COUNT)));
+    FRAME.set(Frame::Pinned(frame % RUNNING_FRAME_COUNT));
 }
 
 /// 测试接缝：恢复由真实时钟推进。
 #[cfg(test)]
 pub(crate) fn clear_frame_for_tests() {
-    FRAME.with(|slot| slot.set(None));
+    FRAME.set(Frame::Clock);
 }
 
 #[cfg(test)]
@@ -242,14 +254,33 @@ mod tests {
 
     #[test]
     fn a_render_frame_uses_one_phase_for_every_dot() {
-        FRAME.with(|frame| frame.set(None));
         for phase in 0..RUNNING_FRAME_COUNT {
             set_frame_for_tests(phase);
+            begin_frame();
             assert_eq!(current_frame(), phase);
             let first = running();
             let second = running();
             assert_eq!(first, second, "all dots in one render share a phase");
         }
+        clear_frame_for_tests();
+    }
+
+    #[test]
+    fn begin_frame_preserves_a_pin_until_cleared() {
+        set_frame_for_tests(0);
+        begin_frame();
+        ELAPSED_MS_FOR_TESTS.set(Some(RUNNING_FRAME_MS));
+        begin_frame();
+        assert_eq!(running_for(true), "⋅");
+
+        clear_frame_for_tests();
+        begin_frame();
+        assert_eq!(running_for(true), ":");
+        ELAPSED_MS_FOR_TESTS.set(Some(2 * RUNNING_FRAME_MS));
+        assert_eq!(running_for(true), ":");
+        begin_frame();
+        assert_eq!(running_for(true), "⸬");
+        ELAPSED_MS_FOR_TESTS.set(None);
         clear_frame_for_tests();
     }
 
