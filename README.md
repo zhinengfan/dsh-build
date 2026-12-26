@@ -56,8 +56,8 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 	codesign -f -s - native/dsh_build_tui.darwin-arm64.node
 	../../scripts/host/run pnpm pack --pack-destination ../../.artifacts/release
 	cd ../..
-	test -f .artifacts/release/dsh-build-plugin-0.0.1.tgz
-	printf '%s\n' "$PWD/.artifacts/release/dsh-build-plugin-0.0.1.tgz"
+	test -f .artifacts/release/dsh-build-plugin-0.1.0-alpha.0.tgz
+	printf '%s\n' "$PWD/.artifacts/release/dsh-build-plugin-0.1.0-alpha.0.tgz"
 )
 ```
 
@@ -78,12 +78,12 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 ```sh
 (
 	set -euo pipefail
-	test -f .artifacts/release/dsh-build-plugin-0.0.1.tgz
+	test -f .artifacts/release/dsh-build-plugin-0.1.0-alpha.0.tgz
 	DSH_HOME=$(mktemp -d)
 	test -n "$DSH_HOME" && test -d "$DSH_HOME" || exit 1
 	export DSH_HOME
 	printf 'DSH_HOME=%s\n' "$DSH_HOME"
-	scripts/host/run dsh plugin --profile demo add "file:$PWD/.artifacts/release/dsh-build-plugin-0.0.1.tgz"
+	scripts/host/run dsh plugin --profile demo add "file:$PWD/.artifacts/release/dsh-build-plugin-0.1.0-alpha.0.tgz"
 	scripts/host/run dsh --profile demo
 )
 ```

@@ -1,8 +1,15 @@
 {
   "name": "@dsh-build/plugin",
-  "version": "0.0.1",
+  "version": "0.1.0-alpha.0",
   "description": "dsh-build Cordis bundle: session events -> in-process Rust TUI binding, terminal actions -> DSH Agent.",
-  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhinengfan/dsh-build.git",
+    "directory": "packages/dsh-build-plugin"
+  },
+  "homepage": "https://github.com/zhinengfan/dsh-build#readme",
+  "bugs": { "url": "https://github.com/zhinengfan/dsh-build/issues" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "os": ["darwin"],
   "cpu": ["arm64"],
   "engines": { "node": "24.22.3" },
@@ -50,8 +57,7 @@
   "directories": {
     "lib": "lib"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": ["dsh", "deepseek-harness", "cordis", "tui", "terminal"],
   "dependencies": {
     "@deepseek-ai/dsh-file-reference-local": "0.3.0-rc.5",
     "yaml": "^2.9.0"

@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tarfile
 import tokenize
+import tomllib
 from urllib.parse import unquote
 import zlib
 
@@ -211,21 +212,47 @@ def links(files):
                 yield name, 'broken-anchor'
 
 
+PREPACK = 'python3 scripts/pack-notices.py'
+NUMBER = r'(?:0|[1-9][0-9]*)'
+PRERELEASE = rf'(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+SEMVER = re.compile(rf'{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{PRERELEASE}(?:\.{PRERELEASE})*)?'
+                    r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+
+
 def metadata(files):
     for name, data in files.items():
-        if name.startswith('third_party/'):
-            continue
         if name.endswith('/package.json') or name == 'package.json':
             obj = json.loads(data)
-            if set(obj.get('scripts', {})) & {'preinstall', 'install', 'postinstall', 'prepare', 'pnpm:devPreinstall'}:
+            plugin = name == PLUGIN + 'package.json'
+            scripts = obj.get('scripts', {})
+            if (any(key.startswith(('pre', 'post', 'pnpm:')) or key in {'install', 'publish', 'version', 'dependencies'}
+                    for key in scripts if key != 'prepack')
+                    or ('prepack' in scripts and (not plugin or scripts['prepack'] != PREPACK))):
                 yield name, 'install-hook'
-            if name == PLUGIN + 'package.json' and obj.get('private') is not True:
+            if plugin:
+                keywords = obj.get('keywords')
+                version = obj.get('version')
+                if ('private' in obj or obj.get('name') != '@dsh-build/plugin'
+                        or obj.get('homepage') != 'https://github.com/zhinengfan/dsh-build#readme'
+                        or obj.get('bugs') != {'url': 'https://github.com/zhinengfan/dsh-build/issues'}
+                        or obj.get('license') != 'Apache-2.0' or obj.get('engines') != {'node': '24.22.3'}
+                        or not isinstance(keywords, list) or not keywords
+                        or not all(isinstance(word, str) and word.strip() for word in keywords)
+                        or not isinstance(version, str) or not SEMVER.fullmatch(version)
+                        or obj.get('publishConfig') != {'access': 'public', 'registry': 'https://registry.npmjs.org/'}
+                        or obj.get('repository') != {'type': 'git', 'directory': PLUGIN.rstrip('/'),
+                                                     'url': 'git+https://github.com/zhinengfan/dsh-build.git'}
+                        or obj.get('os') != ['darwin'] or obj.get('cpu') != ['arm64']):
+                    yield name, 'public-package'
+            elif obj.get('private') is not True:
                 yield name, 'public-package'
             repo = str(obj.get('repository', ''))
-        elif name.endswith('Cargo.toml'):
+        elif name.endswith('Cargo.toml') and not name.startswith('third_party/'):
             repo = '\n'.join(re.findall(r'(?m)^\s*repository\s*=.*', data.decode()))
-            if name == CRATE + 'Cargo.toml' and not re.search(rb'(?m)^publish\s*=\s*false\s*$', data):
-                yield name, 'publishable-crate'
+            if name == CRATE + 'Cargo.toml':
+                package = tomllib.loads(data.decode()).get('package', {})
+                if package.get('publish') is not False:
+                    yield name, 'publishable-crate'
         else:
             continue
         if re.search(r'(?:deepseek-ai|xai-org)[:/]', repo, re.I):
@@ -318,7 +345,7 @@ def native(data, expected=None):
 def expected_files(files, digest):
     manifest = json.loads(files[PLUGIN + 'package.json'])
     scripts = manifest.pop('scripts')
-    require(scripts.pop('prepack') == 'python3 scripts/pack-notices.py', 'prepack')
+    require(scripts.pop('prepack') == PREPACK, 'prepack')
     manifest['scripts'] = scripts
     result = {'package.json': json.dumps(manifest, ensure_ascii=False, indent=2).encode(),
               'LICENSE': files['LICENSE'], 'NOTICE': files['NOTICE']}
@@ -345,6 +372,7 @@ def archive(blob, expected):
         require(header[156:157] == tarfile.REGTYPE, 'tar-type')
         entry = tarfile.TarInfo.frombuf(header, 'utf8', 'strict')
         name = entry.name
+        require('node_modules' not in name.split('/'), 'tar-node-modules')
         require(name in expected and name not in seen, 'tar-member')
         seen.add(name)
         require(0 <= entry.size <= LIMIT and entry.size == len(expected[name]), 'tar-size')
