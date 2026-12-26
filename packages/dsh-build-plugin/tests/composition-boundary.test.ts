@@ -221,7 +221,7 @@ test('bundle declaration names the composition patches this gate scans', () => {
   const manifest = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as {
     dsh?: { bundle?: unknown };
   };
-  assert.deepEqual(manifest.dsh?.bundle, { patch: bundlePatches });
+  assert.deepEqual(manifest.dsh?.bundle, { platforms: ['darwin', 'linux'], patch: bundlePatches });
 });
 
 test('red-line patch scanner self-check: dsh-web-app line-collection rows are caught, the webserver carrier is not', () => {

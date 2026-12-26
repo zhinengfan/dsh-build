@@ -1,4 +1,5 @@
 import { bootstrap, copyTextAndReport, enterChat } from './lifecycle.js';
+import { NativeLoadError } from './native.js';
 import { inWindowLocale } from './i18n.js';
 import { disposeChatWindowForSwitch } from './runtime/live-entry.js';
 import { installCommandFileReceipts } from './runtime/command-attachments.js';
@@ -261,7 +262,9 @@ export function apply(ctx, config) {
         const loader = ctx.get('loader');
         const boot = () => (loader !== undefined ? loader.await() : Promise.resolve()).then(() => bootstrap(ctx, config, state, logger));
         state.bootstrapRun = boot().catch((error) => {
-            logger.error(`[dsh-build-tui] bootstrap failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+            if (!(error instanceof NativeLoadError)) {
+                logger.error(`[dsh-build-tui] bootstrap failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+            }
             if (state.disposed)
                 return;
             process.stderr.write(`[dsh-build-tui] ${error instanceof Error ? error.message : String(error)}\n`);
