@@ -24,7 +24,15 @@ dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官�
 
 ### 安装 DSH 和 pnpm
 
-如果 `dsh --version` 和 `pnpm --version` 显示的版本与上面一致，直接[安装插件并启动](#安装插件并启动)。还没安装 DSH 时，在终端运行以下命令。
+先检查 Node.js，第一条命令应输出 `darwin arm64 v24.22.3`。如果已安装 DSH 和 pnpm，再运行后两条命令核对版本。
+
+```sh
+node -p "[process.platform, process.arch, process.version].join(' ')"
+dsh --version
+pnpm --version
+```
+
+如果 DSH 和 pnpm 的版本都符合要求，直接[安装插件并启动](#安装插件并启动)。还没安装时，在终端运行以下命令。
 
 ```sh
 npm install --global @deepseek-ai/dsh@0.3.0-rc.5 pnpm@12.21.0
@@ -36,13 +44,11 @@ npm 12 默认拦截未经允许的安装脚本。即使 `pnpm --version` 能显�
 npm rebuild --global --allow-scripts=pnpm pnpm
 ```
 
-如果安装时指定了独立前缀，确认 `$PREFIX` 指向同一目录，改用 `npm rebuild --global --prefix "$PREFIX" --allow-scripts=pnpm pnpm`。
+如果安装时加了 `--prefix <目录>`，把下面命令里的 `<目录>` 换成同一个路径，改用 `npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm`。
 
 ### 安装插件并启动
 
 在可信的项目目录中打开终端。首次安装时，给插件选一个未使用的独立配置名（profile）。下文以 `dshbuild` 为例，用其他名称时请一并替换。
-
-如果要沿用装过旧试用包的 profile，把 `<name>` 和下文的 `dshbuild` 都换成原配置名。先运行 `dsh plugin --profile <name> remove @dsh-build/plugin` 移除旧包。
 
 ```sh
 dsh plugin --profile dshbuild add --save-exact @dsh-build/tui@0.1.0-alpha.0

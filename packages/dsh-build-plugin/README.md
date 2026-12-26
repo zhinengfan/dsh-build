@@ -18,7 +18,7 @@ npm 12 默认拦截未经允许的安装脚本。即使 `pnpm --version` 能显�
 npm rebuild --global --allow-scripts=pnpm pnpm
 ```
 
-如果安装时指定了独立前缀，确认 `$PREFIX` 指向同一目录，改用 `npm rebuild --global --prefix "$PREFIX" --allow-scripts=pnpm pnpm`。
+如果安装时加了 `--prefix <目录>`，把 `<目录>` 换成同一个路径，改用 `npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm`。
 
 如果要沿用装过旧版的 profile，请先运行 `dsh plugin --profile demo remove @dsh-build/plugin`，再安装 `@dsh-build/tui`，避免重复注册。将 `demo` 换成实际的 profile 名称。
 
