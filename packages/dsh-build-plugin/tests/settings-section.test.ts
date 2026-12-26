@@ -146,7 +146,7 @@ function makeHarness(
   const mainModel: EntryModel = {
     entry: {
       id: SETTINGS_NS,
-      options: { id: SETTINGS_NS, name: '@dsh-build/plugin', config: {} },
+      options: { id: SETTINGS_NS, name: '@dsh-build/tui', config: {} },
       fiber: { uid: 1, state: 2, runtime: { Config }, ctx: {}, effectiveConfig: {} },
     },
     base: structuredClone(options.compositionBase ?? {}),

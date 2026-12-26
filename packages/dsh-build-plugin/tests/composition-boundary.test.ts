@@ -227,7 +227,7 @@ test('bundle declaration names the composition patches this gate scans', () => {
 test('red-line patch scanner self-check: dsh-web-app line-collection rows are caught, the webserver carrier is not', () => {
   assert.deepEqual(
     collectPatchWebViolations([
-      { id: 'dsh-build', name: '@dsh-build/plugin' },
+      { id: 'dsh-build', name: '@dsh-build/tui' },
       { id: 'web-runtime', name: '@deepseek-ai/dsh-web-app' },
       { id: 'modules', name: '@deepseek-ai/dsh-client-modules' },
       { id: 'settings-controller', name: '@deepseek-ai/dsh-api-settings-controller' },

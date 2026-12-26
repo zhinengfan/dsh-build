@@ -1,4 +1,4 @@
-# 开发 @dsh-build/plugin
+# 开发 @dsh-build/tui
 
 Cordis 在 DSH 进程内加载此插件。插件从会话日志（Session Log）和宿主事件生成展示数据，通过 Node-API 交给 Rust。Rust 将按键和鼠标动作交回插件，由插件调用宿主服务。
 

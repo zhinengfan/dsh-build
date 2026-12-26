@@ -1,4 +1,4 @@
-# @dsh-build/plugin bundle patch: one insert over the composed profile root.
+# @dsh-build/tui bundle patch: one insert over the composed profile root.
 # The row's `name` is the module specifier the Loader imports from the profile
 # directory's node_modules; the module declares its own `inject`, so the patch
 # stays a minimal id + name row. `config` here is the composition base for the
@@ -7,7 +7,7 @@
     - id: workspace-changes
       name: "@deepseek-ai/dsh-workspace-changes"
     - id: dsh-build
-      name: '@dsh-build/plugin'
+      name: '@dsh-build/tui'
       config: {}
     - id: terminal-controller
       name: '@deepseek-ai/dsh-api-terminal-controller'
