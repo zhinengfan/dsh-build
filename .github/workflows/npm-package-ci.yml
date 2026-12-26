@@ -73,7 +73,7 @@ jobs:
           NODE_FILE=packages/dsh-build-plugin/native/dsh_build_tui.darwin-arm64.node
           NODE_SHA=$(sed -n 's/^sha256=//p' "$RUNNER_TEMP/binding.txt")
           test -n "$NODE_SHA"
-          python3 -B tools/repo-check.py --tgz "$TGZ" --node-sha256 "$NODE_SHA"
+          python3 -B tools/repo-check.py --tgz "$TGZ" --node-sha256 "darwin-arm64=$NODE_SHA"
           python3 - "$TGZ" "$NODE_FILE" "$NODE_SHA" <<'PY'
           import base64, hashlib, json, platform, subprocess, sys
           from pathlib import Path

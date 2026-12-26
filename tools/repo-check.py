@@ -12,20 +12,23 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import stat
 import struct
 import subprocess
 import tarfile
+import tempfile
 import tokenize
 import tomllib
 from urllib.parse import unquote
 import zlib
 
+from native_targets import TARGETS, binding_path, shipping_targets
+
 PLUGIN = 'packages/dsh-build-plugin/'
 CRATE = 'crates/dsh-build-tui/'
 LEDGER = 'docs/Reference/01-source-ledger.md'
-NODE = 'native/dsh_build_tui.darwin-arm64.node'
-BUILT = (NODE, 'native/CARGO_LICENSES.txt', 'native/COPYRIGHT-library.html')
+BINDINGS = {binding_path(key) for key in TARGETS}
 CONTACT_SETS = {
     'native/CARGO_LICENSES.txt': '1230a27b496ea9d8b7aaebbcfbe42f9646f33e2363068a6e54ab89b3397ab9db',
     'native/COPYRIGHT-library.html': '8ab3b87a3a805dfc438757e3c1540b675b89b37b16c00292c89aac9c0cf81a86',
@@ -53,7 +56,8 @@ SECRET = re.compile(
     r'\b(?:[A-Z0-9_]+_(?:API_KEY|SECRET|TOKEN)|AWS_SESSION_TOKEN)\s*=\s*[\w+/.=-]{12,}|'
     r'(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|aws_secret_access_key)'
     r'["\x27]?\s*[:=]\s*["\x27][\w+/=.-]{12,}["\x27]|https?://[^/\s:@]+:[^/\s@]+@))')
-PRIVATE = re.compile(r'/(?:Users|Volumes)/[^/\s]+|(?:^|[/~])\.agents/|(?:task_|ctx_)[a-f0-9]{10,}|dispatch:[\w-]{6,}|apihub\.agnes-ai\.com|AGNES[_]API[_]KEY|Agnes[ ]AI', re.I)
+PRIVATE = re.compile(r'/(?:Users|Volumes)/[^/\s]+|/(?:home/[^/\s]+|__w|root/\.(?:cargo|rustup)|github/workspace)/'
+                     r'|(?:^|[/~])\.agents/|(?:task_|ctx_)[a-f0-9]{10,}|dispatch:[\w-]{6,}|apihub\.agnes-ai\.com|AGNES[_]API[_]KEY|Agnes[ ]AI', re.I)
 EMAIL = re.compile(r'(?<!ssh://)(?<![\w.+-])[\w.+-]+@([a-z0-9.-]+\.[a-z]{2,})\b', re.I)
 RANDOM = re.compile(r'(?<![\w./+-])[A-Za-z0-9+/_-]{32,}={0,2}(?![\w/+_-])')
 SOURCE = re.compile(r'\.(?:rs|js|mjs|ts|py|sh)$')
@@ -90,7 +94,8 @@ def tree(ref):
 def sensitive(text, name):
     decoded = unquote(text)
     compact = re.sub(r'["\x27]\s*\+\s*["\x27]|\\n|\\?\r?\n[ \t]*', '', decoded)
-    if PRIVATE.search(decoded) or PRIVATE.search(compact):
+    if (PRIVATE.search(decoded) or PRIVATE.search(compact)
+            or (name in BINDINGS and str(Path.cwd()) + '/' in decoded)):
         yield 'private-reference'
     if SECRET.search(decoded) or SECRET.search(compact) or SECRET.search(
             re.sub(r'(?<=[\w-])/(?=[\w-])', '', compact)):
@@ -103,7 +108,7 @@ def sensitive(text, name):
         if match[1].lower() not in {'example.com', 'example.org', 'example.net', 'example.test', 'test.invalid', 'example.invalid'}:
             yield 'email'
             break
-    if name == NODE:
+    if name in BINDINGS:
         return
     for match in RANDOM.finditer(text):
         word = match[0]
@@ -225,14 +230,19 @@ def metadata(files):
             obj = json.loads(data)
             plugin = name == PLUGIN + 'package.json'
             scripts = obj.get('scripts', {})
-            if (any(key.startswith(('pre', 'post', 'pnpm:')) or key in {'install', 'publish', 'version', 'dependencies'}
-                    for key in scripts if key != 'prepack')
-                    or ('prepack' in scripts and (not plugin or scripts['prepack'] != PREPACK))):
+            if (not isinstance(scripts, dict)
+                    or any(key.startswith(('pre', 'post', 'pnpm:')) or key in {'install', 'publish', 'version', 'dependencies'}
+                           for key in scripts if key != 'prepack')
+                    or (scripts.get('prepack') != PREPACK if plugin else 'prepack' in scripts)):
                 yield name, 'install-hook'
             if plugin:
+                try:
+                    targets = shipping_targets(obj)
+                except (ValueError, AttributeError):
+                    targets = []
                 keywords = obj.get('keywords')
                 version = obj.get('version')
-                if ('private' in obj or obj.get('name') != '@dsh-build/tui'
+                if (not targets or 'private' in obj or obj.get('name') != '@dsh-build/tui'
                         or obj.get('homepage') != 'https://github.com/zhinengfan/dsh-build#readme'
                         or obj.get('bugs') != {'url': 'https://github.com/zhinengfan/dsh-build/issues'}
                         or obj.get('license') != 'Apache-2.0' or obj.get('engines') != {'node': '24.22.3'}
@@ -241,8 +251,7 @@ def metadata(files):
                         or not isinstance(version, str) or not SEMVER.fullmatch(version)
                         or obj.get('publishConfig') != {'access': 'public', 'registry': 'https://registry.npmjs.org/'}
                         or obj.get('repository') != {'type': 'git', 'directory': PLUGIN.rstrip('/'),
-                                                     'url': 'git+https://github.com/zhinengfan/dsh-build.git'}
-                        or obj.get('os') != ['darwin'] or obj.get('cpu') != ['arm64']):
+                                                     'url': 'git+https://github.com/zhinengfan/dsh-build.git'}):
                     yield name, 'public-package'
             elif obj.get('private') is not True:
                 yield name, 'public-package'
@@ -320,13 +329,24 @@ def local_bytes(file, maximum=LIMIT):
         return stream.read(maximum + 1)
 
 
-def native(data, expected=None):
+def tool(name, *args):
+    command = [name, *args]
+    if not shutil.which(name):
+        require(name == 'llvm-objdump' and shutil.which('xcrun'), 'missing-' + name)
+        command.insert(0, 'xcrun')
+    result = subprocess.run(command, capture_output=True, text=True, env={**os.environ, 'LC_ALL': 'C'})
+    require(result.returncode == 0 and not result.stderr, name + '-failed')
+    return result.stdout
+
+
+def macho(data, target, path):
     require(len(data) >= 32, 'short-binding')
     magic, cpu, _, kind, count, size = struct.unpack_from('<6I', data)
-    require((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 6), 'binding-header')
+    require((magic, cpu, kind) == (0xfeedfacf, target.cpu, 6), 'binding-header')
     require(0 < count < 4096 and size <= len(data) - 32, 'binding-size')
     offset, segments = 32, set()
     for _ in range(count):
+        require(offset + 8 <= 32 + size, 'binding-command')
         cmd, length = struct.unpack_from('<II', data, offset)
         require(length >= 8 and offset + length <= 32 + size, 'binding-command')
         if cmd == 0x19:
@@ -336,14 +356,62 @@ def native(data, expected=None):
             if length_on_disk:
                 segments.add(seg.rstrip(b'\0'))
         offset += length
-    require(offset == 32 + size and {b'__TEXT', b'__LINKEDIT'} <= segments
-            and b'napi_register_module_v1' in data, 'binding-layout')
-    if expected is not None:
-        require(hashlib.sha256(data).hexdigest() == expected.lower(), 'binding-digest')
+    require(offset == 32 + size and {b'__TEXT', b'__LINKEDIT'} <= segments, 'binding-layout')
+    exports = tool('llvm-objdump', '--macho', '--exports-trie', path)
+    require(re.search(r'^[ \t]*0x[\da-fA-F]+[ \t]+_napi_register_module_v1[ \t]*$', exports, re.M),
+            'binding-export')
 
 
-def expected_files(files, digest):
+def elf(data, target, path):
+    require(len(data) >= 64, 'short-binding')
+    require(data[:7] == b'\x7fELF\x02\x01\x01'
+            and struct.unpack_from('<HHI', data, 16) == (3, target.cpu, 1), 'binding-header')
+    phoff, shoff, size, phsize, phnum, shsize, shnum, shstrndx = struct.unpack_from('<QQ4x6H', data, 32)
+    require(size == 64 and phsize == 56 and shsize == 64 and phnum and 0 < shstrndx < shnum
+            and 64 <= phoff <= len(data) - phnum * phsize
+            and 64 <= shoff <= len(data) - shnum * shsize, 'binding-layout')
+    symbols = tool('readelf', '-W', '--dyn-syms', path)
+    require(re.search(r'^\s*\d+:\s+[\da-fA-F]+\s+\d+\s+FUNC\s+GLOBAL\s+(?:DEFAULT|PROTECTED)'
+                      r'\s+[1-9]\d*\s+napi_register_module_v1[ \t]*$', symbols, re.M), 'binding-export')
+    versions = tool('readelf', '-W', '--version-info', path)
+    needs = [tuple(map(int, version.split('.')))
+             for section in re.split(r'(?m)(?=^Version )', versions) if section.startswith('Version needs section ')
+             for version in re.findall(r'\bName:\s+GLIBC_(\d+(?:\.\d+)+)(?=\s|$)', section)]
+    require(needs and max(needs) <= tuple(map(int, target.minimum.split('.'))), 'glibc-version')
+    dynamic = tool('readelf', '-W', '--dynamic', path)
+    libraries = re.findall(r'\(NEEDED\)\s+Shared library: \[(.*)\]$', dynamic, re.M)
+    require(libraries and all(re.fullmatch(r'[\w.+-]+', lib) and not lib.startswith('libnode')
+                              for lib in libraries), 'binding-dependency')
+    for line in dynamic.splitlines():
+        if '(RPATH)' in line or '(RUNPATH)' in line:
+            value = re.search(r'\[(.*)\]$', line)
+            require(value and value[1] in {'$ORIGIN', '${ORIGIN}'}, 'binding-rpath')
+
+
+def native(data, key, digest):
+    require(hashlib.sha256(data).hexdigest() == digest, 'binding-digest')
+    target = TARGETS[key]
+    with tempfile.NamedTemporaryFile(suffix='.node') as binding:
+        binding.write(data)
+        binding.flush()
+        check = macho if target.format == 'Mach-O' else elf
+        check(data, target, binding.name)
+
+
+def binding_digests(keys, values):
+    digests = {}
+    for value in values:
+        key, _, digest = value.partition('=')
+        require(key in keys and key not in digests and re.fullmatch('[a-fA-F0-9]{64}', digest),
+                'invalid-binding-digest')
+        digests[key] = digest.lower()
+    require(digests.keys() == set(keys), 'missing-binding-digest')
+    return digests
+
+
+def expected_files(files, values):
     manifest = json.loads(files[PLUGIN + 'package.json'])
+    digests = binding_digests(shipping_targets(manifest), values)
     scripts = manifest.pop('scripts')
     require(scripts.pop('prepack') == PREPACK, 'prepack')
     manifest['scripts'] = scripts
@@ -354,10 +422,13 @@ def expected_files(files, digest):
     for path, body in files.items():
         if path.startswith(PLUGIN + 'lib/') and path.endswith(('.js', '.js.map', '.d.ts', '/THIRD_PARTY_LICENSES.txt')):
             result[path[len(PLUGIN):]] = body
-    for path in BUILT:
+    bindings = {binding_path(key): key for key in digests}
+    for path in (*bindings, *CONTACT_SETS):
         result[path] = local_bytes(PLUGIN + path)
+        if path in bindings:
+            key = bindings[path]
+            native(result[path], key, digests[key])
         require(not any(sensitive(result[path].decode(errors='replace'), path)), 'private-build-data')
-    native(result[NODE], digest)
     return {'package/' + key: data for key, data in result.items()}
 
 
@@ -378,7 +449,7 @@ def archive(blob, expected):
         require(0 <= entry.size <= LIMIT and entry.size == len(expected[name]), 'tar-size')
         require(not (entry.uid or entry.gid or entry.uname or entry.gname or entry.linkname)
                 and entry.mtime == EPOCH and not any(header[265:329]), 'tar-metadata')
-        require(entry.mode == (0o755 if name == 'package/' + NODE else 0o644), 'tar-mode')
+        require(entry.mode == (0o755 if name.removeprefix('package/') in BINDINGS else 0o644), 'tar-mode')
         start = offset + 512
         end = start + entry.size
         offset = (end + 511) // 512 * 512
@@ -388,11 +459,13 @@ def archive(blob, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--tgz')
-    parser.add_argument('--node-sha256')
+    parser.add_argument('--tgz', type=Path)
+    parser.add_argument('--node-sha256', action='append', default=[], metavar='KEY=SHA256',
+                        help='Required once per shipped binding with --tgz.')
     parser.add_argument('--strict', action='store_true', help='Strict checking is always enabled.')
     args = parser.parse_args()
     require(not args.node_sha256 or args.tgz, 'digest-without-package')
+    require(not args.tgz or args.node_sha256, 'missing-binding-digest')
     head = git('rev-parse', '--verify', 'HEAD').strip().decode()
     files = tree(head)
     findings = Counter(rule for _, rule in inspect(files))

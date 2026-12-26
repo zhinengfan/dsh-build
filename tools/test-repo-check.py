@@ -33,6 +33,18 @@ def package(data=b'good', name='package/a', **overrides):
     return buf.getvalue()
 
 
+def macho(cpu, kind=6):
+    header = struct.pack('<8I', 0xfeedfacf, cpu, 0, kind, 2, 144, 0, 0)
+    return header + b''.join(struct.pack('<II16s16xQQ16x', 25, 72, name, 0, 32)
+                             for name in [b'__TEXT', b'__LINKEDIT']) + b'_napi_register_module_v1'
+
+
+def elf(cpu, kind=3):
+    header = struct.pack('<16sHHIQQQI6H', b'\x7fELF\x02\x01\x01', kind, cpu, 1, 0, 64, 120, 0,
+                         64, 56, 1, 64, 2, 1)
+    return header + bytes(56 + 128) + b'napi_register_module_v1'
+
+
 class Check(unittest.TestCase):
     def test_commit_and_dirty_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,8 +52,8 @@ class Check(unittest.TestCase):
                 subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
                                 *args], cwd=tmp, check=True, capture_output=True)
 
-            def check(expected, code=1):
-                result = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            def check(expected, *args, code=1):
+                result = subprocess.run([sys.executable, '-B', str(CHECK), *args], cwd=tmp, capture_output=True)
                 self.assertEqual(result.returncode, code)
                 self.assertTrue(expected in result.stdout)
                 self.assertFalse(secret in result.stdout + result.stderr)
@@ -58,7 +70,9 @@ class Check(unittest.TestCase):
             git('add', '.')
             check(b'dirty-tree')
             git('commit', '-qm', 'clean')
-            check(b'checked', 0)
+            check(b'checked', code=0)
+            check(b'missing-binding-digest', '--tgz', 'fixture.tgz')
+            check(b'digest-without-package', '--node-sha256', 'darwin-arm64=' + 'a' * 64)
             path.write_bytes(b'// Owner')
             check(b'dirty-tree')
             git('commit', '-qam', 'process')
@@ -117,6 +131,13 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         for i, case in enumerate(cases):
             with self.subTest(i=i):
                 self.assertTrue(list(gate['sensitive'](case, 'a.ts')))
+        binding = binding_path('linux-x64-gnu')
+        for root in ('home/runner', 'home/builder', '__w', 'root/.cargo', 'root/.rustup', 'github/workspace'):
+            with self.subTest(root=root):
+                self.assertIn('private-reference', gate['sensitive'](f'/{root}/src/lib.rs', binding))
+        self.assertIn('private-reference', gate['sensitive'](str(Path.cwd() / 'src/lib.rs'), binding))
+        self.assertIn('secret', gate['sensitive']('sk-' + tail, binding))
+        self.assertIn('license-contacts', gate['sensitive']('fixture', 'native/CARGO_LICENSES.txt'))
 
     def test_metadata(self):
         def rejects(files, rule):
@@ -149,6 +170,13 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
 
         self.assertEqual(rules(plugin), [])
         self.assertEqual(rules({**plugin, 'version': '1.2.3-rc.0+build.1'}), [])
+        bindings = [binding_path(key) for key in TARGETS]
+        multi = dict(plugin, files=bindings, os=['darwin', 'linux'], cpu=['arm64', 'x64'])
+        self.assertEqual(rules(dict(multi, dsh={'bundle': {'platforms': ['darwin', 'linux']}})), [])
+        for extra in (bindings[0], binding_path('unknown'), 'native/*.node', '**/*'):
+            self.assertIn('public-package', rules(dict(multi, files=bindings + [extra])))
+        self.assertIn('public-package', rules(dict(multi, dsh={'bundle': {'platforms': ['darwin']}})))
+        self.assertIn('install-hook', rules(dict(plugin, scripts={})))
         for name in ('scripts/host/package.json', gate['PLUGIN'] + 'lib/nested/package.json',
                      'third_party/example/package.json'):
             self.assertIn('public-package', rules({}, name))
@@ -156,7 +184,7 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             self.assertEqual(rules({'private': True}, name), [])
         for value in (True, False, None, 0):
             self.assertIn('public-package', rules({**plugin, 'private': value}))
-        for key, value in [('name', 'other'), ('os', ['linux']), ('cpu', ['arm64', 'x64']),
+        for key, value in [('name', 'other'), ('os', ['linux']), ('cpu', ['arm64', 'arm64']),
                            ('homepage', 'https://example.org'), ('bugs', {'url': 'https://example.org'}),
                            ('license', 'MIT'), ('engines', {'node': '>=24'}),
                            ('keywords', []), ('keywords', [' ']), ('keywords', 'dsh'),
@@ -285,8 +313,11 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
                 gate['archive'](bad, expected)
         with self.assertRaises(ValueError):
             gate['archive'](blob, {**expected, 'package/b': b''})
-        with self.assertRaises(ValueError):
-            gate['archive'](package(name='package/' + gate['NODE']), {'package/' + gate['NODE']: b'good'})
+        for key in TARGETS:
+            name = 'package/' + binding_path(key)
+            gate['archive'](package(name=name, mode=0o755), {name: b'good'})
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'tar-mode'):
+                gate['archive'](package(name=name, mode=0o644), {name: b'good'})
 
     def test_size_limit(self):
         with patch.dict(gate['archive'].__globals__, LIMIT=8192):
@@ -303,15 +334,79 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             with self.assertRaises(ValueError):
                 gate['local_bytes'](root / 'alias/a')
 
-    def test_binding(self):
-        header = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, 6, 2, 144, 0, 0)
-        with self.assertRaises(ValueError):
-            gate['native'](header[:8])
-        data = header + b''.join(struct.pack('<II16s16xQQ16x', 25, 72, name, 0, 32)
-                                for name in [b'__TEXT', b'__LINKEDIT']) + b'napi_register_module_v1'
-        gate['native'](data, hashlib.sha256(data).hexdigest())
-        with self.assertRaises(ValueError):
-            gate['native'](data, '0' * 64)
+    def test_binding_digests(self):
+        keys = ['darwin-arm64', 'linux-x64-gnu']
+        arm = macho(0x0100000c)
+        a, b = (hashlib.sha256(data).hexdigest() for data in (arm, elf(62)))
+        first, second = f'{keys[0]}={a}', f'{keys[1]}={b}'
+        parse = gate['binding_digests']
+        self.assertEqual(parse(keys, [second, first]), {'darwin-arm64': a, 'linux-x64-gnu': b})
+        for values in ([], [a], [first], [first, first, second], [first, second, 'darwin-x64=' + a],
+                       [first, 'linux-x64=' + b], [first, second[:-1]], [first, second + '=']):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                parse(keys, values)
+        swapped = parse(keys, [f'{keys[0]}={b}', f'{keys[1]}={a}'])
+        with self.assertRaisesRegex(ValueError, 'binding-digest'):
+            gate['native'](arm, keys[0], swapped[keys[0]])
+
+    def check_binding(self, key, data, outputs):
+        def tool(*args):
+            self.assertEqual(Path(args[-1]).read_bytes(), data)
+            return outputs[args[:-1]]
+
+        with patch.dict(gate['native'].__globals__, tool=tool):
+            gate['native'](data, key, hashlib.sha256(data).hexdigest())
+
+    def test_macho(self):
+        command = ('llvm-objdump', '--macho', '--exports-trie')
+        export = '0x003BBA1C  _napi_register_module_v1'
+        for key, cpu in [('darwin-arm64', 0x0100000c), ('darwin-x64', 0x01000007)]:
+            self.check_binding(key, macho(cpu), {command: 'Exports trie:\n' + export + '\n'})
+        data = macho(0x0100000c)
+        for bad in (data[:8], data[:64], macho(0x01000007), macho(0x0100000c, 2), elf(183),
+                    data.replace(b'__LINKEDIT', b'__LINKXXXX')):
+            with self.assertRaises(ValueError):
+                self.check_binding('darwin-arm64', bad, {})
+        for output in ('', export + '_extra', 'U _napi_register_module_v1',
+                       '[re-export] _napi_register_module_v1 (from other)', export + ' [re-export]'):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, 'binding-export'):
+                self.check_binding('darwin-arm64', data, {command: output})
+
+    def test_elf(self):
+        symbols, versions, dynamic = [('readelf', '-W', flag) for flag in ('--dyn-syms', '--version-info', '--dynamic')]
+        export = '  2: 0000000000001300 11 FUNC GLOBAL DEFAULT 8 napi_register_module_v1'
+        needs = ("Version needs section '.gnu.version_r' contains 1 entry:\n  0x0008: Name: GLIBC_2.17\n"
+                 "  0x0010: Name: GLIBC_2.36  Flags: none\n  0x0020: Name: GLIBC_2.9  Flags: none\n"
+                 "  0x0030: Name: GLIBCXX_3.4.39  Flags: none\n")
+        outputs = {symbols: export, versions: needs + "Version definition section '.gnu.version_d':\n Name: GLIBC_9.0",
+                   dynamic: ' 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]\n'}
+        for key, cpu in [('linux-x64-gnu', 62), ('linux-arm64-gnu', 183)]:
+            self.check_binding(key, elf(cpu), outputs)
+        data = elf(62)
+        for bad in (data[:8], data[:120], elf(183), elf(62, 2), macho(0x01000007),
+                    data[:4] + b'\x01' + data[5:], data[:5] + b'\x02' + data[6:]):
+            with self.assertRaises(ValueError):
+                self.check_binding('linux-x64-gnu', bad, {})
+        for output in ('', export + '_extra', export.replace(' 8 ', ' UND '), export.replace('FUNC', 'OBJECT'),
+                       export.replace('GLOBAL', 'WEAK'), export.replace('DEFAULT', 'HIDDEN')):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, 'binding-export'):
+                self.check_binding('linux-x64-gnu', data, {symbols: output})
+        for version in ('2.39', '2.36.1', '2.100'):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'glibc-version'):
+                self.check_binding('linux-x64-gnu', data, {**outputs, versions: needs.replace('2.36', version)})
+        origin = '(RUNPATH) Library runpath: [$ORIGIN]'
+        self.check_binding('linux-x64-gnu', data, {**outputs, dynamic: outputs[dynamic] + origin})
+        for tag in ('(NEEDED) Shared library: [libnode.so.115]', '(NEEDED) Shared library: [/tmp/lib.so]',
+                    '(RPATH) Library rpath: [/tmp/lib]', '(RUNPATH) Library runpath: [/build/lib]',
+                    '(RUNPATH) Library runpath: [/tmp/build:[$ORIGIN]'):
+            with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, 'binding-(dependency|rpath)'):
+                self.check_binding('linux-x64-gnu', data, {**outputs, dynamic: outputs[dynamic] + tag})
+
+    def test_missing_native_tools(self):
+        with patch('shutil.which', return_value=None):
+            for name in ('llvm-objdump', 'readelf'):
+                with self.assertRaisesRegex(ValueError, 'missing-' + name):
+                    gate['tool'](name, '--version')
 
 
 if __name__ == '__main__':

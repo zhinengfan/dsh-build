@@ -24,6 +24,24 @@ test('copy uses the platform command without a shell and forwards exact text', a
   assert.deepEqual(calls, [{ command: 'pbcopy', args: [], input: '原样\ntext' }]);
 });
 
+test('Linux copy tries wl-copy first and falls back to xclip only on failure', async () => {
+  const text = '原样\ntext';
+  for (const succeeds of ['wl-copy', 'xclip']) {
+    const calls: Array<{ command: string; args: string[]; input: string }> = [];
+    const result = await copyTextForUser(text, {
+      platform: 'linux',
+      run: async (command, args, input) => {
+        calls.push({ command, args, input });
+        return command === succeeds;
+      },
+    });
+    const expected = [{ command: 'wl-copy', args: [], input: text }];
+    assert.deepEqual(result, { kind: 'clipboard' });
+    assert.deepEqual(calls, succeeds === 'wl-copy' ? expected
+      : [...expected, { command: 'xclip', args: ['-selection', 'clipboard'], input: text }]);
+  }
+});
+
 test('copy fallback is recoverable, exact, and mode 0600', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-build-copy-test-'));
   try {

@@ -216,3 +216,8 @@ test('native loader reads one Linux report and loads only the shipped file by ab
   assert.equal(dlopen.mock.callCount(), 1);
   assert.equal(dlopen.mock.calls[0]?.arguments[1], realpathSync(file));
 });
+
+test('Linux clipboard helpers receive display variables without credentials', () => {
+  const display = { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/user/1000' };
+  assert.deepEqual(helperEnv({ ...display, MODEL_API_KEY: 'fixture', ORCA_TOKEN: 'fixture' }), display);
+});
