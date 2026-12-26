@@ -3464,11 +3464,11 @@ fn shell_and_todo_and_copy_wording_are_consistent() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("复制区块") && text.contains("复制文档"),
+        text.contains("复制本段") && text.contains("复制全文"),
         "{text}"
     );
     assert!(
-        !text.contains("复制本段") && !text.contains("复制全文"),
+        !text.contains("复制区块") && !text.contains("复制文档"),
         "{text}"
     );
     let scope = reader.copy_viewer_whole_block().unwrap().scope;
