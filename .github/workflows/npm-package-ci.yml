@@ -1,7 +1,6 @@
 name: npm package CI
 
 on:
-  pull_request:
   'workflow_dispatch':
     inputs:
       full:
@@ -10,10 +9,6 @@ on:
         default: true
 
 permissions: { contents: read }
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -29,45 +24,27 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.13'
       - id: select
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           FULL: ${{ inputs.full }}
         run: |
           python3 -B - >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os, subprocess
+          import json, os
           from pathlib import Path
           from tools.native_targets import TARGETS, shipping_targets
 
-          plugin = 'packages/dsh-build-plugin/'
-          text = {'LICENSE', 'NOTICE', '.github/workflows/repo-check.yml', plugin + 'lib/THIRD_PARTY_LICENSES.txt'}
-          full = os.environ['FULL'] == 'true'
-          if os.environ['GITHUB_EVENT_NAME'] == 'pull_request':
-              changes = subprocess.check_output(['git', 'diff', '--name-only', '--no-renames', '-z',
-                                                 os.environ['BASE_SHA'], 'HEAD', '--'])
-              paths = [os.fsdecode(p) for p in changes.split(b'\0') if p]
-              if all(p in text or p.startswith(('docs/', 'crates/dsh-build-tui/licenses/'))
-                     or (p.endswith('.md') and not p.startswith(plugin + 'lib/')) for p in paths):
-                  print('scope=text')
-                  raise SystemExit
-              full = any(p.startswith(('tools/', 'scripts/', '.cargo/', '.github/workflows/', plugin + 'scripts/',
-                                       plugin + 'src/native.', plugin + 'lib/native.'))
-                         or Path(p).name in {'.nvmrc', 'package.json', 'package-lock.json', 'pnpm-lock.yaml',
-                                             'pnpm-workspace.yaml', 'Cargo.toml', 'Cargo.lock', 'build.rs'} for p in paths)
-          shipping = shipping_targets(json.loads(Path(plugin + 'package.json').read_bytes()))
-          keys = TARGETS if full else {'darwin-arm64', 'linux-x64-gnu'}
+          shipping = shipping_targets(json.loads(Path('packages/dsh-build-plugin/package.json').read_bytes()))
+          keys = TARGETS if os.environ['FULL'] == 'true' else {'darwin-arm64', 'linux-x64-gnu'}
           print('scope=package' if set(shipping) <= set(keys) else 'scope=native')
           print('builds=' + json.dumps([dict(key=k, runner=t.runner) for k, t in TARGETS.items() if k in keys]))
           PY
 
   native:
     needs: plan
-    if: needs.plan.outputs.builds != ''
     strategy:
       fail-fast: false
       matrix:
@@ -233,14 +210,9 @@ jobs:
           KEY: ${{ matrix.key }}
           NODE_SHA: ${{ matrix.sha256 }}
         run: |
-          # Only the loader that returns null on failure lacks controlled error exits.
-          set --
-          if [[ "$(git hash-object packages/dsh-build-plugin/lib/native.js)" == 72e60dd8502f66ca3e90f88a8b308a326d100fa8 ]]; then
-            set -- --skip-negative-loader
-          fi
           python3 -B tools/test-installed-package.py --tgz "$RUNNER_TEMP/package/"*.tgz --expected-sha256 "$TGZ_SHA" \
             --expected-integrity "$TGZ_SRI" --target-key "$KEY" --node-sha256 "$NODE_SHA" \
-            --dsh-bin "$(command -v dsh)" "$@"
+            --dsh-bin "$(command -v dsh)"
 
   package:
     needs: [plan, native, pack, smoke]
@@ -255,7 +227,6 @@ jobs:
         run: |
           test "${{ needs.plan.result }}" = success
           case "$SCOPE" in
-            text) test "$RESULTS" = 'skipped skipped skipped' ;;
             native) test "$RESULTS" = 'success skipped skipped' ;;
             package) test "$RESULTS" = 'success success success' ;;
             *) exit 1 ;;

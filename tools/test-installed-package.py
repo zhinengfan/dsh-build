@@ -155,9 +155,6 @@ def smoke(args, root):
 
     for sig in (None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         terminal(root, env, dsh, sig)
-    if args.skip_negative_loader:
-        print('negative loader checks skipped')
-        return
     for code in ('E_NATIVE_MISSING', 'E_NATIVE_DLOPEN'):
         copy = root / code
         isolated = environment(copy, dsh)
@@ -185,7 +182,6 @@ if __name__ == '__main__':
     parser.add_argument('--node-sha256', required=True)
     parser.add_argument('--dsh-bin', type=Path,
                         default=Path(__file__).resolve().parents[1] / 'scripts/host/node_modules/.bin/dsh')
-    parser.add_argument('--skip-negative-loader', action='store_true')
     try:
         with tempfile.TemporaryDirectory(prefix='mp-smoke-') as tmp:
             smoke(parser.parse_args(), Path(tmp).resolve())

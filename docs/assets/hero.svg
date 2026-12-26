@@ -4,7 +4,7 @@
   <g font-family="Menlo, Consolas, monospace">
     <text x="52" y="93" font-size="66" font-weight="bold" fill="#f4f8ff">dsh-build</text>
     <text x="54" y="151" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="29" fill="#86e4cf">在终端里恢复会话、检查改动、审批命令</text>
-    <text x="55" y="205" font-size="19" fill="#c2d2e7">Rust Ratatui · TypeScript / Cordis · macOS arm64</text>
+    <text x="55" y="205" font-size="19" fill="#c2d2e7">Rust Ratatui · TypeScript / Cordis · Node-API</text>
   </g>
   <g fill="none" stroke-width="2" stroke-linejoin="round">
     <rect x="788" y="40" width="232" height="172" rx="14" fill="#16293c" stroke="#486482"/>

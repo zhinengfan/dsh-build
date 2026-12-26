@@ -1,12 +1,13 @@
 # 从源码构建和试装 dsh-build
 
-日常使用请按[首页说明](../README.md)从 npm 安装。本页介绍如何从源码构建、打包和试装插件，供二次开发使用。
+Apple Silicon Mac 可按[首页说明](../README.md)安装 npm 试用版。开发时可在[支持的平台](../README.md#支持环境)构建本机模块。试装完整候选包请使用 CI 生成的 `.tgz`。
 
 ## 编译与打包
 
-在 Apple Silicon Mac 上准备 Git、Xcode 命令行工具、`lipo`、`codesign`、`mise` 和 Python。准备支持 Rust 2024 的 Cargo 和 `rustc`。打包时，`mise exec` 使用的 Rust 工具链必须包含 `share/doc/rust/COPYRIGHT-library.html`。
+准备 Git、`mise`、Cargo 和 `rustc`。CI 使用 Rust `1.100.1`。[仓库检查脚本](../CONTRIBUTING.md)需要 Python `3.11+`。Node.js 和 Rust 的目标架构须与本机一致。
 
-运行[仓库检查脚本](../CONTRIBUTING.md)需要 Python `3.11+`，可用 `mise` 安装的 `3.12.13`。
+- macOS 需要 Xcode 命令行工具，包括 `lipo`、`otool` 和 `codesign`。
+- GNU Linux 需要 glibc ≥ 2.36、C 编译工具链和 binutils 提供的 `readelf`。
 
 在 Bash 或 zsh 中克隆仓库。后续命令都从仓库根目录开始。
 
@@ -14,39 +15,41 @@
 git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 ```
 
-构建会联网安装锁定的依赖，并更新 Git 跟踪的 `packages/dsh-build-plugin/lib/`。宿主脚本会准备 DSH 和 pnpm `12.21.0`。先确认版本输出为 `0.3.0-rc.5`，不符时停止。
+### 构建本机模块
+
+构建会联网安装锁定的依赖，并更新 Git 跟踪的 `packages/dsh-build-plugin/lib/`。宿主脚本会准备 DSH 和 pnpm `12.21.0`。
 
 ```sh
 (
 	set -euo pipefail
-	mise install node@24.22.3
-	scripts/host/run dsh --version
-)
-```
-
-编译插件并签名。最后一行会打印生成的包路径。
-
-```sh
-(
-	set -euo pipefail
-	mkdir -p .artifacts/release
+	mise install node@24.22.3 python@3.12.13
+	export PATH="$(mise where python@3.12.13)/bin:$PATH"
+	test "$(scripts/host/run dsh --version)" = 0.3.0-rc.5
 	cd packages/dsh-build-plugin
 	../../scripts/host/run pnpm install --frozen-lockfile
 	../../scripts/host/run pnpm link:host
+	../../scripts/host/run pnpm typecheck
 	../../scripts/host/run pnpm build
-	(cd ../../crates/dsh-build-tui && cargo build --release --locked)
-	cp ../../crates/dsh-build-tui/target/release/libdsh_build_tui.dylib native/dsh_build_tui.darwin-arm64.node
-	codesign -f -s - native/dsh_build_tui.darwin-arm64.node
-	../../scripts/host/run pnpm pack --pack-destination ../../.artifacts/release
-	cd ../..
-	test -f .artifacts/release/dsh-build-tui-0.1.0-alpha.0.tgz
-	printf '%s\n' "$PWD/.artifacts/release/dsh-build-tui-0.1.0-alpha.0.tgz"
+	../../scripts/host/run pnpm test
+	../../scripts/host/run scripts/build-native.sh release
 )
 ```
 
+[构建脚本](../packages/dsh-build-plugin/scripts/build-native.sh)只构建本机目标。`pnpm test` 调用 `scripts/build-native.sh debug`，将测试模块写入 `.test-dist/tui.node`。`release` 将模块写入 `native/dsh_build_tui.<key>.node`，输出 SHA-256。macOS 上脚本还会签名、验证签名并输出 CDHash。
+
+### CI 合包
+
+不要用单机产物运行 `pnpm pack`。[npm package CI](../.github/workflows/npm-package-ci.yml) 在完整矩阵中执行以下步骤。
+
+1. CI 在各目标平台运行 `packages/dsh-build-plugin/scripts/build-native.sh release`。脚本把依赖图写入 `DSH_NATIVE_GRAPHS` 指定目录的 `<key>.json`。Linux 使用 glibc 2.36 的 Debian Bookworm 构建环境。
+2. [合包脚本](../tools/package-manifest.py)核对提交、工具链和构建记录，按[插件清单](../packages/dsh-build-plugin/package.json)收集四份模块。它把 `DSH_NATIVE_GRAPHS` 指向汇总后的依赖图目录，只运行一次 `pnpm pack`。`prepack` 核对各目标的依赖图和模块摘要，合并[许可声明](Reference/01-source-ledger.md#依赖和许可证)。
+3. 合包脚本用 `tools/repo-check.py --tgz` 和每个目标的 SHA-256 检查归档，生成 `manifest.json` 和 `SHA256SUMS`。四个目标分别在隔离 profile 中安装并启动同一份 `.tgz`。
+
 ## 安装与卸载
 
-在交互终端中用独立的 `DSH_HOME` 试装本地 `.tgz`。启动前先看[安全说明](../SECURITY.md)。
+只试装时，克隆仓库并在仓库根目录运行 `mise install node@24.22.3` 即可，无需编译本机模块。
+
+将可信的 CI 产物 `dsh-build-tui` 解压到空目录 `.artifacts/release/`。在该目录运行 `shasum -a 256 -c SHA256SUMS`（macOS）或 `sha256sum -c SHA256SUMS`（Linux），确认 `.tgz` 和 `manifest.json` 的摘要匹配。回到仓库根目录，用独立的 `DSH_HOME` 试装。启动前先看[安全说明](../SECURITY.md)。
 
 - 应用内拖选或双击选词默认自动复制。远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板。插件不用该协议读取剪贴板。要关闭自动复制，在 `/display` 的**环境**中关闭**选中后自动复制**并保存。英文界面中，该选项是 **Terminal** 下的 **Copy on select**。
 - 发送消息可能把内容传给模型服务并产生费用。首次检查只用 `/display` 打开**消息显示**面板，无需登录。
@@ -61,12 +64,14 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 ```sh
 (
 	set -euo pipefail
-	test -f .artifacts/release/dsh-build-tui-0.1.0-alpha.0.tgz
+	set -- "$PWD"/.artifacts/release/*.tgz
+	test "$#" -eq 1
+	test -f "$1"
 	DSH_HOME=$(mktemp -d)
 	test -n "$DSH_HOME" && test -d "$DSH_HOME" || exit 1
 	export DSH_HOME
 	printf 'DSH_HOME=%s\n' "$DSH_HOME"
-	scripts/host/run dsh plugin --profile demo add "file:$PWD/.artifacts/release/dsh-build-tui-0.1.0-alpha.0.tgz"
+	scripts/host/run dsh plugin --profile demo add "file:$1"
 	scripts/host/run dsh --profile demo
 )
 ```

@@ -27,9 +27,24 @@ dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。�
 
 ### 支持环境
 
-公开试用版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 目前仅支持 Apple Silicon Mac（`darwin arm64`）。需要原生 arm64 版 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
+**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码构建的完整候选包沿用同一版本号，按 Node.js 的平台和架构选择以下模块。
+
+| 运行环境 | 原生模块 |
+|---|---|
+| Apple Silicon Mac | `darwin-arm64` |
+| Intel Mac | `darwin-x64` |
+| Linux x64（Debian、Ubuntu、Arch Linux、Omarchy），glibc ≥ 2.36 | `linux-x64-gnu` |
+| Linux arm64，glibc ≥ 2.36 | `linux-arm64-gnu` |
+
+Windows 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，按架构使用 `linux-*-gnu` 模块。暂不支持原生 PowerShell、cmd 或使用 musl 的 Linux（如 Alpine）。
+
+在 Linux 或 WSL 中运行 `node -p "process.report.getReport().header.glibcVersionRuntime"`，确认 Node.js 检测到的 glibc 版本至少为 `2.36`。
+
+使用与目标架构一致的 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
 
 仅用于交互终端。**请勿装入 Web 或后台服务使用的 profile。** 标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。
+
+以下步骤仅适用于在 Apple Silicon Mac 上安装 npm 版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui)。Intel Mac 和 Linux 用户如有可信的四目标候选包，可按[隔离试装说明](docs/development.md#安装与卸载)安装。
 
 ### 安装 DSH 和 pnpm
 
@@ -87,7 +102,9 @@ npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
 
 ## 升级与卸载
 
-先退出 DSH。升级时，把[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
+先退出 DSH。升级前，确认目标版本包含当前平台的模块。把[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
+
+Intel Mac 和 Linux 首次试装没有旧版可回退。要撤销试装，[从隔离 profile 卸载插件](docs/development.md#卸载)或恢复原来的隔离 profile。
 
 卸载时使用原 profile 名。以下命令只移除插件，保留数据目录。
 
@@ -97,8 +114,9 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 
 ## 安全与隐私
 
+- Linux 默认用[终端粘贴文本](docs/Reference/input.md#粘贴文本)。应用直接收到 `Ctrl+V` 时不会读取剪贴板中的文本或图片。
 - 应用内拖选或双击选词默认自动复制。要关闭，打开 `/display`，在**环境**中关闭**选中后自动复制**并保存。英文界面对应 **Terminal** 下的 **Copy on select**。
-- 远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板。插件不会通过 OSC 52 读取剪贴板。
+- Linux 本机复制时依次尝试 `wl-copy`、`xclip`。在 SSH 或 tmux 中，或本机复制不可用时，插件通过 [OSC 52](docs/Reference/reading.md#复制指定回合或选区) 请求终端写入剪贴板，不通过它读取剪贴板。
 - 发送消息可能把内容传给模型服务并产生费用。
 - `DSH_HOME` 只隔离配置和数据。工具仍能按你的权限读写项目文件、执行命令。详见[安全说明](SECURITY.md)。
 
@@ -106,7 +124,7 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 
 - [操作索引](docs/README.md) · [输入与附件](docs/Reference/input.md) · [快捷键与审批](docs/Reference/keyboard.md#工具审批) · [提交队列](docs/Reference/queue.md)
 - [会话与分支](docs/Reference/sessions.md) · [时间线与阅读器](docs/Reference/reading.md) · [计划与任务](docs/Reference/tasks.md) · [用户终端](docs/Reference/terminal.md)
-- [架构](docs/architecture.md) · [开发指南](docs/development.md) · [参与开发](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
+- [架构](docs/architecture.md) · [开发指南](docs/development.md)（本机构建、CI 合包和 `.tgz` 试装） · [参与开发](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
 ![DSH 从会话日志恢复历史，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
 
