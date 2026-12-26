@@ -8,11 +8,11 @@ Cordis 在 DSH 进程内加载此插件。插件从会话日志（Session Log）
 
 ## 构建与启动
 
-在 Apple Silicon Mac 上[准备工具链](../../README.md#编译与打包)。构建会更新 Git 跟踪的 `lib/`。先保存需要保留的改动。
+在 Apple Silicon Mac 上[准备工具链](../../docs/development.md#编译与打包)。构建会更新 Git 跟踪的 `lib/`。先保存需要保留的改动。
 
 在仓库内构建，让 Cargo 读取 `.cargo/config.toml`。若设置了 `RUSTC_WRAPPER`，须确保仍执行 `scripts/remap-rustc.sh`。切换构建环境后用新的构建目录，避免复用带本机路径的旧依赖。
 
-[编译与打包](../../README.md#编译与打包)列出完整命令。`pnpm pack` 调用[打包脚本](scripts/pack-notices.py)检查架构和签名，并准备[许可声明](../../docs/Reference/01-source-ledger.md#依赖和许可证)。
+[编译与打包](../../docs/development.md#编译与打包)列出完整命令。`pnpm pack` 调用[打包脚本](scripts/pack-notices.py)检查架构和签名，并准备[许可声明](../../docs/Reference/01-source-ledger.md#依赖和许可证)。
 
 单独开发插件时，在本目录运行 `../../scripts/host/run pnpm install --frozen-lockfile` 和 `../../scripts/host/run pnpm link:host`。之后用同一 pnpm 入口运行 `typecheck`、`test` 和 `build`。可选 peer 链接到本工作树 DSH 加载的同一模块实例。版本以[依赖声明](package.json)和[来源台账](../../docs/Reference/01-source-ledger.md)为准。`pnpm-workspace.yaml` 关闭 peer 自动安装，避免引入第二份宿主包。
 
