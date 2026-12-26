@@ -107,3 +107,8 @@ test('native discovery rejects wrong architectures and linked bindings', t => {
   symlinkSync(other, join(dir, expectedArtifactName()));
   assert.equal(findNativeArtifact(dir), null);
 });
+
+test('Linux clipboard helpers receive display variables without credentials', () => {
+  const display = { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/user/1000' };
+  assert.deepEqual(helperEnv({ ...display, MODEL_API_KEY: 'fixture', ORCA_TOKEN: 'fixture' }), display);
+});
