@@ -1,54 +1,53 @@
 # dsh-build
 
-![dsh-build 终端插件，支持恢复会话、检查改动和审批命令](docs/assets/hero.svg)
+**Native Rust TUI for DeepSeek Harness.**
 
-dsh-build 是为终端编程用户独立维护的 DeepSeek Harness (DSH) 非官方界面插件。项目与 DeepSeek、xAI 均无官方关联。
+![dsh-build 的原生 Rust 终端界面，可在 DeepSeek Harness 中恢复会话、检查改动和审批命令](docs/assets/hero.svg)
 
-| 想做什么 | 入口 | 界面反馈 |
-|---|---|---|
-| [继续对话](docs/Reference/sessions.md) | 按 `Ctrl+R`，或在空输入框中输入 `/resume` | 打开会话列表，可按项目筛选。`Ctrl+R` 保留草稿。 |
-| [检查改动](docs/Reference/reading.md) | `/diff` | 文件列表中按 `s` 切换是否仅显示已暂存的文件。 |
-| [审批工具请求](docs/Reference/keyboard.md#工具审批) | 审批卡获得焦点后按 `Ctrl+F` | 有参数预览时展开或收起。按 `1` 立即允许一次，按 `2` 立即拒绝。 |
-| [选择模型](docs/Reference/settings.md) | `/model` | 授权后，选择器列出可用的供应商和模型。 |
-| [查看待发消息](docs/Reference/queue.md) | `/queue` | 显示队列或空队列提示。 |
+dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。这款非官方插件独立维护，与 DeepSeek、xAI 和 Orca 均无官方关联。
 
-## 支持环境
+[快速开始](#通过-npm-安装并启动) · [操作索引](docs/README.md) · [架构](docs/architecture.md)
 
-- 目前仅支持 Apple Silicon Mac（`darwin arm64`）。暂不提供 Intel Mac、Linux 或 Windows 的原生模块。
-- 使用原生 arm64 版 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
-- 只在交互终端中使用。标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。**请勿装入 Web 或后台服务使用的 profile。**
+**原生 Rust 渲染。** TypeScript（Cordis）和 Rust（Ratatui）在同一个 DSH 进程内通过 Node-API 直连，不经 HTTP 或 JSON-RPC。Rust 处理输入和绘制，打字、滚动都跟手。
+
+**只做 DSH 的终端界面。** 打开就是对话和输入框。写代码时，审批请求单独显示，命令和补丁按需展开。
+
+**一份 Session Log，四种显示方式。** dsh-build 与 DSH 共用会话日志，把日志事件直接映射到时间线。权限和持久化由 DSH 管理，插件不另建历史库。用 [`/display`](docs/Reference/settings.md#显示内容) 调整全屏时间线的[显示密度和可见项](docs/Reference/reading.md#工具和回合结果)。
+
+- **默认**把连续的常规操作折成一行，例如 `读取 × 6 · 执行 × 4 · 浏览 × 1`。出错时单独显示原因。
+- **详细**对齐操作目标和结果，展开可看单次调用和补丁。
+- **调试**按实际的 `step/start` 和 `step/end` 逐次还原调用链，展开可查调用标识、参数和返回值。
+- **自定义**可逐项勾选要显示的内容。
+
+**原生适配 Orca。** 在本机 Orca 工作区，从 [`/diff`](docs/Reference/reading.md#在-orca-中打开文件) 或回合末尾的**工具记录**、**工作区变更**、**交付文件**中选中文件。按 `Enter` 打开并聚焦 Git Diff，按 `o` 打开并聚焦原文件。在已确认的非 Git 工作区，两个键都打开并聚焦原文件。把 [Orca 截图路径](docs/Reference/input.md#终端粘贴的是图片路径)单独粘贴到聊天框，可将截图转为图片附件发送。
+
+在时间线里拖选一段回复，按 `Alt+R` 就能引用到草稿。
 
 ## 通过 npm 安装并启动
 
-公开试用版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 已发布到 npm。GitHub 暂无 Release 或 Tag，请按 npm 上的精确版本安装。
+### 支持环境
+
+公开试用版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 目前仅支持 Apple Silicon Mac（`darwin arm64`）。需要原生 arm64 版 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
+
+仅用于交互终端。**请勿装入 Web 或后台服务使用的 profile。** 标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。
 
 ### 安装 DSH 和 pnpm
 
-先检查 Node.js，第一条命令应输出 `darwin arm64 v24.22.3`。如果已安装 DSH 和 pnpm，再运行后两条命令核对版本。
+先检查 Node.js，输出应为 `darwin arm64 v24.22.3`。
 
 ```sh
 node -p "[process.platform, process.arch, process.version].join(' ')"
-dsh --version
-pnpm --version
 ```
 
-如果 DSH 和 pnpm 的版本都符合要求，直接[安装插件并启动](#安装插件并启动)。还没安装时，在终端运行以下命令。
+已安装 DSH 和 pnpm 的话，用 `dsh --version` 和 `pnpm --version` 核对版本。版本匹配可直接[安装插件并启动](#安装插件并启动)。需要安装指定版本时，运行以下命令。
 
 ```sh
 npm install --global @deepseek-ai/dsh@0.3.0-rc.5 pnpm@12.21.0
 ```
 
-npm 12 默认拦截未经允许的安装脚本。即使 `pnpm --version` 能显示版本，DSH 调用 pnpm 时也可能报 `spawn ENOEXEC`。遇到这个错误，运行以下命令后重试安装插件。
-
-```sh
-npm rebuild --global --allow-scripts=pnpm pnpm
-```
-
-如果安装时加了 `--prefix <目录>`，把下面命令里的 `<目录>` 换成同一个路径，改用 `npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm`。
-
 ### 安装插件并启动
 
-在可信的项目目录中打开终端。首次安装时，给插件选一个未使用的独立配置名（profile）。下文以 `dshbuild` 为例，用其他名称时请一并替换。
+在可信的项目目录中打开终端。示例使用独立的配置名（profile）`dshbuild`。如果这个名称已被占用，把下文的 `dshbuild` 都换成新名称。
 
 ```sh
 dsh plugin --profile dshbuild add --save-exact @dsh-build/tui@0.1.0-alpha.0
@@ -57,19 +56,40 @@ dsh dshbuild
 
 以后在同一个 `DSH_HOME` 下运行 `dsh dshbuild` 即可启动。
 
+<details>
+<summary>安装插件时报 <code>spawn ENOEXEC</code></summary>
+
+npm 12 默认拦截未经允许的安装脚本。即使 `pnpm --version` 能显示版本，DSH 也可能无法调用 pnpm。按上文全局安装时，运行以下命令。
+
+```sh
+npm rebuild --global --allow-scripts=pnpm pnpm
+```
+
+如果安装 pnpm 时用了 `--prefix`，改用下面的命令，把 `<目录>` 换成当时的安装目录。
+
+```sh
+npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
+```
+
+然后重新运行插件安装命令。
+
+</details>
+
 ### 确认插件已加载
 
-无需登录。在聊天输入框中输入 `/display` 并按 `Enter`。看到**消息显示**（**Message display**）面板就说明插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
+无需登录。在聊天框输入 `/display` 并按 `Enter`，看到**消息显示**（**Message display**）面板就说明插件已加载。
+
+在**显示预设**一行按左右键切换默认、详细和调试。手动勾选显示项后，预设变为**自定义**。按 `Esc` 返回。要退出时输入 `/quit`。
 
 ### 首次对话（可选）
 
-用 [`/login`](docs/Reference/accounts.md) 授权模型供应商。只在掩码输入框中填写密钥。输入 `/model` 选择模型，核对工作目录、工具权限和计费后再发消息。
+用 [`/login`](docs/Reference/accounts.md) 授权模型供应商。只在掩码输入框中填写密钥。用 [`/model`](docs/Reference/settings.md) 选择模型，核对工作目录、工具权限和计费后再发消息。
 
 ## 升级与卸载
 
-先退出 DSH。升级时，将[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
+先退出 DSH。升级时，把[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
 
-以下命令只卸载插件，保留数据目录。
+卸载时使用原 profile 名。以下命令只移除插件，保留数据目录。
 
 ```sh
 dsh plugin --profile dshbuild remove @dsh-build/tui
@@ -77,18 +97,19 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 
 ## 安全与隐私
 
-- 应用内拖选或双击选词默认自动复制。远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板，不会通过该协议读取剪贴板。
-- 要关闭自动复制，打开 `/display`，在**环境**中关闭**选中后自动复制**并保存。英文界面对应 **Terminal** 下的 **Copy on select**。
+- 应用内拖选或双击选词默认自动复制。要关闭，打开 `/display`，在**环境**中关闭**选中后自动复制**并保存。英文界面对应 **Terminal** 下的 **Copy on select**。
+- 远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板。插件不会通过 OSC 52 读取剪贴板。
 - 发送消息可能把内容传给模型服务并产生费用。
-- `DSH_HOME` 只隔离配置和数据。工具仍能按你的权限读写项目文件和执行命令。详见[安全说明](SECURITY.md)。
+- `DSH_HOME` 只隔离配置和数据。工具仍能按你的权限读写项目文件、执行命令。详见[安全说明](SECURITY.md)。
 
 ## 文档与开发
 
-![宿主从会话日志恢复数据，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
+- [操作索引](docs/README.md) · [输入与附件](docs/Reference/input.md) · [快捷键与审批](docs/Reference/keyboard.md#工具审批) · [提交队列](docs/Reference/queue.md)
+- [会话与分支](docs/Reference/sessions.md) · [时间线与阅读器](docs/Reference/reading.md) · [计划与任务](docs/Reference/tasks.md) · [用户终端](docs/Reference/terminal.md)
+- [架构](docs/architecture.md) · [开发指南](docs/development.md) · [参与开发](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
-图示对应当前固定的 DSH `0.3.0-rc.5`，展示组件关系和数据流。
+![DSH 从会话日志恢复历史，Cordis 插件通过 Node-API 与 Rust 界面交换事件和操作，终端处理 OSC 52 写入请求](docs/assets/architecture.svg)
 
-- [操作索引](docs/README.md)收录[输入与附件](docs/Reference/input.md)、[计划与任务](docs/Reference/tasks.md)和[用户终端](docs/Reference/terminal.md)。
-- [架构](docs/architecture.md)解释会话恢复和终端交互。[来源与许可](docs/Reference/01-source-ledger.md)列出固定版本。
-- [开发指南](docs/development.md)介绍源码编译、本地打包和 `.tgz` 试装。
-- [参与开发](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [安全说明](SECURITY.md) · [Apache-2.0 许可证](LICENSE)
+## 许可
+
+dsh-build 采用 [Apache-2.0 许可证](LICENSE)。第三方组件及其许可见[来源与许可](docs/Reference/01-source-ledger.md)和[版权声明](NOTICE)。
