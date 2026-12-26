@@ -47,7 +47,6 @@
   },
   "dsh": {
     "bundle": {
-      "platforms": ["darwin", "linux"],
       "patch": ["./cordis.patch.yml", "./agent-presets.patch.yml"]
     }
   },
