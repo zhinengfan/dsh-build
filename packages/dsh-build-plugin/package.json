@@ -1,5 +1,5 @@
 {
-  "name": "@dsh-build/plugin",
+  "name": "@dsh-build/tui",
   "version": "0.1.0-alpha.0",
   "description": "dsh-build Cordis bundle: session events -> in-process Rust TUI binding, terminal actions -> DSH Agent.",
   "repository": {

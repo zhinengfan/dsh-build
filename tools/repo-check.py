@@ -232,7 +232,7 @@ def metadata(files):
             if plugin:
                 keywords = obj.get('keywords')
                 version = obj.get('version')
-                if ('private' in obj or obj.get('name') != '@dsh-build/plugin'
+                if ('private' in obj or obj.get('name') != '@dsh-build/tui'
                         or obj.get('homepage') != 'https://github.com/zhinengfan/dsh-build#readme'
                         or obj.get('bugs') != {'url': 'https://github.com/zhinengfan/dsh-build/issues'}
                         or obj.get('license') != 'Apache-2.0' or obj.get('engines') != {'node': '24.22.3'}

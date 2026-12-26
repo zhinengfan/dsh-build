@@ -49,7 +49,7 @@ import { ACCOUNT_FLOW_KEY } from './login.js';
 import { checkNativeEntries } from './login-native.js';
 /**
  * 插件自身的版本号（`package.json` 的 `version`）：从模块文件位置向上找
- * `name === '@dsh-build/plugin'` 的清单读取（name 校验防止走进宿主安装树的
+ * `name === '@dsh-build/tui'` 的清单读取（name 校验防止走进宿主安装树的
  * 清单）。lib/ 与 .test-dist/ 两种编译布局都在 6 跳内命中包根。
  */
 function pluginVersion() {
@@ -57,7 +57,7 @@ function pluginVersion() {
     for (let hops = 0; hops < 6; hops += 1) {
         try {
             const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-            if (manifest.name === '@dsh-build/plugin' && typeof manifest.version === 'string') {
+            if (manifest.name === '@dsh-build/tui' && typeof manifest.version === 'string') {
                 return manifest.version;
             }
         }

@@ -120,7 +120,7 @@ export interface WebServerSeam {
 
 /**
  * 插件自身的版本号（`package.json` 的 `version`）：从模块文件位置向上找
- * `name === '@dsh-build/plugin'` 的清单读取（name 校验防止走进宿主安装树的
+ * `name === '@dsh-build/tui'` 的清单读取（name 校验防止走进宿主安装树的
  * 清单）。lib/ 与 .test-dist/ 两种编译布局都在 6 跳内命中包根。
  */
 function pluginVersion(): string {
@@ -131,7 +131,7 @@ function pluginVersion(): string {
         name?: string;
         version?: string;
       };
-      if (manifest.name === '@dsh-build/plugin' && typeof manifest.version === 'string') {
+      if (manifest.name === '@dsh-build/tui' && typeof manifest.version === 'string') {
         return manifest.version;
       }
     } catch {

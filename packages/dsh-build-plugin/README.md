@@ -1,4 +1,4 @@
-# @dsh-build/plugin
+# @dsh-build/tui
 
 为 DeepSeek Harness（DSH）提供交互式终端界面，内置 Apple Silicon Mac 的原生模块。仅用于独立的终端 profile。请勿装入 Web 或后台服务使用的 profile，标准输出重定向时插件会退出宿主。
 
@@ -14,18 +14,20 @@ pnpm --version
 
 如果 npm 安装 pnpm 时拦截了安装脚本，`pnpm --version` 可能仍能运行，但 DSH 添加插件会报 `spawn ENOEXEC`。使用 npm 独立前缀安装时，确认 `$PREFIX` 指向该前缀后，用 `npm rebuild --global --prefix "$PREFIX" --allow-scripts=pnpm pnpm` 修复。
 
-确认版本匹配后，选择一个未使用的 profile 名称（以下用 `demo`）。试用版发布到 npm 后，按精确版本安装。
+如果要沿用装过旧版的 profile，请先运行 `dsh plugin --profile demo remove @dsh-build/plugin`，再安装 `@dsh-build/tui`，避免重复注册。将 `demo` 换成实际的 profile 名称。
+
+首次安装时，确认版本匹配并选择一个未使用的 profile 名称（以下用 `demo`）。试用版发布到 npm 后，按精确版本安装。
 
 ```sh
-dsh plugin --profile demo add --save-exact @dsh-build/plugin@0.1.0-alpha.0
+dsh plugin --profile demo add --save-exact @dsh-build/tui@0.1.0-alpha.0
 dsh --profile demo
 ```
 
-如已有可信的本地安装包，可在包所在目录将安装命令换成 `dsh plugin --profile demo add "file:$PWD/dsh-build-plugin-0.1.0-alpha.0.tgz"`，再回到项目目录启动。
+如已有可信的本地安装包，可在包所在目录将安装命令换成 `dsh plugin --profile demo add "file:$PWD/dsh-build-tui-0.1.0-alpha.0.tgz"`，再回到项目目录启动。
 
 输入 `/display` 打开“消息显示”，按 Esc 返回，输入 `/quit` 退出。真实模型请求可能产生费用。再次启动时使用相同的 `DSH_HOME` 和 `dsh --profile demo`。
 
-退出后可用 `dsh plugin --profile demo remove @dsh-build/plugin` 卸载插件。
+退出后可用 `dsh plugin --profile demo remove @dsh-build/tui` 卸载插件。
 
 ## 许可
 
