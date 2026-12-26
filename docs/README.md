@@ -1,6 +1,6 @@
 # dsh-build 文档
 
-首次使用时，按[源码安装教程](../README.md#编译与打包)打包并试装。输入 `/display` 打开**消息显示**面板，确认插件已加载。英文界面的面板标题为 **Message display**。按 `Esc` 关闭面板，输入 `/quit` 退出。已有安装包时，直接[在独立配置中试装](../packages/dsh-build-plugin/README.md)。
+首次使用时，按[首页说明](../README.md)通过 npm 安装并启动插件。输入 `/display` 打开**消息显示**（**Message display**）面板，确认插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
 
 ## 日常操作
 
@@ -18,6 +18,7 @@
 
 ## 开发与维护
 
+- [开发指南](development.md)介绍源码编译、本地打包和 `.tgz` 试装。
 - [变更记录](../CHANGELOG.md)列出项目改动。
 - [架构](architecture.md)说明插件如何对接宿主和恢复历史。
 - [来源与许可](Reference/01-source-ledger.md)列出依赖版本、上游提交和许可文件。

@@ -12,11 +12,17 @@ dsh --version
 pnpm --version
 ```
 
-如果 npm 安装 pnpm 时拦截了安装脚本，`pnpm --version` 可能仍能运行，但 DSH 添加插件会报 `spawn ENOEXEC`。使用 npm 独立前缀安装时，确认 `$PREFIX` 指向该前缀后，用 `npm rebuild --global --prefix "$PREFIX" --allow-scripts=pnpm pnpm` 修复。
+npm 12 默认拦截未经允许的安装脚本。即使 `pnpm --version` 能显示版本，DSH 添加插件时也可能报 `spawn ENOEXEC`。遇到这个错误，运行以下命令后重试。
+
+```sh
+npm rebuild --global --allow-scripts=pnpm pnpm
+```
+
+如果安装时加了 `--prefix <目录>`，把 `<目录>` 换成同一个路径，改用 `npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm`。
 
 如果要沿用装过旧版的 profile，请先运行 `dsh plugin --profile demo remove @dsh-build/plugin`，再安装 `@dsh-build/tui`，避免重复注册。将 `demo` 换成实际的 profile 名称。
 
-首次安装时，确认版本匹配并选择一个未使用的 profile 名称（以下用 `demo`）。试用版发布到 npm 后，按精确版本安装。
+公开试用版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 已发布到 npm。首次安装时，确认版本匹配并选择一个未使用的 profile 名称（以下用 `demo`）。
 
 ```sh
 dsh plugin --profile demo add --save-exact @dsh-build/tui@0.1.0-alpha.0
