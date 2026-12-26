@@ -177,14 +177,8 @@ pub(crate) fn kitty_pop_screen(screen: u8) {
     kitty_emit(|out| execute!(out, PopKeyboardEnhancementFlags));
 }
 
-/// Test-only启动 KKP 握手 = 防御性 pop 一次 + 主屏 push。
-/// SIGKILL/SIGTERM 终止的上一个会话来不及 teardown，Ghostty 的 per-screen
-/// flag 栈里残留 ≥1 层；只 push 不 pop 时新会话叠在残留上、teardown 只弹掉
-/// 自己那层——「退出后 shell CSI-u 乱码」从此永久化。一次 pop
-/// 在空栈上是无害 no-op，成本可忽略。bf3e03e 以「Pop→Push 在 Ghostty 降级
-/// 协商」为由移除了它；该归因已被 v0.11.1 item 6 正式作废留痕，
-/// 依据作废的归因做的移除一并回滚。信号处理器（SIGTERM/SIGHUP 主动清理）
-/// 仍不在本 crate 范围。
+/// 上一个会话被 SIGKILL 终止时，主屏的键盘协议栈可能残留一层。
+/// 握手前先弹出一层，空栈上此操作无效。
 pub fn kitty_primary_handshake() {
     kitty_emit(|out| execute!(out, PopKeyboardEnhancementFlags));
     kitty_push_screen(KITTY_SCREEN_PRIMARY);

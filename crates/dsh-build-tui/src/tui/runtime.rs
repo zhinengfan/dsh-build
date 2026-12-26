@@ -4,6 +4,7 @@ use super::*;
 use crate::bridge::DisplayWindow;
 use crate::tui::history_cache::PrefixAnchor;
 use crossterm::event::{MouseButton, MouseEventKind};
+use std::io::Write;
 
 struct PendingGap {
     from: u32,
@@ -214,11 +215,6 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     let _guard = (!headless).then(|| TerminalGuard);
     if !headless {
         enable_raw_mode()?;
-        // （Deferred 落地）：SIGTERM/SIGHUP 先
-        // 恢复终端再退出（每条退出路径都恢复终端；正常路径仍由
-        // TerminalGuard 兜底）。headless 测试驱动不装（不改变测试进程的
-        // 全局信号处置）。
-        crate::signals::install();
         // Minimal/主屏（primary screen）直接用键——kitty 旗标按 screen 持有。
         // 先防御性 pop 一次再 push（见 `kitty_primary_handshake`）。
         kitty_primary_handshake();
@@ -306,7 +302,10 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // 首帧前也没有稳定的鼠标几何。纯函数入口 `apply_captured_events` 由
         // 集成测试直测。
         let mut captured: Vec<Event> = Vec::new();
-        while event::poll(Duration::ZERO).unwrap_or(false) {
+        // The tty backend needs a positive timeout to inspect buffered input.
+        while !shared.quit_requested.load(Ordering::SeqCst)
+            && event::poll(Duration::from_millis(1)).unwrap_or(false)
+        {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     captured.push(Event::Key(key));
@@ -1132,7 +1131,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     };
     // Whale graphics are terminal-side state, not buffer state: delete the
     // placement and the 12 stored frames while the terminal layer is still up
-    // (TerminalGuard's `cleanup_stdout` is the panic/signal backstop).
+    // (TerminalGuard's `cleanup_stdout` also runs on unwind).
     if !headless && let TuiMode::Chat(model) = &mut mode {
         let _ = model.whale.teardown(terminal.backend_mut());
         // The flush below compares the drawn frame with the reset back buffer,
@@ -1147,7 +1146,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let _ = execute!(io::stdout(), cursor::SetCursorStyle::DefaultUserShape);
     }
     if let Some(text) = exit_summary {
-        println!("{text}");
+        let _ = writeln!(io::stdout(), "{text}");
     }
 
     Ok(mode)

@@ -88,7 +88,14 @@ def receive(master, proc, stage, marker=None, timeout=10):
     raise SystemExit(f'{stage} timed out')
 
 
-def terminal(root, env, dsh, sig=None, error=None):
+def terminal(root, env, dsh, sig=None, error=None, disconnect=False):
+    if not error:
+        # A closed PTY cannot carry the launcher's exit marker.
+        probe = root / 'node-exit.cjs'
+        probe.write_text("const { writeFileSync } = require('node:fs')\n"
+                         "if (require('node:worker_threads').isMainThread) process.once('exit', code =>\n"
+                         "  writeFileSync(`${__dirname}/node-exit-${process.pid}-${code}`, ''))\n")
+        env = dict(env, NODE_OPTIONS=f'--require="{probe}"')
     master, slave = pty.openpty()
     try:
         termios.tcsetwinsize(slave, (42, 126))
@@ -107,6 +114,8 @@ def terminal(root, env, dsh, sig=None, error=None):
             prompt = b'Type a message'
             startup = receive(master, proc, 'startup', prompt, timeout=30)
             require(not termios.tcgetattr(master)[3] & (termios.ECHO | termios.ICANON), 'terminal not raw')
+            expected = 130 if sig == signal.SIGINT else 0
+            marker = root / f'node-exit-{proc.pid}-{expected}'
             if sig:
                 proc.send_signal(sig)
             else:
@@ -114,20 +123,30 @@ def terminal(root, env, dsh, sig=None, error=None):
                 receive(master, proc, '/display', b'Message display')
                 os.write(master, b'\x1b')
                 receive(master, proc, 'Esc', prompt)
+                if disconnect:
+                    os.close(master)
+                    master = None
+                    code = proc.wait(timeout=10)
+                    print('PTY hangup', 'exit', code, 'node-exit', marker.is_file(), flush=True)
+                    require(code == 0 and marker.is_file(), 'PTY hangup failed')
+                    return
                 os.write(master, b'/quit\r')
             name = sig.name if sig else '/display Esc /quit'
             output = receive(master, proc, name)
             restored = termios.tcgetattr(master) == original
-            reset = output.count(b'\x1b[<1u') >= startup.count(b'\x1b[>3u') and all(
+            reset = output.count(b'\x1b[<1u') == startup.count(b'\x1b[>3u') > 0 and all(
                 output.rfind(b'\x1b[?' + mode + b'l') > output.rfind(b'\x1b[?' + mode + b'h')
                 for mode in (b'2004', b'1004', b'1006', b'1015', b'1003', b'1002', b'1000', b'1049'))
             reset = reset and output.rfind(b'\x1b[?25h') > output.rfind(b'\x1b[?25l')
+            node_exit = marker.is_file()
+            ended = output.count(b'Session ended') == 1
             print(name, 'exit', proc.returncode, 'termios', restored, 'reset', reset,
-                  'session-ended', b'Session ended' in output, flush=True)
-            require(restored and reset and proc.returncode == (130 if sig == signal.SIGINT else 0),
+                  'node-exit', node_exit, 'session-ended', ended, flush=True)
+            require(restored and reset and node_exit and ended and proc.returncode == expected,
                     'terminal exit failed')
     finally:
-        os.close(master)
+        if master is not None:
+            os.close(master)
         os.close(slave)
 
 
@@ -155,6 +174,7 @@ def smoke(args, root):
 
     for sig in (None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         terminal(root, env, dsh, sig)
+    terminal(root, env, dsh, disconnect=True)
     for code in ('E_NATIVE_MISSING', 'E_NATIVE_DLOPEN'):
         copy = root / code
         isolated = environment(copy, dsh)

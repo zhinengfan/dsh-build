@@ -8,12 +8,9 @@
 //! 动态提示条的面板/补全菜单态（busy/阅读态既有分支之外补位）；
 //! 极小窗分档硬撑（composer + 1 行内容提示替代纯「窗口过小」）；
 //! `/doctor` 控制事件 → 只读报告行（终端能力 + 配置诊断）；
-//! 启动期键入捕获缓冲按常规键路由回放；
-//! SIGTERM 信号处理器恢复终端（子进程探针 `signal_probe`，
-//!   默认 SIGTERM 死亡不产生 exit code，观察到 0 即证明处理器跑了恢复）。
+//! 启动期键入捕获缓冲按常规键路由回放。
 
-use std::io::{BufRead, Write};
-use std::process::{Command, Stdio};
+use std::io::Write;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use dsh_build_tui::terminal::Terminal;
@@ -52,7 +49,6 @@ fn line_text(line: &ratatui::text::Line<'_>) -> String {
         .collect()
 }
 
-
 #[test]
 fn exit_summary_names_title_turns_and_resume_hint() {
     let mut model = TimelineModel::new();
@@ -78,7 +74,6 @@ fn exit_summary_names_title_turns_and_resume_hint() {
     let summary = model.exit_summary_line().expect("session_id 即算开过会话");
     assert!(summary.contains("abc-123"), "{summary}");
 }
-
 
 #[test]
 fn doctor_report_prints_terminal_caps_and_config_rows() {
@@ -141,7 +136,6 @@ fn doctor_pending_is_cleared_by_session_reset() {
     ));
     assert!(!model.selection_modal_open());
 }
-
 
 #[test]
 fn captured_startup_typing_replays_keys_and_pastes_in_order() {
@@ -212,7 +206,6 @@ fn captured_startup_typing_replays_keys_and_pastes_in_order() {
         "the startup picker has no paste consumer; it must not leak into a draft"
     );
 }
-
 
 #[test]
 fn exit_submits_from_timeline_focus_and_ctrl_d_is_not_a_quit_in_plain_family() {
@@ -344,7 +337,6 @@ fn quit_is_equivalent_to_exit_on_timeline_bare_enter_without_owning_other_slash_
     );
 }
 
-
 #[test]
 fn completion_and_todo_keep_focus_without_resident_shortcuts() {
     let mut model = TimelineModel::new();
@@ -364,7 +356,6 @@ fn completion_and_todo_keep_focus_without_resident_shortcuts() {
     assert!(model.todo_focused(), "/todo 打开即聚焦");
     assert!(model.shortcuts_line(true).is_none());
 }
-
 
 /// Recording backend（persistent buffer；同 batch2_work_surfaces 的做法）。
 #[derive(Default)]
@@ -568,37 +559,6 @@ fn collapsed_layout_tier_shows_the_promised_hint_line() {
     assert!(
         !screen.contains("Fullscreen·"),
         "y=17 常驻页头已移除：{screen}"
-    );
-}
-
-
-#[test]
-fn sigterm_handler_restores_terminal_and_exits_cleanly() {
-    let bin = env!("CARGO_BIN_EXE_signal_probe");
-    let mut child = Command::new(bin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn signal_probe");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut ready = String::new();
-    std::io::BufReader::new(&mut stdout)
-        .read_line(&mut ready)
-        .expect("read READY line");
-    assert!(ready.contains("SIGNAL_PROBE_READY"), "{ready}");
-
-    // SIGTERM → 处理器恢复终端 + _exit(0)。默认 SIGTERM 死亡是「按信号
-    // 终止」(code() == None)；观察到 Some(0) 即处理器跑了完整恢复路径。
-    let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .expect("kill -TERM");
-    assert!(status.success(), "kill 本身成功");
-    let output = child.wait().expect("wait probe");
-    assert_eq!(
-        output.code(),
-        Some(0),
-        "SIGTERM 后处理器恢复终端并干净退出（默认信号死亡不会有 exit code）"
     );
 }
 

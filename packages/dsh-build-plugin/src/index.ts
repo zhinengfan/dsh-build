@@ -21,7 +21,7 @@ import { teardown } from './runtime/teardown.js';
  *   mount → resolve services → create/resume ONE agent → fold session.snapshotEvents()
  *   into initialEvents (seq-ordered) → subscribe session/event filtered to the
  *   exact agent/session → batch live events → startTui. Disposal (fiber unload,
- *   launcher SIGINT/SIGTERM, or TUI quit): stop accepting input → cancel/wait
+ *   SIGINT/SIGTERM/SIGHUP, or TUI quit): stop accepting input → cancel/wait
  *   the live agent → sessions.flush(session) → native.dispose() (Rust restores
  *   the terminal).
  *
@@ -31,7 +31,7 @@ import { teardown } from './runtime/teardown.js';
  * retain their original type and are never silently dropped.
  */
 
-import type { Context, Logger } from '@deepseek-ai/cordis';
+import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
 import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
@@ -369,10 +369,16 @@ export function apply(ctx: Context, config: PluginConfig): void {
     }
   };
 
-  // One lifecycle effect: starts the bootstrap and returns the ordered
-  // teardown. Disposers run in reverse registration order at fiber unload, so
-  // this effect (registered second) tears down BEFORE the exporter is removed.
   ctx.effect(() => {
+    // The launcher handles SIGINT and SIGTERM. Route hangups through its
+    // shutdown controller on the Node event loop.
+    const exit = ctx.get('appExit') as ((code: number) => void) | undefined;
+    const onHangup = () => exit?.(0);
+    if (exit) process.on('SIGHUP', onHangup);
+    // A second interrupt or the launcher's timeout can cut short async teardown.
+    const onExit = () => state.native?.dispose();
+    process.once('exit', onExit);
+
     // Wait for the whole tree first (guarantees the agent-loop factory is
     // registered, mirroring dsh-headless).
     const loader = ctx.get('loader') as { await(): Promise<void> } | undefined;
@@ -384,14 +390,19 @@ export function apply(ctx: Context, config: PluginConfig): void {
       }
       if (state.disposed) return;
       process.stderr.write(`[dsh-build-tui] ${error instanceof Error ? error.message : String(error)}\n`);
-      const exit = ctx.get('appExit') as ((code: number) => void) | undefined;
       if (exit === undefined) process.exitCode = 1;
       else exit(1);
     });
     void state.bootstrapRun;
     return () => {
       state.accountBalance?.dispose();
-      return teardown(state, { kind: 'disposed' }, logger);
+      return teardown(state, { kind: 'disposed' }, logger).finally(() => {
+        // A plugin reload releases the hooks. During whole-app shutdown a
+        // second hangup must not terminate Node while other plugins drain.
+        if (ctx[Context.root].fiber.state === FiberState.UNLOADING) return;
+        process.off('SIGHUP', onHangup);
+        process.off('exit', onExit);
+      });
     };
   }, 'dsh-build: bootstrap + teardown');
 
