@@ -41,7 +41,7 @@
     "prepack": "python3 scripts/pack-notices.py",
     "build": "../../scripts/host/run sh -c 'tsc -p tsconfig.json && node scripts/trim-lib-trailing.mjs && node scripts/bundle-licenses.mjs'",
     "typecheck": "../../scripts/host/run tsc -p tsconfig.json --noEmit",
-    "test:native": "mkdir -p .test-dist && cargo build --locked --manifest-path ../../crates/dsh-build-tui/Cargo.toml --features napi-tests && cp ../../crates/dsh-build-tui/target/debug/libdsh_build_tui.dylib .test-dist/tui.node && codesign -f -s - .test-dist/tui.node",
+    "test:native": "scripts/build-native.sh debug",
     "test": "../../scripts/host/run node -e \"require('node:fs').rmSync('.test-dist', { recursive: true, force: true })\" && ../../scripts/host/run tsc -p tsconfig.tests.json && ../../scripts/host/run pnpm run test:native && ../../scripts/host/run node --test \".test-dist/tests/*.test.js\"",
     "link:host": "../../scripts/host/run node scripts/link-host-packages.mjs"
   },

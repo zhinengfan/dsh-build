@@ -53,17 +53,14 @@ jobs:
           pnpm link:host
           pnpm build
           pnpm test
-      - name: Test and build native binding
+      - name: Test native binding
         working-directory: crates/dsh-build-tui
-        run: |
-          TERM=xterm-256color COLORTERM=truecolor cargo test --locked
-          cargo build --release --locked
-      - name: Sign and pack
+        run: TERM=xterm-256color COLORTERM=truecolor cargo test --locked
+      - name: Build, sign and pack
         working-directory: packages/dsh-build-plugin
         run: |
-          binding=native/dsh_build_tui.darwin-arm64.node
-          cp ../../crates/dsh-build-tui/target/release/libdsh_build_tui.dylib "$binding"
-          codesign -f -s - "$binding"
+          export DSH_NATIVE_GRAPHS="$RUNNER_TEMP/native-graphs"
+          scripts/build-native.sh release --key darwin-arm64 > "$RUNNER_TEMP/binding.txt"
           mkdir "$RUNNER_TEMP/package"
           pnpm pack --pack-destination "$RUNNER_TEMP/package"
       - name: Verify package and record checksums
@@ -74,7 +71,8 @@ jobs:
           test "$#" = 1
           TGZ=$1
           NODE_FILE=packages/dsh-build-plugin/native/dsh_build_tui.darwin-arm64.node
-          NODE_SHA=$(shasum -a 256 "$NODE_FILE" | cut -d ' ' -f1)
+          NODE_SHA=$(sed -n 's/^sha256=//p' "$RUNNER_TEMP/binding.txt")
+          test -n "$NODE_SHA"
           python3 -B tools/repo-check.py --tgz "$TGZ" --node-sha256 "$NODE_SHA"
           python3 - "$TGZ" "$NODE_FILE" "$NODE_SHA" <<'PY'
           import base64, hashlib, json, platform, subprocess, sys
