@@ -8,28 +8,7 @@ import { clipboard } from './runtime/clipboard.js';
 import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
-import { teardown } from './runtime/teardown.js';
-/**
- * dsh-build — Cordis bundle entry (composition root).
- *
- * Closed loop: Cordis session event → fold → in-process Rust binding
- * (startTui/pushEvents) → terminal; terminal input → TuiAction → agent
- * (submit/cancel) → DSH Agent → session event → Rust.
- *
- * Lifecycle (Reference/02 §7):
- *   mount → resolve services → create/resume ONE agent → fold session.snapshotEvents()
- *   into initialEvents (seq-ordered) → subscribe session/event filtered to the
- *   exact agent/session → batch live events → startTui. Disposal (fiber unload,
- *   SIGINT/SIGTERM/SIGHUP, or TUI quit): stop accepting input → cancel/wait
- *   the live agent → sessions.flush(session) → native.dispose() (Rust restores
- *   the terminal).
- *
- * Red lines honored: no HTTP/JSON-RPC/dsh web/dsh-headless (the `dsh` launcher
- * command itself is the sanctioned launcher); the session log is the only
- * authoritative message state (fold only, no second state); extension events
- * retain their original type and are never silently dropped.
- */
-import { Context } from '@deepseek-ai/cordis';
+import { bindHostShutdown } from './runtime/teardown.js';
 import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
@@ -275,15 +254,8 @@ export function apply(ctx, config) {
         }
     };
     ctx.effect(() => {
-        // The launcher handles SIGINT and SIGTERM. Route hangups through its
-        // shutdown controller on the Node event loop.
         const exit = ctx.get('appExit');
-        const onHangup = () => exit?.(0);
-        if (exit)
-            process.on('SIGHUP', onHangup);
-        // A second interrupt or the launcher's timeout can cut short async teardown.
-        const onExit = () => state.native?.dispose();
-        process.once('exit', onExit);
+        const shutdown = bindHostShutdown(ctx, state, logger, exit);
         // Wait for the whole tree first (guarantees the agent-loop factory is
         // registered, mirroring dsh-headless).
         const loader = ctx.get('loader');
@@ -301,17 +273,7 @@ export function apply(ctx, config) {
                 exit(1);
         });
         void state.bootstrapRun;
-        return () => {
-            state.accountBalance?.dispose();
-            return teardown(state, { kind: 'disposed' }, logger).finally(() => {
-                // A plugin reload releases the hooks. During whole-app shutdown a
-                // second hangup must not terminate Node while other plugins drain.
-                if (ctx[Context.root].fiber.state === 5 /* FiberState.UNLOADING */)
-                    return;
-                process.off('SIGHUP', onHangup);
-                process.off('exit', onExit);
-            });
-        };
+        return shutdown;
     }, 'dsh-build: bootstrap + teardown');
     logger.info('[dsh-build-tui] ready');
     // Whole-tree-settled probe (fire-and-forget; the hello bundle proved this pattern).

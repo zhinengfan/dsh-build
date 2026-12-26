@@ -698,6 +698,7 @@ type PaneAction = {
     sessionId?: string;
 } | {
     type: 'quit';
+    reason?: 'hangup';
 } | {
     type: 'fatal';
     text: string;

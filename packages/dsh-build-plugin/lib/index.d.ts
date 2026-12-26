@@ -18,7 +18,7 @@
  * authoritative message state (fold only, no second state); extension events
  * retain their original type and are never silently dropped.
  */
-import { Context, type Logger } from '@deepseek-ai/cordis';
+import type { Context, Logger } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { PluginConfig, TuiAction } from './types.js';
 import type { SessionListState } from './config/user-settings.js';

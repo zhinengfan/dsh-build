@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Context, Logger } from '@deepseek-ai/cordis';
+import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
-import { teardown } from '../src/runtime/teardown.js';
+import { bindHostShutdown, teardown } from '../src/runtime/teardown.js';
 import { requestQuit } from '../src/pickers.js';
+import { handleTerminalAction } from '../src/actions/surfaces.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -88,6 +89,105 @@ async function quit(state: RuntimeState): Promise<number[]> {
   await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error('quit did not exit')), 2000))]);
   return codes;
 }
+
+test('Cordis keeps the window, agent loop and persistence alive through flush and read-back', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const order: string[] = [];
+  const state = stateOf({
+    sessions: {
+      list: () => [sessionOf('current')],
+      flush: async () => { order.push('flush'); return true; },
+    } as unknown as SessionStore,
+  });
+  state.sessionPersistence!.stat = async () => {
+    order.push('read-back');
+    return { formatStatus: 'current' };
+  };
+  const host = await root.plugin(async (app) => {
+    for (const key of ['agentLoop', 'sessionPersistence']) {
+      await app.plugin(ctx => {
+        ctx.provide(key, {});
+        return () => { order.push(key); };
+      });
+    }
+    await app.plugin(ctx => {
+      ctx.effect(() => () => { order.push('window'); });
+      return bindHostShutdown(ctx, state, logger, undefined);
+    });
+  });
+  await host.dispose();
+  assert.equal((await state.teardownRun)?.ok, true);
+  assert.deepEqual(order.slice(0, 2), ['flush', 'read-back']);
+  assert.deepEqual(order.slice(2).sort(), ['agentLoop', 'sessionPersistence', 'window']);
+});
+
+test('a missing or independently unloaded persistence service leaves the window running', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const state = stateOf({
+    sessions: { list: () => [sessionOf('current')], flush: async () => true } as unknown as SessionStore,
+    sessionPersistence: null,
+  });
+  const hangups = process.listenerCount('SIGHUP');
+  const window = await root.plugin(ctx => bindHostShutdown(ctx, state, logger, undefined));
+  assert.equal(process.listenerCount('SIGHUP'), hangups);
+  const service = await root.plugin(ctx => { ctx.provide('sessionPersistence', {}); });
+  await service.dispose();
+  assert.equal(state.disposed, false);
+  await window.dispose();
+  const result = await state.teardownRun;
+  assert.equal(result?.ok, false);
+  assert.match(result.failures.join('\n'), /session persistence unavailable/);
+});
+
+test('a native terminal hangup requests host shutdown without starting a user quit', (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const codes: number[] = [];
+  root.provide('appExit', (code: number) => { codes.push(code); });
+  const state = stateOf({});
+  handleTerminalAction(root, state, logger, { type: 'quit', reason: 'hangup' }, null);
+  assert.deepEqual(codes, [0]);
+  assert.equal(state.disposed, false);
+});
+
+test('hangups during quit cannot claim success before a failed flush', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const codes: number[] = [];
+  const exit = (code: number) => { codes.push(code); };
+  root.provide('appExit', exit);
+  const state = stateOf({
+    sessions: {
+      list: () => [sessionOf('current')],
+      flush: async () => { throw new Error('disk full'); },
+    } as unknown as SessionStore,
+  });
+  const window = await root.plugin(ctx => bindHostShutdown(ctx, state, logger, exit));
+  const hangup = process.listeners('SIGHUP').at(-1)!;
+  requestQuit(root, state, logger);
+  hangup('SIGHUP');
+  handleTerminalAction(root, state, logger, { type: 'quit', reason: 'hangup' }, null);
+  assert.deepEqual(codes, []);
+  await state.teardownRun;
+  assert.equal(codes[0], 1);
+  await window.dispose();
+  assert.ok(!process.listeners('SIGHUP').includes(hangup));
+});
+
+test('a native dispose failure cannot interrupt the process exit hooks', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const state = stateOf({
+    native: { dispose() { throw new Error('native failure'); } } as unknown as RuntimeState['native'],
+  });
+  const window = await root.plugin(ctx => bindHostShutdown(ctx, state, logger, undefined));
+  const onExit = process.listeners('exit').at(-1)!;
+  assert.doesNotThrow(() => onExit(130));
+  await window.dispose();
+  assert.ok(!process.listeners('exit').includes(onExit));
+});
 
 test('a rejected public flush is not a clean quit: exit code 1', async () => {
   const current = sessionOf('s-current');

@@ -8,7 +8,7 @@ import { clipboard } from './runtime/clipboard.js';
 import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
-import { teardown } from './runtime/teardown.js';
+import { bindHostShutdown } from './runtime/teardown.js';
 
 /**
  * dsh-build — Cordis bundle entry (composition root).
@@ -31,7 +31,7 @@ import { teardown } from './runtime/teardown.js';
  * retain their original type and are never silently dropped.
  */
 
-import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
+import type { Context, Logger } from '@deepseek-ai/cordis';
 import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
@@ -370,14 +370,8 @@ export function apply(ctx: Context, config: PluginConfig): void {
   };
 
   ctx.effect(() => {
-    // The launcher handles SIGINT and SIGTERM. Route hangups through its
-    // shutdown controller on the Node event loop.
     const exit = ctx.get('appExit') as ((code: number) => void) | undefined;
-    const onHangup = () => exit?.(0);
-    if (exit) process.on('SIGHUP', onHangup);
-    // A second interrupt or the launcher's timeout can cut short async teardown.
-    const onExit = () => state.native?.dispose();
-    process.once('exit', onExit);
+    const shutdown = bindHostShutdown(ctx, state, logger, exit);
 
     // Wait for the whole tree first (guarantees the agent-loop factory is
     // registered, mirroring dsh-headless).
@@ -394,16 +388,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
       else exit(1);
     });
     void state.bootstrapRun;
-    return () => {
-      state.accountBalance?.dispose();
-      return teardown(state, { kind: 'disposed' }, logger).finally(() => {
-        // A plugin reload releases the hooks. During whole-app shutdown a
-        // second hangup must not terminate Node while other plugins drain.
-        if (ctx[Context.root].fiber.state === FiberState.UNLOADING) return;
-        process.off('SIGHUP', onHangup);
-        process.off('exit', onExit);
-      });
-    };
+    return shutdown;
   }, 'dsh-build: bootstrap + teardown');
 
   logger.info('[dsh-build-tui] ready');

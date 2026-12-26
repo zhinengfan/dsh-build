@@ -52,6 +52,7 @@ pulldown-cmark = "0.13"
 ratatui = { version = "=0.30.2", features = ["unstable-rendered-line-info"] }
 # The tty backend respects the poll timeout on EOF so dispose can join after a hangup.
 crossterm = { version = "=0.29.0", features = ["use-dev-tty"] }
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
 ratcn = { git = "https://github.com/kristoferlund/ratcn", rev = "f684a9042188a51d332e99a7ad435841513c8602", default-features = false, features = ["crossterm"] }
 alacritty_terminal = { version = "0.26", default-features = false } # bounded user-terminal emulator for snapshots and live output
 unicode-segmentation = "1" # extended grapheme boundaries; already locked transitively

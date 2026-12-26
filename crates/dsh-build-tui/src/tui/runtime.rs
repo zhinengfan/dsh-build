@@ -143,6 +143,37 @@ fn publish_tui_snapshot(
     }
 }
 
+fn terminal_error_action(error: &io::Error, output: &impl std::os::fd::AsFd) -> TuiAction {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // A PTY can fail a draw before Node dispatches SIGHUP. Only a confirmed
+    // hangup makes it unsafe to print the fatal diagnostic to that terminal.
+    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) {
+        let mut fds = [PollFd::new(output, PollFlags::OUT)];
+        if poll(&mut fds, Some(&Timespec::default())).is_ok()
+            && fds[0].revents().contains(PollFlags::HUP)
+        {
+            let mut action = TuiAction::quit();
+            action.reason = Some("hangup".into());
+            return action;
+        }
+    }
+    TuiAction::fatal(error)
+}
+
+#[test]
+fn only_eio_on_a_hung_up_output_requests_host_shutdown() {
+    let (output, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let eio = io::Error::from(rustix::io::Errno::IO);
+    assert_eq!(terminal_error_action(&eio, &output).r#type, "fatal");
+    drop(peer);
+    let action = terminal_error_action(&eio, &output);
+    assert_eq!(action.r#type, "quit");
+    assert_eq!(action.reason.as_deref(), Some("hangup"));
+    let failure = io::Error::other("draw failure");
+    assert_eq!(terminal_error_action(&failure, &output).r#type, "fatal");
+}
+
 /// Worker lifecycle seam: run returns after its terminal guard is dropped.
 /// Production supplies run_tui; tests inject an I/O failure at this boundary.
 pub fn run_tui_worker(
@@ -155,7 +186,7 @@ pub fn run_tui_worker(
     if let Err(error) = result {
         // The production TSFN has an unbounded queue. Closing means dispose
         // already owns shutdown; no UI retry loop or new transport is needed.
-        let _ = forwarder.forward(TuiAction::fatal(&error));
+        let _ = forwarder.forward(terminal_error_action(&error, &io::stdout()));
     }
 }
 
