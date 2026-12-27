@@ -27,7 +27,7 @@ dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。�
 
 ### 支持环境
 
-**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码对应的 `0.2.0-alpha.0` 尚未发布到 npm。完整候选包按 Node.js 的平台和架构选择以下模块。
+npm 包 [`@dsh-build/tui@0.2.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 包含以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
 
 | 运行环境 | 原生模块 |
 |---|---|
@@ -36,7 +36,7 @@ dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。�
 | Linux x64（Debian、Ubuntu、Arch Linux、Omarchy），glibc ≥ 2.36 | `linux-x64-gnu` |
 | Linux arm64，glibc ≥ 2.36 | `linux-arm64-gnu` |
 
-Windows 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，按架构使用 `linux-*-gnu` 模块。暂不支持原生 PowerShell、cmd 或使用 musl 的 Linux（如 Alpine）。
+Windows x64 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，沿用上表的 Linux 模块和 glibc 要求。暂不支持原生 PowerShell、cmd、Windows ARM 或使用 musl 的 Linux（如 Alpine）。
 
 在 Linux 或 WSL 中运行 `node -p "process.report.getReport().header.glibcVersionRuntime"`，确认 Node.js 检测到的 glibc 版本至少为 `2.36`。
 
@@ -44,11 +44,9 @@ Windows 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linu
 
 仅用于交互终端。**请勿装入 Web 或后台服务使用的 profile。** 标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。
 
-以下步骤仅适用于在 Apple Silicon Mac 上安装 npm 版 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui)。Intel Mac 和 Linux 用户如有可信的四目标候选包，可按[隔离试装说明](docs/development.md#安装与卸载)安装。
-
 ### 安装 DSH 和 pnpm
 
-先检查 Node.js，输出应为 `darwin arm64 v24.22.3`。
+先检查 Node.js。输出的前两项应为 `darwin arm64`、`darwin x64`、`linux x64` 或 `linux arm64`，第三项应为 `v24.22.3`。
 
 ```sh
 node -p "[process.platform, process.arch, process.version].join(' ')"
@@ -65,7 +63,7 @@ npm install --global @deepseek-ai/dsh@0.3.0-rc.5 pnpm@12.21.0
 在可信的项目目录中打开终端。示例使用独立的配置名（profile）`dshbuild`。如果这个名称已被占用，把下文的 `dshbuild` 都换成新名称。
 
 ```sh
-dsh plugin --profile dshbuild add --save-exact @dsh-build/tui@0.1.0-alpha.0
+dsh plugin --profile dshbuild add --save-exact @dsh-build/tui@0.2.0-alpha.0
 dsh dshbuild
 ```
 
@@ -102,7 +100,7 @@ npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
 
 ## 升级与卸载
 
-先退出 DSH。升级前，确认目标版本包含当前平台的模块。把[安装命令](#安装插件并启动)中的 `0.1.0-alpha.0` 换成目标版本，保留原 profile 名和 `--save-exact`，再运行这条命令。
+先退出 DSH。升级时，用原 profile 名重新运行[安装命令](#安装插件并启动)，保留 `--save-exact`。要安装其他版本，先确认它包含当前平台的模块，再把 `0.2.0-alpha.0` 换成确切的版本号，避免使用 `^0.2.0-alpha.0` 这样的版本范围。
 
 Intel Mac 和 Linux 首次试装没有旧版可回退。要撤销试装，[从隔离 profile 卸载插件](docs/development.md#卸载)或恢复原来的隔离 profile。
 

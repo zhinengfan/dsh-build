@@ -4,7 +4,7 @@
 
 ## 支持环境
 
-**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码对应的 `0.2.0-alpha.0` 尚未发布到 npm。完整候选包支持以下目标。
+npm 包 [`@dsh-build/tui@0.2.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 包含以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
 
 | 运行环境 | 原生模块 |
 |---|---|
@@ -13,7 +13,7 @@
 | Linux x64（Debian、Ubuntu、Arch Linux、Omarchy），glibc ≥ 2.36 | `linux-x64-gnu` |
 | Linux arm64，glibc ≥ 2.36 | `linux-arm64-gnu` |
 
-Windows 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，按架构使用 `linux-*-gnu` 模块。暂不支持原生 PowerShell、cmd 或使用 musl 的 Linux（如 Alpine）。
+Windows x64 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 Linux 版 Node.js 和 DSH，沿用上表的 Linux 模块和 glibc 要求。暂不支持原生 PowerShell、cmd、Windows ARM 或使用 musl 的 Linux（如 Alpine）。
 
 ## 安装和启动
 
@@ -35,16 +35,14 @@ npm rebuild --global --allow-scripts=pnpm pnpm
 
 如果安装时加了 `--prefix <目录>`，把 `<目录>` 换成同一个路径，改用 `npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm`。
 
-如果要沿用装过旧版的 profile，请先运行 `dsh plugin --profile demo remove @dsh-build/plugin`，再安装 `@dsh-build/tui`，避免重复注册。将 `demo` 换成实际的 profile 名称。
+首次安装时，选择一个未使用的 profile 名称（以下用 `demo`）。升级 `@dsh-build/tui` 时，先退出 DSH，再用原 profile 名运行下方的安装命令。
 
-首次安装时，选择一个未使用的 profile 名称（以下用 `demo`）。仅当 Node.js 的平台、架构和版本为 `darwin arm64 v24.22.3` 时，才可从 npm 安装 [`@dsh-build/tui@0.1.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui)。
+如果原 profile 装的是旧包 `@dsh-build/plugin`，请先运行 `dsh plugin --profile demo remove @dsh-build/plugin`，避免重复注册。将 `demo` 换成实际的 profile 名称。
 
 ```sh
-dsh plugin --profile demo add --save-exact @dsh-build/tui@0.1.0-alpha.0
+dsh plugin --profile demo add --save-exact @dsh-build/tui@0.2.0-alpha.0
 dsh --profile demo
 ```
-
-Intel Mac 和 Linux 需使用包含对应模块的可信候选包。在包所在目录运行 `dsh plugin --profile demo add "file:$PWD/<包文件名>"`，将 `<包文件名>` 换成含 `.tgz` 后缀的完整文件名。回到项目目录运行 `dsh --profile demo`。
 
 输入 `/display` 打开“消息显示”，按 Esc 返回，输入 `/quit` 退出。真实模型请求可能产生费用。再次启动时使用相同的 `DSH_HOME` 和 `dsh --profile demo`。
 
