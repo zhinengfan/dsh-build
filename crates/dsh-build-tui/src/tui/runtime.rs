@@ -4,6 +4,7 @@ use super::*;
 use crate::bridge::DisplayWindow;
 use crate::tui::history_cache::PrefixAnchor;
 use crossterm::event::{MouseButton, MouseEventKind};
+use std::io::Write;
 
 struct PendingGap {
     from: u32,
@@ -142,6 +143,37 @@ fn publish_tui_snapshot(
     }
 }
 
+fn terminal_error_action(error: &io::Error, output: &impl std::os::fd::AsFd) -> TuiAction {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    // A PTY can fail a draw before Node dispatches SIGHUP. Only a confirmed
+    // hangup makes it unsafe to print the fatal diagnostic to that terminal.
+    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) {
+        let mut fds = [PollFd::new(output, PollFlags::OUT)];
+        if poll(&mut fds, Some(&Timespec::default())).is_ok()
+            && fds[0].revents().contains(PollFlags::HUP)
+        {
+            let mut action = TuiAction::quit();
+            action.reason = Some("hangup".into());
+            return action;
+        }
+    }
+    TuiAction::fatal(error)
+}
+
+#[test]
+fn only_eio_on_a_hung_up_output_requests_host_shutdown() {
+    let (output, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let eio = io::Error::from(rustix::io::Errno::IO);
+    assert_eq!(terminal_error_action(&eio, &output).r#type, "fatal");
+    drop(peer);
+    let action = terminal_error_action(&eio, &output);
+    assert_eq!(action.r#type, "quit");
+    assert_eq!(action.reason.as_deref(), Some("hangup"));
+    let failure = io::Error::other("draw failure");
+    assert_eq!(terminal_error_action(&failure, &output).r#type, "fatal");
+}
+
 /// Worker lifecycle seam: run returns after its terminal guard is dropped.
 /// Production supplies run_tui; tests inject an I/O failure at this boundary.
 pub fn run_tui_worker(
@@ -154,7 +186,7 @@ pub fn run_tui_worker(
     if let Err(error) = result {
         // The production TSFN has an unbounded queue. Closing means dispose
         // already owns shutdown; no UI retry loop or new transport is needed.
-        let _ = forwarder.forward(TuiAction::fatal(&error));
+        let _ = forwarder.forward(terminal_error_action(&error, &io::stdout()));
     }
 }
 
@@ -214,11 +246,6 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     let _guard = (!headless).then(|| TerminalGuard);
     if !headless {
         enable_raw_mode()?;
-        // （Deferred 落地）：SIGTERM/SIGHUP 先
-        // 恢复终端再退出（每条退出路径都恢复终端；正常路径仍由
-        // TerminalGuard 兜底）。headless 测试驱动不装（不改变测试进程的
-        // 全局信号处置）。
-        crate::signals::install();
         // Minimal/主屏（primary screen）直接用键——kitty 旗标按 screen 持有。
         // 先防御性 pop 一次再 push（见 `kitty_primary_handshake`）。
         kitty_primary_handshake();
@@ -306,7 +333,10 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // 首帧前也没有稳定的鼠标几何。纯函数入口 `apply_captured_events` 由
         // 集成测试直测。
         let mut captured: Vec<Event> = Vec::new();
-        while event::poll(Duration::ZERO).unwrap_or(false) {
+        // The tty backend needs a positive timeout to inspect buffered input.
+        while !shared.quit_requested.load(Ordering::SeqCst)
+            && event::poll(Duration::from_millis(1)).unwrap_or(false)
+        {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     captured.push(Event::Key(key));
@@ -1132,7 +1162,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     };
     // Whale graphics are terminal-side state, not buffer state: delete the
     // placement and the 12 stored frames while the terminal layer is still up
-    // (TerminalGuard's `cleanup_stdout` is the panic/signal backstop).
+    // (TerminalGuard's `cleanup_stdout` also runs on unwind).
     if !headless && let TuiMode::Chat(model) = &mut mode {
         let _ = model.whale.teardown(terminal.backend_mut());
         // The flush below compares the drawn frame with the reset back buffer,
@@ -1147,7 +1177,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let _ = execute!(io::stdout(), cursor::SetCursorStyle::DefaultUserShape);
     }
     if let Some(text) = exit_summary {
-        println!("{text}");
+        let _ = writeln!(io::stdout(), "{text}");
     }
 
     Ok(mode)

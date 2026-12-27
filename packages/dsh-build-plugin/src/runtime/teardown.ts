@@ -1,12 +1,9 @@
 import { stopInlineShells } from './inline-shell.js';
 //! 单一有序退出链与 fatal 入口关闭。
 //!
-//! teardown 只注册一次（`index.ts` 的单个 effect），所有并发调用者共享同一
-//! 个 promise；本模块不拆成多个独立 effect —— Cordis 卸载时 `Promise.all`
-//! 并发执行 async disposer，注册顺序不构成完成顺序。fatal 路径只做同步
-//! ingress 关闭 + 委托同一 teardown，不新增第二套收尾逻辑。
+//! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
 
-import type { Context, Logger } from '@deepseek-ai/cordis';
+import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { savePendingShellResults } from './shell-exit.js';
@@ -94,11 +91,66 @@ function teardownSessions(state: RuntimeState): { sessions: Session[]; proven: b
   return { sessions: [...byId.values()], proven, reason };
 }
 
+// The launcher handles SIGINT and SIGTERM. Its first exit code wins, so a
+// hangup during /quit must wait for the same durability verdict.
+export function requestHangup(state: RuntimeState, exit: ((code: number) => void) | undefined): boolean {
+  if (!exit) return false;
+  if (state.teardownRun) {
+    void state.teardownRun.then(result => exit(result.ok ? 0 : 1), () => exit(1));
+  } else {
+    exit(0);
+  }
+  return true;
+}
+
+export function bindHostShutdown(
+  ctx: Context,
+  state: RuntimeState,
+  logger: Logger,
+  exit: ((code: number) => void) | undefined,
+): () => Promise<TeardownResult> {
+  const stop = () => teardown(state, { kind: 'disposed' }, logger);
+  const shuttingDown = () => ctx[Context.root].fiber.state === FiberState.UNLOADING;
+
+  // Cordis runs sibling disposers concurrently. Both this window and the
+  // agent loop can close the writer. A private dependent drains before either
+  // releases it, without requiring optional services to start the window.
+  const scope = ctx.isolate('dshBuildWindow');
+  scope.provide('dshBuildWindow', true);
+  for (const service of ['agentLoop', 'sessionPersistence']) {
+    scope.inject(['dshBuildWindow', service], () => () => {
+      if (shuttingDown() || ctx.fiber.state === FiberState.UNLOADING) return stop();
+      return state.teardownRun;
+    });
+  }
+
+  const onHangup = () => {
+    if (!shuttingDown()) requestHangup(state, exit);
+  };
+  if (exit) process.on('SIGHUP', onHangup);
+  const onExit = () => {
+    try {
+      state.native?.dispose();
+    } catch {
+      // Preserve the host's exit code even if forced terminal cleanup fails.
+    }
+  };
+  process.once('exit', onExit);
+
+  return () => {
+    state.accountBalance?.dispose();
+    return stop().finally(() => {
+      // Keep catching hangups while the rest of the host drains.
+      if (shuttingDown()) return;
+      process.off('SIGHUP', onHangup);
+      process.off('exit', onExit);
+    });
+  };
+}
+
 /**
- * Ordered teardown (idempotent). Runs on plugin unload (fiber disposal,
- * launcher SIGINT/SIGTERM) and on TUI quit. One shared run serves every
- * concurrent caller: the second quit cannot resolve early and report a clean
- * exit while the first teardown is still flushing.
+ * Plugin unload, host shutdown and TUI quit share one run. A second quit
+ * cannot report a clean exit while the first teardown is still flushing.
  */
 export function teardown(state: RuntimeState, cause: AgentCancelCause, logger: Logger): Promise<TeardownResult> {
   return state.teardownRun ??= runTeardown(state, cause, logger);

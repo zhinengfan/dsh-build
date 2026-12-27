@@ -8,7 +8,7 @@ import { clipboard } from './runtime/clipboard.js';
 import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
-import { teardown } from './runtime/teardown.js';
+import { bindHostShutdown } from './runtime/teardown.js';
 
 /**
  * dsh-build — Cordis bundle entry (composition root).
@@ -21,7 +21,7 @@ import { teardown } from './runtime/teardown.js';
  *   mount → resolve services → create/resume ONE agent → fold session.snapshotEvents()
  *   into initialEvents (seq-ordered) → subscribe session/event filtered to the
  *   exact agent/session → batch live events → startTui. Disposal (fiber unload,
- *   launcher SIGINT/SIGTERM, or TUI quit): stop accepting input → cancel/wait
+ *   SIGINT/SIGTERM/SIGHUP, or TUI quit): stop accepting input → cancel/wait
  *   the live agent → sessions.flush(session) → native.dispose() (Rust restores
  *   the terminal).
  *
@@ -369,10 +369,10 @@ export function apply(ctx: Context, config: PluginConfig): void {
     }
   };
 
-  // One lifecycle effect: starts the bootstrap and returns the ordered
-  // teardown. Disposers run in reverse registration order at fiber unload, so
-  // this effect (registered second) tears down BEFORE the exporter is removed.
   ctx.effect(() => {
+    const exit = ctx.get('appExit') as ((code: number) => void) | undefined;
+    const shutdown = bindHostShutdown(ctx, state, logger, exit);
+
     // Wait for the whole tree first (guarantees the agent-loop factory is
     // registered, mirroring dsh-headless).
     const loader = ctx.get('loader') as { await(): Promise<void> } | undefined;
@@ -384,15 +384,11 @@ export function apply(ctx: Context, config: PluginConfig): void {
       }
       if (state.disposed) return;
       process.stderr.write(`[dsh-build-tui] ${error instanceof Error ? error.message : String(error)}\n`);
-      const exit = ctx.get('appExit') as ((code: number) => void) | undefined;
       if (exit === undefined) process.exitCode = 1;
       else exit(1);
     });
     void state.bootstrapRun;
-    return () => {
-      state.accountBalance?.dispose();
-      return teardown(state, { kind: 'disposed' }, logger);
-    };
+    return shutdown;
   }, 'dsh-build: bootstrap + teardown');
 
   logger.info('[dsh-build-tui] ready');

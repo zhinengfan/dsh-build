@@ -4,7 +4,7 @@ import { pushCommandResult } from '../lifecycle.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { liveTableOf, currentLiveEntryOf, type RuntimeState } from '../runtime/state.js';
 import { buildResyncEvent, requestQuit } from '../pickers.js';
-import { handleTuiFatal } from '../runtime/teardown.js';
+import { handleTuiFatal, requestHangup } from '../runtime/teardown.js';
 import { pushControlNew } from '../runtime/window-control.js';
 import { runInlineShell } from '../runtime/inline-shell.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
@@ -222,6 +222,7 @@ export function handleTerminalAction(ctx: Context, state: RuntimeState, logger: 
       state.userTerminal?.act(agent, action);
       break;
     case 'quit': {
+      if (action.reason === 'hangup' && requestHangup(state, ctx.get('appExit'))) return true;
       logger.info('[dsh-build-tui] quit requested by TUI');
       requestQuit(ctx, state, logger);
       break;

@@ -13,7 +13,7 @@
 //! 协议字节全部经调用方的 backend 写出（`BatchAppendBackend`），与帧同步
 //! 输出同一帧；退出/切屏/空闲/模态覆盖时显式删除 placement 与本进程自己的
 //! 12 份图像数据（只按自己的 id 精确删除），`cleanup_stdout()` 由
-//! `restore_terminal` 兜底（含信号恢复路径）。能力探测只读环境变量，不做
+//! `restore_terminal` 兜底。能力探测只读环境变量，不做
 //! 会污染输入流的 DSR/APC 查询；tmux/zellij 内不宣称图形支持（passthrough
 //! 默认关），走字符通道。
 
@@ -68,9 +68,7 @@ const PNG_FRAMES: [&[u8]; FRAME_COUNT] = [
     include_bytes!("../assets/whale/frame_11.png"),
 ];
 
-/// 本进程是否向前台终端发送过图形资产 —— 让 `restore_terminal`（正常退出、
-/// panic Drop、SIGTERM/SIGHUP 恢复）知道退出前是否需要清理；从不在未发送时
-/// 写任何序列。
+/// 仅当本进程发送过图形资产时，`restore_terminal` 才写出清理序列。
 static GRAPHICS_USED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

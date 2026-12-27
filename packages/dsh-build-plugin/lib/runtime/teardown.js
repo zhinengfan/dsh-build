@@ -1,4 +1,8 @@
 import { stopInlineShells } from './inline-shell.js';
+//! 单一有序退出链与 fatal 入口关闭。
+//!
+//! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
+import { Context } from '@deepseek-ai/cordis';
 import { savePendingShellResults } from './shell-exit.js';
 import { name } from '../identity.js';
 import { releaseConsoleCapture } from './diagnostics.js';
@@ -79,11 +83,63 @@ function teardownSessions(state) {
         proven = true;
     return { sessions: [...byId.values()], proven, reason };
 }
+// The launcher handles SIGINT and SIGTERM. Its first exit code wins, so a
+// hangup during /quit must wait for the same durability verdict.
+export function requestHangup(state, exit) {
+    if (!exit)
+        return false;
+    if (state.teardownRun) {
+        void state.teardownRun.then(result => exit(result.ok ? 0 : 1), () => exit(1));
+    }
+    else {
+        exit(0);
+    }
+    return true;
+}
+export function bindHostShutdown(ctx, state, logger, exit) {
+    const stop = () => teardown(state, { kind: 'disposed' }, logger);
+    const shuttingDown = () => ctx[Context.root].fiber.state === 5 /* FiberState.UNLOADING */;
+    // Cordis runs sibling disposers concurrently. Both this window and the
+    // agent loop can close the writer. A private dependent drains before either
+    // releases it, without requiring optional services to start the window.
+    const scope = ctx.isolate('dshBuildWindow');
+    scope.provide('dshBuildWindow', true);
+    for (const service of ['agentLoop', 'sessionPersistence']) {
+        scope.inject(['dshBuildWindow', service], () => () => {
+            if (shuttingDown() || ctx.fiber.state === 5 /* FiberState.UNLOADING */)
+                return stop();
+            return state.teardownRun;
+        });
+    }
+    const onHangup = () => {
+        if (!shuttingDown())
+            requestHangup(state, exit);
+    };
+    if (exit)
+        process.on('SIGHUP', onHangup);
+    const onExit = () => {
+        try {
+            state.native?.dispose();
+        }
+        catch {
+            // Preserve the host's exit code even if forced terminal cleanup fails.
+        }
+    };
+    process.once('exit', onExit);
+    return () => {
+        state.accountBalance?.dispose();
+        return stop().finally(() => {
+            // Keep catching hangups while the rest of the host drains.
+            if (shuttingDown())
+                return;
+            process.off('SIGHUP', onHangup);
+            process.off('exit', onExit);
+        });
+    };
+}
 /**
- * Ordered teardown (idempotent). Runs on plugin unload (fiber disposal,
- * launcher SIGINT/SIGTERM) and on TUI quit. One shared run serves every
- * concurrent caller: the second quit cannot resolve early and report a clean
- * exit while the first teardown is still flushing.
+ * Plugin unload, host shutdown and TUI quit share one run. A second quit
+ * cannot report a clean exit while the first teardown is still flushing.
  */
 export function teardown(state, cause, logger) {
     return state.teardownRun ??= runTeardown(state, cause, logger);

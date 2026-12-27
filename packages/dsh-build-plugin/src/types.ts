@@ -742,7 +742,7 @@ type PaneAction =
     { scope: 'session' | 'session-and-default' } | { scope: 'default'; requestId: string }
   ))
   | { type: 'cancel'; sessionId?: string }
-  | { type: 'quit' }
+  | { type: 'quit'; reason?: 'hangup' }
   | { type: 'fatal'; text: string; values?: { stage: string; kind: string } }
   | ({ type: 'resync'; fromSeq: number } & DisplayWindow)
   | { type: 'resize'; cols: number; rows: number }

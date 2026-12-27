@@ -9,7 +9,7 @@
  *   mount → resolve services → create/resume ONE agent → fold session.snapshotEvents()
  *   into initialEvents (seq-ordered) → subscribe session/event filtered to the
  *   exact agent/session → batch live events → startTui. Disposal (fiber unload,
- *   launcher SIGINT/SIGTERM, or TUI quit): stop accepting input → cancel/wait
+ *   SIGINT/SIGTERM/SIGHUP, or TUI quit): stop accepting input → cancel/wait
  *   the live agent → sessions.flush(session) → native.dispose() (Rust restores
  *   the terminal).
  *

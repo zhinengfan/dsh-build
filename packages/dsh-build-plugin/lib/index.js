@@ -8,7 +8,7 @@ import { clipboard } from './runtime/clipboard.js';
 import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
-import { teardown } from './runtime/teardown.js';
+import { bindHostShutdown } from './runtime/teardown.js';
 import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
@@ -253,10 +253,9 @@ export function apply(ctx, config) {
             return null;
         }
     };
-    // One lifecycle effect: starts the bootstrap and returns the ordered
-    // teardown. Disposers run in reverse registration order at fiber unload, so
-    // this effect (registered second) tears down BEFORE the exporter is removed.
     ctx.effect(() => {
+        const exit = ctx.get('appExit');
+        const shutdown = bindHostShutdown(ctx, state, logger, exit);
         // Wait for the whole tree first (guarantees the agent-loop factory is
         // registered, mirroring dsh-headless).
         const loader = ctx.get('loader');
@@ -268,17 +267,13 @@ export function apply(ctx, config) {
             if (state.disposed)
                 return;
             process.stderr.write(`[dsh-build-tui] ${error instanceof Error ? error.message : String(error)}\n`);
-            const exit = ctx.get('appExit');
             if (exit === undefined)
                 process.exitCode = 1;
             else
                 exit(1);
         });
         void state.bootstrapRun;
-        return () => {
-            state.accountBalance?.dispose();
-            return teardown(state, { kind: 'disposed' }, logger);
-        };
+        return shutdown;
     }, 'dsh-build: bootstrap + teardown');
     logger.info('[dsh-build-tui] ready');
     // Whole-tree-settled probe (fire-and-forget; the hello bundle proved this pattern).

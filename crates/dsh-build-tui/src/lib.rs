@@ -16,7 +16,6 @@
 
 pub mod blocks;
 pub mod bridge;
-mod helper_env;
 pub mod clipboard;
 pub mod config_picker;
 pub mod diff_picker;
@@ -24,6 +23,7 @@ pub mod dto;
 pub mod file_reference;
 pub mod fullscreen;
 pub mod fuzzy;
+mod helper_env;
 pub mod i18n;
 mod instant_save;
 pub mod jump_picker;
@@ -39,7 +39,6 @@ pub mod rewind_picker;
 pub(crate) mod selection;
 pub mod settings_picker;
 pub mod shortcuts;
-pub mod signals;
 pub mod status;
 pub mod status_hover;
 pub(crate) mod status_symbols;
