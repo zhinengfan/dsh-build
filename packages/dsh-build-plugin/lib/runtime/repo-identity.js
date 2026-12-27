@@ -137,6 +137,16 @@ function defaultRepoExec(file, args, options) {
         });
     });
 }
+// A broken gitdir pointer also reports "not a git repository: <path>".
+function isNotGitDiagnostic(stderr) {
+    const message = stderr.trim();
+    if (/^fatal: not a git repository \(or any of the parent directories\): \.git$/i.test(message))
+        return true;
+    const [fatal = '', note, extra] = message.split(/\r?\n/, 3);
+    return /^fatal: not a git repository \(or any parent up to mount point \/[^\r\n]*\)$/.test(fatal)
+        && (note === undefined || note === 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).')
+        && extra === undefined;
+}
 // Git can ignore a damaged .git directory or dangling link and report the
 // same diagnostic as a plain folder. Only definite absence permits fallback.
 async function noGitMarker(dir) {
@@ -266,9 +276,8 @@ export class RepoIdentityResolver {
             .map((line) => line.trim())
             .filter((line) => line.length > 0);
         if (result.code !== 0 || lines.length < 2) {
-            // A broken gitdir pointer also reports "not a git repository: <path>".
             const notGit = result.code === 128 && !result.stdout.trim()
-                && /^fatal: not a git repository \(or any of the parent directories\): \.git$/i.test(result.stderr.trim())
+                && isNotGitDiagnostic(result.stderr)
                 && dir !== undefined && await noGitMarker(dir);
             return {
                 dirStatus,

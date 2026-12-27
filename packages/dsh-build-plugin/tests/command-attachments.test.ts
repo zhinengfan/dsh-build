@@ -11,6 +11,7 @@ import type { CommandDescriptor, CommandSubmitAttachment } from '@deepseek-ai/ds
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { testSession } from './helpers/session.js';
 import { CommandBridge, type CommandRuntimeLike } from '../src/commands.js';
+import { setUiLocale, uiLocale } from '../src/i18n.js';
 import { beginCommandFiles, commandImage, installCommandFileReceipts, saveSelectedFile, withCommandSubmission } from '../src/runtime/command-attachments.js';
 
 const officialPlan = CommandDefinitionId('@deepseek-ai/dsh-plan-mode');
@@ -38,7 +39,10 @@ test('Chinese aliases use only an effective builtin and leave exact registration
   assert.deepEqual(calls, ['/plan\t文字  ', '/plan x']);
 });
 
-test('official executor resolves one file receipt on its live Session and preserves grammar refusals', async () => {
+test('official executor resolves one file receipt on its live Session and preserves grammar refusals', async t => {
+  const locale = uiLocale();
+  t.after(() => setUiLocale(locale));
+  setUiLocale('en');
   const ctx = new Context();
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-command-file-'));
   try {

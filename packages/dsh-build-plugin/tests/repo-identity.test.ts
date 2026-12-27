@@ -268,7 +268,8 @@ test('同仓库多 worktree：common dir 相同则项目身份相同；不同 cl
   await rm(b, { recursive: true, force: true });
 });
 
-test('失败分类：非 Git / 目录已删除 / git 不可用 / 相对路径 / 其它错误', async () => {
+test('失败分类：非 Git / 目录已删除 / git 不可用 / 相对路径 / 其它错误', async t => {
+  t.mock.property(process, 'env', { ...process.env, LC_ALL: 'zh_CN.UTF-8', LANGUAGE: 'zh_CN' });
   const dir = await tempDir();
   try {
     const { exec, calls } = fakeGit({
@@ -279,6 +280,9 @@ test('失败分类：非 Git / 目录已删除 / git 不可用 / 相对路径 / 
       }),
     });
     assert.equal((await new RepoIdentityResolver({ exec }).resolve(dir)).repoStatus, 'not-git');
+    assert.equal(calls[0]?.env.LC_ALL, 'C');
+    assert.equal(calls[0]?.env.LANGUAGE, undefined);
+    assert.equal(process.env.LC_ALL, 'zh_CN.UTF-8');
     assert.deepEqual(
       calls.map((call) => call.args[0]),
       ['rev-parse'],
@@ -313,6 +317,30 @@ test('失败分类：非 Git / 目录已删除 / git 不可用 / 相对路径 / 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Git discovery accepts only complete mount point diagnostics in directories without a Git marker', async t => {
+  const dir = await tempDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = 'fatal: not a git repository (or any parent up to mount point /)';
+  const mounted = 'fatal: not a git repository (or any parent up to mount point /mnt/资料 (work))';
+  const note = 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).';
+  const status = async (stderr: string, code: number | null = 128, stdout = '') => {
+    const { exec } = fakeGit({ roots: () => ({ code, stdout, stderr }) });
+    return (await new RepoIdentityResolver({ exec }).resolve(dir)).repoStatus;
+  };
+  assert.equal(await status(`${root}\n${note}\n`), 'not-git');
+  assert.equal(await status(mounted), 'not-git');
+  assert.equal(await status(`${mounted}\r\n${note}\r\n`), 'not-git');
+  assert.equal(await status('fatal: not a git repository (or any parent up to mount point )'), 'unknown');
+  assert.equal(await status(`${root}\nPermission denied`), 'unknown');
+  assert.equal(await status(`${root}\n${note}\nfatal: bad config`), 'unknown');
+  assert.equal(await status('fatal: not a git repository: /broken'), 'unknown');
+  assert.equal(await status(root, 1), 'unknown');
+  assert.equal(await status(root, null), 'unknown');
+  assert.equal(await status(root, 128, 'unexpected'), 'unknown');
+  await mkdir(join(dir, '.git'));
+  assert.equal(await status(root), 'unknown');
 });
 
 test('a damaged .git marker is unknown even when Git reports the usual non-repository error', async t => {
