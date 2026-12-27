@@ -1,6 +1,6 @@
 # dsh-build 文档
 
-首次使用时，先核对[支持环境](../README.md#支持环境)。[npm 版 `0.1.0-alpha.0`](../README.md#通过-npm-安装并启动) 仅适用于 Apple Silicon Mac。Intel Mac 和 Linux 用户可按[隔离试装说明](development.md#安装与卸载)安装可信的四目标候选包。启动后，输入 `/display` 打开**消息显示**（**Message display**）面板，确认插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
+首次使用时，先核对[支持环境](../README.md#支持环境)，再[通过 npm 安装 `@dsh-build/tui@0.2.0-alpha.0` 并启动](../README.md#通过-npm-安装并启动)。输入 `/display` 打开**消息显示**（**Message display**）面板，确认插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
 
 ## 日常操作
 
