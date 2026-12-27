@@ -18,6 +18,8 @@ CHECK = Path(__file__).resolve().with_name('repo-check.py')
 gate = runpy.run_path(str(CHECK))
 CRATE = gate['CRATE']
 pack = runpy.run_path(str(CHECK.parents[1] / gate['PLUGIN'] / 'scripts/pack-notices.py'))
+DARWIN_WORDS = 'providerThinkingfs.routedecisionexitCodechannels'
+LINUX_WORDS = 'explicitquestionsc.other'
 
 
 def package(data=b'good', name='package/a', **overrides):
@@ -43,6 +45,16 @@ def elf(cpu, kind=3):
     header = struct.pack('<16sHHIQQQI6H', b'\x7fELF\x02\x01\x01', kind, cpu, 1, 0, 64, 120, 0,
                          64, 56, 1, 64, 2, 1)
     return header + bytes(56 + 128) + b'napi_register_module_v1'
+
+
+def literal_pools(value):
+    number = struct.pack('<d', value).decode('ascii')
+    return (
+        number + DARWIN_WORDS + '  │',
+        bytes.fromhex('30 03 01 00 4a 03 01 00').decode() + number + LINUX_WORDS + '\x1b[?2026h',
+        number + DARWIN_WORDS + '   thinking',
+        number + 'questionprovidertl.retryThinking',
+    )
 
 
 class Check(unittest.TestCase):
@@ -139,29 +151,57 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         self.assertIn('secret', gate['sensitive']('sk-' + tail, binding))
         self.assertIn('license-contacts', gate['sensitive']('fixture', 'native/CARGO_LICENSES.txt'))
 
+    def test_native_float_and_literals(self):
+        for value in (13.5, 16.0, 50.0, 64.0, 100.0, 136.0, 200.0):
+            for i, pool in enumerate(literal_pools(value)):
+                for key in TARGETS:
+                    with self.subTest(key=key, value=value, pool=i):
+                        self.assertEqual(list(gate['sensitive'](pool, binding_path(key))), [])
+
+    def test_native_literal_suffixes(self):
+        # New translation keys can end in real top-level domains.
+        suffixes = {word.split('.')[1] for word in gate['native_literals']() if '.' in word}
+        self.assertLessEqual(suffixes, {'other', 'quote', 'retry', 'route'})
+
     def test_native_email_boundaries(self):
-        binding = binding_path('darwin-x64')
-        labels = b'providerThinkingfs.routedecisionexitCodechannels'
-        pool = (struct.pack('<d', 100.0) + labels).decode('ascii')
-        bounded = pool + '  │'
+        number = struct.pack('<d', 100.0).decode('ascii')
+        pool = number + DARWIN_WORDS
+        other = number + LINUX_WORDS
+        cases = (
+            'user@example.org', 'a@example.org', '\0alice@example.org', '\0' * 6 + 'a@example.org',
+            '\0' * 6 + 'a%40example.org', 'alice%40example.com', 'user%40example%2Eorg',
+            '\0' * 6 + 'a%40' + LINUX_WORDS, '%00' * 6 + 'a@' + LINUX_WORDS,
+            number + 'example.org', number + 'example.com', number + 'explicitquestionsc.email',
+            number + 'explicitquestionsite.org', number + 'explicitquestionmcp.test',
+            number + 'explicitquestionmcp.read', number + 'explicitquestionfirst.rs',
+            number + 'abcdefghquestionsc.other', number + 'sc.other',
+            number + '@example.org', number + '%40example.org',
+            pool[1:], pool[:-1], pool + '.com', pool + '%2Eorg', pool + '@example.org',
+            pool + '+alias@' + 'sample.test', pool + '%40sample.test', other + '@example.org',
+            other + '+alias@' + 'sample.test', other + '%40sample.test',
+            pool + '  │channels@example.org', pool + '\0alice@example.com\0', other + '\0' + pool + '@example.org',
+        )
+        for key in TARGETS:
+            for i, text in enumerate(cases):
+                with self.subTest(key=key, case=i):
+                    self.assertIn('email', gate['sensitive'](text, binding_path(key)))
+
+    def test_native_email_scope(self):
         scan = gate['sensitive']
-        self.assertEqual(list(scan(bounded, binding)), [])
-        self.assertEqual(list(scan(bounded + '   thinking', binding)), [])
-        for key in ('darwin-arm64', 'linux-x64-gnu', 'linux-arm64-gnu'):
-            with self.subTest(key=key):
-                self.assertIn('email', scan(bounded, binding_path(key)))
-        for text in (bounded[1:], pool, pool + '   thinking', pool + '.com',
-                     pool[:-8] + 'channels@example.org', pool + '+alias@' + 'sample.test',
-                     pool + '%40sample.test', bounded + 'channels@example.org'):
-            with self.subTest(text=text):
-                self.assertIn('email', scan(text, binding))
-        self.assertIn('email', scan(bounded, 'a.ts'))
+        for pool in literal_pools(100.0):
+            for path in ('a.txt', 'a.ts', 'a.rs', 'a.js', 'doc.md', 'a.html', 'LICENSE',
+                         binding_path('unknown'), gate['PLUGIN'] + binding_path('darwin-x64')):
+                with self.subTest(path=path):
+                    self.assertIn('email', scan(pool, path))
+            for path in gate['CONTACT_SETS']:
+                with self.subTest(path=path):
+                    self.assertIn('license-contacts', scan(pool, path))
+            for key in TARGETS:
+                with self.subTest(key=key):
+                    binding = binding_path(key)
+                    self.assertIn('private-reference', scan(pool + '\0/{}/runner/build'.format('home'), binding))
+                    self.assertIn('secret', scan(pool + '\0sk-' + 'x' * 20, binding))
         self.assertNotIn('email', scan('alice@example.com', 'a.ts'))
-        self.assertIn('email', scan(bounded + '\0alice@example.com\0', binding))
-        self.assertIn('email', scan('\0' * 6 + 'Y@example.com', binding))
-        self.assertIn('email', scan('alice%40example.com', binding))
-        self.assertIn('private-reference', scan(bounded + '\0/{}/runner/build'.format('home'), binding))
-        self.assertIn('secret', scan(bounded + '\0sk-' + 'x' * 20, binding))
 
     def test_metadata(self):
         def rejects(files, rule):

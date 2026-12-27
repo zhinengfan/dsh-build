@@ -4,6 +4,7 @@ import argparse
 import ast
 from collections import Counter
 import datetime
+from functools import cache
 import hashlib
 import io
 import json
@@ -59,9 +60,8 @@ SECRET = re.compile(
 PRIVATE = re.compile(r'/(?:Users|Volumes)/[^/\s]+|/(?:home/[^/\s]+|__w|root/\.(?:cargo|rustup)|github/workspace)/'
                      r'|(?:^|[/~])\.agents/|(?:task_|ctx_)[a-f0-9]{10,}|dispatch:[\w-]{6,}|apihub\.agnes-ai\.com|AGNES[_]API[_]KEY|Agnes[ ]AI', re.I)
 EMAIL = re.compile(r'(?<!ssh://)(?<![\w.+-])[\w.+-]+@([a-z0-9.-]+\.[a-z]{2,})\b', re.I)
-# The little-endian f64 100.0 ends in b'Y@' immediately before six adjacent 8-byte Rust literals.
-NATIVE_LITERAL_POOL = struct.pack('<d', 100.0).decode('ascii') + (
-    'provider' 'Thinking' 'fs.route' 'decision' 'exitCode' 'channels')
+FLOAT_AT = re.compile(r'(?<=\0{6}[\w.+-])@', re.ASCII)
+LITERAL_RUN = re.compile(r'(?:[A-Za-z.]{8}){2,}(?=%40|[^\w.%-]|\Z)')
 RANDOM = re.compile(r'(?<![\w./+-])[A-Za-z0-9+/_-]{32,}={0,2}(?![\w/+_-])')
 SOURCE = re.compile(r'\.(?:rs|js|mjs|ts|py|sh)$')
 LOCAL_REFS = {'96654d7', 'bf3e03e', '197778e', 'f99587a3', '54773e2', '04cb325',
@@ -94,6 +94,25 @@ def tree(ref):
     return files
 
 
+@cache
+def native_literals():
+    # Only standalone eight-byte words and translation keys with a two-letter namespace.
+    entries = git('grep', '--no-color', '-hoE', r'"[A-Za-z]{8}"|\([A-Z_]+, "[a-z]{2}\.[a-z]{5}"',
+                  'HEAD', '--', CRATE + 'src/*.rs')
+    return set(re.findall(r'"([^"]+)"', entries.decode()))
+
+
+def native_separator(match):
+    text, start = match.string, match.end()
+    if text.startswith(('@', '%40'), start):
+        return ''  # Keep the next separator attached to the one-character local part.
+    run = LITERAL_RUN.match(text, start)
+    if not run or '.' not in run[0]:
+        return '@'
+    words = native_literals()
+    return '\0' if all(text[i:i + 8] in words for i in range(start, run.end(), 8)) else '@'
+
+
 def sensitive(text, name):
     decoded = unquote(text)
     compact = re.sub(r'["\x27]\s*\+\s*["\x27]|\\n|\\?\r?\n[ \t]*', '', decoded)
@@ -104,13 +123,10 @@ def sensitive(text, name):
             re.sub(r'(?<=[\w-])/(?=[\w-])', '', compact)):
         yield 'secret'
     if name in BINDINGS:
-        for match in EMAIL.finditer(decoded):
-            if (name == binding_path('darwin-x64')
-                    and decoded.endswith(NATIVE_LITERAL_POOL, 0, match.end())
-                    and decoded.startswith('  │', match.end())):
-                continue
+        # Split only the float boundary so the whole literal run can start another address.
+        separated = FLOAT_AT.sub(native_separator, text)
+        if EMAIL.search(unquote(separated) if separated != text else decoded):
             yield 'email'
-            break
         return
     if name in CONTACT_SETS:
         contacts = sorted({m[0].lower() for m in EMAIL.finditer(decoded)})
