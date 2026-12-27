@@ -184,11 +184,10 @@ impl TerminalEnv {
         let graphics_term = term_lower.contains("kitty")
             || term_lower.contains("ghostty")
             || term_lower.contains("wezterm")
-            || term_lower.contains("foot")
             || term_lower.contains("contour")
             || matches!(
                 program_lower.as_str(),
-                "ghostty" | "wezterm" | "kitty" | "foot" | "contour"
+                "ghostty" | "wezterm" | "kitty" | "contour"
             );
         // Orca reports the real image channel directly instead of exposing a
         // kitty/ghostty TERM. Require both markers so a leaked variable in an
@@ -503,7 +502,9 @@ mod tests {
         assert!(env("xterm-ghostty", Some("ghostty"), None, true));
         assert!(env("xterm-kitty", Some("kitty"), None, true));
         assert!(env("xterm-256color", Some("WezTerm"), None, true));
-        assert!(env("foot", None, None, true));
+        assert!(!env("foot", None, None, true));
+        assert!(!env("foot-extra", None, None, true));
+        assert!(!env("xterm-256color", Some("foot"), None, true));
         assert!(!env("xterm-256color", Some("Apple_Terminal"), None, true));
         assert!(!env(
             "screen-256color",

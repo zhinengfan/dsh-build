@@ -1,7 +1,7 @@
 //! 鲸尾动画的 12 张 PNG 由作者使用 AI 工具生成导出，随仓库以 Apache-2.0 提供。
 //!
 //! 两条通道，按终端能力选择，绝不把降级说成精细：
-//! - **kitty 图形协议**（Ghostty / kitty / WezTerm / foot / Orca 等已知支持
+//! - **kitty 图形协议**（Ghostty / kitty / WezTerm / Orca 等已知支持
 //!   家族）：把 12 帧一次发送（`a=t`，每块 ≤4096 base64），运行期只发
 //!   placement / delete（每帧 ~50 字节）。图像只占上边框一行，高度等于一个
 //!   字符格；列数按终端实际像素格长宽比与 96×96 原图比例计算，kitty 在两个
