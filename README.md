@@ -27,7 +27,7 @@ dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。�
 
 ### 支持环境
 
-**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码构建的完整候选包沿用同一版本号，按 Node.js 的平台和架构选择以下模块。
+**npm 已发布的 `0.1.0-alpha.0` 仅含 Apple Silicon Mac 模块。** 当前源码对应的 `0.2.0-alpha.0` 尚未发布到 npm。完整候选包按 Node.js 的平台和架构选择以下模块。
 
 | 运行环境 | 原生模块 |
 |---|---|
