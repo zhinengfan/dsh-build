@@ -241,6 +241,56 @@ const FIXED_SHORTCUTS: [(&str, &[(&str, &str)]); 8] = [
     ),
 ];
 
+/// A page lists only commands available for the current selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageCommand {
+    Details,
+    Scope,
+    ClearFilter,
+    Add,
+    Stage,
+    MakePrimary,
+    Remove,
+    Preview,
+    TrySave,
+    Discard,
+    Back,
+}
+
+impl PageCommand {
+    pub(crate) fn matches(self, key: &crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        match (self, key.code, key.modifiers) {
+            (Self::Details, KeyCode::Char('o'), KeyModifiers::CONTROL)
+            | (
+                Self::Scope,
+                KeyCode::Tab | KeyCode::BackTab,
+                KeyModifiers::NONE | KeyModifiers::SHIFT,
+            ) => true,
+            (_, KeyCode::Char(ch), KeyModifiers::NONE) => self.binding().0.chars().eq([ch]),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn binding(self) -> (&'static str, &'static str) {
+        use PageCommand::*;
+        let (keys, label) = match self {
+            Details => ("Ctrl+O", k::PAGE_DETAILS),
+            Scope => ("Tab", k::MODEL_HELP_SCOPE),
+            ClearFilter => ("Enter", k::MODEL_CLEAR),
+            Add => ("a", k::WS_ADD),
+            Stage => ("Enter", k::WS_STAGE),
+            TrySave => ("Enter", k::WS_TRY_SAVE),
+            MakePrimary => ("p", k::WS_PRIMARY),
+            Remove => ("d", k::WS_REMOVE),
+            Preview => ("v", k::WS_PREVIEW),
+            Discard => ("", k::WS_DISCARD),
+            Back => ("Esc", k::PAGE_BACK),
+        };
+        (keys, tr(label))
+    }
+}
+
 /// Shared input facts consumed by both the key router and help registry.
 pub fn enter_sends(multiline: bool, modifiers: crossterm::event::KeyModifiers) -> bool {
     if multiline {
@@ -314,6 +364,44 @@ pub struct ShortcutRegistry {
 }
 
 impl ShortcutRegistry {
+    pub(crate) fn page(
+        model: &crate::TimelineModel,
+        layer: crate::tui::modal_sheet::ModalLayer,
+    ) -> Vec<PageCommand> {
+        use crate::tui::modal_sheet::ModalLayer;
+        use PageCommand::*;
+        match layer {
+            ModalLayer::Model => {
+                let Some(picker) = model.model_picker() else {
+                    return vec![];
+                };
+                if picker.details.is_some() || picker.pending_pick.is_some() {
+                    return vec![Back];
+                }
+                let mut commands = Vec::new();
+                if picker.can_open_details() {
+                    commands.push(Details);
+                }
+                if picker.scope.is_some() {
+                    commands.push(Scope);
+                }
+                if !picker.filter.is_empty() {
+                    commands.push(ClearFilter);
+                }
+                if commands.is_empty() {
+                    commands.push(Back);
+                }
+                commands
+            }
+            ModalLayer::Workspace => model
+                .sheet
+                .workspace
+                .as_ref()
+                .map_or_else(Vec::new, |w| w.commands()),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn new(context: ShortcutContext) -> Self {
         Self { context }
     }

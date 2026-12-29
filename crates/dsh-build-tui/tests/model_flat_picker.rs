@@ -16,19 +16,12 @@ fn key(code: KeyCode) -> crossterm::event::KeyEvent {
 }
 
 fn has_current_name(picker: &dsh_build_tui::model_picker::ModelPicker, name: &str) -> bool {
-    let current = dsh_build_tui::theme::palette().accent_success;
-    picker
-        .render_lines()
-        .iter()
-        .flat_map(|line| &line.spans)
-        .any(|span| {
-            span.content == name
-                && span.style.fg == Some(current)
-                && span
-                    .style
-                    .add_modifier
-                    .contains(ratatui::style::Modifier::BOLD)
-        })
+    picker.render_lines().iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.content.trim_end() == name)
+            && line.to_string().contains('●')
+    })
 }
 
 /// TS 侧 `buildModelPickerFlatEvent` 的载荷形状（全目录条目 + provider 元数据）。

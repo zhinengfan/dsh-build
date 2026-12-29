@@ -4855,6 +4855,54 @@ mod picker_panel_unification_tests {
     }
 
     #[test]
+    fn narrow_model_cards_scroll_and_click_as_one_entry() {
+        use crate::model_picker::ModelHitRow;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut model = model_picker_model(30);
+        let area = base(44, 24);
+        let rows = draw_model(&mut model, area);
+        let hit = model.model_picker_hit().unwrap().clone();
+        let cards = &model.sheet.layout.row_rects;
+        for (index, card) in cards.iter().enumerate() {
+            let start = usize::from(card.y - hit.inner.y);
+            assert_eq!(card.height, 2);
+            assert_eq!(hit.rows[start..start + 2], [ModelHitRow::Row(index); 2]);
+            let row = &rows[usize::from(card.y)];
+            assert!(
+                row.ends_with("provider-a ▏│") || row.ends_with("provider-a  │"),
+                "{row}"
+            );
+        }
+        let second_line = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cards[2].x + 4,
+            row: cards[2].y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_model_picker_mouse(&second_line, &mut model).is_empty());
+        assert_eq!(model.model_picker().unwrap().cursor.cursor(), 2);
+        let page = model
+            .model_picker()
+            .unwrap()
+            .viewport
+            .page_height()
+            .unwrap();
+        assert_eq!(page, model.sheet.layout.row_rects.len());
+        let key = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        handle_model_picker_key(&key, &mut model);
+        draw_model(&mut model, area);
+        let cursor = model.model_picker().unwrap().cursor.cursor();
+        assert_eq!(cursor, 2 + page);
+        let hits = &model.model_picker_hit().unwrap().rows;
+        assert_eq!(
+            hits.iter()
+                .filter(|&&hit| hit == ModelHitRow::Row(cursor))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn model_effort_escape_restores_flat_view_and_closed_pick_ignores_results() {
         let mut model = model_picker_model(30);
         let area = base(60, 20);
@@ -4923,8 +4971,16 @@ mod picker_panel_unification_tests {
         };
 
         assert!(hit.scopes.iter().all(|area| !area.is_empty()));
-        assert_eq!(hit.rows[..2], [ModelHitRow::Filter, ModelHitRow::Row(0)]);
-        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom());
+        assert_eq!(
+            hit.rows[..4],
+            [
+                ModelHitRow::Filter,
+                ModelHitRow::None,
+                ModelHitRow::None,
+                ModelHitRow::Row(0)
+            ]
+        );
+        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom() + 2);
         assert_eq!(
             model.model_picker().unwrap().scope,
             Some(ModelPickerScope::Session)
@@ -5868,7 +5924,7 @@ mod picker_panel_followup_tests {
         let mut editor = TextArea::new();
         let mut model = TimelineModel::new();
         model.model_picker = Some(ModelPicker::from_payload(&model_payload(6)).unwrap());
-        draw_model(&mut model, base(80, 24));
+        draw_model(&mut model, base(100, 32));
         let click = |x, y| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: x,
@@ -5877,7 +5933,7 @@ mod picker_panel_followup_tests {
         };
         let more = model.sheet.more;
         assert!(model.handle_sheet_mouse(&click(more.x, more.y)).is_some());
-        assert!(flat_text(&draw_model(&mut model, base(80, 24))).contains("Ctrl+O"));
+        assert!(flat_text(&draw_model(&mut model, base(100, 32))).contains("Ctrl+O"));
         handle_key(
             &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &shared,
@@ -6226,10 +6282,8 @@ mod usage_and_status_hover_tests {
 
     #[test]
     fn statusline_model_hover_omits_unreported_provider_and_effort() {
-        let mut model = model_with_status(
-            &["model"],
-            serde_json::json!({ "model": "demo-3.0-flash" }),
-        );
+        let mut model =
+            model_with_status(&["model"], serde_json::json!({ "model": "demo-3.0-flash" }));
         let screen = hover_text(&mut model, "demo-3.0-flash");
         assert!(
             !screen.contains("provider") && !screen.contains("推理"),
@@ -8637,6 +8691,8 @@ fn toast_expires_or_dismisses_without_consuming_a_key() {
 }
 
 mod live_input_contract {
+    mod pages;
+
     use super::*;
     use crossterm::event::{MouseButton, MouseEventKind};
     use serde_json::json;
@@ -8773,6 +8829,8 @@ mod live_input_contract {
         assert!(picker.details.is_none());
         assert_eq!(picker.filter.text(), "f");
         rendered_text(&mut model, &mut editor, 100, 30);
+        handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
+        assert!(model.model_picker().unwrap().filter.is_empty());
         handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
         assert!(!model.is_model_picker_open());
         assert!(editor.text().is_empty());

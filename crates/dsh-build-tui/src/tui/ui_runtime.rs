@@ -1,16 +1,24 @@
 use super::modal_sheet::ModalLayer;
-use crossterm::event::{Event as TerminalEvent, KeyEvent, MouseEvent};
+use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, MouseEvent};
 use ratatui::{buffer::Buffer, layout::Rect};
 use ratcn::runtime::{
     Component, DeclareCtx, Event, EventCtx, EventResult, MouseButton, MouseKind, PaintCtx, Ratcn,
     ScopeOptions, ScrollDirection,
 };
+use std::time::{Duration, Instant};
+
+// Press-only terminals can wait 500–660 ms before the first repeat.
+const LEGACY_ENTER_QUIET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub(crate) enum UiIntent {
     Key(UiSurface, KeyEvent),
     Pointer(PointerTarget, MouseEvent),
     ModelRow(crate::model_picker::ModelDetailsTarget),
+    Directory(String),
+    DeleteChoice(super::DeleteDecision),
+    DiscardChoice(bool),
+    PageAction(crate::shortcuts::PageCommand),
     ResumeRow(String),
     LoginTarget(String),
     LoginOption(String, Option<u32>),
@@ -74,6 +82,9 @@ pub(crate) struct UiRuntime {
     pub(crate) surface: UiSurface,
     pub(crate) panel_rect: Option<Rect>,
     pub(crate) composer_needs_release: bool,
+    pub(super) transition_key: Option<(KeyCode, Instant)>,
+    reports_enter_release: bool,
+    ignored_enter: bool,
     pub(crate) last_question_click: Option<(u16, u16, std::time::Instant)>,
     pub(crate) tree: Ratcn<UiInput, UiIntent>,
 }
@@ -190,7 +201,54 @@ impl UiRuntime {
         );
     }
 
+    pub(super) fn guard_transition(&mut self, code: KeyCode) {
+        self.transition_key = Some((code, Instant::now()));
+        self.ignored_enter = false;
+    }
+
+    pub(crate) fn enter_quiet_hint(&self) -> bool {
+        self.ignored_enter
+            && matches!(self.transition_key, Some((KeyCode::Enter, at)) if at.elapsed() < LEGACY_ENTER_QUIET)
+    }
+
+    // Ratcn drops releases. Observe Enter itself before dispatch, since a
+    // terminal can report releases for other keys while sending Enter as CR.
+    pub(super) fn transition_tail(&mut self, key: &KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            self.reports_enter_release |= key.code == KeyCode::Enter;
+            if self
+                .transition_key
+                .is_some_and(|(code, _)| key.code == code)
+            {
+                self.transition_key = None;
+            }
+            return false;
+        }
+        let Some((code, at)) = self.transition_key else {
+            return false;
+        };
+        let repeated = key.code == code
+            && match code {
+                KeyCode::Enter => {
+                    self.reports_enter_release
+                        || key.kind == KeyEventKind::Repeat
+                        || at.elapsed() < LEGACY_ENTER_QUIET
+                }
+                _ => key.kind == KeyEventKind::Repeat && key.modifiers.is_empty(),
+            };
+        // Restart the quiet period on every repeat so a long hold cannot leak.
+        self.transition_key = repeated.then(|| (code, Instant::now()));
+        self.ignored_enter = repeated
+            && code == KeyCode::Enter
+            && key.kind == KeyEventKind::Press
+            && !self.reports_enter_release;
+        repeated
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<(UiSurface, KeyEvent)> {
+        if self.transition_tail(&key) {
+            return None;
+        }
         let input = UiInput {
             key: Some(key),
             mouse: None,
@@ -401,4 +459,58 @@ fn hidden_close_key(owner: UiSurface, key: &KeyEvent) -> bool {
         || owner == UiSurface::Shortcuts
             && key.code == KeyCode::Char('.')
             && key.modifiers == KeyModifiers::CONTROL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn enter(kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind)
+    }
+
+    #[test]
+    fn legacy_enter_waits_for_quiet_after_the_last_repeat_or_a_different_key() {
+        let mut runtime = UiRuntime::default();
+        let press = enter(KeyEventKind::Press);
+        for delay in [150, 500, 650, 660] {
+            let previous = Instant::now() - Duration::from_millis(delay);
+            runtime.transition_key = Some((KeyCode::Enter, previous));
+            assert!(runtime.transition_tail(&press));
+            assert!(runtime.transition_key.unwrap().1 > previous);
+            assert!(runtime.enter_quiet_hint());
+        }
+        assert!(runtime.transition_tail(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+        let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
+        assert!(!runtime.transition_tail(&left));
+        assert!(!runtime.enter_quiet_hint());
+        assert!(!runtime.transition_tail(&press));
+        runtime.guard_transition(KeyCode::Enter);
+        assert!(!runtime.enter_quiet_hint());
+        assert!(runtime.transition_tail(&press));
+        runtime.transition_key = Some((KeyCode::Enter, Instant::now() - Duration::from_secs(1)));
+        assert!(!runtime.enter_quiet_hint());
+        assert!(!runtime.transition_tail(&press));
+    }
+
+    #[test]
+    fn observed_enter_releases_unlock_immediately_and_replace_the_timer() {
+        let mut runtime = UiRuntime::default();
+        let press = enter(KeyEventKind::Press);
+        let release = enter(KeyEventKind::Release);
+        runtime.guard_transition(KeyCode::Enter);
+        assert!(!runtime.transition_tail(&release));
+        assert!(!runtime.transition_tail(&press));
+        runtime.transition_key = Some((KeyCode::Enter, Instant::now() - Duration::from_secs(2)));
+        let other =
+            KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::NONE, KeyEventKind::Release);
+        assert!(!runtime.transition_tail(&other));
+        assert!(runtime.transition_tail(&press));
+        assert!(!runtime.enter_quiet_hint());
+        assert!(runtime.transition_tail(&enter(KeyEventKind::Repeat)));
+        assert!(!runtime.enter_quiet_hint());
+        assert!(!runtime.transition_tail(&release));
+        assert!(!runtime.transition_tail(&press));
+    }
 }

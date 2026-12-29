@@ -52,6 +52,9 @@ pub(crate) fn dispatch_chat_key(
         return Consumed;
     }
     if let UiSurface::Sheet(sheet) = surface {
+        if model.keyboard_sheet() != Some(sheet) {
+            return Consumed;
+        }
         if model.handle_sheet_help_key(sheet, key) {
             return Consumed;
         }

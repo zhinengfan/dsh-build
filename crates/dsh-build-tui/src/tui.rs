@@ -161,7 +161,7 @@ pub fn handle_key(
     textarea: &mut TextArea,
     model: &mut TimelineModel,
 ) {
-    if !forward_terminal_key(key, shared, model) {
+    if !forward_terminal_key(key, shared, model) && !model.sheet.runtime.transition_tail(key) {
         handle_routed_key(model.keyboard_surface(), key, shared, textarea, model);
     }
 }
@@ -319,6 +319,11 @@ pub(crate) use crate::tui::prelude::*;
 pub(crate) mod diagnostics;
 pub mod history_cache;
 pub(crate) mod modal_sheet;
+mod page_actions;
+pub(crate) mod session_delete;
+pub(crate) mod workspace;
+pub use session_delete::DeleteDecision;
+pub use workspace::{DirectoryState, WorkspaceDirectory, WorkspaceSnapshot};
 mod model;
 /// 曾在 ↑ 历史回看激活期间把 composer 冻结在 1 编辑行
 /// （Grok `desired_height_frozen_during_history_browse` 同门：逐条踩到不同

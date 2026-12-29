@@ -44,6 +44,7 @@ impl TimelineModel {
 
     /// 关闭 model picker（Esc 或 emit `model-apply` 后调用）。
     pub fn close_model_picker(&mut self) {
+        self.sheet.action_row = None;
         self.model_picker = None;
         self.model_picker_hit = None;
         self.command_hint = None;

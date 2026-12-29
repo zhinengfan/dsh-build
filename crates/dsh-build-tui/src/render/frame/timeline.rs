@@ -230,6 +230,9 @@ pub(crate) fn render_live_tail(
     }
     let tail = model.live_tail_with_width(rect.width as usize, draft_empty);
     if tail.is_empty() {
+        if model.sheet_to_render().is_some() {
+            return;
+        }
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled("·", crate::theme::muted()))),
             rect,

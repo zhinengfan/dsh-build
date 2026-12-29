@@ -4,6 +4,7 @@ mod chrome;
 mod composer;
 mod layout;
 mod overlays;
+mod pages;
 mod pickers;
 mod timeline;
 
@@ -272,7 +273,7 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                 .buffer_mut()
                 .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
             model.update_terminal_area(area);
-            if model.selection_modal_hidden() {
+            if model.selection_modal_tiny() {
                 render_selection_modal(frame, model, area);
                 sync_cursor_shape(false, headless);
                 return;
@@ -862,7 +863,7 @@ fn paint_chat_pane(
         .buffer_mut()
         .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
     model.update_terminal_area(modal_area);
-    if model.selection_modal_hidden() {
+    if model.selection_modal_tiny() {
         render_selection_modal(frame, model, modal_area);
         model.presentation_mut().set_timeline_rect(None);
         sync_cursor_shape(false, headless);
@@ -891,7 +892,7 @@ fn paint_chat_pane(
             let hint_y = area.y;
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    tr(k::SMALL_TIER_HINT),
+                    chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                     crate::theme::muted(),
                 ))),
                 Rect::new(area.x, hint_y, area.width, 1),
@@ -989,7 +990,7 @@ fn paint_chat_pane(
     } else if tier_hint_rows > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                tr(k::SMALL_TIER_HINT),
+                chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                 crate::theme::muted(),
             ))),
             Rect::new(area.x, area.y, area.width, 1),

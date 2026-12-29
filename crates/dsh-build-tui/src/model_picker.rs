@@ -2,7 +2,10 @@
 //! session selection and Profile persistence. The picker owns navigation and
 //! accepts lookup results only while their request is open.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+mod rows;
+use rows::{Catalog, RowState};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -68,7 +71,7 @@ pub enum ModelHitRow {
     /// 扁平阶段的常驻筛选行：单击把查询光标放回文末（可继续直接打字）。
     Filter,
     /// 候选行（当前阶段的可见列表空间：扁平 = `visible_models()` 下标，
-    /// effort = `efforts` 下标）。
+    /// effort = `efforts` 下标或末尾的提供方默认操作）。
     Row(usize),
 }
 
@@ -88,13 +91,6 @@ pub enum ModelDetailsTarget {
     Effort(Option<String>),
 }
 
-/// `/model` 扁平选择器状态机（拍平单面板；阶段切换由 host 重推载荷）。
-///
-/// 打开时键盘优先路由到它（`tui` 侧路由），渲染为 frame 内浮层（`config_picker`
-/// 同款不透明底 + ROUNDED 边框）：`handle_key` 返回 `Some(action)` 表示 emit；
-/// `closed == true` 表示本次按键后应被移除（emit 与否由返回值决定）。两个
-/// 阶段的 Enter 都置 closed——effort 链入由 host 重推 reasoning 载荷重开
-/// 面板（同一浮层槽位替换），直应用路径不重推、面板即关。
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SavedModel {
@@ -146,11 +142,31 @@ pub struct ModelPicker {
 }
 
 impl ModelPicker {
+    // Omission follows the provider default. It is not an adapter effort ID.
+    fn has_default_action(&self) -> bool {
+        !self.efforts.is_empty()
+    }
+
+    fn effort_index(&self, id: Option<&str>) -> Option<usize> {
+        if id.is_none() {
+            return self.has_default_action().then_some(self.efforts.len());
+        }
+        self.efforts
+            .iter()
+            .position(|effort| effort.id.as_deref() == id)
+    }
+
+    fn default_selected(&self) -> bool {
+        self.stage == ModelStage::Reasoning
+            && self.has_default_action()
+            && self.cursor.cursor() == self.efforts.len()
+    }
+
     /// 当前阶段的行数（导航与渲染共用单一事实源）。
-    fn stage_rows(&self) -> usize {
+    pub(crate) fn stage_rows(&self) -> usize {
         match self.stage {
             ModelStage::Flat => self.visible_models().len(),
-            ModelStage::Reasoning => self.efforts.len(),
+            ModelStage::Reasoning => self.efforts.len() + usize::from(self.has_default_action()),
         }
     }
 
@@ -192,6 +208,56 @@ impl ModelPicker {
             .filter(|saved| saved.provider == provider && saved.model == model)
     }
 
+    pub(crate) fn selection_summary(&self, width: usize) -> Vec<Line<'static>> {
+        use crate::selection::{display_width, field_line, shorten_middle};
+        use crate::theme;
+
+        let saved_label = tr(if width < 56 || self.stage == ModelStage::Reasoning {
+            k::MODEL_DEFAULT
+        } else {
+            k::MODEL_SAVED
+        });
+        let indent = if width < 56 { 8 } else { 12 }.max(display_width(saved_label) + 1);
+        let route = |provider: &str, id: &str, effort: Option<&str>| {
+            use crate::render::tool::single_line;
+            let provider = single_line(provider);
+            let id = single_line(id);
+            let effort = single_line(effort.unwrap_or_else(|| tr(k::MODEL_OMIT)));
+            let room = width.saturating_sub(indent + 4);
+            let level = shorten_middle(&effort, room.saturating_sub(4));
+            let available = room.saturating_sub(display_width(&level));
+            let provider_width = (available / 3).max(available.saturating_sub(display_width(&id)));
+            let provider = shorten_middle(&provider, provider_width);
+            let model = shorten_middle(&id, available.saturating_sub(display_width(&provider)));
+            format!("{provider}/{model} · {level}")
+        };
+        let current = self
+            .current_provider
+            .as_deref()
+            .zip(self.current_model.as_deref())
+            .map(|(p, id)| route(p, id, self.current_effort.as_deref()));
+        let saved = self
+            .saved
+            .as_ref()
+            .map(|s| route(&s.provider, &s.model, s.reasoning_effort.as_deref()));
+        vec![
+            field_line(
+                tr(k::MODEL_NOW),
+                indent,
+                current.as_deref().unwrap_or(tr(k::PAGE_UNKNOWN)),
+                theme::current_choice_name(),
+                width,
+            ),
+            field_line(
+                saved_label,
+                indent,
+                saved.as_deref().unwrap_or(tr(k::PAGE_UNKNOWN)),
+                theme::panel_caption(),
+                width,
+            ),
+        ]
+    }
+
     fn target_line(
         label: &str,
         provider: &str,
@@ -199,34 +265,29 @@ impl ModelPicker {
         effort: Option<&str>,
         width: Option<usize>,
     ) -> Line<'static> {
-        let effort = effort.unwrap_or_else(|| tr(k::MODEL_EFFORT_AUTO));
-        let parts = [provider, model, effort];
+        use crate::selection::{display_width, shorten_middle};
+        let effort = effort.unwrap_or_else(|| tr(k::MODEL_OMIT));
         let width = width.unwrap_or(usize::MAX);
-        let budget = width.saturating_sub(crate::selection::display_width(label) + 7);
-        let rendered = if parts
-            .iter()
-            .map(|part| crate::selection::display_width(part))
-            .sum::<usize>()
-            <= budget
-        {
-            parts.map(str::to_owned)
+        let full = format!("{label} {provider} / {model} · {effort}");
+        let text = if display_width(&full) <= width {
+            full
         } else {
-            let effort_width = crate::selection::display_width(effort).min(budget / 3);
-            let route_width = budget - effort_width;
-            let provider_width = crate::selection::display_width(provider).min(route_width / 2);
-            [
-                crate::selection::truncate(provider, provider_width),
-                crate::selection::truncate(model, route_width - provider_width),
-                crate::selection::truncate(effort, effort_width),
-            ]
+            let route = format!("{provider}/{model}");
+            let suffix = format!(" · {effort}");
+            let room = width.saturating_sub(display_width(&suffix));
+            if display_width(label) + 1 + display_width(&route) <= room {
+                format!("{label} {route}{suffix}")
+            } else if display_width(label) + 2 + display_width(model) <= room {
+                format!("{label}  {model}{suffix}")
+            } else if display_width(model) <= room {
+                format!("{model}{suffix}")
+            } else if room >= 3 {
+                format!("{}{suffix}", shorten_middle(model, room))
+            } else {
+                shorten_middle(&format!("{route}{suffix}"), width)
+            }
         };
-        Line::styled(
-            format!(
-                "{label} {} / {} · {}",
-                rendered[0], rendered[1], rendered[2]
-            ),
-            crate::theme::info(),
-        )
+        Line::styled(text, crate::theme::info())
     }
 
     fn profile_route_change(&self) -> Option<(&SavedModel, &str, &str)> {
@@ -251,7 +312,7 @@ impl ModelPicker {
     pub(crate) fn list_capacity(&self) -> usize {
         match self.stage {
             ModelStage::Flat => self.models.len(),
-            ModelStage::Reasoning => self.efforts.len(),
+            ModelStage::Reasoning => self.stage_rows(),
         }
         .max(1)
     }
@@ -267,108 +328,9 @@ impl ModelPicker {
             })
     }
 
-    pub(crate) fn natural_width(&self) -> usize {
-        use crate::selection::{COLUMN_GAP, MARKER_GUTTER, display_width};
-
-        let width = match self.stage {
-            ModelStage::Flat => {
-                let [name, provider] = self.flat_columns(None);
-                MARKER_GUTTER + name + COLUMN_GAP + provider
-            }
-            ModelStage::Reasoning => {
-                self.efforts
-                    .iter()
-                    .map(|effort| display_width(&effort.name))
-                    .max()
-                    .unwrap_or(0)
-                    + MARKER_GUTTER
-                    + 2
-            }
-        };
-        if self.details.is_some() {
-            return self
-                .detail_entries()
-                .iter()
-                .map(|(label, value)| display_width(label) + display_width(value) + 2)
-                .max()
-                .unwrap_or(width);
-        }
-        let route_width = if self.stage == ModelStage::Reasoning {
-            let route = self
-                .browse_provider
-                .as_deref()
-                .or(self.current_provider.as_deref())
-                .map_or(0, display_width)
-                + self
-                    .browse_model
-                    .as_deref()
-                    .or(self.current_model.as_deref())
-                    .map_or(0, display_width)
-                + 1;
-            let saved = self.saved.as_ref().map_or(0, |saved| {
-                display_width(&saved.provider) + display_width(&saved.model) + 4
-            });
-            route + saved.max(display_width(tr(k::MODEL_SELECTED_ROUTE)) + 10)
-        } else {
-            0
-        };
-        let tab_width =
-            display_width(tr(k::SCOPE_CONVERSATION)) + display_width(tr(k::SCOPE_DEFAULTS)) + 13;
-        width
-            .max(if self.stage == ModelStage::Flat {
-                56
-            } else {
-                0
-            })
-            .max(tab_width)
-            .max(route_width)
-            .max(display_width(tr(k::MODEL_SAVE_AND_APPLY)) + display_width(tr(k::SHEET_HELP)) + 1)
-            .max(display_width(tr(k::SHEET_KEYS_SELECT)) + display_width(tr(k::SHEET_HELP)) + 1)
-    }
-
-    fn flat_columns(&self, width: Option<usize>) -> [usize; 2] {
-        use crate::selection::{COLUMN_GAP, MARKER_GUTTER, display_width, fit_columns};
-
-        let name = self
-            .models
-            .iter()
-            .map(|model| {
-                display_width(&model.name)
-                    + 2 * usize::from(self.default_route(&model.provider, &model.id).is_some())
-            })
-            .max()
-            .unwrap_or(0);
-        let provider = self
-            .models
-            .iter()
-            .map(|model| display_width(&model.provider))
-            .max()
-            .unwrap_or(0);
-        let desired = [name.clamp(4, 36), provider.clamp(4, 20)];
-        width.map_or(desired, |total| {
-            let widths = fit_columns(
-                &desired,
-                &[4, 4],
-                total.saturating_sub(MARKER_GUTTER),
-                COLUMN_GAP,
-            );
-            [widths[0], widths[1]]
-        })
-    }
-
-    pub(crate) fn explanations(&self) -> impl Iterator<Item = &str> {
-        let (models, efforts) = if self.details.is_some() || self.pending_pick.is_some() {
-            (&[][..], &[][..])
-        } else {
-            match self.stage {
-                ModelStage::Flat => (self.models.as_slice(), &[][..]),
-                ModelStage::Reasoning => (&[][..], self.efforts.as_slice()),
-            }
-        };
-        models
-            .iter()
-            .filter_map(|row| row.description.as_deref())
-            .chain(efforts.iter().filter_map(|row| row.description.as_deref()))
+    pub(crate) fn catalog_heading(&self, width: usize) -> Option<Line<'static>> {
+        let catalog = Catalog::new(Some(width), &self.models);
+        (self.stage == ModelStage::Flat && !catalog.cards()).then(|| catalog.heading())
     }
 
     pub(crate) fn selected_explanation(&self) -> Option<&str> {
@@ -379,18 +341,20 @@ impl ModelPicker {
                 .get(*self.visible_models().get(cursor)?)?
                 .description
                 .as_deref(),
+            ModelStage::Reasoning if self.default_selected() => {
+                Some(tr(k::MODEL_EFFORT_AUTO_DESCRIPTION))
+            }
             ModelStage::Reasoning => self.efforts.get(cursor)?.description.as_deref(),
         }
         .filter(|text| !text.trim().is_empty())
     }
 
     pub(crate) fn can_confirm(&self) -> bool {
-        self.pending_pick.is_none()
-            && (self.stage_rows() != 0 || self.stage == ModelStage::Reasoning)
+        self.pending_pick.is_none() && self.stage_rows() != 0
     }
 
     pub(crate) fn can_open_details(&self) -> bool {
-        self.pending_pick.is_none() && self.stage_rows() > 0
+        self.can_confirm()
     }
 
     fn profile_route_hint(&self, width: Option<usize>) -> Option<Line<'static>> {
@@ -402,9 +366,9 @@ impl ModelPicker {
         let label = tr(k::MODEL_ROUTE_CHANGE);
         let width = width.unwrap_or(usize::MAX);
         let detailed = self.efforts.get(self.cursor.cursor()).map(|pending| {
-            let auto = tr(k::MODEL_EFFORT_AUTO);
-            let previous = saved.reasoning_effort.as_deref().unwrap_or(auto);
-            let pending = pending.id.as_deref().unwrap_or(auto);
+            let default = tr(k::MODEL_OMIT);
+            let previous = saved.reasoning_effort.as_deref().unwrap_or(default);
+            let pending = pending.id.as_deref().unwrap_or(default);
             format!("{label} {from} ({previous}) → {to} ({pending})")
         });
         let routes_width = display_width(&from) + display_width(&to) + 3;
@@ -449,8 +413,7 @@ impl ModelPicker {
     }
 
     /// 从 TS 的 `model_picker` 控制事件 payload 解析。stage 未知（含已被
-    /// 取代的 三阶段 `'providers'`/`'models'`——三阶段入口不可达）或
-    /// 当前阶段所需列表为空时返回 `None`（不开 picker，不崩溃）。
+    /// 取代的 三阶段 `'providers'`/`'models'`）时返回 `None`。
     pub fn from_payload(payload: &Value) -> Option<Self> {
         let stage = match payload.get("stage")?.as_str()? {
             "flat" => ModelStage::Flat,
@@ -489,9 +452,13 @@ impl ModelPicker {
                 let Some(provider) = item.get("provider").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                if id.trim().is_empty() || provider.trim().is_empty() {
+                    continue;
+                }
                 let name = item
                     .get("name")
                     .and_then(|v| v.as_str())
+                    .filter(|name| !name.trim().is_empty())
                     .unwrap_or(id)
                     .to_string();
                 let description = item
@@ -505,17 +472,18 @@ impl ModelPicker {
                     description,
                 });
             }
-            if models.is_empty() {
-                return None;
-            }
         } else {
             for item in payload.get("efforts")?.as_array()? {
                 let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                if id.trim().is_empty() {
+                    continue;
+                }
                 let name = item
                     .get("name")
                     .and_then(|v| v.as_str())
+                    .filter(|name| !name.trim().is_empty())
                     .unwrap_or(id)
                     .to_string();
                 let description = item
@@ -528,15 +496,6 @@ impl ModelPicker {
                     description,
                 });
             }
-            if !efforts.is_empty() {
-                efforts.push(EffortOption {
-                    id: None,
-                    name: tr(k::MODEL_EFFORT_AUTO).into(),
-                    description: Some(tr(k::MODEL_EFFORT_AUTO_DESCRIPTION).into()),
-                });
-            }
-            // efforts 允许为空（TS 正常只在 efforts 非空时推本阶段；容忍
-            // 路径：Enter 直接 apply effort = None），因此此处不返回 None。
         }
 
         let browse_provider = payload
@@ -557,7 +516,7 @@ impl ModelPicker {
 
         let rows = match stage {
             ModelStage::Flat => models.len(),
-            ModelStage::Reasoning => efforts.len(),
+            ModelStage::Reasoning => efforts.len() + usize::from(!efforts.is_empty()),
         };
         let cursor_index = match stage {
             // 光标落当前 exact 路由（provider+model 双匹配；不在列表时回 0）。
@@ -581,8 +540,7 @@ impl ModelPicker {
                 efforts
                     .iter()
                     .position(|row| row.id.as_deref() == preferred)
-                    .or_else(|| efforts.iter().position(|row| row.id.is_none()))
-                    .unwrap_or(0)
+                    .unwrap_or(efforts.len())
             }
         };
         let mut cursor = ListCursor::new();
@@ -609,7 +567,7 @@ impl ModelPicker {
             revision,
             cursor,
             filter: QueryEditor::new(),
-            filter_focused: false,
+            filter_focused: stage == ModelStage::Flat && rows == 0,
             viewport: ListViewport::new(),
             details: None,
             details_viewport: ListViewport::new(),
@@ -620,7 +578,12 @@ impl ModelPicker {
         })
     }
 
+    pub(crate) fn cancel_click(&mut self) {
+        self.click.clear();
+    }
+
     pub fn toggle_scope(&mut self) {
+        self.click.clear();
         self.scope = self.scope.map(|scope| match scope {
             ModelPickerScope::Session => ModelPickerScope::Profile,
             ModelPickerScope::Profile => ModelPickerScope::Session,
@@ -652,13 +615,12 @@ impl ModelPicker {
                 self.refilter(previous.selected_key());
             }
             ModelStage::Reasoning => {
-                if let Some(selected) = previous.efforts.get(previous.cursor.cursor())
-                    && let Some(index) = self
-                        .efforts
-                        .iter()
-                        .position(|effort| effort.id == selected.id)
-                {
-                    self.cursor.place(index, self.efforts.len());
+                let id = previous
+                    .efforts
+                    .get(previous.cursor.cursor())
+                    .and_then(|row| row.id.as_deref());
+                if let Some(index) = self.effort_index(id) {
+                    self.cursor.place(index, self.stage_rows());
                 }
             }
         }
@@ -670,9 +632,7 @@ impl ModelPicker {
                     .models
                     .iter()
                     .any(|entry| &entry.provider == provider && &entry.id == id),
-                ModelDetailsTarget::Effort(id) => {
-                    self.efforts.iter().any(|effort| &effort.id == id)
-                }
+                ModelDetailsTarget::Effort(id) => self.effort_index(id.as_deref()).is_some(),
             };
             if available {
                 self.details = Some(target.clone());
@@ -683,6 +643,16 @@ impl ModelPicker {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Option<TuiAction> {
+        if key.kind == KeyEventKind::Release
+            || (key.kind == KeyEventKind::Repeat
+                && matches!(
+                    key.code,
+                    KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab
+                ))
+            || (key.code == KeyCode::Enter && !key.modifiers.is_empty())
+        {
+            return None;
+        }
         if self.pending_pick.is_some() && key.code != KeyCode::Esc {
             return None;
         }
@@ -694,14 +664,16 @@ impl ModelPicker {
             self.open_details();
             return None;
         }
-        if has_command_modifier(key) {
+        let action = ListSheetController::handle_key(key, false);
+        if has_command_modifier(key) && !matches!(action, ListSheetAction::ControlMove(_)) {
             return None;
         }
         let rows = self.stage_rows();
-        let action = ListSheetController::handle_key(key, false);
         match action {
             // 上下到两端停住（不环回）；扁平阶段这样也仍能直接打字。
-            ListSheetAction::Move(direction) | ListSheetAction::Page(direction) => {
+            ListSheetAction::Move(direction)
+            | ListSheetAction::ControlMove(direction)
+            | ListSheetAction::Page(direction) => {
                 let step = if matches!(action, ListSheetAction::Page(_)) {
                     self.viewport.page_height().unwrap_or(1) as isize
                 } else {
@@ -716,13 +688,14 @@ impl ModelPicker {
             }
             ListSheetAction::Confirm => return self.execute_selected(),
             ListSheetAction::SwitchTab(_) => {
-                self.click.clear();
                 self.toggle_scope();
                 return None;
             }
             ListSheetAction::Back => {
                 if let Some(previous) = self.previous_flat.take() {
                     *self = *previous;
+                } else if !self.filter.is_empty() && self.pending_pick.is_none() {
+                    self.clear_filter();
                 } else {
                     self.closed = true;
                 }
@@ -744,11 +717,7 @@ impl ModelPicker {
     /// Enter / 双击的**唯一执行点**：空列表零动作；选中被滚轮滚出屏幕时
     /// 第一次只把窗口滚回选中行（显露），再次 Enter 才执行。
     fn execute_selected(&mut self) -> Option<TuiAction> {
-        // effort 子阶段允许空列表：Enter 直接应用 effort = None（该 route 无
-        // reasoning 维度）；扁平阶段空列表没有可选中行 → 零动作。
-        if self.stage_rows() == 0
-            && !(self.stage == ModelStage::Reasoning && self.efforts.is_empty())
-        {
+        if !self.can_confirm() {
             return None;
         }
         if !self.viewport.selection_visible(self.cursor.cursor()) {
@@ -798,23 +767,8 @@ impl ModelPicker {
     }
 
     /// 打开详情：从正文起点开始，并记住原列表窗口供关闭时恢复。
-    fn open_details(&mut self) {
-        self.details = match self.stage {
-            ModelStage::Flat => {
-                let visible = self.visible_models();
-                visible
-                    .get(self.cursor.cursor())
-                    .and_then(|index| self.models.get(*index))
-                    .map(|entry| ModelDetailsTarget::Model {
-                        provider: entry.provider.clone(),
-                        id: entry.id.clone(),
-                    })
-            }
-            ModelStage::Reasoning => self
-                .efforts
-                .get(self.cursor.cursor())
-                .map(|effort| ModelDetailsTarget::Effort(effort.id.clone())),
-        };
+    pub(crate) fn open_details(&mut self) {
+        self.details = self.row_identity(self.cursor.cursor());
         if self.details.is_some() {
             self.details_restore = Some(self.viewport);
             self.details_viewport = ListViewport::new();
@@ -942,8 +896,15 @@ impl ModelPicker {
         Some((entry.provider.clone(), entry.id.clone()))
     }
 
-    /// 过滤变化后按真实模型身份恢复选中：原模型仍在可见集 → 它现在的下标；
-    /// 否则首项。零结果光标 0、Enter 零动作。
+    pub(crate) fn clear_filter(&mut self) {
+        self.click.clear();
+        let previous = self.selected_key();
+        self.filter.clear();
+        self.filter_focused = self.models.is_empty();
+        self.refilter(previous);
+    }
+
+    /// 过滤变化后按真实模型身份恢复选中。零结果时 Enter 无动作。
     fn refilter(&mut self, previous: Option<(String, String)>) {
         let (index, len) = {
             let visible = self.visible_models();
@@ -983,10 +944,6 @@ impl ModelPicker {
         true
     }
 
-
-    /// 命中行单击：筛选行把查询光标放回文末（之后仍可直接打字）；候选行
-    /// **只选中**；同一行在双击窗口内的第二次单击才执行（等价 Enter）。
-    /// 详情视图 / 不可点击行零消费（点击绝不顺手切换模型）。
     pub(crate) fn row_identity(&self, index: usize) -> Option<ModelDetailsTarget> {
         match self.stage {
             ModelStage::Flat => {
@@ -996,10 +953,9 @@ impl ModelPicker {
                     id: entry.id.clone(),
                 })
             }
-            ModelStage::Reasoning => self
-                .efforts
-                .get(index)
-                .map(|effort| ModelDetailsTarget::Effort(effort.id.clone())),
+            ModelStage::Reasoning => (index < self.stage_rows()).then(|| {
+                ModelDetailsTarget::Effort(self.efforts.get(index).and_then(|e| e.id.clone()))
+            }),
         }
     }
 
@@ -1011,13 +967,14 @@ impl ModelPicker {
                 })
             }
             ModelDetailsTarget::Effort(id) if self.stage == ModelStage::Reasoning => {
-                self.efforts.iter().position(|effort| effort.id == id)
+                self.effort_index(id.as_deref())
             }
             _ => None,
         }?;
         self.handle_click(Some(ModelHitRow::Row(index)))
     }
 
+    /// 同一行的第二次单击才执行，筛选行只定位光标。
     pub fn handle_click(&mut self, row: Option<ModelHitRow>) -> Option<TuiAction> {
         if self.pending_pick.is_some() {
             return None;
@@ -1069,7 +1026,6 @@ impl ModelPicker {
         self.viewport.wheel(delta, self.stage_rows());
     }
 
-
     /// 渲染为浮层面板内容行（测试可直接断言；`tui` 侧浮层渲染负责不透明底、
     /// 居中与边框标题，同 `config_picker::render_lines` 约定）。
     pub fn render_lines(&self) -> Vec<Line<'static>> {
@@ -1086,6 +1042,10 @@ impl ModelPicker {
     /// 三段 + 每行命中 id：页头 = section 头（扁平阶段再加常驻筛选行）、
     /// 列表 = 候选行、底栏 = 路由链与键位提示。详情视图复用同一结构。
     pub fn render_sections(&self, width: Option<usize>) -> ModelSections {
+        self.sections_with_focus(width, !self.filter_focused)
+    }
+
+    pub(crate) fn sections_with_focus(&self, width: Option<usize>, focused: bool) -> ModelSections {
         if self.details.is_some() {
             return self.render_details_sections();
         }
@@ -1111,45 +1071,43 @@ impl ModelPicker {
                 )),
             ));
         }
+        let state = |index, current, saved| RowState {
+            current,
+            saved,
+            focused: focused && index == self.cursor.cursor(),
+            pending: !focused && index == self.cursor.cursor(),
+        };
         match self.stage {
             ModelStage::Flat => {
-                use crate::selection::{COLUMN_GAP, choice_name, fill, marker, pad_cell};
-                let [name_w, provider_w] = self.flat_columns(width);
+                let catalog = Catalog::new(width, &self.models);
                 for (index, &model_index) in self.visible_models().iter().enumerate() {
-                    let Some(model) = self.models.get(model_index) else {
-                        continue;
-                    };
-                    let selected = index == self.cursor.cursor();
+                    let model = &self.models[model_index];
                     let current = self.current_provider.as_deref() == Some(model.provider.as_str())
                         && self.current_model.as_deref() == Some(model.id.as_str());
-                    let default = self.default_route(&model.provider, &model.id).is_some();
-                    let mut spans = vec![Span::styled(
-                        marker(selected, crate::theme::glyph(|g| &g.selection_bar)),
-                        crate::theme::info(),
-                    )];
-                    let name = choice_name(&model.name, name_w, current, default);
-                    let used = name.iter().map(Span::width).sum::<usize>();
-                    spans.extend(name);
-                    spans.push(Span::raw(
-                        " ".repeat(name_w.saturating_sub(used) + COLUMN_GAP),
-                    ));
-                    spans.push(Span::styled(
-                        pad_cell(&model.provider, provider_w),
-                        crate::theme::muted(),
-                    ));
-                    let mut line = Line::from(spans);
-                    if selected {
-                        let style = crate::theme::choice_focus_styles().0;
-                        line = fill(line.style(style), width.unwrap_or(usize::MAX), style);
-                    }
-                    list.push((ModelHitRow::Row(index), line));
+                    let default = self.default_route(&model.provider, &model.id);
+                    let effort = if current {
+                        self.current_effort.as_deref()
+                    } else {
+                        default.and_then(|d| d.reasoning_effort.as_deref())
+                    };
+                    catalog.append(
+                        &mut list,
+                        index,
+                        model,
+                        effort,
+                        state(index, current, default.is_some()),
+                    );
                 }
                 if rows == 0 {
-                    list.push((ModelHitRow::None, muted_line(tr(k::MODEL_NO_MATCH))));
+                    let label = if self.models.is_empty() {
+                        k::MODEL_EMPTY
+                    } else {
+                        k::MODEL_NO_MATCH
+                    };
+                    list.push((ModelHitRow::None, muted_line(tr(label))));
                 }
             }
             ModelStage::Reasoning => {
-                use crate::selection::{MARKER_GUTTER, choice_name, fill, marker};
                 let saved = self
                     .browse_provider
                     .as_deref()
@@ -1158,26 +1116,33 @@ impl ModelPicker {
                 let current_route = self.browse_is_current()
                     && self.browse_provider.is_some()
                     && self.browse_model.is_some();
+                let effort_row =
+                    |index: usize, id: Option<&str>, label: &str, description: Option<&str>| {
+                        let active = current_route && self.current_effort.as_deref() == id;
+                        let default = saved.is_some_and(|s| s.reasoning_effort.as_deref() == id);
+                        let line = state(index, active, default).effort(
+                            label,
+                            description,
+                            width.unwrap_or(76),
+                        );
+                        (ModelHitRow::Row(index), line)
+                    };
                 for (index, effort) in self.efforts.iter().enumerate() {
-                    let selected = index == self.cursor.cursor();
-                    let mut spans = vec![Span::styled(
-                        marker(selected, crate::theme::glyph(|g| &g.selection_bar)),
-                        crate::theme::info(),
-                    )];
-                    spans.extend(choice_name(
+                    list.push(effort_row(
+                        index,
+                        effort.id.as_deref(),
                         &effort.name,
-                        width.unwrap_or(usize::MAX).saturating_sub(MARKER_GUTTER),
-                        current_route && effort.id == self.current_effort,
-                        saved.is_some_and(|saved| effort.id == saved.reasoning_effort),
+                        effort.description.as_deref(),
                     ));
-                    let mut line = Line::from(spans);
-                    if selected {
-                        let style = crate::theme::choice_focus_styles().0;
-                        line = fill(line.style(style), width.unwrap_or(usize::MAX), style);
-                    }
-                    list.push((ModelHitRow::Row(index), line));
                 }
-                if rows == 0 {
+                if self.has_default_action() {
+                    list.push(effort_row(
+                        self.efforts.len(),
+                        None,
+                        tr(k::MODEL_OMIT),
+                        Some(tr(k::MODEL_EFFORT_AUTO_DESCRIPTION)),
+                    ));
+                } else {
                     list.push((
                         ModelHitRow::None,
                         Line::from(Span::styled(
@@ -1200,7 +1165,7 @@ impl ModelPicker {
                     .efforts
                     .get(self.cursor.cursor())
                     .and_then(|effort| effort.id.as_deref());
-                if self.scope != Some(ModelPickerScope::Profile) {
+                if self.scope != Some(ModelPickerScope::Profile) && rows > 0 {
                     tail.push(Self::target_line(
                         tr(k::MODEL_SELECTED_ROUTE),
                         provider,
@@ -1212,6 +1177,10 @@ impl ModelPicker {
             }
         }
         tail.extend(self.profile_route_hint(width));
+        let cursor_line = list
+            .iter()
+            .position(|(hit, _)| *hit == ModelHitRow::Row(self.cursor.cursor()))
+            .unwrap_or(0);
         let footer = if self.can_confirm() {
             tr(k::SHEET_KEYS_SELECT)
         } else {
@@ -1222,7 +1191,7 @@ impl ModelPicker {
             header,
             list,
             tail,
-            cursor_line: self.cursor.cursor(),
+            cursor_line,
         }
     }
 
@@ -1249,7 +1218,7 @@ impl ModelPicker {
 
     /// 详情底栏：内容超出当前窗口时给真实的位置区间与滚动键；全部放下时
     /// 只提示返回（不宣称可滚）。
-    fn details_footer(&self) -> String {
+    pub(crate) fn details_footer(&self) -> String {
         let total = self.details_entry_count();
         match self.details_viewport.rows() {
             Some((start, end)) if total > end.saturating_sub(start) => tw!(
@@ -1303,6 +1272,12 @@ impl ModelPicker {
                 }
                 if let Some(id) = id {
                     entries.push((tr(k::MODEL_DETAIL_ID), id.clone()));
+                } else {
+                    entries.push((tr(k::MODEL_DETAIL_NAME), tr(k::MODEL_OMIT).into()));
+                    entries.push((
+                        tr(k::MODEL_DETAIL_DESCRIPTION),
+                        tr(k::MODEL_EFFORT_AUTO_DESCRIPTION).into(),
+                    ));
                 }
                 if let Some(description) = effort
                     .and_then(|effort| effort.description.as_deref())
@@ -1379,10 +1354,8 @@ mod tests {
         })
     }
 
-    fn green_name(row: &Line<'_>, name: &str) -> bool {
-        row.spans
-            .iter()
-            .any(|span| span.content == name && span.style == crate::theme::current_choice_name())
+    fn marked_current(row: &Line<'_>, name: &str) -> bool {
+        row.spans.iter().any(|s| s.content.trim_end() == name) && row.to_string().contains('●')
     }
 
     #[test]
@@ -1419,10 +1392,12 @@ mod tests {
         picker.handle_key(&key(KeyCode::Down));
         for _ in 0..2 {
             let rows = picker.render_sections(Some(60)).list;
-            assert!(green_name(&rows[0].1, "Chat"));
+            assert!(marked_current(&rows[0].1, "Chat"));
             assert!(rows[1].1.to_string().starts_with("▎ "));
-            assert!(rows[2].1.to_string().contains("Demo Flash ●"));
-            assert!(!green_name(&rows[2].1, "Demo Flash"));
+            assert!(rows[0].1.to_string().contains('●'));
+            assert!(rows[2].1.to_string().contains(tr(k::MODEL_DEFAULT)));
+            assert!(!rows[2].1.to_string().contains('●'));
+            assert!(!marked_current(&rows[2].1, "Demo Flash"));
             picker.toggle_scope();
         }
     }
@@ -1436,9 +1411,15 @@ mod tests {
             "光标落当前 exact 路由（provider+model）"
         );
         let rows = p.render_sections(None).list;
-        assert!(green_name(&rows[0].1, "Chat"));
+        assert!(marked_current(&rows[0].1, "Chat"));
         assert!(rows[0].1.to_string().starts_with("▎ Chat"));
-        assert!(!rows.iter().any(|(_, row)| row.to_string().contains('●')));
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, row)| row.to_string().contains('●'))
+                .count(),
+            1
+        );
+        assert!(rows[0].1.to_string().contains('●'));
         // 当前不在目录时回 0（不悬空）。
         let payload = json!({
             "stage": "flat",
@@ -1550,7 +1531,7 @@ mod tests {
         let sections = picker.render_sections(Some(32));
         assert!(!sections.list.iter().any(|(_, row)| {
             let text = row.to_string();
-            text.contains("High ●")
+            text.contains("High") && text.contains(tr(k::MODEL_DEFAULT))
         }));
         assert_eq!(
             sections.tail.len(),
@@ -1575,7 +1556,7 @@ mod tests {
         );
         assert!(sections.list.iter().any(|(_, row)| {
             let row = row.to_string();
-            row.contains("High ●")
+            row.contains("High") && row.contains(tr(k::MODEL_DEFAULT)) && !row.contains('●')
         }));
     }
 
@@ -1605,7 +1586,77 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_with_empty_efforts_applies_none_effort() {
+    fn the_catalog_contains_only_adapter_efforts_and_keeps_opaque_ids() {
+        let mut payload = reasoning_payload();
+        payload["efforts"] = json!([
+            {"id":"light+1", "name":"Light"}, {"id":""}, {"id":"high"}
+        ]);
+        let mut p = ModelPicker::from_payload(&payload).unwrap();
+        let ids = p
+            .efforts
+            .iter()
+            .map(|e| e.id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [Some("light+1"), Some("high")]);
+        p.cursor.place(0, p.stage_rows());
+        let action = p.handle_key(&key(KeyCode::Enter)).unwrap();
+        assert_eq!(action.reasoning_effort.as_deref(), Some("light+1"));
+    }
+
+    #[test]
+    fn long_routes_keep_distinguishing_suffixes_after_filtering() {
+        let _locale = crate::i18n::LocaleOverride::new(Some(crate::i18n::Locale::Zh));
+        let mut payload = flat_payload();
+        let family = "视觉语言模型🧩".repeat(12);
+        payload["current"] =
+            json!({"provider":"east", "model":format!("{family}-A"), "reasoningEffort":"low"});
+        payload["saved"] =
+            json!({"provider":"west", "model":format!("{family}-B"), "reasoningEffort":"high"});
+        let mut p = ModelPicker::from_payload(&payload).unwrap();
+        p.handle_paste("no matches");
+        for width in [76, 60, 40] {
+            let summary = p.selection_summary(width);
+            assert_eq!(summary.len(), 2);
+            assert!(summary.iter().all(|l| l.width() <= width));
+            let text = summary.iter().map(ToString::to_string).collect::<String>();
+            assert!(
+                text.contains("east/")
+                    && text.contains("-A · low")
+                    && text.contains("west/")
+                    && text.contains("-B · high"),
+                "{text}"
+            );
+        }
+        assert!(!p.can_confirm());
+    }
+
+    #[test]
+    fn provider_default_has_one_label_in_the_catalog_and_selected_route() {
+        use crate::i18n::{Locale, LocaleOverride};
+        for locale in [Locale::Zh, Locale::En] {
+            let _locale = LocaleOverride::new(Some(locale));
+            let picker = ModelPicker::from_payload(&json!({
+                "stage": "reasoning", "provider": "demo", "model": "vision-3",
+                "efforts": [{"id":"low"}]
+            }))
+            .unwrap();
+            for width in [40, 60] {
+                let sections = picker.render_sections(Some(width));
+                let default = tr(k::MODEL_OMIT);
+                let (_, last) = sections.list.last().unwrap();
+                assert!(last.to_string().contains(default));
+                let selected = &sections.tail[0];
+                assert!(selected.width() <= width);
+                let selected = selected.to_string();
+                for token in ["vision-3", default] {
+                    assert!(selected.contains(token), "{selected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_efforts_offer_no_implicit_apply() {
         let payload = json!({
             "stage": "reasoning",
             "revision": 2,
@@ -1615,15 +1666,8 @@ mod tests {
             "current": { "provider": "p", "model": "m" },
         });
         let mut p = ModelPicker::from_payload(&payload).unwrap();
-        let action = p
-            .handle_key(&key(KeyCode::Enter))
-            .expect("apply none effort");
-        assert_eq!(action.r#type, "model-apply");
-        assert_eq!(
-            action.reasoning_effort, None,
-            "无 reasoning 维度 → effort None"
-        );
-        assert!(p.closed);
+        assert!(p.handle_key(&key(KeyCode::Enter)).is_none());
+        assert!(!p.closed);
         assert!(
             p.render_lines()
                 .iter()
@@ -1644,7 +1688,7 @@ mod tests {
         let p = ModelPicker::from_payload(&reasoning_payload()).unwrap();
         assert_eq!(p.cursor.cursor(), 0, "光标落当前 effort");
         let rows = p.render_sections(None).list;
-        assert!(green_name(&rows[0].1, "Low"));
+        assert!(marked_current(&rows[0].1, "Low"));
         // Unsupported previous effort falls back to Auto.
         let payload = json!({
             "stage": "reasoning",
@@ -1671,7 +1715,7 @@ mod tests {
         let rows = picker.render_sections(None).list;
         assert!(
             rows.iter()
-                .any(|(_, row)| green_name(row, tr(k::MODEL_EFFORT_AUTO)))
+                .any(|(_, row)| marked_current(row, tr(k::MODEL_OMIT)))
         );
         let action = picker
             .execute_selected()
@@ -1700,12 +1744,12 @@ mod tests {
             !p.render_sections(None)
                 .list
                 .iter()
-                .any(|(_, row)| green_name(row, "Low"))
+                .any(|(_, row)| marked_current(row, "Low"))
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("provider-A / m1") && l.contains(tr(k::MODEL_EFFORT_AUTO))),
+                .any(|l| l.contains("provider-A / m1") && l.contains(tr(k::MODEL_OMIT))),
             "footer 显示待选 Auto: {lines:?}"
         );
 
@@ -1727,7 +1771,7 @@ mod tests {
             0,
             "同路由沿用 current.reasoningEffort 定位"
         );
-        assert!(green_name(&p.render_sections(None).list[0].1, "Low"));
+        assert!(marked_current(&p.render_sections(None).list[0].1, "Low"));
     }
 
     #[test]
@@ -1832,33 +1876,55 @@ mod tests {
     }
 
     #[test]
-    fn bounded_rows_align_provider_and_fill_the_selected_row() {
+    fn narrow_cards_distinguish_provider_default_from_an_unknown_effort() {
+        use crate::i18n::{Locale, LocaleOverride};
+        for locale in [Locale::Zh, Locale::En] {
+            let _locale = LocaleOverride::new(Some(locale));
+            let mut payload = flat_payload();
+            payload["current"]["reasoningEffort"] = Value::Null;
+            payload["saved"] = json!({"provider":"demo","model":"demo-agent-3.0-flash"});
+            let picker = ModelPicker::from_payload(&payload).unwrap();
+            let rows = picker.render_sections(Some(40)).list;
+            assert!(rows.iter().all(|(_, row)| row.width() == 40));
+            for i in [1, 5] {
+                assert!(rows[i].1.to_string().contains(tr(k::MODEL_OMIT)));
+            }
+            assert!(rows[3].1.to_string().contains('—'));
+            assert!(!rows[3].1.to_string().contains(tr(k::MODEL_OMIT)));
+        }
+    }
+
+    #[test]
+    fn catalog_uses_shared_column_boundaries_and_a_separate_focus_gutter() {
         let p = ModelPicker::from_payload(&flat_payload()).unwrap();
-        let sections = p.render_sections(Some(60));
-        let rows: Vec<Line<'static>> = sections.list.into_iter().map(|(_, line)| line).collect();
-        assert_eq!(rows.len(), 3, "three catalog rows");
-        assert_eq!(rows[0].width(), 60, "selected row fills the panel width");
-        assert_eq!(
-            rows[0].style.bg,
-            crate::theme::choice_focus_styles().0.bg,
-            "selected row carries the shared focus fill"
-        );
-        assert_eq!(rows[1].style.bg, None, "unselected row stays unbanded");
-        let texts: Vec<String> = rows.iter().map(|line| line.to_string()).collect();
-        assert!(!texts[0].contains('·'), "no dot separator: {texts:?}");
-        let column_of = |text: &str, needle: &str| {
-            let byte = text.find(needle).expect("provider column");
-            text[..byte]
-                .chars()
-                .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                .sum::<usize>()
-        };
-        assert_eq!(
-            column_of(&texts[0], "deepseek-official"),
-            column_of(&texts[1], "deepseek-official"),
-            "provider starts at one aligned display column: {texts:?}"
-        );
-        assert!(green_name(&rows[0], "Chat"));
+        for width in [56, 60, 76, 78] {
+            let rows = p.render_sections(Some(width)).list;
+            let heading = p.catalog_heading(width).unwrap().to_string();
+            assert_eq!(rows.len(), 3);
+            for (_, row) in &rows {
+                assert_eq!(row.width(), width);
+                let cells = &row.spans;
+                assert_eq!(cells[0].width(), 2);
+                assert!(
+                    !cells[0]
+                        .style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                );
+                for (index, label) in [(1, k::MODEL_PROVIDER), (2, k::MODEL_CAPABILITY)] {
+                    let start = heading.split_once(tr(label)).unwrap().0;
+                    let offset: usize = cells[..=index].iter().map(Span::width).sum();
+                    assert_eq!(offset, crate::selection::display_width(start));
+                }
+                assert_eq!(cells[3].content.trim(), tr(k::PAGE_UNKNOWN));
+            }
+            assert!(marked_current(&rows[0].1, "Chat"));
+            assert_eq!(
+                rows[0].1.spans[1].style,
+                crate::theme::selected_button_style()
+            );
+            assert_eq!(rows[1].1.spans[1].style.bg, None);
+        }
     }
 }
 

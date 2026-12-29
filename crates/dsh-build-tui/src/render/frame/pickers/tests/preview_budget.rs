@@ -416,7 +416,7 @@ fn model_and_effort_preview_preserve_the_list_and_default_action() {
         for (w, h) in [(76, 26), (120, 40), (60, 20), (44, 20), (44, 7)] {
             model.model_picker = ModelPicker::from_payload(&payload);
             let mut last_layout = None;
-            for (index, body_rows) in [0, 1, 2].into_iter().enumerate() {
+            for (index, description) in ["", short, long].into_iter().enumerate() {
                 let picker = model.model_picker_mut().unwrap();
                 picker.cursor.place(index, if flat { 3 } else { 4 });
                 let rows = draw(&mut model, w, h, render_model_picker_overlay);
@@ -426,13 +426,39 @@ fn model_and_effort_preview_preserve_the_list_and_default_action() {
                     assert_eq!(layout, last);
                 }
                 last_layout = Some(layout);
-                assert_preview(&rows, model.sheet.more, if h == 7 { 0 } else { body_rows });
-                assert!(hit.rows.contains(&ModelHitRow::Row(index)));
+                let selected = hit
+                    .rows
+                    .iter()
+                    .position(|row| *row == ModelHitRow::Row(index))
+                    .unwrap();
+                let content = if flat {
+                    &rows[usize::from(model.sheet.more.y - 2)]
+                } else {
+                    &rows[usize::from(hit.inner.y) + selected]
+                };
+                if h > 7 && !description.is_empty() {
+                    let prefix = description.chars().take(6).collect::<String>();
+                    assert!(
+                        content.replace(' ', "").contains(&prefix.replace(' ', "")),
+                        "{content}"
+                    );
+                }
+                if h > 7 {
+                    let divider = rows[usize::from(model.sheet.more.y) - 1].trim();
+                    assert!(
+                        divider.starts_with("├─") && divider.ends_with("─┤"),
+                        "{divider}"
+                    );
+                    assert_eq!(
+                        divider.chars().count(),
+                        usize::from(model.sheet.panel.width)
+                    );
+                }
             }
             if flat {
                 model.model_picker_mut().unwrap().handle_paste("zzznomatch");
                 let rows = draw(&mut model, w, h, render_model_picker_overlay);
-                assert_preview(&rows, model.sheet.more, 0);
+                assert!(!rows.iter().any(|row| row.contains(short)));
                 assert_eq!(
                     (
                         model.sheet.panel,
@@ -443,17 +469,18 @@ fn model_and_effort_preview_preserve_the_list_and_default_action() {
                         .map(|(panel, footer, list)| (panel, footer.y, list))
                         .unwrap(),
                 );
+                model.model_picker_mut().unwrap().clear_filter();
             }
-            model.model_picker_mut().unwrap().filter.clear();
             model.model_picker_mut().unwrap().toggle_scope();
             let rows = draw(&mut model, w, h, render_model_picker_overlay);
             let text = rows.join("\n");
-            if h == 7 {
+            if w == 44 {
                 assert!(
-                    text.contains("Enter save & apply") && text.contains("Esc"),
+                    text.contains("Enter save & apply")
+                        && text.contains("Esc")
+                        && text.contains("→ Actions"),
                     "{text}"
                 );
-                assert_preview(&rows, model.sheet.more, 0);
             } else {
                 assert!(text.contains("Enter save and apply"), "{text}");
             }
@@ -477,11 +504,21 @@ fn single_saved_model_does_not_reserve_an_unused_route_line() {
     assert_eq!(hit.body.height, 1);
     assert_eq!(
         hit.body.y,
-        hit.inner.y + 1,
-        "search and the only result are adjacent"
+        hit.inner.y + 3,
+        "only the column headings and divider separate search and results"
     );
-    assert!(rows[usize::from(hit.body.y)].contains("Single model ●"));
-    assert_eq!(hit.body.bottom(), model.sheet.more.y);
+    let row = &rows[usize::from(hit.body.y)];
+    assert!(
+        row.contains("Single model")
+            && row.contains("vendor")
+            && row.contains("Default")
+            && !row.contains('●')
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains('→') && row.contains("vendor"))
+    );
     assert!(rows[usize::from(model.sheet.more.y)].contains("Enter save and apply"));
 }
 
@@ -507,19 +544,19 @@ fn default_model_and_effort_footers_show_save_and_escape_in_both_languages() {
                 let footer = model.sheet.more;
                 let text = &rows[usize::from(footer.y)];
                 let compact_text = text.replace(' ', "");
+                let save = if height == 7 {
+                    k::MODEL_SAVE_APPLY_EXIT
+                } else {
+                    k::MODEL_SAVE_APPLY_FOOTER
+                };
                 assert!(
-                    text.contains("Enter")
-                        && text.contains("Esc")
-                        && compact_text.contains(&tr(k::SHEET_HELP).replace(' ', "")),
+                    compact_text.contains(&tr(save).replace(' ', ""))
+                        && compact_text.contains(&tr(k::SHEET_CLOSE_HINT).replace(' ', ""))
+                        && compact_text.contains(tr(k::PAGE_ACTION_ROW)),
                     "{locale:?}, {stage}, {width}x{height}: {text}"
                 );
                 if height == 7 {
                     assert_preview(&rows, footer, 0);
-                } else {
-                    assert!(
-                        compact_text.contains(&tr(k::MODEL_SAVE_APPLY_FOOTER).replace(' ', "")),
-                        "{text}"
-                    );
                 }
             }
         }

@@ -57,6 +57,26 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
     out
 }
 
+/// Keep both the family and the distinguishing suffix of a long identifier.
+pub(crate) fn shorten_middle(text: &str, width: usize) -> String {
+    if width < 3 || display_width(text) <= width {
+        return truncate(text, width);
+    }
+    let mut remaining = (width - 1) / 2;
+    let mut end = text.len();
+    for (offset, cluster) in text.grapheme_indices(true).rev() {
+        let Some(next) = remaining.checked_sub(display_width(cluster)) else {
+            break;
+        };
+        remaining = next;
+        end = offset;
+    }
+    let tail = &text[end..];
+    let mut head = truncate(text, width - display_width(tail));
+    head.push_str(tail);
+    head
+}
+
 /// Fit `text` exactly into `width` display columns: truncate when too wide,
 /// pad with blanks when too narrow.
 pub(crate) fn pad_cell(text: &str, width: usize) -> String {
@@ -69,26 +89,6 @@ pub(crate) fn pad_cell(text: &str, width: usize) -> String {
     out
 }
 
-pub(crate) fn choice_name(
-    name: &str,
-    width: usize,
-    current: bool,
-    default: bool,
-) -> Vec<Span<'static>> {
-    let dot = default && width >= 3;
-    let name = truncate(name, width.saturating_sub(2 * usize::from(dot)));
-    let style = if current {
-        crate::theme::current_choice_name()
-    } else {
-        crate::theme::primary_text()
-    };
-    let mut spans = vec![Span::styled(name, style)];
-    if dot {
-        spans.push(Span::styled(" ●", crate::theme::primary_text()));
-    }
-    spans
-}
-
 /// Non-color marker cell occupying [`MARKER_GUTTER`] columns.
 pub(crate) fn marker(selected: bool, glyph: &str) -> String {
     if selected {
@@ -98,6 +98,69 @@ pub(crate) fn marker(selected: bool, glyph: &str) -> String {
     } else {
         " ".repeat(MARKER_GUTTER)
     }
+}
+
+/// Keep the gutter in normal video even when its row uses inverse video.
+pub(crate) fn focus_marker(active: bool) -> Span<'static> {
+    use crate::theme;
+    Span::styled(
+        marker(active, theme::single_cell(|g| &g.selection_bar)),
+        theme::focus().remove_modifier(Modifier::REVERSED),
+    )
+}
+
+/// A page row reserves the gutter for focus or a pending selection. Its
+/// highlight starts at the first data column, including in reverse video.
+pub(crate) fn page_row(
+    mut cells: Vec<Span<'static>>,
+    width: usize,
+    focused: bool,
+    pending: bool,
+) -> Line<'static> {
+    use crate::theme;
+    let gutter = if pending {
+        Span::styled(
+            marker(true, theme::single_cell(|g| &g.timeline_notice)),
+            theme::panel_caption(),
+        )
+    } else {
+        focus_marker(focused)
+    };
+    let style = theme::selected_button_style();
+    if focused {
+        for cell in &mut cells {
+            cell.style = style;
+        }
+    }
+    cells.insert(0, gutter);
+    let line = Line::from(cells);
+    if focused {
+        fill(line, width, style)
+    } else {
+        line
+    }
+}
+
+pub(crate) fn right_cell(text: &str, width: usize) -> String {
+    let text = shorten_middle(text, width);
+    format!(
+        "{}{text}",
+        " ".repeat(width.saturating_sub(display_width(&text)))
+    )
+}
+
+pub(crate) fn field_line(
+    label: &str,
+    indent: usize,
+    value: &str,
+    style: Style,
+    width: usize,
+) -> Line<'static> {
+    let indent = indent.min(width);
+    Line::from(vec![
+        Span::styled(pad_cell(label, indent), crate::theme::panel_caption()),
+        Span::styled(shorten_middle(value, width - indent), style),
+    ])
 }
 
 /// Fit ordered column widths into `available` display columns.
@@ -224,6 +287,22 @@ pub(crate) fn selected_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_truncation_keeps_clusters_and_both_ends() {
+        let value = "路👩‍💻model-2026-e\u{301}甲";
+        for width in 0..=display_width(value) {
+            let cut = shorten_middle(value, width);
+            assert!(display_width(&cut) <= width, "{cut}");
+            assert!(!cut.ends_with('\u{200d}'));
+            if width >= 9 {
+                assert!(
+                    cut.starts_with("路👩‍💻") && cut.ends_with("e\u{301}甲"),
+                    "{cut}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn truncate_keeps_graphemes_whole_and_marks_the_cut() {

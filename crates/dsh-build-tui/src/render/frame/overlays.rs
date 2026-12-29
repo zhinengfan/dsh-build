@@ -19,6 +19,16 @@ pub(super) fn render_selection_modal(
     }
     let rendered = render_selection_modal_content(frame, model, area);
     if rendered {
+        if model.sheet.runtime.enter_quiet_hint()
+            && let Some(footer) = model.sheet.layout.footer
+        {
+            frame.render_widget(PanelClear, footer);
+            frame.render_widget(
+                Paragraph::new(super::chrome::enter_hint(footer.width))
+                    .style(crate::theme::panel_surface()),
+                footer,
+            );
+        }
         let bounds =
             super::chrome::toast_around_panel(area, model.sheet.panel, model.sheet.layout.header);
         let toast = super::chrome::render_toast(frame, model, bounds);
@@ -369,6 +379,9 @@ fn render_selection_modal_content(
     if !matches!(model.sheet.runtime.surface, UiSurface::Sheet(active) if Some(active) == sheet) {
         model.sheet.help_hover = false;
     }
+    if model.sheet.action_row != sheet {
+        model.sheet.action_row = None;
+    }
     if model.sheet.help != sheet {
         model.close_sheet_help();
     }
@@ -380,7 +393,17 @@ fn render_selection_modal_content(
             .sheet
             .runtime
             .hidden(frame.buffer_mut(), area, UiSurface::Sheet(sheet));
-        render_modal_resize_hint(frame, area);
+        if sheet == ModalLayer::Workspace && area.width >= 8 && area.height >= 2 {
+            frame.render_widget(PanelClear, area);
+            frame.render_widget(
+                Paragraph::new("≥ 24×7").style(crate::theme::panel_surface()),
+                area,
+            );
+            let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(Paragraph::new(tr(k::WS_TINY_BACK)), hint);
+        } else {
+            render_modal_resize_hint(frame, area);
+        }
         return true;
     }
     match sheet {
@@ -400,6 +423,8 @@ fn render_selection_modal_content(
         ModalLayer::Diff => model.render_diff_picker(frame, area),
         ModalLayer::Jump => render_jump_picker_overlay(frame, model, area),
         ModalLayer::Model => render_model_picker_overlay(frame, model, area),
+        ModalLayer::Workspace => super::pages::workspace(frame, model, area),
+        ModalLayer::DeleteSession => super::pages::delete_session(frame, model, area),
         ModalLayer::Permission => render_permission_picker_overlay(frame, model, area),
         ModalLayer::Preset => {
             if model

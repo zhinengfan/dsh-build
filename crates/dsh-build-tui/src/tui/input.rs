@@ -886,8 +886,12 @@ pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec
         }
         action
     };
-    if model.model_picker().is_some_and(|picker| picker.closed) {
+    let closed = model.model_picker().is_some_and(|picker| picker.closed);
+    if closed {
         model.close_model_picker();
+    }
+    if closed || confirmed.is_some() {
+        model.sheet.runtime.guard_transition(key.code);
     }
     if let Some(action) = confirmed {
         actions.push(action);
@@ -903,17 +907,15 @@ pub fn handle_model_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel) 
     let Some(intent) = model.sheet_pointer(mouse, Model) else {
         return Vec::new();
     };
-    let help = model.sheet.help == Some(Model);
+    if !matches!(intent, UiIntent::Help) {
+        model.sheet.action_row = None;
+    }
     let action = match intent {
         UiIntent::Help => {
-            model.toggle_sheet_help(Model);
+            model.toggle_page_actions(Model);
             None
         }
-        UiIntent::Scroll(delta) if help => {
-            model.sheet.scroll_help(delta);
-            None
-        }
-        UiIntent::Dismiss if !help => {
+        UiIntent::Dismiss => {
             model.close_model_picker();
             None
         }
