@@ -384,6 +384,11 @@ fn render_selection_modal_content(
             .runtime
             .hidden(frame.buffer_mut(), area, UiSurface::Sheet(sheet));
         render_modal_resize_hint(frame, area);
+        if sheet == ModalLayer::Workspace && area.width >= 9 && area.height >= 3 {
+            let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(PanelClear, hint);
+            frame.render_widget(Paragraph::new(tr(k::WS_TINY_BACK)), hint);
+        }
         return true;
     }
     match sheet {

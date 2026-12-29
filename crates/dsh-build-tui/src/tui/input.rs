@@ -891,7 +891,7 @@ pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec
         model.close_model_picker();
     }
     if closed || confirmed.is_some() {
-        model.sheet.runtime.transition_key = Some((key.code, Instant::now()));
+        model.sheet.runtime.guard_transition(key.code);
     }
     if let Some(action) = confirmed {
         actions.push(action);

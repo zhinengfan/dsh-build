@@ -24,11 +24,18 @@ pub(crate) enum ModalLayer {
     Diagnostics,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PageClick {
+    Action(ModalLayer, crate::shortcuts::PageCommand),
+    Discard(bool),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SheetState {
     pub(crate) help: Option<ModalLayer>,
     pub(crate) action_row: Option<ModalLayer>,
     pub(crate) action_index: usize,
+    pub(super) page_click: crate::list_input::ClickTracker<PageClick>,
     pub(crate) workspace: Option<super::workspace::WorkspacePanel>,
     pub(crate) delete: Option<super::session_delete::DeletePrompt>,
     pub(crate) decision: Option<super::DeleteDecision>,
@@ -241,6 +248,7 @@ impl TimelineModel {
 
     pub(crate) fn close_sheet_help(&mut self) {
         if let Some(sheet) = self.sheet.help.take() {
+            self.sheet.page_click.clear();
             self.clear_result_help(ResultHelpSource::Sheet(sheet));
         }
     }

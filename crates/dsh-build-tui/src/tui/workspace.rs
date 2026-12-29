@@ -74,16 +74,22 @@ impl TimelineModel {
     }
 
     pub(crate) fn handle_workspace_key(&mut self, key: &KeyEvent) {
-        if self
-            .sheet
-            .workspace
-            .as_mut()
-            .is_some_and(|panel| panel.key(key))
-        {
-            self.sheet.workspace = None;
-            self.sheet.action_row = None;
-            self.sheet.runtime.transition_key = Some((key.code, Instant::now()));
+        let Some(panel) = self.sheet.workspace.as_mut() else {
+            return;
+        };
+        let page = panel.page;
+        if panel.key(key) {
+            self.close_workspace();
+            self.sheet.runtime.guard_transition(key.code);
+        } else if page != panel.page && key.code == KeyCode::Enter {
+            self.sheet.runtime.guard_transition(key.code);
         }
+    }
+
+    pub(super) fn close_workspace(&mut self) {
+        self.sheet.workspace = None;
+        self.sheet.action_row = None;
+        self.sheet.page_click.clear();
     }
 }
 
@@ -243,6 +249,14 @@ impl WorkspacePanel {
         self.notice = None;
     }
 
+    pub(super) fn accept_discard(&mut self) -> bool {
+        if self.discard {
+            return true;
+        }
+        self.show(WorkspacePage::Directories);
+        false
+    }
+
     /// Only an explicit discard can close a modified draft.
     fn key(&mut self, key: &KeyEvent) -> bool {
         use WorkspacePage::*;
@@ -278,8 +292,7 @@ impl WorkspacePanel {
             (Discard, ListSheetAction::Move(delta) | ListSheetAction::Step(delta)) => {
                 self.discard = delta > 0
             }
-            (Discard, ListSheetAction::Confirm) if self.discard => return true,
-            (Discard, ListSheetAction::Confirm) => self.show(Directories),
+            (Discard, ListSheetAction::Confirm) => return self.accept_discard(),
             _ => {}
         }
         false

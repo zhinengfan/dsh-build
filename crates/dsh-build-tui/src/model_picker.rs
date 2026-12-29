@@ -1142,7 +1142,6 @@ impl ModelPicker {
         }
         match self.stage {
             ModelStage::Flat => {
-                use crate::selection::marker;
                 for (index, &model_index) in self.visible_models().iter().enumerate() {
                     let Some(model) = self.models.get(model_index) else {
                         continue;
@@ -1151,7 +1150,7 @@ impl ModelPicker {
                     let current = self.current_provider.as_deref() == Some(model.provider.as_str())
                         && self.current_model.as_deref() == Some(model.id.as_str());
                     let default = self.default_route(&model.provider, &model.id).is_some();
-                    let mut line = choice_row(
+                    let line = choice_row(
                         &model.name,
                         Some(&model.provider),
                         width,
@@ -1159,12 +1158,6 @@ impl ModelPicker {
                         default,
                         selected,
                     );
-                    if !focused && index == self.cursor.cursor() {
-                        line.spans[0] = Span::styled(
-                            marker(true, crate::theme::single_cell(|g| &g.timeline_notice)),
-                            crate::theme::panel_caption(),
-                        );
-                    }
                     list.push((ModelHitRow::Row(index), line));
                 }
                 if rows == 0 {
@@ -1240,6 +1233,12 @@ impl ModelPicker {
                     ));
                 }
             }
+        }
+        if !focused && let Some((ModelHitRow::Row(_), line)) = list.get_mut(self.cursor.cursor()) {
+            line.spans[0] = Span::styled(
+                crate::selection::marker(true, crate::theme::single_cell(|g| &g.timeline_notice)),
+                crate::theme::panel_caption(),
+            );
         }
         tail.extend(self.profile_route_hint(width));
         let footer = if self.can_confirm() {

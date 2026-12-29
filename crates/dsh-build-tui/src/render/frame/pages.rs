@@ -183,8 +183,30 @@ pub(super) fn actions(
     model.sheet.layout = layout;
 }
 
+fn button_rows(labels: [&str; 2], width: u16) -> u16 {
+    let labels_width = labels.into_iter().map(display_width).sum::<usize>();
+    let gutter = crate::selection::MARKER_GUTTER;
+    if labels_width + gutter * 2 + 3 > usize::from(width) {
+        2
+    } else {
+        1
+    }
+}
+
+fn compact_panel(frame: &mut Frame<'_>, area: Rect) -> SheetFrameLayout {
+    frame.render_widget(PanelClear, area);
+    frame.render_widget(Block::default().style(theme::panel_surface()), area);
+    SheetFrameLayout {
+        backdrop: area,
+        panel: area,
+        body: area,
+        ..Default::default()
+    }
+}
+
 fn buttons(frame: &mut Frame<'_>, rect: Rect, labels: [&str; 2], second: bool) -> [Rect; 2] {
     let mut x = rect.x;
+    let mut y = rect.y;
     let mut areas = [Rect::default(); 2];
     for (i, text) in labels.into_iter().enumerate() {
         let focused = (i == 1) == second;
@@ -201,11 +223,15 @@ fn buttons(frame: &mut Frame<'_>, rect: Rect, labels: [&str; 2], second: bool) -
         if focused {
             line = line.style(theme::choice_focus_styles().0.add_modifier(Modifier::BOLD));
         }
-        areas[i] = Rect::new(x, rect.y, width, rect.height.min(1));
+        areas[i] = Rect::new(x, y, width, rect.height.min(1));
         if !areas[i].is_empty() {
             frame.render_widget(Paragraph::new(line), areas[i]);
         }
-        x = x.saturating_add(width + 3);
+        if rect.height > 1 {
+            y += 1;
+        } else {
+            x = x.saturating_add(width + 3);
+        }
     }
     areas
 }
@@ -217,30 +243,42 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     let Some(prompt) = &mut model.sheet.delete else {
         return;
     };
+    let narrow = area.width < 40;
     let spec = SheetFrameSpec {
-        title: tr(k::DELETE_TITLE).into(),
-        preferred_rows: 10,
+        title: tr(if narrow {
+            k::DELETE_SHORT_TITLE
+        } else {
+            k::DELETE_TITLE
+        })
+        .into(),
+        preferred_rows: if narrow { 14 } else { 10 },
         preferred_width: 58,
         footer: Some(
-            tr(if help {
-                k::SHEET_HELP_BACK
+            if help {
+                tr(k::SHEET_HELP_BACK)
+            } else if narrow {
+                "↑↓  Enter  Esc  ?"
             } else {
-                k::DELETE_KEYS
-            })
+                tr(k::DELETE_KEYS)
+            }
             .into(),
         ),
         ..Default::default()
     };
     let mut layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
-    let tail = layout.reserve_body_tail(1, 0);
+    let labels = [tr(k::MCP_CANCEL), tr(k::DELETE_CONFIRM)];
+    let button_rows = button_rows(labels, layout.body.width);
+    let mut tail = layout.reserve_body_tail(button_rows, 0);
     let width = usize::from(layout.body.width);
-    let height = usize::from(layout.body.height);
     let warning = theme::warning().add_modifier(Modifier::BOLD);
-    let rules = [k::DELETE_LINKED, k::DELETE_KEPT]
+    let mut rules = [k::DELETE_LINKED, k::DELETE_KEPT]
         .into_iter()
         .flat_map(|key| wrap_line(&Line::styled(tr(key), theme::primary_text()), width.max(1)))
         .collect::<Vec<_>>();
-    let mut ending = vec![Line::styled(tr(k::DELETE_IRREVERSIBLE), warning)];
+    let mut ending = wrap_line(
+        &Line::styled(tr(k::DELETE_IRREVERSIBLE), warning),
+        width.max(1),
+    );
     if help {
         ending.extend(wrap_line(
             &Line::styled(
@@ -250,6 +288,41 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             width.max(1),
         ));
     }
+    if usize::from(layout.body.height) < 2 + rules.len() + ending.len() {
+        // At 24×7, spend every row on identity, consequences and both choices.
+        layout = compact_panel(frame, area);
+        tail = layout.reserve_body_tail(2, 0);
+        rules = tr(k::DELETE_SHORT_RULES)
+            .lines()
+            .map(|line| Line::styled(line, theme::primary_text()))
+            .collect();
+        let notice = Span::styled(tr(k::DELETE_SHORT_WARNING), warning);
+        ending.clear();
+        if rules.len() == 3 {
+            rules[2].push_span("  ");
+            rules[2].push_span(notice);
+        } else {
+            ending.push(Line::from(notice));
+        }
+        let keys = if help {
+            tr(k::SHEET_HELP_BACK)
+        } else {
+            "↑↓ Enter Esc"
+        };
+        let hint = Rect::new(tail.x, tail.y, tail.width, 1);
+        frame.render_widget(
+            Paragraph::new(keys)
+                .right_aligned()
+                .style(theme::panel_caption()),
+            hint,
+        );
+    } else {
+        paint_sheet_frame(frame, &layout, &spec);
+        frame.buffer_mut().set_style(layout.header, warning);
+        paint_footer_focus(frame, &layout, false);
+    }
+    let width = usize::from(layout.body.width);
+    let height = usize::from(layout.body.height);
     let identity_budget = height.saturating_sub(rules.len() + ending.len());
     let mut lines = Vec::new();
     let title = single_line(&prompt.title);
@@ -294,20 +367,6 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         lines.push(Line::default());
     }
     lines.extend(ending);
-    let labels = [tr(k::MCP_CANCEL), tr(k::DELETE_CONFIRM)];
-    if lines.len() > height || labels.iter().map(|s| display_width(s)).sum::<usize>() + 7 > width {
-        prompt.reset();
-        model.sheet.runtime.hidden(
-            frame.buffer_mut(),
-            area,
-            crate::tui::ui_runtime::UiSurface::Sheet(sheet),
-        );
-        render_modal_resize_hint(frame, area);
-        return;
-    }
-    paint_sheet_frame(frame, &layout, &spec);
-    frame.buffer_mut().set_style(layout.header, warning);
-    paint_footer_focus(frame, &layout, false);
     frame.render_widget(Paragraph::new(lines), layout.body);
     let targets = buttons(frame, tail, labels, prompt.focus == DeleteDecision::Confirm);
     prompt.visible = !help;

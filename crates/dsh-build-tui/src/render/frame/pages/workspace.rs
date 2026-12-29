@@ -288,6 +288,7 @@ pub(in crate::render::frame) fn render(
         return actions(frame, model, area, sheet);
     }
     let row = model.sheet.action_row == Some(sheet);
+    let tiny = model.selection_modal_tiny();
     let Some(panel) = &mut model.sheet.workspace else {
         return;
     };
@@ -324,9 +325,14 @@ pub(in crate::render::frame) fn render(
         },
         ..Default::default()
     };
-    let mut layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
-    paint_sheet_frame(frame, &layout, &spec);
-    paint_footer_focus(frame, &layout, row);
+    let mut layout = if tiny {
+        compact_panel(frame, area)
+    } else {
+        let layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
+        paint_sheet_frame(frame, &layout, &spec);
+        paint_footer_focus(frame, &layout, row);
+        layout
+    };
     let width = usize::from(layout.body.width).max(1);
     let mut targets = Vec::new();
     let mut discard_buttons = None;
@@ -391,16 +397,49 @@ pub(in crate::render::frame) fn render(
             body.height -= skip;
             preview(panel, width)
         }
+        Discard if tiny && (width < 9 || body.height < 3) => {
+            // Only the selected choice fits. Keep it visible even at one column.
+            let (label, initial) = if panel.discard {
+                (tr(k::WS_TINY_DISCARD), "D")
+            } else {
+                (tr(k::WS_TINY_KEEP), "K")
+            };
+            let line = if display_width(label) <= width {
+                label
+            } else {
+                initial
+            };
+            vec![Line::styled(
+                line,
+                theme::focus().add_modifier(Modifier::BOLD),
+            )]
+        }
         Discard => {
-            let tail = layout.reserve_body_tail(1, 0);
-            discard_buttons = Some(buttons(
-                frame,
-                tail,
-                [tr(k::WS_KEEP), tr(k::WS_DISCARD)],
-                panel.discard,
-            ));
+            let labels = if width < 15 {
+                [tr(k::WS_TINY_KEEP), tr(k::WS_TINY_DISCARD)]
+            } else {
+                [tr(k::WS_KEEP), tr(k::WS_DISCARD)]
+            };
+            let tail = layout.reserve_body_tail(button_rows(labels, layout.body.width), 0);
+            discard_buttons = Some(buttons(frame, tail, labels, panel.discard));
             body = layout.body;
-            vec![Line::styled(tr(k::WS_DISCARD_ASK), theme::warning())]
+            let question = if display_width(tr(k::WS_DISCARD_ASK)) <= width {
+                tr(k::WS_DISCARD_ASK)
+            } else {
+                tr(k::WS_TINY_ASK)
+            };
+            let mut lines = vec![Line::styled(question, theme::warning())];
+            if tiny && body.height > 1 {
+                lines.push(Line::styled(
+                    if width >= 12 {
+                        "↑↓ Enter Esc"
+                    } else {
+                        "↑↓ Enter"
+                    },
+                    theme::panel_caption(),
+                ));
+            }
+            lines
         }
     };
     let h = usize::from(body.height);

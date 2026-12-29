@@ -234,10 +234,8 @@ pub(super) fn handle_shortcuts_overlay(
     KeyDisposition::Consumed
 }
 
-/// 未 park 的审批/提问卡拥有键盘：先于命令菜单、Viewer、工作面与
-/// Composer。Ctrl+C 按卡自己的契约分派（空草稿取消请求，非空草稿先清）；
-/// 其余键归 question/approval 的既有阶梯，零动作也必须消费，不能漏进
-/// Composer。
+/// 未 park 的审批/提问卡先于命令菜单、Viewer 和 Composer 消费输入。
+/// Ctrl+C 清空自定义回答或聊天草稿，空草稿时不取消审批或提问。
 pub(super) fn handle_blocking_card(
     key: &KeyEvent,
     shared: &SharedState,
@@ -245,14 +243,6 @@ pub(super) fn handle_blocking_card(
     model: &mut TimelineModel,
 ) -> KeyDisposition {
     match *key {
-        // a blocking card owns the keyboard (approval or question pending
-        // and not parked) — it precedes the completion menu and every other
-        // surface (contract: Approval/Question 先于 Viewer/Timeline/
-        // Composer/补全菜单 消费输入). Ctrl+C here is the card's own
-        // contract: an empty draft cancels the request (approval →
-        // `approval-cancel` so the turn keeps going; question → turn cancel,
-        // its runtime signal aborts and the bridge settles an empty answer
-        // set); a non-empty draft clears first (grok clear-first gesture).
         _ if model.card_keyboard() => {
             if model.has_plan_review() {
                 if let Some(action) = model.handle_plan_review_key(key) {

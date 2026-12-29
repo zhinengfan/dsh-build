@@ -78,6 +78,6 @@ impl TimelineModel {
         };
         self.sheet.delete = None;
         self.sheet.decision = Some(decision);
-        self.sheet.runtime.transition_key = Some((key.code, Instant::now()));
+        self.sheet.runtime.guard_transition(key.code);
     }
 }

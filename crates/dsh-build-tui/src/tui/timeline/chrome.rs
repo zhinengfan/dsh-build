@@ -700,6 +700,7 @@ impl TimelineModel {
         let resized = self.terminal_area != Some(area);
         self.terminal_area = Some(area);
         if resized {
+            self.sheet.page_click.clear();
             if let Some(prompt) = self.sheet.delete.as_mut() {
                 prompt.reset();
             }
@@ -753,8 +754,17 @@ impl TimelineModel {
             .is_some_and(|area| area.width < 24 || area.height < 7)
     }
 
-    pub(crate) fn selection_modal_hidden(&self) -> bool {
+    pub(crate) fn selection_modal_tiny(&self) -> bool {
         self.selection_modal_open() && self.tiny_terminal()
+    }
+
+    pub(crate) fn selection_modal_hidden(&self) -> bool {
+        // The draft decision can still own the screen when the directory list cannot fit.
+        self.selection_modal_tiny()
+            && (self.sheet.help.is_some()
+                || !self.sheet.workspace.as_ref().is_some_and(|panel| {
+                    panel.page == crate::tui::workspace::WorkspacePage::Discard
+                }))
     }
 
     /// 速查在极小窗下不可见：与选择模态同一条门槛，但它是只读模态、没有

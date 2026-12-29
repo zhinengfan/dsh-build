@@ -5,7 +5,10 @@ use ratcn::runtime::{
     Component, DeclareCtx, Event, EventCtx, EventResult, MouseButton, MouseKind, PaintCtx, Ratcn,
     ScopeOptions, ScrollDirection,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+// Press-only terminals can wait 500–660 ms before the first repeat.
+const LEGACY_ENTER_QUIET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub(crate) enum UiIntent {
@@ -80,6 +83,7 @@ pub(crate) struct UiRuntime {
     pub(crate) panel_rect: Option<Rect>,
     pub(crate) composer_needs_release: bool,
     pub(super) transition_key: Option<(KeyCode, Instant)>,
+    reports_enter_release: bool,
     pub(crate) last_question_click: Option<(u16, u16, std::time::Instant)>,
     pub(crate) tree: Ratcn<UiInput, UiIntent>,
 }
@@ -196,21 +200,36 @@ impl UiRuntime {
         );
     }
 
-    // Check before Ratcn drops releases. Legacy terminals may report held
-    // Enter as consecutive presses across a sheet or picker stage change.
+    pub(super) fn guard_transition(&mut self, code: KeyCode) {
+        self.transition_key = Some((code, Instant::now()));
+    }
+
+    // Ratcn drops releases. Observe Enter itself before dispatch, since a
+    // terminal can report releases for other keys while sending Enter as CR.
     pub(super) fn transition_tail(&mut self, key: &KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            self.reports_enter_release |= key.code == KeyCode::Enter;
+            if self
+                .transition_key
+                .is_some_and(|(code, _)| key.code == code)
+            {
+                self.transition_key = None;
+            }
+            return false;
+        }
         let Some((code, at)) = self.transition_key else {
             return false;
         };
-        if key.kind == KeyEventKind::Release && key.code != code {
-            return false;
-        }
         let repeated = key.code == code
-            && key.modifiers.is_empty()
-            && (key.kind == KeyEventKind::Repeat
-                || key.kind == KeyEventKind::Press
-                    && code == KeyCode::Enter
-                    && at.elapsed() < crate::list_input::DOUBLE_CLICK_WINDOW);
+            && match code {
+                KeyCode::Enter => {
+                    self.reports_enter_release
+                        || key.kind == KeyEventKind::Repeat
+                        || at.elapsed() < LEGACY_ENTER_QUIET
+                }
+                _ => key.kind == KeyEventKind::Repeat && key.modifiers.is_empty(),
+            };
+        // Restart the quiet period on every repeat so a long hold cannot leak.
         self.transition_key = repeated.then(|| (code, Instant::now()));
         repeated
     }
@@ -429,4 +448,50 @@ fn hidden_close_key(owner: UiSurface, key: &KeyEvent) -> bool {
         || owner == UiSurface::Shortcuts
             && key.code == KeyCode::Char('.')
             && key.modifiers == KeyModifiers::CONTROL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyModifiers;
+
+    fn enter(kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind)
+    }
+
+    #[test]
+    fn legacy_enter_waits_for_quiet_after_the_last_repeat_or_a_different_key() {
+        let mut runtime = UiRuntime::default();
+        let press = enter(KeyEventKind::Press);
+        for delay in [150, 500, 650, 660] {
+            let previous = Instant::now() - Duration::from_millis(delay);
+            runtime.transition_key = Some((KeyCode::Enter, previous));
+            assert!(runtime.transition_tail(&press));
+            assert!(runtime.transition_key.unwrap().1 > previous);
+        }
+        assert!(runtime.transition_tail(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
+        let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
+        assert!(!runtime.transition_tail(&left));
+        assert!(!runtime.transition_tail(&press));
+        runtime.transition_key = Some((KeyCode::Enter, Instant::now() - Duration::from_secs(1)));
+        assert!(!runtime.transition_tail(&press));
+    }
+
+    #[test]
+    fn observed_enter_releases_unlock_immediately_and_replace_the_timer() {
+        let mut runtime = UiRuntime::default();
+        let press = enter(KeyEventKind::Press);
+        let release = enter(KeyEventKind::Release);
+        runtime.guard_transition(KeyCode::Enter);
+        assert!(!runtime.transition_tail(&release));
+        assert!(!runtime.transition_tail(&press));
+        runtime.transition_key = Some((KeyCode::Enter, Instant::now() - Duration::from_secs(2)));
+        let other =
+            KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::NONE, KeyEventKind::Release);
+        assert!(!runtime.transition_tail(&other));
+        assert!(runtime.transition_tail(&press));
+        assert!(runtime.transition_tail(&enter(KeyEventKind::Repeat)));
+        assert!(!runtime.transition_tail(&release));
+        assert!(!runtime.transition_tail(&press));
+    }
 }

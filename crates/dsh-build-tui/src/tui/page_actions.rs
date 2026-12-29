@@ -1,9 +1,10 @@
-use super::modal_sheet::ModalLayer;
+use super::modal_sheet::{ModalLayer, PageClick};
 use super::sheet_controller::{ListSheetAction, ListSheetController};
 use super::ui_runtime::UiIntent;
 use super::workspace::WorkspacePage;
 use super::*;
 use crate::shortcuts::{PageCommand, ShortcutRegistry};
+use crossterm::event::MouseEventKind;
 
 impl TimelineModel {
     fn moves_to_actions(&self, sheet: ModalLayer, action: ListSheetAction) -> bool {
@@ -30,6 +31,7 @@ impl TimelineModel {
     }
 
     pub(crate) fn toggle_page_actions(&mut self, sheet: ModalLayer) {
+        self.sheet.page_click.clear();
         if sheet == ModalLayer::Model
             && let Some(picker) = self.model_picker_mut()
         {
@@ -73,6 +75,7 @@ impl TimelineModel {
     }
 
     pub(super) fn handle_page_key(&mut self, sheet: ModalLayer, key: &KeyEvent) -> bool {
+        self.sheet.page_click.clear();
         let menu = self.sheet.help == Some(sheet);
         let row = self.sheet.action_row == Some(sheet);
         let question = key.code == KeyCode::Char('?')
@@ -109,6 +112,7 @@ impl TimelineModel {
                     self.toggle_page_actions(sheet)
                 }
                 ListSheetAction::Confirm if key.modifiers.is_empty() => {
+                    self.sheet.runtime.guard_transition(key.code);
                     if let Some(&cmd) = commands.get(self.sheet.action_index) {
                         self.invoke_page_command(sheet, cmd);
                     } else {
@@ -132,6 +136,7 @@ impl TimelineModel {
         if row {
             match action {
                 ListSheetAction::Confirm if key.modifiers.is_empty() => {
+                    self.sheet.runtime.guard_transition(key.code);
                     self.toggle_page_actions(sheet)
                 }
                 ListSheetAction::Back
@@ -151,6 +156,9 @@ impl TimelineModel {
 
     pub(super) fn handle_page_mouse(&mut self, mouse: &MouseEvent, sheet: ModalLayer) {
         let Some(intent) = self.sheet_pointer(mouse, sheet) else {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.sheet.page_click.clear();
+            }
             return;
         };
         let menu = self.sheet.help == Some(sheet);
@@ -162,9 +170,17 @@ impl TimelineModel {
                     .position(|&c| c == command)
                 {
                     self.sheet.action_index = index;
+                    if self
+                        .sheet
+                        .page_click
+                        .click(PageClick::Action(sheet, command))
+                    {
+                        self.invoke_page_command(sheet, command);
+                    }
                 }
             }
             UiIntent::Scroll(delta) if menu => {
+                self.sheet.page_click.clear();
                 self.sheet.action_index = self
                     .sheet
                     .action_index
@@ -183,6 +199,11 @@ impl TimelineModel {
                     && w.page == WorkspacePage::Discard
                 {
                     w.discard = discard;
+                    if self.sheet.page_click.click(PageClick::Discard(discard))
+                        && w.accept_discard()
+                    {
+                        self.close_workspace();
+                    }
                 }
             }
             UiIntent::Directory(path) if !menu => {
@@ -195,12 +216,13 @@ impl TimelineModel {
                 }
             }
             UiIntent::Scroll(delta) => {
+                self.sheet.page_click.clear();
                 if let Some(w) = &mut self.sheet.workspace {
                     self.sheet.action_row = None;
                     w.scroll_by(delta);
                 }
             }
-            _ => {}
+            _ => self.sheet.page_click.clear(),
         }
     }
 }

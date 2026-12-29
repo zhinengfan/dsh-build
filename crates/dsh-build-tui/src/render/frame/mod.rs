@@ -273,7 +273,7 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                 .buffer_mut()
                 .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
             model.update_terminal_area(area);
-            if model.selection_modal_hidden() {
+            if model.selection_modal_tiny() {
                 render_selection_modal(frame, model, area);
                 sync_cursor_shape(false, headless);
                 return;
@@ -863,7 +863,7 @@ fn paint_chat_pane(
         .buffer_mut()
         .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
     model.update_terminal_area(modal_area);
-    if model.selection_modal_hidden() {
+    if model.selection_modal_tiny() {
         render_selection_modal(frame, model, modal_area);
         model.presentation_mut().set_timeline_rect(None);
         sync_cursor_shape(false, headless);

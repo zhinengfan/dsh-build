@@ -34,6 +34,11 @@ impl Panel {
         handle_live_key(&key, &self.shared, &mut self.editor, &mut self.model);
     }
 
+    fn click(&mut self, rect: Rect) {
+        click(&mut self.model, rect, &self.shared, &mut self.editor);
+        self.draw();
+    }
+
     fn keys(&mut self, keys: &[KeyCode]) -> String {
         let mut frame = String::new();
         for &code in keys {
@@ -190,6 +195,11 @@ fn workspace_arrows_keep_edits_and_show_both_columns_after_a_blocked_save() {
     let path = &p.model.sheet.workspace.as_ref().unwrap().input;
     assert_eq!(path.text(), "/work/商店 🧩/new");
     assert!(path.cursor() < path.text().len());
+    p.event(KeyEvent::new_with_kind(
+        Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
     p.keys(&[Enter, Right, Enter, Down, Down, Enter]);
     let panel = p.model.sheet.workspace.as_ref().unwrap();
     assert!(panel.draft[0].path.ends_with("/new"));
@@ -245,6 +255,173 @@ fn workspace_has_no_process_rows_and_only_stages_single_absolute_paths() {
     p.keys(&[KeyCode::End, Char('/'), Char('x'), Enter]);
     assert!(p.keys(&[Char('v')]).contains("嵌套"));
     p.assert_local();
+}
+
+#[test]
+fn startup_typeahead_cannot_submit_the_draft_after_workspace_discard() {
+    let mut p = Panel::new();
+    p.open_workspace();
+    for code in [Down, Char('p'), Esc, Right, Enter, Enter] {
+        handle_key(&press(code), &p.shared, &mut p.editor, &mut p.model);
+    }
+    assert!(p.model.sheet.workspace.is_none());
+    p.assert_local();
+}
+
+#[test]
+fn menu_double_click_executes_only_the_same_command_and_resets_on_resize() {
+    let mut p = Panel::new();
+    model_menu(&mut p.model);
+    p.draw();
+    p.keys(&[Right, Enter, Enter]);
+    assert!(p.model.scoped_help_open());
+    p.click(p.model.sheet.layout.row_rects[1]);
+    assert_eq!(p.model.sheet.action_index, 1);
+    p.click(p.model.sheet.layout.row_rects[0]);
+    assert!(p.model.scoped_help_open());
+    p.width = 80;
+    p.draw();
+    p.click(p.model.sheet.layout.row_rects[0]);
+    assert!(p.model.scoped_help_open());
+    p.click(p.model.sheet.layout.row_rects[0]);
+    assert!(!p.model.scoped_help_open());
+    assert!(p.model.model_picker().unwrap().details.is_some());
+    p.assert_local();
+}
+
+#[test]
+fn workspace_double_click_opens_a_command_or_accepts_the_selected_draft_choice() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let mut p = Panel::new();
+    p.open_workspace();
+    p.draw();
+    p.keys(&[Char('?')]);
+    let add = p.model.sheet.layout.row_rects[1];
+    p.click(add);
+    assert!(p.model.scoped_help_open());
+    p.click(add);
+    assert_eq!(
+        p.model.sheet.workspace.as_ref().unwrap().page,
+        WorkspacePage::Add
+    );
+    p.paste("/new");
+    p.keys(&[Esc, Esc]);
+    let body = p.model.sheet.layout.body;
+    let keep = Rect::new(body.x + 2, body.bottom(), 1, 1);
+    let discard = Rect::new(body.x + 15, body.bottom(), 1, 1);
+    p.click(discard);
+    assert!(p.model.sheet.workspace.as_ref().unwrap().discard);
+    p.click(keep);
+    assert!(!p.model.sheet.workspace.as_ref().unwrap().discard);
+    p.click(keep);
+    let w = p.model.sheet.workspace.as_ref().unwrap();
+    assert_eq!(w.page, WorkspacePage::Directories);
+    assert_eq!(w.input.text(), "/new");
+    p.keys(&[Esc]);
+    p.click(discard);
+    assert!(p.model.sheet.workspace.is_some());
+    p.click(discard);
+    assert!(p.model.sheet.workspace.is_none());
+    p.assert_local();
+}
+
+#[test]
+fn tiny_workspace_exposes_a_safe_exit_without_discarding_on_escape() {
+    for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+        for locale in [Locale::Zh, Locale::En] {
+            let _locale = LocaleOverride::new(Some(locale));
+            let mut p = Panel::new();
+            p.model.screen_mode = mode;
+            p.open_workspace();
+            p.draw();
+            p.keys(&[Down, Char('p')]);
+            p.width = 18;
+            p.height = 5;
+            p.draw();
+            let prompt = p.keys(&[Enter, Esc]);
+            for label in [tr(k::WS_KEEP), tr(k::WS_DISCARD)] {
+                assert!(prompt.contains(&label.replace(' ', "")), "{prompt}");
+            }
+            p.keys(&[Down, Esc, Esc, Enter]);
+            let panel = p.model.sheet.workspace.as_ref().unwrap();
+            assert!(panel.changed());
+            assert_eq!(panel.page, WorkspacePage::Directories);
+            p.keys(&[Esc, Down, Enter, Enter]);
+            assert!(p.model.sheet.workspace.is_none());
+            p.assert_local();
+        }
+    }
+}
+
+#[test]
+fn tiny_workspace_can_discard_unstaged_input_even_when_only_one_choice_fits() {
+    for (width, height) in [(9, 3), (8, 2), (1, 1)] {
+        let mut p = Panel::new();
+        p.open_workspace();
+        p.draw();
+        p.keys(&[Char('a')]);
+        p.paste("/work/new");
+        p.width = width;
+        p.height = height;
+        p.draw();
+        let keep = p.keys(&[Esc, Esc]);
+        let discard = p.keys(&[Right]);
+        assert_ne!(keep, discard);
+        assert_eq!(
+            p.model.sheet.workspace.as_ref().unwrap().input.text(),
+            "/work/new"
+        );
+        p.keys(&[Enter]);
+        assert!(p.model.sheet.workspace.is_none());
+        p.assert_local();
+    }
+}
+
+#[test]
+fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
+    for locale in [Locale::En, Locale::Zh] {
+        let _locale = LocaleOverride::new(Some(locale));
+        for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+            for (width, height) in [(24, 7), (24, 24), (26, 16), (34, 7)] {
+                let mut p = Panel::new();
+                p.model.screen_mode = mode;
+                p.width = width;
+                p.height = height;
+                p.open_delete();
+                let cancel = tr(k::MCP_CANCEL).replace(' ', "");
+                let confirm = tr(k::DELETE_CONFIRM).replace(' ', "");
+                let first = p.draw();
+                assert!(first.contains(&format!("▎{cancel}")), "{first}");
+                assert!(first.contains("s-3388") && first.contains('!'), "{first}");
+                if width == 24 {
+                    let body = p.model.sheet.layout.body;
+                    let target = Rect::new(body.x + 2, body.bottom() + 1, 1, 1);
+                    p.click(target);
+                    p.click(target);
+                    assert_eq!(
+                        p.model.sheet.delete.as_ref().unwrap().focus,
+                        DeleteDecision::Confirm
+                    );
+                    assert_eq!(p.model.take_delete_decision(), None);
+                }
+                let help = p.keys(&[Char('?')]);
+                let armed = p.keys(&[Esc, Down]);
+                for frame in [&first, &help, &armed] {
+                    assert!(
+                        frame.contains(&cancel) && frame.contains(&confirm),
+                        "{frame}"
+                    );
+                }
+                assert!(armed.contains(&format!("▎{confirm}")), "{armed}");
+                p.keys(&[Enter, Enter]);
+                assert_eq!(
+                    p.model.take_delete_decision(),
+                    Some(DeleteDecision::Confirm)
+                );
+                p.assert_local();
+            }
+        }
+    }
 }
 
 #[test]
@@ -393,6 +570,8 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                     "workspace",
                     &["主目录", "失效", "!", "常驻进程", "Shell", "▎", "未连接"][..],
                 ),
+                ("effort", &["↳low●", "▎操作"][..]),
+                ("provider", &["↳沿用提供方默认", "low●", "▎操作"][..]),
                 (
                     "delete",
                     &[
@@ -421,6 +600,19 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                         "models":[{"provider":"demo","id":"vision-3","name":"Vision"},{"provider":"acme","id":"mini-2","name":"Mini"}]
                     })).with_control(true)),
                     "workspace" => p.open_workspace(),
+                    "effort" | "provider" => {
+                        p.model.apply(&PresentationEvent::new(u32::MAX, kind::MODEL_PICKER, json!({
+                            "stage":"reasoning", "provider":"demo", "model":"vision-3",
+                            "current":{"provider":"demo","model":"vision-3","reasoningEffort":"low"},
+                            "efforts":[{"id":"low"}]
+                        })).with_control(true));
+                        p.width = width;
+                        p.draw();
+                        if sheet == "provider" {
+                            p.keys(&[Down]);
+                        }
+                        p.keys(&[Right]);
+                    }
                     _ => p.open_delete(),
                 }
                 let mut term = Terminal::new(transcript_mouse_recovery_tests::WritableBackend {
@@ -450,6 +642,12 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                     }
                     let text = buffer_text(&buffer).replace(' ', "");
                     assert_eq!(text.matches('▎').count(), 1, "{text}");
+                    if mode == ScreenMode::Minimal {
+                        assert!(!text.lines().any(|line| line == "·"), "{text}");
+                    }
+                    if matches!(sheet, "effort" | "provider") {
+                        assert_eq!(text.matches('↳').count(), 1, "{text}");
+                    }
                     for label in labels {
                         assert!(text.contains(label), "{mode:?} {sheet} {width}: {text}");
                     }
