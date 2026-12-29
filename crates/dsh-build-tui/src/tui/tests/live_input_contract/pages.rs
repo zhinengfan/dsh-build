@@ -1,0 +1,468 @@
+use super::*;
+use crate::fullscreen::ScreenMode;
+use crate::i18n::{Locale, LocaleOverride};
+use crate::tui::workspace::WorkspacePage;
+use KeyCode::{Char, Down, Enter, Esc, Left, Right, Up};
+use ratatui::style::{Color, Modifier};
+
+struct Panel {
+    model: TimelineModel,
+    editor: TextArea,
+    shared: SharedState,
+    width: u16,
+    height: u16,
+}
+
+impl Panel {
+    fn new() -> Self {
+        let mut editor = TextArea::new();
+        editor.insert_str("draft");
+        Self {
+            model: TimelineModel::new(),
+            editor,
+            shared: SharedState::new(),
+            width: 44,
+            height: 24,
+        }
+    }
+
+    fn draw(&mut self) -> String {
+        rendered_text(&mut self.model, &mut self.editor, self.width, self.height).replace(' ', "")
+    }
+
+    fn event(&mut self, key: KeyEvent) {
+        handle_live_key(&key, &self.shared, &mut self.editor, &mut self.model);
+    }
+
+    fn keys(&mut self, keys: &[KeyCode]) -> String {
+        let mut frame = String::new();
+        for &code in keys {
+            self.event(press(code));
+            frame = self.draw();
+        }
+        frame
+    }
+
+    fn paste(&mut self, text: &str) {
+        let (surface, text) = self.model.sheet.runtime.paste(text.into()).unwrap();
+        paste::handle_routed_paste(surface, &text, &mut self.editor, &mut self.model);
+    }
+
+    fn assert_local(&self) {
+        assert_eq!(self.editor.text(), "draft");
+        assert!(self.shared.sink.lock().unwrap().is_empty());
+    }
+
+    fn open_workspace(&mut self) {
+        assert!(
+            self.model.open_workspace(WorkspaceSnapshot {
+                name: "商店".into(),
+                id: "ws-9988".into(),
+                directories: ["api", "admin", "old"]
+                    .into_iter()
+                    .map(|name| WorkspaceDirectory {
+                        path: format!("/work/商店 🧩/{name}"),
+                        state: if name == "old" {
+                            DirectoryState::Unavailable
+                        } else {
+                            DirectoryState::Available
+                        }
+                    })
+                    .collect(),
+                start_directory: None,
+                working_directory: None,
+                read_only: true,
+                processes: vec!["Shell".into()],
+            })
+        );
+    }
+
+    fn open_delete(&mut self) {
+        assert!(
+            self.model
+                .open_session_delete("s-3388".into(), "修复分页 🧩".into())
+        );
+    }
+}
+
+#[test]
+fn model_actions_restore_the_query_caret_and_can_be_reached_without_chords() {
+    let mut p = Panel::new();
+    model_menu(&mut p.model);
+    p.draw();
+    p.event(KeyEvent::new(Char('n'), KeyModifiers::CONTROL));
+    assert_eq!(p.model.model_picker().unwrap().cursor.cursor(), 1);
+    p.event(KeyEvent::new(Char('p'), KeyModifiers::CONTROL));
+    assert_eq!(p.model.model_picker().unwrap().cursor.cursor(), 0);
+    p.keys(&[Right, Enter, Down, Enter]);
+    assert_eq!(
+        p.model.model_picker().unwrap().scope,
+        Some(crate::model_picker::ModelPickerScope::Profile)
+    );
+    p.paste("first");
+    p.keys(&[Left, Char('?')]);
+    assert_eq!(p.model.model_picker().unwrap().filter.text(), "firs?t");
+    let caret = p.model.sheet.search_cursor.unwrap();
+    for key in ['l', '.'] {
+        p.event(KeyEvent::new(Char(key), KeyModifiers::CONTROL));
+        p.draw();
+        assert!(p.model.scoped_help_open());
+        assert_eq!(p.model.sheet.search_cursor, None);
+        p.paste("hidden");
+        p.keys(&[Esc]);
+        assert_eq!(p.model.sheet.search_cursor, Some(caret));
+        assert_eq!(p.model.model_picker().unwrap().filter.text(), "firs?t");
+    }
+    p.keys(&[Esc, Char('?'), Enter]);
+    assert!(p.model.model_picker().unwrap().details.is_some());
+    p.assert_local();
+}
+
+#[test]
+fn held_enter_cannot_apply_the_new_effort_page_or_submit_the_chat_draft() {
+    let mut p = Panel::new();
+    model_menu(&mut p.model);
+    p.draw();
+    p.keys(&[Enter]);
+    let request = p.shared.sink.lock().unwrap().drain().pop().unwrap();
+    assert_eq!(request.r#type, "model-pick-model");
+    p.model.apply(
+        &PresentationEvent::new(
+            u32::MAX,
+            kind::MODEL_PICKER,
+            json!({
+                "stage": "reasoning", "requestId": request.request_id,
+                "provider": "vendor", "model":"first", "efforts":[{"id":"high"}]
+            }),
+        )
+        .with_control(true),
+    );
+    p.draw();
+    for kind in [
+        KeyEventKind::Repeat,
+        KeyEventKind::Press,
+        KeyEventKind::Release,
+    ] {
+        p.event(KeyEvent::new_with_kind(Enter, KeyModifiers::NONE, kind));
+    }
+    p.assert_local();
+    p.keys(&[Enter]);
+    let actions = p.shared.sink.lock().unwrap().drain();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].r#type, "model-apply");
+    assert_eq!(actions[0].reasoning_effort, None);
+    p.keys(&[Enter]);
+    p.assert_local();
+}
+
+#[test]
+fn empty_results_only_offer_available_commands_and_escape_keeps_the_filter() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let mut p = Panel::new();
+    model_menu(&mut p.model);
+    p.draw();
+    p.paste("no-such-model");
+    p.event(KeyEvent::new(Char('l'), KeyModifiers::CONTROL));
+    let actions = p.draw();
+    assert!(actions.contains("Enter清空筛选"), "{actions}");
+    assert!(!actions.contains("确认选中项"), "{actions}");
+    p.keys(&[Esc]);
+    assert_eq!(
+        p.model.model_picker().unwrap().filter.text(),
+        "no-such-model"
+    );
+    p.keys(&[Down, Enter, Down, Enter]);
+    assert!(p.model.model_picker().unwrap().filter.is_empty());
+    p.assert_local();
+}
+
+#[test]
+fn workspace_arrows_keep_edits_and_show_both_columns_after_a_blocked_save() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let mut p = Panel::new();
+    p.open_workspace();
+    let initial = p.draw();
+    assert!(initial.contains("会话只读") && initial.contains("无逐目录授权开关"));
+    assert!(p.keys(&[Right, Enter]).contains("先设其他主目录"));
+    p.keys(&[Down, Enter]);
+    p.paste("/work/商店 🧩/new");
+    p.keys(&[Left, Esc, Right, Enter, Down, Enter]);
+    let path = &p.model.sheet.workspace.as_ref().unwrap().input;
+    assert_eq!(path.text(), "/work/商店 🧩/new");
+    assert!(path.cursor() < path.text().len());
+    p.keys(&[Enter, Right, Enter, Down, Down, Enter]);
+    let panel = p.model.sheet.workspace.as_ref().unwrap();
+    assert!(panel.draft[0].path.ends_with("/new"));
+    assert_eq!(panel.draft[0].state, DirectoryState::Unchecked);
+    p.keys(&[Down, Right, Enter, Down, Down, Down, Enter]);
+    p.keys(&[Up, Right, Enter, Down, Down, Enter]);
+    assert_eq!(
+        p.model.sheet.workspace.as_ref().unwrap().page,
+        WorkspacePage::Preview
+    );
+    p.keys(&[Esc, Char('v')]);
+    let failed = p.keys(&[Enter]);
+    assert!(
+        failed.contains("未保存") && failed.contains("实值") && failed.contains("草案"),
+        "{failed}"
+    );
+    assert!(
+        failed
+            .lines()
+            .any(|line| line.contains("/api") && line.contains("/new")),
+        "{failed}"
+    );
+    p.keys(&[Esc, Esc, Enter]);
+    let panel = p.model.sheet.workspace.as_ref().unwrap();
+    assert!(panel.actual.directories[0].path.ends_with("/api"));
+    assert!(panel.draft[0].path.ends_with("/new"));
+    assert!(panel.draft[2].path.ends_with("/old"));
+    p.keys(&[Esc, Right, Enter]);
+    assert!(p.model.sheet.workspace.is_none());
+    p.assert_local();
+}
+
+#[test]
+fn workspace_has_no_process_rows_and_only_stages_single_absolute_paths() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let mut p = Panel::new();
+    p.open_workspace();
+    p.draw();
+    p.keys(&[Char('d'), Down, Down, Char('p'), Down]);
+    let panel = p.model.sheet.workspace.as_ref().unwrap();
+    assert_eq!(panel.draft, panel.actual.directories);
+    assert_eq!(panel.cursor, 2);
+    assert!(p.model.sheet.action_row.is_some());
+    p.keys(&[Left, Char('a')]);
+    p.paste("/work/one\n/work/two");
+    assert!(p.model.sheet.workspace.as_ref().unwrap().input.is_empty());
+    p.paste("work/商店 🧩/api");
+    assert!(p.keys(&[Enter]).contains("绝对路径"));
+    assert!(
+        p.keys(&[KeyCode::Home, Char('/'), Enter])
+            .contains("已在列表")
+    );
+    p.keys(&[KeyCode::End, Char('/'), Char('x'), Enter]);
+    assert!(p.keys(&[Char('v')]).contains("嵌套"));
+    p.assert_local();
+}
+
+#[test]
+fn delete_needs_a_new_press_after_paint_and_never_forwards_the_tail() {
+    let mut p = Panel::new();
+    p.open_delete();
+    p.draw();
+    p.event(press(Right));
+    p.event(press(Enter));
+    assert_eq!(p.model.take_delete_decision(), None);
+    p.draw();
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        p.event(KeyEvent::new_with_kind(Enter, KeyModifiers::NONE, kind));
+    }
+    p.event(KeyEvent::new(Enter, KeyModifiers::SHIFT));
+    p.paste("yes\r");
+    assert_eq!(p.model.take_delete_decision(), None);
+    p.keys(&[Enter]);
+    assert!(
+        !p.model
+            .open_session_delete("another".into(), "another".into())
+    );
+    assert_eq!(
+        p.model.take_delete_decision(),
+        Some(DeleteDecision::Confirm)
+    );
+    p.event(press(Enter));
+    p.event(KeyEvent::new_with_kind(
+        Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(p.model.take_delete_decision(), None);
+    p.assert_local();
+}
+
+#[test]
+fn delete_mouse_only_selects_and_back_or_resize_restores_cancel() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let mut p = Panel::new();
+    p.open_delete();
+    p.draw();
+    let area = p.model.sheet.layout.body;
+    let target = Rect::new(area.x + 11, area.bottom(), 1, 1);
+    for _ in 0..2 {
+        click(&mut p.model, target, &p.shared, &mut p.editor);
+        p.draw();
+        assert_eq!(
+            p.model.sheet.delete.as_ref().unwrap().focus,
+            DeleteDecision::Confirm
+        );
+        assert_eq!(p.model.take_delete_decision(), None);
+    }
+    p.keys(&[Char('?'), Esc]);
+    assert_eq!(
+        p.model.sheet.delete.as_ref().unwrap().focus,
+        DeleteDecision::Cancel
+    );
+    p.keys(&[Right]);
+    p.height = 6;
+    p.draw();
+    p.keys(&[Right, Enter]);
+    assert_eq!(p.model.take_delete_decision(), None);
+    p.height = 16;
+    p.draw();
+    p.keys(&[Enter]);
+    assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+    p.assert_local();
+}
+
+#[test]
+fn a_new_prompt_blocks_the_previous_composer_before_its_first_frame() {
+    let mut p = Panel::new();
+    p.draw();
+    p.open_delete();
+    p.paste("stale");
+    p.event(press(Char('x')));
+    p.event(press(Enter));
+    p.assert_local();
+    assert_eq!(p.model.take_delete_decision(), None);
+}
+
+#[test]
+fn delayed_events_cannot_edit_the_picker_behind_a_confirmation() {
+    let mut p = Panel::new();
+    model_menu(&mut p.model);
+    p.draw();
+    let (surface, text) = p.model.sheet.runtime.paste("old input".to_owned()).unwrap();
+    p.open_delete();
+    p.event(press(Enter));
+    paste::handle_routed_paste(surface, &text, &mut p.editor, &mut p.model);
+    assert!(p.model.model_picker().unwrap().filter.is_empty());
+    assert_eq!(p.model.take_delete_decision(), None);
+    p.draw();
+    p.keys(&[Enter, Enter]);
+    assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+    assert!(p.model.model_picker().unwrap().pending_pick.is_none());
+    p.assert_local();
+}
+
+#[test]
+fn delete_keeps_both_choices_through_long_wrapped_identity_and_help() {
+    for locale in [Locale::En, Locale::Zh] {
+        let _locale = LocaleOverride::new(Some(locale));
+        for height in [16, 24] {
+            let mut p = Panel::new();
+            p.height = height;
+            assert!(p.model.open_session_delete(
+                format!("s-{}-B42", "1".repeat(100)),
+                "付款 🧩 ReviewDeploymentPaginationAndCheckoutStorage".repeat(5),
+            ));
+            let first = p.draw();
+            let help = p.keys(&[Right, Char('?')]);
+            for frame in [first, help] {
+                for value in [
+                    "s-",
+                    "-B42",
+                    "▎",
+                    tr(k::MCP_CANCEL),
+                    tr(k::DELETE_CONFIRM),
+                    tr(k::DELETE_IRREVERSIBLE),
+                ] {
+                    assert!(frame.contains(&value.replace(' ', "")), "{frame}");
+                }
+            }
+            p.keys(&[Esc, Enter]);
+            assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+            p.assert_local();
+        }
+    }
+}
+
+#[test]
+fn pages_identify_objects_and_focus_without_dim_or_styles() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+        for width in [44, 80] {
+            for (sheet, labels) in [
+                (
+                    "model",
+                    &[
+                        "当前", "vision-3", "默认", "mini-2", "low", "high", "▎", "●",
+                    ][..],
+                ),
+                (
+                    "workspace",
+                    &["主目录", "失效", "!", "常驻进程", "Shell", "▎", "未连接"][..],
+                ),
+                (
+                    "delete",
+                    &[
+                        "s-3388",
+                        "子代理",
+                        "侧聊",
+                        "普通分支",
+                        "项目文件",
+                        "无法撤销",
+                        "▎取消",
+                        "确认永久删除",
+                    ][..],
+                ),
+            ] {
+                let mut p = Panel::new();
+                p.model.screen_mode = mode;
+                p.model.apply(&PresentationEvent::new(
+                    1,
+                    kind::USER_MESSAGE,
+                    json!({"text":"Previous turn"}),
+                ));
+                match sheet {
+                    "model" => p.model.apply(&PresentationEvent::new(u32::MAX, kind::MODEL_PICKER, json!({
+                        "stage": "flat", "current":{"provider":"demo","model":"vision-3","reasoningEffort":"low"},
+                        "saved":{"provider":"acme","model":"mini-2","reasoningEffort":"high"},
+                        "models":[{"provider":"demo","id":"vision-3","name":"Vision"},{"provider":"acme","id":"mini-2","name":"Mini"}]
+                    })).with_control(true)),
+                    "workspace" => p.open_workspace(),
+                    _ => p.open_delete(),
+                }
+                let mut term = Terminal::new(transcript_mouse_recovery_tests::WritableBackend {
+                    inner: ratatui::backend::TestBackend::new(width, 24),
+                })
+                .unwrap();
+                render_frame(
+                    &mut term,
+                    &mut p.model,
+                    &mut p.editor,
+                    &mut TextAreaState::default(),
+                    true,
+                )
+                .unwrap();
+                let mut buffer = term.backend().inner.buffer().clone();
+                for strip in [false, true] {
+                    for cell in &mut buffer.content {
+                        if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+                        }
+                        cell.modifier.remove(Modifier::DIM);
+                        if strip {
+                            cell.modifier = Modifier::empty();
+                            cell.fg = Color::Reset;
+                            cell.bg = Color::Reset;
+                        }
+                    }
+                    let text = buffer_text(&buffer).replace(' ', "");
+                    assert_eq!(text.matches('▎').count(), 1, "{text}");
+                    for label in labels {
+                        assert!(text.contains(label), "{mode:?} {sheet} {width}: {text}");
+                    }
+                    if sheet == "model" {
+                        assert_eq!(
+                            text.lines().any(|l| l.contains("当前")
+                                && l.contains("默认")
+                                && l.contains("vision-3")),
+                            width == 80
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

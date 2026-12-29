@@ -4,6 +4,7 @@ mod chrome;
 mod composer;
 mod layout;
 mod overlays;
+mod pages;
 mod pickers;
 mod timeline;
 

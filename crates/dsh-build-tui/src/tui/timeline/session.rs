@@ -855,6 +855,12 @@ impl TimelineModel {
         self.status_last_mouse = None;
 
         // Pickers (all session-bound overlays).
+        self.sheet.workspace = None;
+        self.sheet.delete = None;
+        self.sheet.decision = None;
+        self.sheet.runtime.transition_key = None;
+        self.sheet.action_row = None;
+        self.close_sheet_help();
         self.usage_modal = None;
         self.picker = None;
         self.rewind_picker = None;

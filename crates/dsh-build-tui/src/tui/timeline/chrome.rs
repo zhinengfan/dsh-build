@@ -700,6 +700,12 @@ impl TimelineModel {
         let resized = self.terminal_area != Some(area);
         self.terminal_area = Some(area);
         if resized {
+            if let Some(prompt) = self.sheet.delete.as_mut() {
+                prompt.reset();
+            }
+            if let Some(panel) = self.sheet.workspace.as_mut() {
+                panel.discard = false;
+            }
             self.clear_status_hover();
             // The pointer is over a reflowed frame: a completion hover from
             // the old geometry is stale until the next motion event.

@@ -73,13 +73,22 @@ fn apply_sheet_paste(
     text: &str,
 ) -> bool {
     use super::modal_sheet::ModalLayer;
-    if model.sheet.help == Some(layer) || model.selection_modal_hidden() {
+    if model.sheet_to_render() != Some(layer)
+        || model.sheet.help == Some(layer)
+        || model.sheet.action_row == Some(layer)
+        || model.selection_modal_hidden()
+    {
         return false;
     }
     match layer {
         ModalLayer::Settings => model
             .settings_picker_mut()
             .is_some_and(|p| p.handle_paste(text)),
+        ModalLayer::Workspace => model
+            .sheet
+            .workspace
+            .as_mut()
+            .is_some_and(|panel| panel.paste(text)),
         ModalLayer::Model => model
             .model_picker_mut()
             .is_some_and(|p| p.handle_paste(text)),

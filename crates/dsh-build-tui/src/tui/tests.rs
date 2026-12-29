@@ -8637,6 +8637,8 @@ fn toast_expires_or_dismisses_without_consuming_a_key() {
 }
 
 mod live_input_contract {
+    mod pages;
+
     use super::*;
     use crossterm::event::{MouseButton, MouseEventKind};
     use serde_json::json;
@@ -8773,6 +8775,8 @@ mod live_input_contract {
         assert!(picker.details.is_none());
         assert_eq!(picker.filter.text(), "f");
         rendered_text(&mut model, &mut editor, 100, 30);
+        handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
+        assert!(model.model_picker().unwrap().filter.is_empty());
         handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
         assert!(!model.is_model_picker_open());
         assert!(editor.text().is_empty());

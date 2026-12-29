@@ -1167,41 +1167,10 @@ pub(crate) fn render_model_picker_overlay(
     }
 
     if model.sheet.help == Some(ModalLayer::Model) {
-        let mut keys = vec![
-            ("↑/↓ · PgUp/PgDn", tr(k::MODEL_HELP_MOVE)),
-            ("Enter", tr(k::MODEL_HELP_APPLY)),
-            ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
-        ];
-        if model
-            .model_picker()
-            .is_some_and(|picker| picker.scope.is_some())
-        {
-            keys.push(("Tab / Shift+Tab", tr(k::MODEL_HELP_SCOPE)));
-        }
-        let layout = super::overlays::render_help_doc_dialog(
-            frame,
-            model,
-            base,
-            ModalLayer::Model,
-            tr(k::MODEL_SCOPE_TITLE),
-            &keys,
-        );
-        let more = model.sheet.more;
-        model.sheet.runtime.sheet(
-            frame.buffer_mut(),
-            base,
-            layout.panel,
-            ModalLayer::Model,
-            |ctx| {
-                UiLeaf::default()
-                    .scrolling()
-                    .declare(ctx, "help-scroll", layout.panel);
-                UiLeaf::help().declare(ctx, "more", more);
-            },
-        );
-        return;
+        return super::pages::actions(frame, model, base, ModalLayer::Model);
     }
 
+    let action_row = model.sheet.action_row == Some(ModalLayer::Model);
     let details_open = model.model_picker().is_some_and(|p| p.details.is_some());
     if details_open {
         let (lines, scroll, footer) = {
@@ -1224,7 +1193,7 @@ pub(crate) fn render_model_picker_overlay(
             buttons: Vec::new(),
             footer,
         };
-        let (layout, _) = DocDialog::render(frame, base, &doc);
+        let (layout, _) = DocDialog::render_for_mode(frame, base, &doc, model.screen_mode);
         let (total, rows) = doc.visible_rows(layout.body);
         let picker = model.model_picker_mut().unwrap();
         picker.set_details_total(total);
@@ -1251,34 +1220,43 @@ pub(crate) fn render_model_picker_overlay(
     let picker = model.model_picker().unwrap();
     let flat = picker.stage == ModelStage::Flat;
     let profile = picker.scope == Some(ModelPickerScope::Profile);
+    let primary;
+    let back = if !picker.filter.is_empty() {
+        tr(k::MODEL_CLEAR_HINT)
+    } else if picker.previous_flat.is_some() {
+        tr(k::MODEL_BACK_HINT)
+    } else {
+        tr(k::SHEET_CLOSE_HINT)
+    };
     let footer = if picker.pending_pick.is_some() {
         tr(k::MODEL_LOADING_EFFORT)
     } else if !picker.can_confirm() {
-        tr(k::SHEET_CLOSE_HINT)
+        back
     } else if profile {
-        if base.height > 9
-            && UnicodeWidthStr::width(tr(k::MODEL_SAVE_APPLY_FOOTER)) + 4 <= usize::from(base.width)
-        {
+        if base.height > 9 && base.width >= 56 {
             tr(k::MODEL_SAVE_APPLY_FOOTER)
         } else {
             tr(k::MODEL_SAVE_APPLY_EXIT)
         }
-    } else if picker.previous_flat.is_some() {
-        tr(k::MODEL_EFFORT_BACK)
     } else {
-        tr(k::SHEET_KEYS_SELECT)
+        primary = if base.width < 56 {
+            format!("Enter {}  {back}", tr(k::PAGE_SELECT))
+        } else {
+            format!("Enter {}  ↑↓  {back}", tr(k::PAGE_SELECT))
+        };
+        &primary
     };
     let route_rows = usize::from(if profile {
         !flat || picker.default_route_can_change()
     } else {
         !flat
     });
-    let preview_rows = if base.height >= 12 && picker.explanations().next().is_some() {
+    let preview_rows = if base.height >= 17 && picker.explanations().next().is_some() {
         3
     } else {
         0
     };
-    let spec = SheetFrameSpec {
+    let mut spec = SheetFrameSpec {
         title: tr(if flat {
             k::MODEL_SCOPE_TITLE
         } else if picker.previous_flat.is_some() {
@@ -1287,14 +1265,17 @@ pub(crate) fn render_model_picker_overlay(
             k::EFFORT_PANEL_TITLE
         })
         .to_string(),
-        scope_badge: picker.scope.map(|_| {
-            tr(if profile {
-                k::SCOPE_SHORT_USER
-            } else {
-                k::SCOPE_SHORT_SESSION
-            })
-            .to_string()
-        }),
+        scope_badge: picker
+            .scope
+            .filter(|_| base.height <= 9 || picker.pending_pick.is_some())
+            .map(|_| {
+                tr(if profile {
+                    k::SCOPE_SHORT_USER
+                } else {
+                    k::SCOPE_SHORT_SESSION
+                })
+                .to_string()
+            }),
         tabs: if picker.scope.is_some() && picker.pending_pick.is_none() {
             vec![
                 (tr(k::SCOPE_CONVERSATION).to_string(), !profile),
@@ -1306,19 +1287,10 @@ pub(crate) fn render_model_picker_overlay(
         search: flat.then(|| SheetSearchSpec {
             query: picker.filter.text().to_string(),
             placeholder: tr(k::MODEL_SEARCH_EMPTY).to_string(),
-            focused: picker.filter_focused,
-            editor: picker.filter_focused.then(|| picker.filter.clone()),
+            focused: false,
+            editor: None,
         }),
-        footer: Some(if picker.pending_pick.is_some() {
-            format!("{footer} · Esc")
-        } else if profile
-            && UnicodeWidthStr::width(footer) + UnicodeWidthStr::width(tr(k::SHEET_HELP)) + 7
-                > usize::from(base.width)
-        {
-            footer.to_string()
-        } else {
-            format!("{footer} · {}", tr(k::SHEET_HELP))
-        }),
+        footer: Some(footer.to_string()),
         preferred_rows: picker.list_capacity() + route_rows + preview_rows,
         preferred_width: picker.natural_width().max(
             [
@@ -1336,10 +1308,30 @@ pub(crate) fn render_model_picker_overlay(
         row_count: picker.list_capacity(),
         ..SheetFrameSpec::default()
     };
-    let mut layout = SheetFrameLayout::compute(base, &spec);
+    let probe = SheetFrameLayout::for_mode(base, &spec, model.screen_mode);
+    let width = usize::from(probe.body.width);
+    let summary = if base.height >= 10 {
+        picker.selection_summary(width)
+    } else {
+        Vec::new()
+    };
+    spec.preferred_rows += summary.len();
+    if picker.pending_pick.is_none() {
+        spec.footer = Some(super::pages::action_footer(
+            width,
+            footer,
+            action_row,
+            picker.filter.is_empty(),
+            picker.filter_focused,
+        ));
+    }
+    let mut layout = SheetFrameLayout::for_mode(base, &spec, model.screen_mode);
+    layout.reserve_summary(summary.len(), spec.row_count);
     paint_sheet_frame(frame, &layout, &spec);
-    let width = usize::from(layout.body.width);
-    let mut sections = picker.render_sections(Some(width));
+    super::pages::paint_footer_focus(frame, &layout, action_row);
+    frame.render_widget(Paragraph::new(summary), layout.summary);
+    let mut sections =
+        picker.sections_with_focus(Some(width), !picker.filter_focused && !action_row);
     sections.tail.pop();
     let extras = (route_rows + preview_rows).min(usize::from(layout.body.height.saturating_sub(1)));
     let route_rows = route_rows.min(extras);
@@ -1386,7 +1378,10 @@ pub(crate) fn render_model_picker_overlay(
         && let Some(explanation) = picker.selected_explanation()
     {
         let lines: Vec<_> = wrapped_rows(
-            &[Line::styled(explanation.to_string(), crate::theme::muted())],
+            &[Line::styled(
+                explanation.to_string(),
+                crate::theme::panel_caption(),
+            )],
             width,
         )
         .into_iter()
@@ -1425,14 +1420,15 @@ pub(crate) fn render_model_picker_overlay(
     let picker = model.model_picker_mut().unwrap();
     picker.viewport = viewport;
     if picker.filter_focused
-        && let Some(sr) = layout.search
+        && !action_row
+        && let Some(rect) = layout.search
     {
-        let prefix = crate::i18n::tw!(k::RESUME_SEARCH, "q" => "");
-        let offset = UnicodeWidthStr::width(prefix.as_str()) as u16
-            + UnicodeWidthStr::width(picker.filter.text()) as u16;
-        let pos = Position::new((sr.x + offset).min(sr.right().saturating_sub(1)), sr.y);
-        model.sheet.search_cursor = Some(pos);
-        frame.set_cursor_position(pos);
+        model.sheet.search_cursor = Some(super::pages::editor(
+            frame,
+            rect,
+            tr(k::MODEL_SEARCH_FOCUS),
+            &picker.filter,
+        ));
     }
     let scopes = [
         layout.tabs.first().copied().unwrap_or_default(),
@@ -1897,7 +1893,8 @@ mod tests {
                     .find(|row| row.contains("Demo 3.0 Flash"))
                     .unwrap();
                 assert!(
-                    row.contains("demo") && row.contains("Demo 3.0 Flash ●"),
+                    row.contains("Demo 3.0 Flash  demo  ●")
+                        && row.replace(' ', "").contains(tr(k::MODEL_DEFAULT)),
                     "{row}"
                 );
                 model.model_picker_mut().unwrap().toggle_scope();

@@ -1,16 +1,21 @@
 use super::modal_sheet::ModalLayer;
-use crossterm::event::{Event as TerminalEvent, KeyEvent, MouseEvent};
+use crossterm::event::{Event as TerminalEvent, KeyCode, KeyEvent, KeyEventKind, MouseEvent};
 use ratatui::{buffer::Buffer, layout::Rect};
 use ratcn::runtime::{
     Component, DeclareCtx, Event, EventCtx, EventResult, MouseButton, MouseKind, PaintCtx, Ratcn,
     ScopeOptions, ScrollDirection,
 };
+use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub(crate) enum UiIntent {
     Key(UiSurface, KeyEvent),
     Pointer(PointerTarget, MouseEvent),
     ModelRow(crate::model_picker::ModelDetailsTarget),
+    Directory(String),
+    DeleteChoice(super::DeleteDecision),
+    DiscardChoice(bool),
+    PageAction(crate::shortcuts::PageCommand),
     ResumeRow(String),
     LoginTarget(String),
     LoginOption(String, Option<u32>),
@@ -74,6 +79,7 @@ pub(crate) struct UiRuntime {
     pub(crate) surface: UiSurface,
     pub(crate) panel_rect: Option<Rect>,
     pub(crate) composer_needs_release: bool,
+    pub(super) transition_key: Option<(KeyCode, Instant)>,
     pub(crate) last_question_click: Option<(u16, u16, std::time::Instant)>,
     pub(crate) tree: Ratcn<UiInput, UiIntent>,
 }
@@ -190,7 +196,29 @@ impl UiRuntime {
         );
     }
 
+    // Check before Ratcn drops releases. Legacy terminals may report held
+    // Enter as consecutive presses across a sheet or picker stage change.
+    pub(super) fn transition_tail(&mut self, key: &KeyEvent) -> bool {
+        let Some((code, at)) = self.transition_key else {
+            return false;
+        };
+        if key.kind == KeyEventKind::Release && key.code != code {
+            return false;
+        }
+        let repeated = key.code == code
+            && key.modifiers.is_empty()
+            && (key.kind == KeyEventKind::Repeat
+                || key.kind == KeyEventKind::Press
+                    && code == KeyCode::Enter
+                    && at.elapsed() < crate::list_input::DOUBLE_CLICK_WINDOW);
+        self.transition_key = repeated.then(|| (code, Instant::now()));
+        repeated
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent) -> Option<(UiSurface, KeyEvent)> {
+        if self.transition_tail(&key) {
+            return None;
+        }
         let input = UiInput {
             key: Some(key),
             mouse: None,

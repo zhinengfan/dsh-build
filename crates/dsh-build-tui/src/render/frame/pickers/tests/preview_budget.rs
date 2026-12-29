@@ -443,19 +443,23 @@ fn model_and_effort_preview_preserve_the_list_and_default_action() {
                         .map(|(panel, footer, list)| (panel, footer.y, list))
                         .unwrap(),
                 );
+                model.model_picker_mut().unwrap().clear_filter();
             }
-            model.model_picker_mut().unwrap().filter.clear();
             model.model_picker_mut().unwrap().toggle_scope();
             let rows = draw(&mut model, w, h, render_model_picker_overlay);
             let text = rows.join("\n");
-            if h == 7 {
+            if w == 44 {
                 assert!(
-                    text.contains("Enter save & apply") && text.contains("Esc"),
+                    text.contains("Enter save & apply")
+                        && text.contains("Esc")
+                        && text.contains("→ Actions"),
                     "{text}"
                 );
-                assert_preview(&rows, model.sheet.more, 0);
             } else {
                 assert!(text.contains("Enter save and apply"), "{text}");
+            }
+            if h == 7 {
+                assert_preview(&rows, model.sheet.more, 0);
             }
         }
     }
@@ -480,7 +484,8 @@ fn single_saved_model_does_not_reserve_an_unused_route_line() {
         hit.inner.y + 1,
         "search and the only result are adjacent"
     );
-    assert!(rows[usize::from(hit.body.y)].contains("Single model ●"));
+    let row = &rows[usize::from(hit.body.y)];
+    assert!(row.contains("Single model  vendor  Default") && !row.contains('●'));
     assert_eq!(hit.body.bottom(), model.sheet.more.y);
     assert!(rows[usize::from(model.sheet.more.y)].contains("Enter save and apply"));
 }

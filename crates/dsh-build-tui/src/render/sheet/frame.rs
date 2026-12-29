@@ -52,9 +52,11 @@ impl Default for SheetFrameSpec {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SheetFrameLayout {
+    pub(crate) inline: bool,
     pub(crate) backdrop: Rect,
     pub(crate) panel: Rect,
     pub(crate) header: Rect,
+    pub(crate) summary: Rect,
     pub(crate) tabs: Vec<Rect>,
     pub(crate) search: Option<Rect>,
     pub(crate) body: Rect,
@@ -64,6 +66,22 @@ pub(crate) struct SheetFrameLayout {
 }
 
 impl SheetFrameLayout {
+    pub(crate) fn reserve_summary(&mut self, rows: usize, count: usize) {
+        let height = (rows as u16).min(self.body.height.saturating_sub(1));
+        self.summary = Rect::new(
+            self.body.x,
+            self.search.unwrap_or(self.body).y,
+            self.body.width,
+            height,
+        );
+        if let Some(search) = &mut self.search {
+            search.y += height;
+        }
+        self.body.y += height;
+        self.body.height -= height;
+        self.set_row_count(count);
+    }
+
     pub(crate) fn reserve_body_tail(&mut self, requested: u16, rows: usize) -> Rect {
         let height = requested.min(self.body.height.saturating_sub(1));
         self.body.height -= height;
@@ -83,6 +101,15 @@ impl SheetFrameLayout {
     }
 
     pub(crate) fn compute(area: Rect, spec: &SheetFrameSpec) -> Self {
+        Self::for_mode(area, spec, crate::fullscreen::ScreenMode::Fullscreen)
+    }
+
+    pub(crate) fn for_mode(
+        area: Rect,
+        spec: &SheetFrameSpec,
+        mode: crate::fullscreen::ScreenMode,
+    ) -> Self {
+        let inline = mode == crate::fullscreen::ScreenMode::Minimal;
         let backdrop = area;
         if area.width < 12 || area.height < 4 {
             return Self {
@@ -115,11 +142,12 @@ impl SheetFrameLayout {
             .clamp(min_w, max_w)
             .min(area.width);
 
+        let panel_w = if inline { area.width.min(110) } else { panel_w };
         let has_tabs = !compact && spec.tabs.len() > 1 && tabs_width + 6 <= usize::from(panel_w);
         let has_compact_tabs = compact && area.height > 9 && spec.tabs.len() > 1;
         let has_search = spec.search.is_some();
         let has_footer = spec.footer.is_some();
-        let vpad = u16::from(area.height >= 13);
+        let vpad = u16::from(area.height >= 13 && (!inline || area.height >= 20));
         let chrome_rows = 2
             + vpad * 2
             + u16::from(has_tabs || has_compact_tabs)
@@ -129,7 +157,9 @@ impl SheetFrameLayout {
         let height_limit = spec
             .max_height_limit
             .map_or(area.height, |lim| area.height.min(lim));
-        let max_panel_h = if area.height >= 13 {
+        let max_panel_h = if inline {
+            height_limit.saturating_sub(if area.height >= 16 { 3 } else { 0 })
+        } else if area.height >= 13 {
             height_limit.saturating_sub(2)
         } else {
             height_limit
@@ -143,7 +173,12 @@ impl SheetFrameLayout {
         let panel_h = desired_h.clamp(4, max_panel_h).min(area.height);
 
         let x = area.x + area.width.saturating_sub(panel_w) / 2;
-        let y = area.y + area.height.saturating_sub(panel_h) / 2;
+        let y = if inline {
+            area.bottom()
+                .saturating_sub(panel_h + if area.height >= 16 { 3 } else { 0 })
+        } else {
+            area.y + area.height.saturating_sub(panel_h) / 2
+        };
         let panel = Rect::new(x, y, panel_w, panel_h);
 
         let badge_width = (!has_tabs)
@@ -226,9 +261,11 @@ impl SheetFrameLayout {
             .collect();
 
         Self {
+            inline,
             backdrop,
             panel,
             header,
+            summary: Rect::default(),
             tabs: tabs_rects,
             search,
             body,
@@ -239,7 +276,7 @@ impl SheetFrameLayout {
     }
 }
 
-/// Dim everything outside `panel` using `Modifier::DIM` (works in both TrueColor and `NO_COLOR`).
+/// The panel must stay legible even when the terminal ignores DIM.
 pub(crate) fn render_sheet_backdrop(
     frame: &mut crate::terminal::Frame<'_>,
     backdrop: Rect,
@@ -258,7 +295,9 @@ pub(crate) fn paint_sheet_frame(
     if layout.panel.is_empty() {
         return;
     }
-    render_sheet_backdrop(frame, layout.backdrop, layout.panel);
+    if !layout.inline {
+        render_sheet_backdrop(frame, layout.backdrop, layout.panel);
+    }
 
     // Clear & fill panel surface.
     clear_overlay_wide_head(frame, layout.panel);
@@ -268,9 +307,27 @@ pub(crate) fn paint_sheet_frame(
         layout.panel,
     );
 
+    let border = if crate::terminal_env::TerminalEnv::current().unicode {
+        symbols::border::ROUNDED
+    } else {
+        symbols::border::Set {
+            top_left: "+",
+            top_right: "+",
+            bottom_left: "+",
+            bottom_right: "+",
+            vertical_left: "|",
+            vertical_right: "|",
+            horizontal_top: "-",
+            horizontal_bottom: "-",
+        }
+    };
     let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_set(symbols::border::ROUNDED)
+        .borders(if layout.inline {
+            Borders::TOP
+        } else {
+            Borders::ALL
+        })
+        .border_set(border)
         .border_style(crate::theme::panel_border());
 
     if !spec.title.trim().is_empty() {
@@ -301,9 +358,13 @@ pub(crate) fn paint_sheet_frame(
             let style = if *active {
                 crate::theme::active_tab_style()
             } else {
-                ratatui::style::Style::default().fg(crate::theme::palette().tool_object)
+                crate::theme::panel_caption()
             };
-            let text = format!("  {label}  ");
+            let text = if *active {
+                format!(" [{label}] ")
+            } else {
+                format!("  {label}  ")
+            };
             let clipped = crate::selection::truncate(&text, rect.width as usize);
             frame
                 .buffer_mut()
@@ -325,7 +386,7 @@ pub(crate) fn paint_sheet_frame(
             let y = layout
                 .search
                 .map_or(layout.body.y, |s| s.y)
-                .saturating_sub(1);
+                .saturating_sub(1 + layout.summary.height);
             if y > layout.panel.y && layout.body.width >= 8 {
                 let clipped = crate::selection::truncate(
                     active_label,

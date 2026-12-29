@@ -7,6 +7,8 @@ pub(crate) enum ModalLayer {
     Config,
     Settings,
     Model,
+    Workspace,
+    DeleteSession,
     Diff,
     Preset,
     Login,
@@ -25,6 +27,11 @@ pub(crate) enum ModalLayer {
 #[derive(Debug, Default)]
 pub(crate) struct SheetState {
     pub(crate) help: Option<ModalLayer>,
+    pub(crate) action_row: Option<ModalLayer>,
+    pub(crate) action_index: usize,
+    pub(crate) workspace: Option<super::workspace::WorkspacePanel>,
+    pub(crate) delete: Option<super::session_delete::DeletePrompt>,
+    pub(crate) decision: Option<super::DeleteDecision>,
     pub(crate) panel: Rect,
     pub(crate) layout: crate::render::sheet::SheetFrameLayout,
     pub(crate) more: Rect,
@@ -51,7 +58,13 @@ impl SheetState {
 impl TimelineModel {
     pub(crate) fn sheet_to_render(&self) -> Option<ModalLayer> {
         use ModalLayer::*;
-        if (self.mcp.is_some() || self.doctor.is_some()) && self.presentation.viewer().is_none() {
+        if self.sheet.delete.is_some() {
+            Some(DeleteSession)
+        } else if self.sheet.workspace.is_some() {
+            Some(Workspace)
+        } else if (self.mcp.is_some() || self.doctor.is_some())
+            && self.presentation.viewer().is_none()
+        {
             Some(Diagnostics)
         } else if self.config_picker_open() {
             Some(Config)
@@ -126,6 +139,12 @@ impl TimelineModel {
     }
 
     pub(crate) fn handle_sheet_help_key(&mut self, sheet: ModalLayer, key: &KeyEvent) -> bool {
+        if matches!(
+            sheet,
+            ModalLayer::Model | ModalLayer::Workspace | ModalLayer::DeleteSession
+        ) {
+            return self.handle_page_key(sheet, key);
+        }
         let question = key.code == KeyCode::Char('?')
             && matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT);
         if !self.sheet_can_open_help(sheet) {
@@ -157,6 +176,12 @@ impl TimelineModel {
             ModalLayer::Settings => self
                 .settings_picker()
                 .is_some_and(|picker| picker.details.is_some() || picker.filter.is_empty()),
+            ModalLayer::Workspace => self
+                .sheet
+                .workspace
+                .as_ref()
+                .is_some_and(|panel| panel.can_open_help()),
+            ModalLayer::DeleteSession => true,
             ModalLayer::Model => self.model_picker().is_some_and(|picker| {
                 picker.pending_pick.is_none()
                     && (picker.details.is_some() || picker.filter.is_empty())
@@ -204,10 +229,14 @@ impl TimelineModel {
         if self.sheet.help == Some(sheet) {
             self.close_sheet_help();
         } else if self.sheet_can_open_help(sheet) {
-            self.capture_result_for_help(ResultHelpSource::Sheet(sheet));
-            self.sheet.help = Some(sheet);
-            self.sheet.help_scroll = 0;
+            self.open_sheet_help(sheet);
         }
+    }
+
+    pub(super) fn open_sheet_help(&mut self, sheet: ModalLayer) {
+        self.capture_result_for_help(ResultHelpSource::Sheet(sheet));
+        self.sheet.help = Some(sheet);
+        self.sheet.help_scroll = 0;
     }
 
     pub(crate) fn close_sheet_help(&mut self) {
@@ -222,6 +251,9 @@ impl TimelineModel {
         sheet: ModalLayer,
     ) -> Option<UiIntent> {
         self.dirty = true;
+        if self.sheet_to_render() != Some(sheet) {
+            return None;
+        }
         if self.sheet.runtime.surface != crate::tui::ui_runtime::UiSurface::Sheet(sheet)
             || self.selection_modal_hidden()
         {
@@ -288,6 +320,12 @@ impl TimelineModel {
         let super::ui_runtime::UiSurface::Sheet(sheet) = self.sheet.runtime.surface else {
             return None;
         };
+        if matches!(sheet, ModalLayer::Workspace | ModalLayer::DeleteSession)
+            || sheet == ModalLayer::Model && self.sheet.help == Some(sheet)
+        {
+            self.handle_page_mouse(mouse, sheet);
+            return Some(Vec::new());
+        }
         if matches!(
             mouse.kind,
             crossterm::event::MouseEventKind::ScrollUp
@@ -316,7 +354,9 @@ impl TimelineModel {
                 ModalLayer::Settings => handle_settings_picker_key(&key, self),
                 ModalLayer::Model => handle_model_picker_key(&key, self),
                 ModalLayer::Permission => handle_permission_picker_key(&key, self),
-                ModalLayer::Usage
+                ModalLayer::Workspace
+                | ModalLayer::DeleteSession
+                | ModalLayer::Usage
                 | ModalLayer::Todo
                 | ModalLayer::Jump
                 | ModalLayer::Team
@@ -376,7 +416,7 @@ impl TimelineModel {
                 self.handle_local_picker_mouse(mouse, sheet);
                 Vec::new()
             }
-            ModalLayer::Team => return None,
+            ModalLayer::Team | ModalLayer::Workspace | ModalLayer::DeleteSession => return None,
         };
         if let Some((shown, changed)) = feedback
             && (!actions.is_empty() || changed(self))

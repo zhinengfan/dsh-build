@@ -3315,7 +3315,7 @@ fn render_user_block(
     let bar = standard
         .then(crate::theme::timeline_rail)
         .flatten()
-        .unwrap_or_else(|| crate::theme::glyph(|g| &g.selection_bar));
+        .unwrap_or_else(|| crate::theme::single_cell(|g| &g.question_accent));
     let mut wrapped = Vec::new();
     let content_width = prompt_content_width(width, reserve, standard);
     // Only pair single backticks within a line. Fenced, escaped and

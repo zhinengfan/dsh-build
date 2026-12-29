@@ -57,6 +57,26 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
     out
 }
 
+/// Keep both the family and the distinguishing suffix of a long identifier.
+pub(crate) fn shorten_middle(text: &str, width: usize) -> String {
+    if width < 3 || display_width(text) <= width {
+        return truncate(text, width);
+    }
+    let mut remaining = (width - 1) / 2;
+    let mut end = text.len();
+    for (offset, cluster) in text.grapheme_indices(true).rev() {
+        let Some(next) = remaining.checked_sub(display_width(cluster)) else {
+            break;
+        };
+        remaining = next;
+        end = offset;
+    }
+    let tail = &text[end..];
+    let mut head = truncate(text, width - display_width(tail));
+    head.push_str(tail);
+    head
+}
+
 /// Fit `text` exactly into `width` display columns: truncate when too wide,
 /// pad with blanks when too narrow.
 pub(crate) fn pad_cell(text: &str, width: usize) -> String {
@@ -69,24 +89,13 @@ pub(crate) fn pad_cell(text: &str, width: usize) -> String {
     out
 }
 
-pub(crate) fn choice_name(
-    name: &str,
-    width: usize,
-    current: bool,
-    default: bool,
-) -> Vec<Span<'static>> {
-    let dot = default && width >= 3;
-    let name = truncate(name, width.saturating_sub(2 * usize::from(dot)));
+pub(crate) fn choice_name(name: &str, width: usize, current: bool) -> Span<'static> {
     let style = if current {
         crate::theme::current_choice_name()
     } else {
         crate::theme::primary_text()
     };
-    let mut spans = vec![Span::styled(name, style)];
-    if dot {
-        spans.push(Span::styled(" ●", crate::theme::primary_text()));
-    }
-    spans
+    Span::styled(shorten_middle(name, width), style)
 }
 
 /// Non-color marker cell occupying [`MARKER_GUTTER`] columns.
@@ -224,6 +233,22 @@ pub(crate) fn selected_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_truncation_keeps_clusters_and_both_ends() {
+        let value = "路👩‍💻model-2026-e\u{301}甲";
+        for width in 0..=display_width(value) {
+            let cut = shorten_middle(value, width);
+            assert!(display_width(&cut) <= width, "{cut}");
+            assert!(!cut.ends_with('\u{200d}'));
+            if width >= 9 {
+                assert!(
+                    cut.starts_with("路👩‍💻") && cut.ends_with("e\u{301}甲"),
+                    "{cut}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn truncate_keeps_graphemes_whole_and_marks_the_cut() {

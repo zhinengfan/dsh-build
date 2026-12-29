@@ -791,6 +791,11 @@ pub(crate) fn team_success(selected: bool) -> Style {
     style
 }
 
+/// Secondary labels must stay legible against both the panel and the focus band.
+pub(crate) fn panel_caption() -> Style {
+    Style::default().fg(palette().tool_object)
+}
+
 pub(crate) fn panel_border() -> Style {
     Style::default().fg(palette().prompt_border)
 }
@@ -1293,6 +1298,15 @@ pub const GLYPHS: GlyphSet = GlyphSet {
         ascii: "*",
     },
 };
+
+pub(crate) fn single_cell(which: fn(&GlyphSet) -> &Glyph) -> &'static str {
+    let value = glyph(which);
+    if unicode_width::UnicodeWidthStr::width(value) == 1 {
+        value
+    } else {
+        which(&GLYPHS).ascii
+    }
+}
 
 /// 进程缓存 glyph 集（探测稳定，与 palette 同一 OnceLock 约定）。
 pub fn glyphs() -> &'static GlyphSet {

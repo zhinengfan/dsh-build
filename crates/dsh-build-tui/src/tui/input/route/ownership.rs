@@ -166,6 +166,14 @@ pub(super) fn handle_sheet_key(
         Preset => handle_preset_picker_key(key, model).into_iter().collect(),
         Settings => handle_settings_picker_key(key, model),
         Model => handle_model_picker_key(key, model),
+        Workspace => {
+            model.handle_workspace_key(key);
+            Vec::new()
+        }
+        DeleteSession => {
+            model.handle_delete_key(key);
+            Vec::new()
+        }
         Permission => handle_permission_picker_key(key, model),
         Login => handle_login_key(key, model),
         Todo | Team => return KeyDisposition::Pass,

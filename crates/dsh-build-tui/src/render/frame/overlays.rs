@@ -369,6 +369,9 @@ fn render_selection_modal_content(
     if !matches!(model.sheet.runtime.surface, UiSurface::Sheet(active) if Some(active) == sheet) {
         model.sheet.help_hover = false;
     }
+    if model.sheet.action_row != sheet {
+        model.sheet.action_row = None;
+    }
     if model.sheet.help != sheet {
         model.close_sheet_help();
     }
@@ -400,6 +403,8 @@ fn render_selection_modal_content(
         ModalLayer::Diff => model.render_diff_picker(frame, area),
         ModalLayer::Jump => render_jump_picker_overlay(frame, model, area),
         ModalLayer::Model => render_model_picker_overlay(frame, model, area),
+        ModalLayer::Workspace => super::pages::workspace(frame, model, area),
+        ModalLayer::DeleteSession => super::pages::delete_session(frame, model, area),
         ModalLayer::Permission => render_permission_picker_overlay(frame, model, area),
         ModalLayer::Preset => {
             if model
