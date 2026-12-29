@@ -867,6 +867,7 @@ impl TimelineModel {
 
         // Pickers (all session-bound overlays).
         self.sheet.workspace = None;
+        self.sheet.workspace_close = None;
         self.sheet.delete = None;
         self.sheet.decision = None;
         self.sheet.runtime.transition_key = None;

@@ -37,6 +37,8 @@ pub(crate) struct SheetState {
     pub(crate) action_index: usize,
     pub(super) page_click: crate::list_input::ClickTracker<PageClick>,
     pub(crate) workspace: Option<super::workspace::WorkspacePanel>,
+    pub(super) workspace_snapshot: u32,
+    pub(super) workspace_close: Option<TuiAction>,
     pub(crate) delete: Option<super::session_delete::DeletePrompt>,
     pub(crate) decision: Option<super::DeleteDecision>,
     pub(crate) panel: Rect,

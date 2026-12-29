@@ -371,6 +371,17 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
+    const openWorkspace = options.openWorkspace;
+    if (openWorkspace && !options.sidePane) {
+      registerCommand({
+        name: 'workspace',
+        description: t('cmd.workspace.desc'),
+        handler: async () => {
+          await openWorkspace();
+          return { kind: 'success' };
+        },
+      });
+    }
     if (options.resumePickerEvent !== undefined) {
       const openSessionPicker = async (): Promise<{ kind: 'success' | 'error'; text?: string }> => {
         const hint = options.resumeGuardHint?.() ?? null;

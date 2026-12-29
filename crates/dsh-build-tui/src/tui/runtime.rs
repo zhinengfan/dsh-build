@@ -1680,6 +1680,12 @@ pub(super) fn flush_control_actions(
     model.consume_switch_draft_restore(textarea);
     model.consume_pending_input_ownership(textarea);
     model.consume_pending_draft_prefill(textarea);
+    if let Some(action) = model.take_workspace_action() {
+        if action.scope.as_deref() == Some("create") {
+            model.capture_session_draft_for_switch(textarea);
+        }
+        shared.sink.lock().unwrap().push(action);
+    }
     for action in model.fullscreen_mut().change_actions.drain(..) {
         shared.sink.lock().unwrap().push(action);
     }

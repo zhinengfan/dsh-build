@@ -76,6 +76,15 @@ impl TimelineModel {
 
     pub(super) fn handle_page_key(&mut self, sheet: ModalLayer, key: &KeyEvent) -> bool {
         self.sheet.page_click.clear();
+        if sheet == ModalLayer::Workspace
+            && self
+                .sheet
+                .workspace
+                .as_ref()
+                .is_some_and(|panel| panel.busy())
+        {
+            return false;
+        }
         let menu = self.sheet.help == Some(sheet);
         let row = self.sheet.action_row == Some(sheet);
         let question = key.code == KeyCode::Char('?')
@@ -155,6 +164,15 @@ impl TimelineModel {
     }
 
     pub(super) fn handle_page_mouse(&mut self, mouse: &MouseEvent, sheet: ModalLayer) {
+        if sheet == ModalLayer::Workspace
+            && self
+                .sheet
+                .workspace
+                .as_ref()
+                .is_some_and(|panel| panel.busy())
+        {
+            return;
+        }
         let Some(intent) = self.sheet_pointer(mouse, sheet) else {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.sheet.page_click.clear();

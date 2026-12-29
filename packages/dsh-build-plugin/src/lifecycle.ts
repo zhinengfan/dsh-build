@@ -1,4 +1,5 @@
 import { installTurnChanges } from './runtime/turn-changes.js';
+import { openWorkspace, releaseWorkspace } from './runtime/workspace-panel.js';
 import { explicitResume, verifyExplicitResume } from './runtime/team-session.js';
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
@@ -559,6 +560,7 @@ export async function enterChat(
         // resume 守卫（live 折算）+ 会话选择器数据面。
         resumeGuardHint: () => resumeGuardHint(ctx, state),
         resumePickerEvent: () => buildResumePickerControlEvent(ctx, state, undefined, logger),
+        openWorkspace: () => openWorkspace(ctx, state),
         newSession: () => newSessionFromCommand(ctx, config, state, logger),
         // （七）：`/settings` 浮层数据面（字段表 + scope +
         // revision）；保存经 `config-save` 返回分字段结算结果。
@@ -1259,6 +1261,7 @@ export async function enterChat(
       // 结束旧的 `/resume` 打开寿命 —— Rust 清掉全部浮层，TS 释放呈现
       // snapshot 并 abort 在飞搜索，迟到的动作/回推自此被拒（不重开面板）。
       releaseResumeSnapshot(state);
+      releaseWorkspace(state);
       // Control tier first (reset → resolved config → chat_start); the durable
       // replay follows through the dedicated history-batch transport when the
       // log is large enough to have overflowed the live ring.

@@ -168,7 +168,7 @@ impl SheetFrameLayout {
                 let n = self.panel.width as usize;
                 let rule = if !unicode {
                     "-".repeat(n)
-                } else if self.inline {
+                } else if self.inline || n < 2 {
                     "─".repeat(n)
                 } else {
                     format!("├{}┤", "─".repeat(n - 2))

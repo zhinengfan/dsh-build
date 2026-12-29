@@ -1,3 +1,4 @@
+import { runWorkspaceAction } from '../runtime/workspace-panel.js';
 import { switchIntoSession, transitionToFork } from '../runtime/session-transition.js';
 import { buildRewindPickerControlEvent } from '../pickers.js';
 import { pushCommandResult } from '../lifecycle.js';
@@ -43,6 +44,11 @@ export function handleForkAction(ctx: Context, config: PluginConfig, state: Runt
 
 export function handleResumeOrRewindAction(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction): boolean {
   switch (action.type) {
+    case 'resume-workspace':
+    case 'workspace':
+      void runWorkspaceAction(ctx, config, state, logger, action).catch(error =>
+        logger.error(`[dsh-build-tui] workspace request failed: ${String(error)}`));
+      break;
     case 'rewind-open': {
       // 用户打开 rewind picker（/rewind、/undo 命令或 Esc Esc）。
       // 守卫：未 disposed 且 session 存在时推送 rewind_picker 控制事件。

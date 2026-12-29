@@ -118,7 +118,7 @@ export declare function bootstrapSeedSelection(defaultModel: {
  * which closes it on failure or when the returned handle is disposed. */
 export declare function prepareAgentFork(ctx: Context, config: PluginConfig, source: Session, at: SessionSeq, origin?: 'side'): Promise<PendingFork<AgentHandle>>;
 export declare function attachForkWorkspace(ctx: Context, source: Session, child: Session): Promise<void>;
-export declare function createOrResumeAgent(ctx: Context, config: PluginConfig, logger: Logger, resumeSessionId: string | undefined): Promise<AgentHandle>;
+export declare function createOrResumeAgent(ctx: Context, config: PluginConfig, logger: Logger, resumeSessionId: string | undefined, cwd?: string): Promise<AgentHandle>;
 /**
  * the `chat_start` control payload carries the session cwd as an
  * optional presentation string (never a Cordis Context or DSH

@@ -338,7 +338,7 @@ export async function attachForkWorkspace(ctx, source, child) {
     if (workspace && !workspace.sessionIds.includes(child.id))
         await workspace.attachSession(child.id);
 }
-export async function createOrResumeAgent(ctx, config, logger, resumeSessionId) {
+export async function createOrResumeAgent(ctx, config, logger, resumeSessionId, cwd) {
     const agents = ctx.get('agents');
     if (agents === undefined) {
         throw new Error('agents service unavailable');
@@ -356,7 +356,7 @@ export async function createOrResumeAgent(ctx, config, logger, resumeSessionId) 
     const preset = agentSetup(ctx, 'new');
     return agents.create({
         sessionId: SessionId(`session-${randomUUID()}`),
-        meta: { cwd: process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
+        meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
         agentOptions,
         setup: preset.setup,
     });

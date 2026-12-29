@@ -301,15 +301,25 @@ pub fn render_resume_picker_overlay(
         return;
     }
 
-    if let Some(lines) = model.resume_picker().and_then(|p| p.open_details_lines()) {
-        let doc = StaticDoc {
-            title: tr(k::RESUME_DETAILS_TITLE).to_string(),
-            lines,
-            scroll: 0,
-            buttons: Vec::new(),
-            footer: Some(format!("{} · Esc", tr(k::SHEET_BACK))),
-        };
-        let (layout, _) = DocDialog::render(frame, base, &doc);
+    let mode = model.screen_mode;
+    if let Some(picker) = model.resume_picker_mut()
+        && let Some(lines) = picker.open_details_lines()
+    {
+        let mut layout = SheetFrameLayout::page(base, mode);
+        layout.body.width = layout.body.width.saturating_sub(2);
+        let body = layout.body;
+        let rows = wrapped_rows(&lines, usize::from(body.width));
+        let total = rows.len();
+        picker.detail_page = usize::from(body.height).min(total);
+        picker.detail_last = total - picker.detail_page;
+        picker.detail_scroll = picker.detail_scroll.min(picker.detail_last);
+        let visible = picker.detail_scroll..picker.detail_scroll + picker.detail_page;
+        let footer = super::pages::details_keys(usize::from(body.width), tr(k::WS_RESUME_KEYS));
+        layout.paint_page(frame, tr(k::RESUME_DETAILS_TITLE), "", &footer, false);
+        frame.render_widget(Paragraph::new(rows[visible.clone()].to_vec()), body);
+        layout.scrollbar =
+            (visible.len() < total).then(|| Rect::new(body.right() + 1, body.y, 1, body.height));
+        crate::render::sheet::paint_scroll_thumb(frame, layout.scrollbar, visible, total);
         model.sheet.layout = layout.clone();
         model.sheet.panel = layout.panel;
         model.sheet.more = layout.footer.unwrap_or_default();
@@ -320,6 +330,9 @@ pub fn render_resume_picker_overlay(
             layout.panel,
             ModalLayer::Resume,
             |ctx| {
+                UiLeaf::default()
+                    .scrolling()
+                    .declare(ctx, "resume-details", body);
                 UiLeaf::help().declare(ctx, "more", more);
             },
         );

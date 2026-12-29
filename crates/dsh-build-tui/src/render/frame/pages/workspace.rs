@@ -3,7 +3,10 @@ use crate::render::frame::chrome::fitted_hint;
 use crate::render::sheet::paint_scroll_thumb;
 use crate::render::tool::single_line;
 use crate::selection::right_cell;
-use crate::tui::workspace::{DirectoryState, WorkspaceDirectory, WorkspacePage, WorkspacePanel};
+use crate::tui::workspace::{
+    DirectoryState, WorkspaceDirectory, WorkspacePage, WorkspacePanel, status_key,
+};
+use std::collections::{HashMap, HashSet};
 
 fn common_root<'a>(dirs: impl Iterator<Item = &'a WorkspaceDirectory>) -> &'a str {
     use std::path::Path;
@@ -87,28 +90,41 @@ fn relative_paths_only_hide_the_shared_directory() {
 }
 
 fn workspace_label(panel: &WorkspacePanel, width: usize) -> Line<'static> {
-    let mut parts = vec![tr(k::WS_LOCAL)];
+    let mut parts = Vec::new();
+    if !panel.connected() {
+        parts.push(tr(k::WS_OFFLINE).to_owned());
+    } else if panel.choices.len() > 1
+        && let Some(index) = panel.choices.iter().position(|id| id == &panel.actual.id)
+    {
+        let tab = if panel.changed() || !panel.input.is_empty() {
+            ""
+        } else {
+            "Tab "
+        };
+        parts.push(format!("{tab}{}/{}", index + 1, panel.choices.len()));
+    }
     if panel.actual.read_only {
-        parts.push(tr(k::WS_READ_ONLY));
+        parts.push(tr(k::WS_READ_ONLY).to_owned());
     }
     if panel.changed() || !panel.input.is_empty() {
-        parts.push(tr(k::WS_UNSAVED));
-    }
-    let name = single_line(&panel.actual.name);
-    let id = single_line(&panel.actual.id);
-    let full = format!("{name} · {id}");
-    if display_width(&full) + display_width(&parts.join(" · ")) + 4 > width {
-        parts[0] = tr(k::WS_OFFLINE);
+        parts.push(tr(k::WS_UNSAVED).to_owned());
     }
     let status = parts.join(" · ");
     let room = width.saturating_sub(display_width(&status) + 4);
-    if room < 3 {
-        return Line::styled(truncate(&parts.join(" "), width), theme::panel_caption());
+    let name = single_line(&panel.actual.name);
+    let id = single_line(&panel.actual.id);
+    if id.is_empty() {
+        return Line::styled(truncate(tr(k::WS_TITLE), width), theme::panel_caption());
     }
-    let text = if display_width(&full) <= room {
-        full
+    if room < 3 {
+        return Line::styled(truncate(&status, width), theme::panel_caption());
+    }
+    let text = if room < 12 || name.is_empty() {
+        shorten_middle(&id, room)
     } else {
-        shorten_middle(&name, room)
+        let id = shorten_middle(&id, room.saturating_sub(8).max(6));
+        let name = shorten_middle(&name, room.saturating_sub(display_width(&id) + 3));
+        format!("{name} · {id}")
     };
     Line::from(vec![
         Span::styled(
@@ -138,19 +154,22 @@ fn notices(panel: &WorkspacePanel, width: usize) -> Vec<Line<'static>> {
         let names = single_line(&panel.actual.processes.join(", "));
         let mut process = format!("{label} {names}");
         let full = tr(k::WS_OLD_ACCESS);
-        let access = if display_width(&process) + display_width(full) + 2 <= room {
+        let access = if display_width(&process) + display_width(full) + 1 <= room {
             full
         } else {
             tr(k::WS_OLD_ACCESS_SHORT)
         };
-        if display_width(&process) + display_width(access) + 2 <= room {
-            process.push_str("  ");
+        if display_width(&process) + display_width(access) + 1 <= room {
+            process.push(' ');
             process.push_str(access);
         } else {
             tail.push(callout(&process, width, amber));
             process = access.into();
         }
         tail.push(callout(&process, width, amber));
+    }
+    if panel.actual.terminals_unknown {
+        tail.push(callout(tr(k::WS_TERMINALS_UNKNOWN), width, amber));
     }
     tail.push(callout(
         fitted_hint(room as u16, k::WS_POLICY, k::WS_POLICY_SHORT),
@@ -191,11 +210,63 @@ fn overview(
     let height = layout.body.height as usize;
     let root = common_root(panel.draft.iter());
     let mut lines = vec![workspace_label(panel, width)];
-    if !root.is_empty() && height >= 3 {
+    if panel.connected() && height >= 8 {
+        let session = &panel.actual.session;
+        let narrow = width < 56;
+        let owner = session.owner();
+        let positions = [
+            (
+                if narrow { k::WS_LINK } else { k::WS_OWNER },
+                Some(owner.as_str()),
+            ),
+            (
+                if narrow {
+                    k::WS_START_SHORT
+                } else {
+                    k::WS_START
+                },
+                session.start_directory.as_deref(),
+            ),
+            (
+                if narrow {
+                    k::WS_WORKING_SHORT
+                } else {
+                    k::WS_WORKING
+                },
+                session.working_directory.as_deref(),
+            ),
+        ];
+        let count = if height >= 12 { positions.len() } else { 1 };
+        for (label, path) in positions.into_iter().take(count) {
+            lines.push(field_line(
+                tr(label),
+                if narrow { 10 } else { 20 },
+                &single_line(path.unwrap_or(tr(k::PAGE_UNKNOWN))),
+                theme::panel_caption(),
+                width,
+            ));
+        }
+    }
+    let notice = panel.notice.or_else(|| {
+        panel
+            .actual
+            .unavailable_reason
+            .as_deref()
+            .and_then(status_key)
+    });
+    if !root.is_empty() && height > lines.len() + 1 + usize::from(notice.is_some()) {
         lines.push(root_line(root, width));
     }
     if height >= 6 {
         lines.push(rule(width));
+    }
+    if let Some(key) = notice {
+        let style = if matches!(key, k::WS_SAVED | k::WS_VERIFIED) {
+            theme::focus()
+        } else {
+            theme::page_warning()
+        };
+        lines.push(callout(tr(key), width, style));
     }
     let mut tail = notices(panel, width);
     if panel
@@ -212,18 +283,23 @@ fn overview(
     }
     let room = height.saturating_sub(lines.len() + tail.len()).max(1);
     let start = (panel.cursor + 1).saturating_sub(room);
+    let row_width = if count > room {
+        width.saturating_sub(2)
+    } else {
+        width
+    };
     let mut targets = Vec::new();
     for (index, dir) in panel.draft.iter().enumerate().skip(start).take(room) {
         let rect = Rect::new(
             layout.body.x,
             layout.body.y + lines.len() as u16,
-            layout.body.width,
+            row_width as u16,
             1,
         );
         targets.push((rect, dir.path.clone()));
         let (tag, style) = directory_tag(dir, index == 0);
-        let tag_width = display_width(&tag).max(8).min(width.saturating_sub(7));
-        let path_width = width.saturating_sub(2 + tag_width);
+        let tag_width = display_width(&tag).max(8).min(row_width.saturating_sub(7));
+        let path_width = row_width.saturating_sub(2 + tag_width);
         let text = short_path(&dir.path, root, path_width.saturating_sub(1));
         let path_style = if dir.state == DirectoryState::Unavailable {
             style
@@ -236,18 +312,23 @@ fn overview(
                 Span::styled(pad_cell(&text, path_width), path_style),
                 Span::styled(right_cell(&tag, tag_width), style),
             ],
-            width,
+            row_width,
             selected && focused,
             selected && !focused,
         ));
     }
-    if count == 0 {
+    if count == 0 && panel.actual.unavailable_reason.is_none() {
         lines.push(Line::styled(tr(k::WS_EMPTY), theme::panel_caption()));
     }
     if count > room
         && let Some((first, _)) = targets.first()
     {
-        layout.scrollbar = Some(Rect::new(layout.body.right(), first.y, 1, room as u16));
+        layout.scrollbar = Some(Rect::new(
+            layout.body.right().saturating_sub(1),
+            first.y,
+            1,
+            room as u16,
+        ));
     }
     lines.extend(tail);
     (lines, targets)
@@ -259,23 +340,90 @@ fn details(panel: &WorkspacePanel, width: usize) -> Vec<Line<'static>> {
         rows.push(Line::styled(label.to_owned(), theme::panel_caption()));
         rows.extend(wrap_line(
             &Line::styled(
-                value.unwrap_or(tr(k::PAGE_UNKNOWN)).to_owned(),
+                single_line(value.unwrap_or(tr(k::PAGE_UNKNOWN))),
                 theme::primary_text(),
             ),
             width,
         ));
     };
     field("ID", Some(&panel.actual.id));
+    field(tr(k::WS_ENV_ID), panel.actual.environment_id.as_deref());
+    field(
+        tr(k::WS_MAIN),
+        panel.actual.directories.first().map(|d| d.path.as_str()),
+    );
     field(
         tr(k::WS_PATH),
         panel.draft.get(panel.cursor).map(|d| d.path.as_str()),
     );
-    field(tr(k::WS_START), panel.actual.start_directory.as_deref());
-    field(tr(k::WS_WORKING), panel.actual.working_directory.as_deref());
+    let session = &panel.actual.session;
+    field(tr(k::WS_OWNER), Some(&session.owner()));
+    field(tr(k::WS_START), session.start_directory.as_deref());
+    field(tr(k::WS_WORKING), session.working_directory.as_deref());
+    if !panel.actual.affected_session_ids.is_empty() {
+        field(
+            &tw!(k::WS_AFFECTED, "count" => panel.actual.affected_session_ids.len()),
+            Some(&panel.actual.affected_session_ids.join(", ")),
+        );
+    }
     for process in &panel.actual.processes {
         field(tr(k::WS_PROCESS), Some(process));
     }
     rows
+}
+
+// Preserve the longest ordered run of existing paths. A new main only
+// changes the role of two rows, and availability is not a directory edit.
+fn changed_rows(actual: &[WorkspaceDirectory], draft: &[WorkspaceDirectory]) -> Vec<bool> {
+    let positions: HashMap<_, _> = actual
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (&d.path, i))
+        .collect();
+    let mut tails: Vec<(usize, usize)> = Vec::new();
+    let mut previous = vec![None; draft.len()];
+    for (i, dir) in draft.iter().enumerate() {
+        let Some(&rank) = positions.get(&dir.path) else {
+            continue;
+        };
+        if (rank == 0) != (i == 0) {
+            continue;
+        }
+        let at = tails.partition_point(|&(value, _)| value < rank);
+        previous[i] = at.checked_sub(1).map(|j| tails[j].1);
+        if at == tails.len() {
+            tails.push((rank, i));
+        } else {
+            tails[at] = (rank, i);
+        }
+    }
+    let mut changed = vec![true; draft.len()];
+    let mut cursor = tails.last().map(|&(_, i)| i);
+    while let Some(i) = cursor {
+        changed[i] = false;
+        cursor = previous[i];
+    }
+    changed
+}
+
+fn summary(panel: &WorkspacePanel) -> String {
+    let before: HashSet<_> = panel.actual.directories.iter().map(|d| &d.path).collect();
+    let after: HashSet<_> = panel.draft.iter().map(|d| &d.path).collect();
+    let added = after.difference(&before).count();
+    let removed = before.difference(&after).count();
+    let mut parts = Vec::new();
+    if panel.actual.directories.first().map(|d| &d.path) != panel.draft.first().map(|d| &d.path) {
+        parts.push(tr(k::WS_MAIN_CHANGED).to_owned());
+    }
+    if added != 0 || removed != 0 {
+        parts.push(tw!(k::WS_DELTA, "add" => added, "remove" => removed));
+    } else if parts.is_empty() && panel.changed() {
+        parts.push(tr(k::WS_REORDERED).to_owned());
+    }
+    if !panel.input.is_empty() {
+        parts.push(tr(k::WS_UNSTAGED).to_owned());
+    }
+    parts.join(" · ")
 }
 
 fn preview_entry(
@@ -283,18 +431,15 @@ fn preview_entry(
     index: usize,
     root: &str,
     width: usize,
-    draft: bool,
+    changes: Option<&[bool]>,
 ) -> Span<'static> {
     let actual = &panel.actual.directories;
+    let draft = changes.is_some();
     let items = if draft { &panel.draft } else { actual };
     let Some(dir) = items.get(index) else {
         return Span::raw(" ".repeat(width));
     };
-    let changed = draft
-        && !actual
-            .iter()
-            .enumerate()
-            .any(|(i, old)| old == dir && (i == 0) == (index == 0));
+    let changed = changes.is_some_and(|flags| flags[index]);
     let (tag, tag_style) = directory_tag(dir, index == 0);
     let mark = if !draft {
         ""
@@ -303,7 +448,8 @@ fn preview_entry(
     } else {
         "  "
     };
-    let number = format!("{}. ", index + 1);
+    let digits = actual.len().max(panel.draft.len()).to_string().len();
+    let number = format!("{:>digits$}. ", index + 1);
     let room = width.saturating_sub(number.len() + mark.len());
     let tag = right_cell(&tag, display_width(&tag).min(room.saturating_sub(4)));
     let path_width = room.saturating_sub(display_width(&tag));
@@ -332,6 +478,12 @@ fn preview(panel: &WorkspacePanel, width: usize) -> (Vec<Line<'static>>, Vec<Lin
     let draft = theme::focus().add_modifier(Modifier::BOLD);
     let left = panel.actual.directories.len();
     let right = panel.draft.len();
+    let changes = changed_rows(&panel.actual.directories, &panel.draft);
+    let live = if panel.connected() && panel.actual.revision.is_none() {
+        tr(k::WS_LAST_ACTUAL)
+    } else {
+        tr(k::WS_ACTUAL_LIVE)
+    };
     if width >= 56 {
         let half = (width - 3) / 2;
         let other = width - half - 3;
@@ -346,43 +498,69 @@ fn preview(panel: &WorkspacePanel, width: usize) -> (Vec<Line<'static>>, Vec<Lin
         let bar = Span::styled(if unicode { " │ " } else { " | " }, theme::panel_border());
         header.push(divider("┬"));
         header.push(Line::from(vec![
-            Span::styled(pad_cell(tr(k::WS_ACTUAL_LIVE), half), actual),
+            Span::styled(pad_cell(live, half), actual),
             bar.clone(),
             Span::styled(pad_cell(tr(k::WS_DRAFT_PENDING), other), draft),
         ]));
         header.push(divider("┼"));
         for i in 0..left.max(right) {
             lines.push(Line::from(vec![
-                preview_entry(panel, i, root, half, false),
+                preview_entry(panel, i, root, half, None),
                 bar.clone(),
-                preview_entry(panel, i, root, other, true),
+                preview_entry(panel, i, root, other, Some(&changes)),
             ]));
         }
         lines.push(divider("┴"));
     } else {
         header.push(rule(width));
-        lines.push(Line::styled(tr(k::WS_ACTUAL_LIVE), actual));
+        lines.push(Line::styled(live, actual));
         for i in 0..left {
-            lines.push(Line::from(preview_entry(panel, i, root, width, false)));
+            lines.push(Line::from(preview_entry(panel, i, root, width, None)));
         }
         lines.push(rule(width));
         lines.push(Line::styled(tr(k::WS_DRAFT_CHANGES), draft));
         for i in 0..right {
-            lines.push(Line::from(preview_entry(panel, i, root, width, true)));
+            lines.push(Line::from(preview_entry(
+                panel,
+                i,
+                root,
+                width,
+                Some(&changes),
+            )));
         }
     }
-    lines.push(Line::default());
+    let affected = &panel.actual.affected_session_ids;
+    let mut notes = vec![
+        tw!(k::WS_AFFECTED, "count" => affected.len()),
+        summary(panel),
+    ];
+    notes.retain(|s| !s.is_empty());
+    lines.extend(wrap_line(
+        &Line::styled(notes.join(" · "), theme::panel_caption()),
+        width,
+    ));
     if panel.nested() {
         lines.push(callout(tr(k::WS_NESTED), width, theme::page_warning()));
     }
-    if display_width(tr(k::WS_PREVIEW_SESSIONS)) + 2 <= width {
-        lines.push(callout(
-            tr(k::WS_PREVIEW_SESSIONS),
-            width,
-            theme::page_warning(),
-        ));
+    for key in [
+        k::WS_PREVIEW_SESSIONS,
+        k::WS_SCOPE,
+        k::WS_PERMISSIONS,
+        k::WS_RESIDENT,
+        k::WS_VERSION,
+    ] {
+        let text = Line::raw(tr(key));
+        for line in wrap_line(&text, width.saturating_sub(2).max(1)) {
+            lines.push(callout(&line.to_string(), width, theme::page_warning()));
+        }
     }
     lines.extend(notices(panel, width));
+    for session in affected {
+        lines.extend(wrap_line(
+            &Line::styled(single_line(session), theme::panel_caption()),
+            width,
+        ));
+    }
     (header, lines)
 }
 
@@ -459,6 +637,9 @@ pub(in crate::render::frame) fn render(
     let rows = button_rows(labels, layout.body.width);
     if !tiny {
         let footer = match panel.page {
+            Directories if panel.draft.is_empty() => {
+                action_footer(width, tr(k::HINT_BACK), row, true, false)
+            }
             Directories => list_footer(width, tr(k::WS_OVERVIEW_KEYS), row),
             Add => action_footer(
                 width,
@@ -470,7 +651,11 @@ pub(in crate::render::frame) fn render(
             Preview => key_hints(
                 width,
                 &[
-                    tr(k::WS_PREVIEW_KEYS),
+                    tr(if panel.can_save() {
+                        k::WS_PREVIEW_KEYS
+                    } else {
+                        k::WS_RECHECK
+                    }),
                     tr(k::WS_EDIT_KEY),
                     &format!("? {}", tr(k::PAGE_HELP)),
                 ],
@@ -523,14 +708,37 @@ pub(in crate::render::frame) fn render(
             ));
             rows
         }
-        Details => details(panel, width),
+        Details => {
+            let rows = details(panel, width);
+            if rows.len() > usize::from(body.height) {
+                body.width = body.width.saturating_sub(2);
+                layout.body = body;
+                details(panel, usize::from(body.width))
+            } else {
+                rows
+            }
+        }
         Preview => {
             let (mut header, mut rows) = preview(panel, width);
+            // Leave one cell on either side of the thumb only when the table scrolls.
+            if header.len() + rows.len() + 1 > usize::from(body.height) {
+                layout.body.width = layout.body.width.saturating_sub(2);
+                (header, rows) = preview(panel, usize::from(layout.body.width));
+            }
             let notice = panel.notice.map_or_else(
-                || Line::styled(tr(k::WS_LOCAL), theme::panel_caption()),
+                || {
+                    Line::styled(
+                        tr(if panel.connected() {
+                            k::WS_UNSAVED
+                        } else {
+                            k::WS_LOCAL
+                        }),
+                        theme::panel_caption(),
+                    )
+                },
                 |key| {
                     Line::styled(
-                        fitted_hint(body.width, key, k::WS_BLOCKED_SHORT),
+                        truncate(tr(key), width),
                         theme::page_warning().add_modifier(Modifier::BOLD),
                     )
                 },
@@ -573,6 +781,9 @@ pub(in crate::render::frame) fn render(
                     width,
                 )
             };
+            if !tiny && lines.len() < usize::from(body.height) {
+                lines.push(callout(&summary(panel), width, amber));
+            }
             if tiny && body.height > 1 {
                 lines.push(Line::styled(
                     choice_keys(
@@ -592,7 +803,7 @@ pub(in crate::render::frame) fn render(
     panel.last_scroll = lines.len().saturating_sub(h);
     panel.scroll = panel.scroll.min(panel.last_scroll);
     if matches!(panel.page, Details | Preview) && panel.last_scroll > 0 {
-        let track = Rect::new(body.right(), body.y, 1, body.height);
+        let track = Rect::new(body.right() + u16::from(!tiny), body.y, 1, body.height);
         paint_scroll_thumb(
             frame,
             Some(track),
@@ -624,4 +835,35 @@ pub(in crate::render::frame) fn render(
     model.sheet.panel = layout.panel;
     model.sheet.layout = layout;
     model.sheet.more = more;
+}
+
+#[test]
+fn workspace_change_marks_follow_paths_not_offsets_or_availability() {
+    let dirs = |names: &str| {
+        names
+            .split_whitespace()
+            .map(|path| WorkspaceDirectory {
+                path: path.to_owned(),
+                physical: None,
+                state: DirectoryState::Available,
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = dirs("a b c d");
+    assert_eq!(
+        changed_rows(&before, &dirs("a new b c d")),
+        [false, true, false, false, false]
+    );
+    assert_eq!(changed_rows(&before, &dirs("a c d")), [false, false, false]);
+    assert_eq!(
+        changed_rows(&before, &dirs("c a b d")),
+        [true, true, false, false]
+    );
+    assert_eq!(
+        changed_rows(&before, &dirs("a d b c")),
+        [false, true, false, false]
+    );
+    let mut draft = before.clone();
+    draft[1].state = DirectoryState::Unavailable;
+    assert_eq!(changed_rows(&before, &draft), [false; 4]);
 }

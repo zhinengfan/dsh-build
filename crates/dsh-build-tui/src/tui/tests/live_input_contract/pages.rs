@@ -83,6 +83,7 @@ impl Panel {
                     .into_iter()
                     .map(|name| WorkspaceDirectory {
                         path: format!("/work/商店 🧩/{name}"),
+                        physical: None,
                         state: if name == "old" {
                             DirectoryState::Unavailable
                         } else {
@@ -90,10 +91,9 @@ impl Panel {
                         }
                     })
                     .collect(),
-                start_directory: None,
-                working_directory: None,
                 read_only: true,
                 processes: vec!["Shell".into()],
+                ..Default::default()
             })
         );
     }
@@ -859,3 +859,5 @@ fn delete_fields_and_armed_button_share_the_danger_frame_without_reversing_the_g
         p.assert_local();
     }
 }
+
+mod workspace;

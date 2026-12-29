@@ -389,6 +389,7 @@ export async function switchIntoSession(
   state: RuntimeState,
   logger: Logger,
   targetSessionId: string | undefined,
+  createNew?: () => Promise<AgentHandle>,
 ): Promise<OpenCommittedReceipt | undefined> {
   const sourceEntry = currentLiveEntryOf(state);
   const sourceHandle = sourceEntry?.handle ?? null;
@@ -619,7 +620,9 @@ export async function switchIntoSession(
           liveTargetEntry = existing;
         } else {
           try {
-            coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId);
+            coldTargetHandle = targetSessionId === undefined && createNew
+              ? await createNew()
+              : await createOrResumeAgent(ctx, config, logger, targetSessionId);
           } catch (error) {
             // The host refused the open (`agents.resume`/migration/write
             // lease): the checkpoint's identity is now suspect, so drop both
