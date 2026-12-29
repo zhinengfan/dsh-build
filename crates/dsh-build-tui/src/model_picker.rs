@@ -2,6 +2,9 @@
 //! session selection and Profile persistence. The picker owns navigation and
 //! accepts lookup results only while their request is open.
 
+mod rows;
+use rows::{Catalog, RowState};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -206,58 +209,53 @@ impl ModelPicker {
     }
 
     pub(crate) fn selection_summary(&self, width: usize) -> Vec<Line<'static>> {
-        use crate::selection::{display_width, shorten_middle};
+        use crate::selection::{display_width, field_line, shorten_middle};
         use crate::theme;
 
-        let part = |label: &str, route: Option<(&str, &str, Option<&str>)>, budget: usize| {
-            let mut line = Line::from(Span::styled(format!("{label} "), theme::panel_caption()));
-            let Some((provider, id, effort)) = route else {
-                line.push_span(Span::styled(tr(k::PAGE_UNKNOWN), theme::panel_caption()));
-                return line;
-            };
-            let room = budget.saturating_sub(line.width() + 4);
-            let effort = effort.unwrap_or_else(|| tr(k::MODEL_OMIT));
-            let spare = room.saturating_sub(display_width(provider) + display_width(id));
-            let effort = shorten_middle(effort, (room / 3).max(spare).max(1));
-            let room = room.saturating_sub(display_width(&effort));
-            let provider = shorten_middle(
-                provider,
-                (room / 2).max(room.saturating_sub(display_width(id))),
-            );
-            let name = shorten_middle(id, room.saturating_sub(display_width(&provider)));
-            line.push_span(Span::styled(name, theme::primary_text()));
-            line.push_span(Span::styled(
-                format!(" {provider} · {effort}"),
-                theme::panel_caption(),
-            ));
-            line
+        let saved_label = tr(if width < 56 || self.stage == ModelStage::Reasoning {
+            k::MODEL_DEFAULT
+        } else {
+            k::MODEL_SAVED
+        });
+        let indent = if width < 56 { 8 } else { 12 }.max(display_width(saved_label) + 1);
+        let route = |provider: &str, id: &str, effort: Option<&str>| {
+            use crate::render::tool::single_line;
+            let provider = single_line(provider);
+            let id = single_line(id);
+            let effort = single_line(effort.unwrap_or_else(|| tr(k::MODEL_OMIT)));
+            let room = width.saturating_sub(indent + 4);
+            let level = shorten_middle(&effort, room.saturating_sub(4));
+            let available = room.saturating_sub(display_width(&level));
+            let provider_width = (available / 3).max(available.saturating_sub(display_width(&id)));
+            let provider = shorten_middle(&provider, provider_width);
+            let model = shorten_middle(&id, available.saturating_sub(display_width(&provider)));
+            format!("{provider}/{model} · {level}")
         };
         let current = self
             .current_provider
             .as_deref()
             .zip(self.current_model.as_deref())
-            .map(|(p, m)| (p, m, self.current_effort.as_deref()));
-        let saved = self.saved.as_ref().map(|s| {
-            (
-                s.provider.as_str(),
-                s.model.as_str(),
-                s.reasoning_effort.as_deref(),
-            )
-        });
-        let now = |n| part(tr(k::MODEL_NOW), current, n);
-        let default = |n| part(tr(k::MODEL_DEFAULT), saved, n);
-        let gap = 4;
-        if width < 56 && now(width).width() + gap + default(width).width() > width {
-            return vec![now(width), default(width)];
-        }
-        let available = width.saturating_sub(gap);
-        let left = now(width)
-            .width()
-            .min((available / 2).max(available.saturating_sub(default(width).width())));
-        let mut line = now(left);
-        line.push_span(" ".repeat(gap));
-        line.spans.extend(default(available - left).spans);
-        vec![line]
+            .map(|(p, id)| route(p, id, self.current_effort.as_deref()));
+        let saved = self
+            .saved
+            .as_ref()
+            .map(|s| route(&s.provider, &s.model, s.reasoning_effort.as_deref()));
+        vec![
+            field_line(
+                tr(k::MODEL_NOW),
+                indent,
+                current.as_deref().unwrap_or(tr(k::PAGE_UNKNOWN)),
+                theme::current_choice_name(),
+                width,
+            ),
+            field_line(
+                saved_label,
+                indent,
+                saved.as_deref().unwrap_or(tr(k::PAGE_UNKNOWN)),
+                theme::panel_caption(),
+                width,
+            ),
+        ]
     }
 
     fn target_line(
@@ -279,8 +277,12 @@ impl ModelPicker {
             let room = width.saturating_sub(display_width(&suffix));
             if display_width(label) + 1 + display_width(&route) <= room {
                 format!("{label} {route}{suffix}")
+            } else if display_width(label) + 2 + display_width(model) <= room {
+                format!("{label}  {model}{suffix}")
+            } else if display_width(model) <= room {
+                format!("{model}{suffix}")
             } else if room >= 3 {
-                format!("{}{suffix}", shorten_middle(&route, room))
+                format!("{}{suffix}", shorten_middle(model, room))
             } else {
                 shorten_middle(&format!("{route}{suffix}"), width)
             }
@@ -326,71 +328,9 @@ impl ModelPicker {
             })
     }
 
-    pub(crate) fn natural_width(&self) -> usize {
-        use crate::selection::{MARKER_GUTTER, display_width};
-
-        let width = match self.stage {
-            ModelStage::Flat => 60,
-            ModelStage::Reasoning => {
-                self.efforts
-                    .iter()
-                    .map(|effort| display_width(&effort.name))
-                    .max()
-                    .unwrap_or(0)
-                    + MARKER_GUTTER
-                    + 2
-            }
-        };
-        if self.details.is_some() {
-            return self
-                .detail_entries()
-                .iter()
-                .map(|(label, value)| display_width(label) + display_width(value) + 2)
-                .max()
-                .unwrap_or(width);
-        }
-        let route_width = if self.stage == ModelStage::Reasoning {
-            let route = self
-                .browse_provider
-                .as_deref()
-                .or(self.current_provider.as_deref())
-                .map_or(0, display_width)
-                + self
-                    .browse_model
-                    .as_deref()
-                    .or(self.current_model.as_deref())
-                    .map_or(0, display_width)
-                + 1;
-            let saved = self.saved.as_ref().map_or(0, |saved| {
-                display_width(&saved.provider) + display_width(&saved.model) + 4
-            });
-            route + saved.max(display_width(tr(k::MODEL_SELECTED_ROUTE)) + 10)
-        } else {
-            0
-        };
-        let tab_width =
-            display_width(tr(k::SCOPE_CONVERSATION)) + display_width(tr(k::SCOPE_DEFAULTS)) + 13;
-        width
-            .max(60)
-            .max(tab_width)
-            .max(route_width)
-            .max(display_width(tr(k::MODEL_SAVE_AND_APPLY)) + display_width(tr(k::SHEET_HELP)) + 1)
-            .max(display_width(tr(k::SHEET_KEYS_SELECT)) + display_width(tr(k::SHEET_HELP)) + 1)
-    }
-
-    pub(crate) fn explanations(&self) -> impl Iterator<Item = &str> {
-        let (models, efforts) = if self.details.is_some() || self.pending_pick.is_some() {
-            (&[][..], &[][..])
-        } else {
-            match self.stage {
-                ModelStage::Flat => (self.models.as_slice(), &[][..]),
-                ModelStage::Reasoning => (&[][..], self.efforts.as_slice()),
-            }
-        };
-        models
-            .iter()
-            .filter_map(|row| row.description.as_deref())
-            .chain(efforts.iter().filter_map(|row| row.description.as_deref()))
+    pub(crate) fn catalog_heading(&self, width: usize) -> Option<Line<'static>> {
+        let catalog = Catalog::new(Some(width), &self.models);
+        (self.stage == ModelStage::Flat && !catalog.cards()).then(|| catalog.heading())
     }
 
     pub(crate) fn selected_explanation(&self) -> Option<&str> {
@@ -1131,25 +1071,32 @@ impl ModelPicker {
                 )),
             ));
         }
+        let state = |index, current, saved| RowState {
+            current,
+            saved,
+            focused: focused && index == self.cursor.cursor(),
+            pending: !focused && index == self.cursor.cursor(),
+        };
         match self.stage {
             ModelStage::Flat => {
+                let catalog = Catalog::new(width, &self.models);
                 for (index, &model_index) in self.visible_models().iter().enumerate() {
-                    let Some(model) = self.models.get(model_index) else {
-                        continue;
-                    };
-                    let selected = focused && index == self.cursor.cursor();
+                    let model = &self.models[model_index];
                     let current = self.current_provider.as_deref() == Some(model.provider.as_str())
                         && self.current_model.as_deref() == Some(model.id.as_str());
-                    let default = self.default_route(&model.provider, &model.id).is_some();
-                    let line = choice_row(
-                        &model.name,
-                        Some(&model.provider),
-                        width,
-                        current,
-                        default,
-                        selected,
+                    let default = self.default_route(&model.provider, &model.id);
+                    let effort = if current {
+                        self.current_effort.as_deref()
+                    } else {
+                        default.and_then(|d| d.reasoning_effort.as_deref())
+                    };
+                    catalog.append(
+                        &mut list,
+                        index,
+                        model,
+                        effort,
+                        state(index, current, default.is_some()),
                     );
-                    list.push((ModelHitRow::Row(index), line));
                 }
                 if rows == 0 {
                     let label = if self.models.is_empty() {
@@ -1169,28 +1116,32 @@ impl ModelPicker {
                 let current_route = self.browse_is_current()
                     && self.browse_provider.is_some()
                     && self.browse_model.is_some();
+                let effort_row =
+                    |index: usize, id: Option<&str>, label: &str, description: Option<&str>| {
+                        let active = current_route && self.current_effort.as_deref() == id;
+                        let default = saved.is_some_and(|s| s.reasoning_effort.as_deref() == id);
+                        let line = state(index, active, default).effort(
+                            label,
+                            description,
+                            width.unwrap_or(76),
+                        );
+                        (ModelHitRow::Row(index), line)
+                    };
                 for (index, effort) in self.efforts.iter().enumerate() {
-                    let selected = focused && index == self.cursor.cursor();
-                    let line = choice_row(
+                    list.push(effort_row(
+                        index,
+                        effort.id.as_deref(),
                         &effort.name,
-                        None,
-                        width,
-                        current_route && effort.id == self.current_effort,
-                        saved.is_some_and(|saved| effort.id == saved.reasoning_effort),
-                        selected,
-                    );
-                    list.push((ModelHitRow::Row(index), line));
+                        effort.description.as_deref(),
+                    ));
                 }
                 if self.has_default_action() {
-                    let line = choice_row(
-                        tr(k::MODEL_OMIT),
+                    list.push(effort_row(
+                        self.efforts.len(),
                         None,
-                        width,
-                        current_route && self.current_effort.is_none(),
-                        saved.is_some_and(|route| route.reasoning_effort.is_none()),
-                        focused && self.default_selected(),
-                    );
-                    list.push((ModelHitRow::Row(self.efforts.len()), line));
+                        tr(k::MODEL_OMIT),
+                        Some(tr(k::MODEL_EFFORT_AUTO_DESCRIPTION)),
+                    ));
                 } else {
                     list.push((
                         ModelHitRow::None,
@@ -1225,13 +1176,11 @@ impl ModelPicker {
                 }
             }
         }
-        if !focused && let Some((ModelHitRow::Row(_), line)) = list.get_mut(self.cursor.cursor()) {
-            line.spans[0] = Span::styled(
-                crate::selection::marker(true, crate::theme::single_cell(|g| &g.timeline_notice)),
-                crate::theme::panel_caption(),
-            );
-        }
         tail.extend(self.profile_route_hint(width));
+        let cursor_line = list
+            .iter()
+            .position(|(hit, _)| *hit == ModelHitRow::Row(self.cursor.cursor()))
+            .unwrap_or(0);
         let footer = if self.can_confirm() {
             tr(k::SHEET_KEYS_SELECT)
         } else {
@@ -1242,7 +1191,7 @@ impl ModelPicker {
             header,
             list,
             tail,
-            cursor_line: self.cursor.cursor(),
+            cursor_line,
         }
     }
 
@@ -1269,7 +1218,7 @@ impl ModelPicker {
 
     /// 详情底栏：内容超出当前窗口时给真实的位置区间与滚动键；全部放下时
     /// 只提示返回（不宣称可滚）。
-    fn details_footer(&self) -> String {
+    pub(crate) fn details_footer(&self) -> String {
         let total = self.details_entry_count();
         match self.details_viewport.rows() {
             Some((start, end)) if total > end.saturating_sub(start) => tw!(
@@ -1353,51 +1302,6 @@ impl ModelPicker {
     }
 }
 
-fn choice_row(
-    name: &str,
-    provider: Option<&str>,
-    width: Option<usize>,
-    current: bool,
-    default: bool,
-    selected: bool,
-) -> Line<'static> {
-    use crate::selection::{
-        MARKER_GUTTER, choice_name, display_width, fill, focus_marker, shorten_middle,
-    };
-    use crate::theme;
-    let width = width.unwrap_or(usize::MAX);
-    let mut badge = String::new();
-    if current {
-        badge.push_str("  ");
-        badge.push_str(theme::single_cell(|g| &g.bullet));
-    }
-    if default {
-        badge.push_str("  ");
-        badge.push_str(tr(k::MODEL_DEFAULT));
-    }
-    let available = width.saturating_sub(MARKER_GUTTER + display_width(&badge));
-    let provider = provider.map(|p| shorten_middle(p, (available / 2).saturating_sub(1)));
-    let name_width =
-        available.saturating_sub(provider.as_deref().map_or(0, |p| display_width(p) + 2));
-    let mut line = Line::from(vec![
-        focus_marker(selected),
-        choice_name(name, name_width, current),
-    ]);
-    if let Some(provider) = provider {
-        line.push_span(Span::styled(
-            format!("  {provider}"),
-            theme::panel_caption(),
-        ));
-    }
-    line.push_span(Span::styled(badge, theme::panel_caption()));
-    if selected {
-        let style = theme::choice_focus_styles().0;
-        fill(line.style(style), width, style)
-    } else {
-        line
-    }
-}
-
 /// 三段内容 + 每行命中 id（渲染层写鼠标几何的事实源）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSections {
@@ -1450,10 +1354,8 @@ mod tests {
         })
     }
 
-    fn green_name(row: &Line<'_>, name: &str) -> bool {
-        row.spans
-            .iter()
-            .any(|span| span.content == name && span.style == crate::theme::current_choice_name())
+    fn marked_current(row: &Line<'_>, name: &str) -> bool {
+        row.spans.iter().any(|s| s.content.trim_end() == name) && row.to_string().contains('●')
     }
 
     #[test]
@@ -1490,12 +1392,12 @@ mod tests {
         picker.handle_key(&key(KeyCode::Down));
         for _ in 0..2 {
             let rows = picker.render_sections(Some(60)).list;
-            assert!(green_name(&rows[0].1, "Chat"));
+            assert!(marked_current(&rows[0].1, "Chat"));
             assert!(rows[1].1.to_string().starts_with("▎ "));
             assert!(rows[0].1.to_string().contains('●'));
             assert!(rows[2].1.to_string().contains(tr(k::MODEL_DEFAULT)));
             assert!(!rows[2].1.to_string().contains('●'));
-            assert!(!green_name(&rows[2].1, "Demo Flash"));
+            assert!(!marked_current(&rows[2].1, "Demo Flash"));
             picker.toggle_scope();
         }
     }
@@ -1509,7 +1411,7 @@ mod tests {
             "光标落当前 exact 路由（provider+model）"
         );
         let rows = p.render_sections(None).list;
-        assert!(green_name(&rows[0].1, "Chat"));
+        assert!(marked_current(&rows[0].1, "Chat"));
         assert!(rows[0].1.to_string().starts_with("▎ Chat"));
         assert_eq!(
             rows.iter()
@@ -1712,13 +1614,16 @@ mod tests {
             json!({"provider":"west", "model":format!("{family}-B"), "reasoningEffort":"high"});
         let mut p = ModelPicker::from_payload(&payload).unwrap();
         p.handle_paste("no matches");
-        for (width, height) in [(60, 1), (40, 2)] {
+        for width in [76, 60, 40] {
             let summary = p.selection_summary(width);
-            assert_eq!(summary.len(), height);
+            assert_eq!(summary.len(), 2);
             assert!(summary.iter().all(|l| l.width() <= width));
             let text = summary.iter().map(ToString::to_string).collect::<String>();
             assert!(
-                text.contains("-A east · low") && text.contains("-B west · high"),
+                text.contains("east/")
+                    && text.contains("-A · low")
+                    && text.contains("west/")
+                    && text.contains("-B · high"),
                 "{text}"
             );
         }
@@ -1743,7 +1648,7 @@ mod tests {
                 let selected = &sections.tail[0];
                 assert!(selected.width() <= width);
                 let selected = selected.to_string();
-                for token in ["demo", "vision-3", default] {
+                for token in ["vision-3", default] {
                     assert!(selected.contains(token), "{selected}");
                 }
             }
@@ -1783,7 +1688,7 @@ mod tests {
         let p = ModelPicker::from_payload(&reasoning_payload()).unwrap();
         assert_eq!(p.cursor.cursor(), 0, "光标落当前 effort");
         let rows = p.render_sections(None).list;
-        assert!(green_name(&rows[0].1, "Low"));
+        assert!(marked_current(&rows[0].1, "Low"));
         // Unsupported previous effort falls back to Auto.
         let payload = json!({
             "stage": "reasoning",
@@ -1810,7 +1715,7 @@ mod tests {
         let rows = picker.render_sections(None).list;
         assert!(
             rows.iter()
-                .any(|(_, row)| green_name(row, tr(k::MODEL_OMIT)))
+                .any(|(_, row)| marked_current(row, tr(k::MODEL_OMIT)))
         );
         let action = picker
             .execute_selected()
@@ -1839,7 +1744,7 @@ mod tests {
             !p.render_sections(None)
                 .list
                 .iter()
-                .any(|(_, row)| green_name(row, "Low"))
+                .any(|(_, row)| marked_current(row, "Low"))
         );
         assert!(
             lines
@@ -1866,7 +1771,7 @@ mod tests {
             0,
             "同路由沿用 current.reasoningEffort 定位"
         );
-        assert!(green_name(&p.render_sections(None).list[0].1, "Low"));
+        assert!(marked_current(&p.render_sections(None).list[0].1, "Low"));
     }
 
     #[test]
@@ -1971,23 +1876,55 @@ mod tests {
     }
 
     #[test]
-    fn bounded_rows_keep_provider_next_to_name_and_fill_the_selected_row() {
+    fn narrow_cards_distinguish_provider_default_from_an_unknown_effort() {
+        use crate::i18n::{Locale, LocaleOverride};
+        for locale in [Locale::Zh, Locale::En] {
+            let _locale = LocaleOverride::new(Some(locale));
+            let mut payload = flat_payload();
+            payload["current"]["reasoningEffort"] = Value::Null;
+            payload["saved"] = json!({"provider":"demo","model":"demo-agent-3.0-flash"});
+            let picker = ModelPicker::from_payload(&payload).unwrap();
+            let rows = picker.render_sections(Some(40)).list;
+            assert!(rows.iter().all(|(_, row)| row.width() == 40));
+            for i in [1, 5] {
+                assert!(rows[i].1.to_string().contains(tr(k::MODEL_OMIT)));
+            }
+            assert!(rows[3].1.to_string().contains('—'));
+            assert!(!rows[3].1.to_string().contains(tr(k::MODEL_OMIT)));
+        }
+    }
+
+    #[test]
+    fn catalog_uses_shared_column_boundaries_and_a_separate_focus_gutter() {
         let p = ModelPicker::from_payload(&flat_payload()).unwrap();
-        let sections = p.render_sections(Some(60));
-        let rows: Vec<Line<'static>> = sections.list.into_iter().map(|(_, line)| line).collect();
-        assert_eq!(rows.len(), 3, "three catalog rows");
-        assert_eq!(rows[0].width(), 60, "selected row fills the panel width");
-        assert_eq!(
-            rows[0].style.bg,
-            crate::theme::choice_focus_styles().0.bg,
-            "selected row carries the shared focus fill"
-        );
-        assert_eq!(rows[1].style.bg, None, "unselected row stays unbanded");
-        let texts: Vec<String> = rows.iter().map(|line| line.to_string()).collect();
-        assert!(!texts[0].contains('·'), "no dot separator: {texts:?}");
-        assert!(texts[0].contains("Chat  deepseek-official"));
-        assert!(texts[1].contains("Reasoner  deepseek-official"));
-        assert!(green_name(&rows[0], "Chat"));
+        for width in [56, 60, 76, 78] {
+            let rows = p.render_sections(Some(width)).list;
+            let heading = p.catalog_heading(width).unwrap().to_string();
+            assert_eq!(rows.len(), 3);
+            for (_, row) in &rows {
+                assert_eq!(row.width(), width);
+                let cells = &row.spans;
+                assert_eq!(cells[0].width(), 2);
+                assert!(
+                    !cells[0]
+                        .style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                );
+                for (index, label) in [(1, k::MODEL_PROVIDER), (2, k::MODEL_CAPABILITY)] {
+                    let start = heading.split_once(tr(label)).unwrap().0;
+                    let offset: usize = cells[..=index].iter().map(Span::width).sum();
+                    assert_eq!(offset, crate::selection::display_width(start));
+                }
+                assert_eq!(cells[3].content.trim(), tr(k::PAGE_UNKNOWN));
+            }
+            assert!(marked_current(&rows[0].1, "Chat"));
+            assert_eq!(
+                rows[0].1.spans[1].style,
+                crate::theme::selected_button_style()
+            );
+            assert_eq!(rows[1].1.spans[1].style.bg, None);
+        }
     }
 }
 

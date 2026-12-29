@@ -59,7 +59,11 @@ pub(super) fn toast_around_panel(area: Rect, panel: Rect, title: Rect) -> Rect {
             area.bottom() - panel.bottom(),
         )
     } else {
-        let start = title.right().max(area.x + area.width / 2).min(area.right());
+        let start = if title.is_empty() {
+            area.x + area.width / 2
+        } else {
+            title.right().saturating_add(1).clamp(area.x, area.right())
+        };
         Rect::new(start, area.y, area.right() - start, 1)
     }
 }

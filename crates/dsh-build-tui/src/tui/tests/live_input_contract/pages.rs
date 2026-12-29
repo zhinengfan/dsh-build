@@ -30,6 +30,22 @@ impl Panel {
         rendered_text(&mut self.model, &mut self.editor, self.width, self.height).replace(' ', "")
     }
 
+    fn buffer(&mut self) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(transcript_mouse_recovery_tests::WritableBackend {
+            inner: ratatui::backend::TestBackend::new(self.width, self.height),
+        })
+        .unwrap();
+        render_frame(
+            &mut term,
+            &mut self.model,
+            &mut self.editor,
+            &mut TextAreaState::default(),
+            true,
+        )
+        .unwrap();
+        term.backend().inner.buffer().clone()
+    }
+
     fn event(&mut self, key: KeyEvent) {
         handle_live_key(&key, &self.shared, &mut self.editor, &mut self.model);
     }
@@ -198,7 +214,7 @@ fn page_actions_name_the_parent_shortcuts_and_anchor_unavailable_commands() {
         let mut p = Panel::new();
         p.open_workspace();
         let initial = p.draw();
-        assert!(initial.contains(&tr(k::SHEET_CLOSE_HINT).replace(' ', "")));
+        assert!(initial.contains(&tr(k::WS_OVERVIEW_KEYS).replace(' ', "")));
         for (keys, reason) in [
             (&[Char('?')][..], k::WS_FIRST_LOCK),
             (&[Esc, Down, Down, Char('?')][..], k::WS_MISSING_LOCK),
@@ -229,11 +245,11 @@ fn workspace_arrows_keep_edits_and_show_both_columns_after_a_blocked_save() {
     let mut p = Panel::new();
     p.open_workspace();
     let initial = p.draw();
-    assert!(initial.contains("会话只读") && initial.contains("无逐目录授权开关"));
+    assert!(initial.contains("会话只读") && initial.contains("无逐目录权限开关"));
     assert!(p.keys(&[Right, Enter]).contains("先设其他主目录"));
-    p.keys(&[Down, Enter]);
+    p.keys(&[Up, Enter]);
     p.paste("/work/商店 🧩/new");
-    p.keys(&[Left, Esc, Right, Enter, Down, Enter]);
+    p.keys(&[Left, Esc, Right, Enter, Up, Enter]);
     let path = &p.model.sheet.workspace.as_ref().unwrap().input;
     assert_eq!(path.text(), "/work/商店 🧩/new");
     assert!(path.cursor() < path.text().len());
@@ -246,7 +262,7 @@ fn workspace_arrows_keep_edits_and_show_both_columns_after_a_blocked_save() {
     let panel = p.model.sheet.workspace.as_ref().unwrap();
     assert!(panel.draft[0].path.ends_with("/new"));
     assert_eq!(panel.draft[0].state, DirectoryState::Unchecked);
-    p.keys(&[Down, Right, Enter, Down, Down, Down, Enter]);
+    p.keys(&[Down, Right, Enter, Down, Enter]);
     p.keys(&[Up, Right, Enter, Down, Down, Enter]);
     assert_eq!(
         p.model.sheet.workspace.as_ref().unwrap().page,
@@ -258,12 +274,19 @@ fn workspace_arrows_keep_edits_and_show_both_columns_after_a_blocked_save() {
         failed.contains("未保存") && failed.contains("实值") && failed.contains("草案"),
         "{failed}"
     );
+    assert_eq!(failed.matches("/work/商店🧩").count(), 1, "{failed}");
     assert!(
-        failed
-            .lines()
-            .any(|line| line.contains("/api") && line.contains("/new")),
+        failed.contains("1.api") && failed.contains("1.new"),
         "{failed}"
     );
+    p.width = 80;
+    let wide = p.draw();
+    assert!(
+        wide.lines()
+            .any(|line| line.contains("1.api") && line.contains("│1.new")),
+        "{wide}"
+    );
+    assert!(wide.contains("未保存"), "{wide}");
     p.keys(&[Esc, Esc, Enter]);
     let panel = p.model.sheet.workspace.as_ref().unwrap();
     assert!(panel.actual.directories[0].path.ends_with("/api"));
@@ -338,7 +361,7 @@ fn workspace_double_click_opens_a_command_or_accepts_the_selected_draft_choice()
     p.open_workspace();
     p.draw();
     p.keys(&[Char('?')]);
-    let add = p.model.sheet.layout.row_rects[1];
+    let add = p.model.sheet.layout.row_rects[0];
     p.click(add);
     assert!(p.model.scoped_help_open());
     p.click(add);
@@ -350,7 +373,7 @@ fn workspace_double_click_opens_a_command_or_accepts_the_selected_draft_choice()
     p.keys(&[Esc, Esc]);
     let body = p.model.sheet.layout.body;
     let keep = Rect::new(body.x + 2, body.bottom(), 1, 1);
-    let discard = Rect::new(body.x + 15, body.bottom(), 1, 1);
+    let discard = Rect::new(body.x + 21, body.bottom(), 1, 1);
     p.click(discard);
     assert!(p.model.sheet.workspace.as_ref().unwrap().discard);
     p.click(keep);
@@ -410,13 +433,18 @@ fn tiny_workspace_can_discard_unstaged_input_even_when_only_one_choice_fits() {
         let discard = p.keys(&[Right]);
         assert_ne!(keep, discard);
         if (width, height) == (8, 2) {
-            for (frame, key) in [(&keep, k::WS_TINY_KEEP), (&discard, k::WS_TINY_DISCARD)] {
+            for (frame, key) in [(&keep, k::WS_MICRO_KEEP), (&discard, k::WS_MICRO_DISCARD)] {
                 let mut lines = frame.lines();
                 assert!(
                     lines.next().unwrap().contains(tr(k::WS_TINY_ASK)),
                     "{frame}"
                 );
-                assert!(lines.next().unwrap().contains(tr(key)), "{frame}");
+                let choices = lines.next().unwrap();
+                assert!(choices.contains(&format!("▎{}", tr(key))), "{frame}");
+                assert!(
+                    choices.contains(tr(k::WS_MICRO_KEEP))
+                        && choices.contains(tr(k::WS_MICRO_DISCARD))
+                );
             }
         }
         assert_eq!(
@@ -443,7 +471,7 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                 let cancel = tr(k::MCP_CANCEL).replace(' ', "");
                 let confirm = tr(k::DELETE_CONFIRM).replace(' ', "");
                 let first = p.draw();
-                assert!(first.contains(&format!("▎{cancel}")), "{first}");
+                assert!(first.contains(&format!("▎[{cancel}]")), "{first}");
                 assert!(first.contains("s-3388") && first.contains('!'), "{first}");
                 assert!(
                     !first.lines().any(|line| line.trim_matches('│') == "。"),
@@ -472,7 +500,11 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                         "{frame}"
                     );
                 }
-                assert!(armed.contains(&format!("▎{confirm}")), "{armed}");
+                assert!(
+                    armed.contains(&format!("▎[{confirm}]"))
+                        || armed.contains(&format!("▎{confirm}")),
+                    "{armed}"
+                );
                 p.keys(&[Enter, Enter]);
                 assert_eq!(
                     p.model.take_delete_decision(),
@@ -544,7 +576,7 @@ fn delete_mouse_only_selects_and_back_or_resize_restores_cancel() {
     p.open_delete();
     p.draw();
     let area = p.model.sheet.layout.body;
-    let target = Rect::new(area.x + 11, area.bottom(), 1, 1);
+    let target = Rect::new(area.x + 17, area.bottom(), 1, 1);
     for _ in 0..2 {
         click(&mut p.model, target, &p.shared, &mut p.editor);
         p.draw();
@@ -660,7 +692,7 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                         "普通分支",
                         "项目文件",
                         "无法撤销",
-                        "▎取消",
+                        "▎[取消]",
                         "确认永久删除",
                     ][..],
                 ),
@@ -694,19 +726,8 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                     }
                     _ => p.open_delete(),
                 }
-                let mut term = Terminal::new(transcript_mouse_recovery_tests::WritableBackend {
-                    inner: ratatui::backend::TestBackend::new(width, 24),
-                })
-                .unwrap();
-                render_frame(
-                    &mut term,
-                    &mut p.model,
-                    &mut p.editor,
-                    &mut TextAreaState::default(),
-                    true,
-                )
-                .unwrap();
-                let mut buffer = term.backend().inner.buffer().clone();
+                p.width = width;
+                let mut buffer = p.buffer();
                 let bar = buffer
                     .content
                     .iter()
@@ -726,7 +747,10 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                     );
                 }
                 if sheet == "delete" {
-                    let red = crate::theme::palette().accent_error;
+                    let red = crate::theme::destructive_styles()
+                        .0
+                        .fg
+                        .unwrap_or(Color::Reset);
                     for cell in buffer
                         .content
                         .iter()
@@ -759,15 +783,79 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                         assert!(text.contains(label), "{mode:?} {sheet} {width}: {text}");
                     }
                     if sheet == "model" {
-                        assert_eq!(
-                            text.lines().any(|l| l.contains("当前")
-                                && l.contains("默认")
-                                && l.contains("vision-3")),
-                            width == 80
+                        assert!(
+                            text.lines().any(|l| l.contains("当前demo/vision-3·low")),
+                            "{text}"
                         );
+                        assert!(
+                            text.lines().any(|l| l.contains("默认acme/mini-2·high")),
+                            "{text}"
+                        );
+                        assert_eq!(text.matches('●').count(), 1, "{text}");
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn workspace_preview_keeps_both_sides_of_the_table_aligned_when_offline() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+        let mut p = Panel::new();
+        p.model.screen_mode = mode;
+        p.width = 80;
+        p.open_workspace();
+        let overview = p.draw();
+        assert_eq!(overview.matches("/work/商店🧩").count(), 1);
+        assert!(overview.contains("│常驻进程Shell") && overview.contains("│无逐目录权限开关"));
+        p.keys(&[Down, Char('p'), Char('v'), Enter]);
+        let buffer = p.buffer();
+        let body = p.model.sheet.layout.body;
+        let divider = body.x + (body.width - 3) / 2 + 1;
+        for (y, symbol) in ["┬", "│", "┼", "│", "│", "│", "┴"].iter().enumerate() {
+            assert_eq!(buffer[(divider, 2 + y as u16)].symbol(), *symbol);
+        }
+        let text = buffer_text(&buffer).replace(' ', "");
+        assert!(text.contains("未保存") && text.contains("草案已保留"));
+        let first = text.lines().nth(5).unwrap();
+        assert!(first.contains("1.api主目录│1.admin主目录*"), "{first}");
+        p.assert_local();
+    }
+}
+
+#[test]
+fn delete_fields_and_armed_button_share_the_danger_frame_without_reversing_the_gutter() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    let (danger, armed) = crate::theme::destructive_styles();
+    for (width, x) in [(80, 16), (44, 12)] {
+        let mut p = Panel::new();
+        p.width = width;
+        p.open_delete();
+        p.draw();
+        p.event(press(Right));
+        let b = p.buffer();
+        for (y, expected) in [(1, "修"), (2, "s"), (4, "其"), (5, "普")] {
+            assert_eq!(b[(x, y)].symbol(), expected);
+        }
+        let marker = (0..width)
+            .find(|&col| b[(col, 10)].symbol() == "▎")
+            .unwrap();
+        let red = danger.fg.unwrap_or(Color::Reset);
+        for (x, y) in [(0, 0), (width - 1, 23), (2, 0), (2, 7), (marker, 10)] {
+            assert_eq!(b[(x, y)].fg, red);
+        }
+        assert!(!b[(marker, 10)].modifier.contains(Modifier::REVERSED));
+        let button = &b[(marker + 2, 10)];
+        assert_eq!(button.symbol(), "[");
+        assert_eq!(button.fg, armed.fg.unwrap_or(Color::Reset));
+        assert_eq!(button.bg, armed.bg.unwrap_or(Color::Reset));
+        assert!(button.modifier.contains(armed.add_modifier));
+        if crate::theme::color_support() != crate::theme::ColorSupport::Mono {
+            assert_ne!(button.bg, b[(marker, 10)].bg);
+            assert_ne!(red, crate::theme::page_warning().fg.unwrap_or(Color::Reset));
+        }
+        p.assert_local();
     }
 }

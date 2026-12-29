@@ -117,10 +117,10 @@ impl WorkspacePanel {
         if self.page != WorkspacePage::Directories {
             return None;
         }
-        if selected.state == DirectoryState::Unavailable {
-            Some(k::WS_MISSING_LOCK)
+        if self.cursor == 0 {
+            Some(k::WS_FIRST_LOCK)
         } else {
-            (self.cursor == 0).then_some(k::WS_FIRST_LOCK)
+            (selected.state == DirectoryState::Unavailable).then_some(k::WS_MISSING_LOCK)
         }
     }
 
@@ -132,15 +132,16 @@ impl WorkspacePanel {
             WorkspacePage::Details | WorkspacePage::Discard => return vec![Back],
             WorkspacePage::Directories => {}
         }
-        let mut actions = vec![Details, Add];
+        let mut actions = vec![Add];
         if self.cursor != 0
             && let Some(dir) = self.draft.get(self.cursor)
         {
+            actions.push(Remove);
             if dir.state != DirectoryState::Unavailable {
                 actions.push(MakePrimary);
             }
-            actions.push(Remove);
         }
+        actions.push(Details);
         if self.changed() {
             actions.push(Preview);
         }

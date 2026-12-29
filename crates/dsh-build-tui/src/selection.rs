@@ -89,15 +89,6 @@ pub(crate) fn pad_cell(text: &str, width: usize) -> String {
     out
 }
 
-pub(crate) fn choice_name(name: &str, width: usize, current: bool) -> Span<'static> {
-    let style = if current {
-        crate::theme::current_choice_name()
-    } else {
-        crate::theme::primary_text()
-    };
-    Span::styled(shorten_middle(name, width), style)
-}
-
 /// Non-color marker cell occupying [`MARKER_GUTTER`] columns.
 pub(crate) fn marker(selected: bool, glyph: &str) -> String {
     if selected {
@@ -116,6 +107,60 @@ pub(crate) fn focus_marker(active: bool) -> Span<'static> {
         marker(active, theme::single_cell(|g| &g.selection_bar)),
         theme::focus().remove_modifier(Modifier::REVERSED),
     )
+}
+
+/// A page row reserves the gutter for focus or a pending selection. Its
+/// highlight starts at the first data column, including in reverse video.
+pub(crate) fn page_row(
+    mut cells: Vec<Span<'static>>,
+    width: usize,
+    focused: bool,
+    pending: bool,
+) -> Line<'static> {
+    use crate::theme;
+    let gutter = if pending {
+        Span::styled(
+            marker(true, theme::single_cell(|g| &g.timeline_notice)),
+            theme::panel_caption(),
+        )
+    } else {
+        focus_marker(focused)
+    };
+    let style = theme::selected_button_style();
+    if focused {
+        for cell in &mut cells {
+            cell.style = style;
+        }
+    }
+    cells.insert(0, gutter);
+    let line = Line::from(cells);
+    if focused {
+        fill(line, width, style)
+    } else {
+        line
+    }
+}
+
+pub(crate) fn right_cell(text: &str, width: usize) -> String {
+    let text = shorten_middle(text, width);
+    format!(
+        "{}{text}",
+        " ".repeat(width.saturating_sub(display_width(&text)))
+    )
+}
+
+pub(crate) fn field_line(
+    label: &str,
+    indent: usize,
+    value: &str,
+    style: Style,
+    width: usize,
+) -> Line<'static> {
+    let indent = indent.min(width);
+    Line::from(vec![
+        Span::styled(pad_cell(label, indent), crate::theme::panel_caption()),
+        Span::styled(shorten_middle(value, width - indent), style),
+    ])
 }
 
 /// Fit ordered column widths into `available` display columns.

@@ -557,9 +557,19 @@ fn slash_todo_is_idempotent_in_both_layouts() {
 fn scoped_help_selection_copy_is_localized_and_model_specific() {
     use dsh_build_tui::i18n::{Locale, set_locale};
 
-    for (locale, item, model_only) in [
-        (Locale::Zh, "选择条目", "选择模型或思考深度"),
-        (Locale::En, "Selectitem", "Selectamodelorthinkingdepth"),
+    for (locale, item, model_only, details) in [
+        (
+            Locale::Zh,
+            "选择条目",
+            "本页操作·选择模型",
+            "Ctrl+O查看详情",
+        ),
+        (
+            Locale::En,
+            "Selectitem",
+            "Pageactions·Selectmodel",
+            "Ctrl+OViewdetails",
+        ),
     ] {
         set_locale(locale);
         let cases = [
@@ -606,10 +616,13 @@ fn scoped_help_selection_copy_is_localized_and_model_specific() {
                 "{locale:?} {event}: {page}"
             );
             assert_eq!(
-                page.replace(['\n', '│'], "").contains(model_only),
+                page.contains(model_only),
                 event == "model_picker",
                 "{event}: {page}"
             );
+            if event == "model_picker" {
+                assert!(page.contains(details) && !page.contains("Ctrl+L"), "{page}");
+            }
             assert_eq!(
                 page.contains(item),
                 !matches!(event, "model_picker" | "usage"),
