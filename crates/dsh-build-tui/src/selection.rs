@@ -109,6 +109,15 @@ pub(crate) fn marker(selected: bool, glyph: &str) -> String {
     }
 }
 
+/// Keep the gutter in normal video even when its row uses inverse video.
+pub(crate) fn focus_marker(active: bool) -> Span<'static> {
+    use crate::theme;
+    Span::styled(
+        marker(active, theme::single_cell(|g| &g.selection_bar)),
+        theme::focus().remove_modifier(Modifier::REVERSED),
+    )
+}
+
 /// Fit ordered column widths into `available` display columns.
 ///
 /// Earlier columns are protected first: each gets up to `desired` as long as

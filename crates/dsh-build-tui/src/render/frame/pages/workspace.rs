@@ -1,8 +1,8 @@
 use super::*;
+use crate::render::frame::chrome::fitted_hint;
 use crate::render::sheet::paint_scroll_thumb;
 use crate::render::tool::single_line;
 use crate::selection::pad_cell;
-use crate::shortcuts::PageCommand;
 use crate::tui::workspace::{DirectoryState, WorkspaceDirectory, WorkspacePage, WorkspacePanel};
 
 fn common_root<'a>(dirs: impl Iterator<Item = &'a WorkspaceDirectory>) -> &'a str {
@@ -48,6 +48,23 @@ fn short_path(path: &str, root: &str, width: usize) -> String {
     shorten_middle(path, width)
 }
 
+fn preview_path(path: &str, root: &str, width: usize) -> String {
+    if display_width(path) <= width {
+        return path.to_owned();
+    }
+    // Hide only whole shared directories. Never trade a distinguishing segment
+    // for another level of the common prefix.
+    let mut hidden = root;
+    while let Some((parent, _)) = hidden.rsplit_once('/')
+        && !parent.is_empty()
+        && let Some(rest) = path.strip_prefix(parent)
+        && display_width(rest) < width
+    {
+        hidden = parent;
+    }
+    short_path(path, hidden, width)
+}
+
 #[test]
 fn short_paths_preserve_different_parents_and_the_last_component() {
     let paths = ["east", "west"].map(|branch| {
@@ -63,8 +80,35 @@ fn short_paths_preserve_different_parents_and_the_last_component() {
     }
 }
 
+#[test]
+fn preview_shows_the_nearest_parent_that_fits_both_columns() {
+    let root = "/work/商店 🧩/ReleaseCandidate";
+    let api = format!("{root}/shop-api");
+    assert_eq!(preview_path(&api, root, 31), "…/ReleaseCandidate/shop-api");
+    assert_eq!(preview_path(&api, root, 18), "…/shop-api");
+    assert_eq!(preview_path(&api, root, 60), api);
+    for parent in ["east", "west"] {
+        let name = format!("{parent}/app");
+        assert_eq!(
+            preview_path(&format!("{root}/{name}"), root, 15),
+            format!("…/{name}")
+        );
+    }
+}
+
 fn overview_keys(panel: &WorkspacePanel, width: usize, row: bool) -> String {
-    let mut primary = tr(k::WS_OVERVIEW_KEYS).to_owned();
+    let back = if panel.changed() || !panel.input.is_empty() {
+        tr(k::HINT_BACK)
+    } else {
+        tr(k::SHEET_CLOSE_HINT)
+    };
+    let open = tr(k::WS_OVERVIEW_KEYS);
+    let short = format!("Enter {}", tr(k::FOCUS_VIEWER));
+    let mut primary = if display_width(open) + 2 + display_width(back) <= width {
+        key_hints(width, &[open, back])
+    } else {
+        key_hints(width, &[&short, back])
+    };
     if width >= 60 && !row {
         for cmd in panel.commands() {
             let label = match cmd {
@@ -74,14 +118,17 @@ fn overview_keys(panel: &WorkspacePanel, width: usize, row: bool) -> String {
                 PageCommand::Preview => k::WS_SHORT_PREVIEW,
                 _ => continue,
             };
-            primary.push_str(&format!("  {} {}", cmd.binding().0, tr(label)));
+            let hint = format!("  {} {}", cmd.binding().0, tr(label));
+            let menu = display_width(tr(k::PAGE_ACTION_ROW)) + 4;
+            if display_width(&primary) + display_width(&hint) + menu <= width {
+                primary.push_str(&hint);
+            }
         }
     }
-    primary.push_str("  Esc");
     action_footer(width, &primary, row, true, false)
 }
 
-fn status(panel: &WorkspacePanel) -> String {
+fn status(panel: &WorkspacePanel, width: usize) -> String {
     let mut parts = vec![tr(k::WS_LOCAL)];
     if panel.actual.read_only {
         parts.push(tr(k::WS_READ_ONLY));
@@ -89,7 +136,13 @@ fn status(panel: &WorkspacePanel) -> String {
     if panel.changed() || !panel.input.is_empty() {
         parts.push(tr(k::WS_UNSAVED));
     }
-    parts.join(" · ")
+    let full = parts.join(" · ");
+    if display_width(&full) <= width {
+        full
+    } else {
+        parts[0] = tr(k::WS_OFFLINE);
+        parts.join(" ")
+    }
 }
 
 fn directory(
@@ -134,7 +187,10 @@ fn overview(
     let width = layout.body.width as usize;
     let height = layout.body.height as usize;
     let root = common_root(panel.draft.iter());
-    let mut lines = vec![Line::styled(status(panel), theme::panel_caption())];
+    let mut lines = wrap_line(
+        &Line::styled(status(panel, width), theme::panel_caption()),
+        width.max(1),
+    );
     if height >= 7 {
         lines.push(Line::styled(
             format!(
@@ -159,12 +215,19 @@ fn overview(
             format!(
                 "{} {}",
                 theme::single_cell(|g| &g.timeline_notice),
-                tr(k::WS_OLD_ACCESS)
+                fitted_hint(
+                    layout.body.width.saturating_sub(2),
+                    k::WS_OLD_ACCESS,
+                    k::WS_OLD_ACCESS_SHORT
+                )
             ),
             theme::warning(),
         ));
     }
-    tail.push(Line::styled(tr(k::WS_POLICY), theme::panel_caption()));
+    tail.push(Line::styled(
+        fitted_hint(layout.body.width, k::WS_POLICY, k::WS_POLICY_SHORT),
+        theme::panel_caption(),
+    ));
     let count = panel.draft.len();
     if height >= lines.len() + count + tail.len() + 2 {
         lines.push(Line::default());
@@ -241,7 +304,7 @@ fn preview(panel: &WorkspacePanel, width: usize) -> Vec<Line<'static>> {
         let old = panel.actual.directories.get(i);
         let new = panel.draft.get(i);
         let value = |item: Option<&WorkspaceDirectory>| {
-            item.map_or_else(|| "—".into(), |dir| short_path(&dir.path, root, col))
+            item.map_or_else(|| "—".into(), |dir| preview_path(&dir.path, root, col))
         };
         lines.push(Line::from(vec![
             Span::styled(pad_cell(&value(old), col), theme::panel_caption()),
@@ -299,24 +362,10 @@ pub(in crate::render::frame) fn render(
         Preview => tr(k::WS_PREVIEW).into(),
         Discard => tr(k::WS_DISCARD).into(),
     };
-    let footer_width = usize::from(area.width.saturating_sub(6).min(66));
-    let footer = match panel.page {
-        Directories => overview_keys(panel, footer_width, row),
-        Add => action_footer(
-            footer_width,
-            tr(k::WS_ADD_KEYS),
-            false,
-            panel.input.is_empty(),
-            true,
-        ),
-        Preview => tr(k::WS_PREVIEW_KEYS).into(),
-        Details => tr(k::MODEL_DETAILS_FOOTER).into(),
-        Discard => "←→    Enter    Esc".into(),
-    };
-    let spec = SheetFrameSpec {
+    let mut spec = SheetFrameSpec {
         title,
         preferred_width: 66,
-        footer: Some(footer),
+        footer: Some(String::new()),
         preferred_rows: match panel.page {
             Directories => panel.draft.len().max(1) + 8,
             Add => 6,
@@ -328,12 +377,38 @@ pub(in crate::render::frame) fn render(
     let mut layout = if tiny {
         compact_panel(frame, area)
     } else {
-        let layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
-        paint_sheet_frame(frame, &layout, &spec);
-        paint_footer_focus(frame, &layout, row);
-        layout
+        SheetFrameLayout::for_mode(area, &spec, model.screen_mode)
     };
     let width = usize::from(layout.body.width).max(1);
+    let labels = if width < 15 {
+        [tr(k::WS_TINY_KEEP), tr(k::WS_TINY_DISCARD)]
+    } else {
+        [tr(k::WS_KEEP), tr(k::WS_DISCARD)]
+    };
+    let rows = button_rows(labels, layout.body.width);
+    if !tiny {
+        spec.footer = Some(match panel.page {
+            Directories => overview_keys(panel, width, row),
+            Add => action_footer(
+                width,
+                &key_hints(width, &[tr(k::WS_ADD_KEYS), tr(k::WS_KEEP_KEY)]),
+                false,
+                panel.input.is_empty(),
+                true,
+            ),
+            Preview => key_hints(width, &[tr(k::WS_PREVIEW_KEYS), tr(k::WS_EDIT_KEY)]),
+            Details => details_keys(width, tr(k::MODEL_DETAILS_FOOTER)),
+            Discard => choice_keys(
+                width,
+                rows > 1,
+                tr(k::PAGE_ACCEPT),
+                tr(k::WS_CONTINUE_KEY),
+                false,
+            ),
+        });
+        paint_sheet_frame(frame, &layout, &spec);
+        paint_footer_focus(frame, &layout, row);
+    }
     let mut targets = Vec::new();
     let mut discard_buttons = None;
     let mut body = layout.body;
@@ -372,7 +447,10 @@ pub(in crate::render::frame) fn render(
         }
         Details => details(panel, width),
         Preview => {
-            let label = tr(panel.notice.unwrap_or(k::WS_LOCAL));
+            let label = panel.notice.map_or_else(
+                || tr(k::WS_LOCAL),
+                |key| fitted_hint(body.width, key, k::WS_BLOCKED_SHORT),
+            );
             let header = Line::from(vec![
                 Span::styled(
                     pad_cell(tr(k::WS_ACTUAL), width.saturating_sub(3) / 2),
@@ -398,30 +476,37 @@ pub(in crate::render::frame) fn render(
             preview(panel, width)
         }
         Discard if tiny && (width < 9 || body.height < 3) => {
-            // Only the selected choice fits. Keep it visible even at one column.
+            let mut lines = Vec::new();
+            if body.height > 1 && display_width(tr(k::WS_TINY_ASK)) <= width {
+                lines.push(Line::styled(tr(k::WS_TINY_ASK), theme::warning()));
+            }
             let (label, initial) = if panel.discard {
                 (tr(k::WS_TINY_DISCARD), "D")
             } else {
                 (tr(k::WS_TINY_KEEP), "K")
             };
-            let line = if display_width(label) <= width {
-                label
+            let line = if display_width(label) < width {
+                format!("{}{label}", theme::single_cell(|g| &g.selection_bar))
+            } else if display_width(label) == width {
+                label.into()
             } else {
-                initial
+                initial.into()
             };
-            vec![Line::styled(
+            lines.push(Line::styled(
                 line,
                 theme::focus().add_modifier(Modifier::BOLD),
-            )]
+            ));
+            lines
         }
         Discard => {
-            let labels = if width < 15 {
-                [tr(k::WS_TINY_KEEP), tr(k::WS_TINY_DISCARD)]
-            } else {
-                [tr(k::WS_KEEP), tr(k::WS_DISCARD)]
-            };
-            let tail = layout.reserve_body_tail(button_rows(labels, layout.body.width), 0);
-            discard_buttons = Some(buttons(frame, tail, labels, panel.discard));
+            let tail = layout.reserve_body_tail(rows, 0);
+            discard_buttons = Some(buttons(
+                frame,
+                tail,
+                labels,
+                panel.discard,
+                theme::warning(),
+            ));
             body = layout.body;
             let question = if display_width(tr(k::WS_DISCARD_ASK)) <= width {
                 tr(k::WS_DISCARD_ASK)
@@ -431,11 +516,13 @@ pub(in crate::render::frame) fn render(
             let mut lines = vec![Line::styled(question, theme::warning())];
             if tiny && body.height > 1 {
                 lines.push(Line::styled(
-                    if width >= 12 {
-                        "↑↓ Enter Esc"
-                    } else {
-                        "↑↓ Enter"
-                    },
+                    choice_keys(
+                        width,
+                        rows > 1,
+                        tr(k::PAGE_ACCEPT),
+                        tr(k::WS_CONTINUE_KEY),
+                        false,
+                    ),
                     theme::panel_caption(),
                 ));
             }

@@ -84,6 +84,7 @@ pub(crate) struct UiRuntime {
     pub(crate) composer_needs_release: bool,
     pub(super) transition_key: Option<(KeyCode, Instant)>,
     reports_enter_release: bool,
+    ignored_enter: bool,
     pub(crate) last_question_click: Option<(u16, u16, std::time::Instant)>,
     pub(crate) tree: Ratcn<UiInput, UiIntent>,
 }
@@ -202,6 +203,12 @@ impl UiRuntime {
 
     pub(super) fn guard_transition(&mut self, code: KeyCode) {
         self.transition_key = Some((code, Instant::now()));
+        self.ignored_enter = false;
+    }
+
+    pub(crate) fn enter_quiet_hint(&self) -> bool {
+        self.ignored_enter
+            && matches!(self.transition_key, Some((KeyCode::Enter, at)) if at.elapsed() < LEGACY_ENTER_QUIET)
     }
 
     // Ratcn drops releases. Observe Enter itself before dispatch, since a
@@ -231,6 +238,10 @@ impl UiRuntime {
             };
         // Restart the quiet period on every repeat so a long hold cannot leak.
         self.transition_key = repeated.then(|| (code, Instant::now()));
+        self.ignored_enter = repeated
+            && code == KeyCode::Enter
+            && key.kind == KeyEventKind::Press
+            && !self.reports_enter_release;
         repeated
     }
 
@@ -468,12 +479,18 @@ mod tests {
             runtime.transition_key = Some((KeyCode::Enter, previous));
             assert!(runtime.transition_tail(&press));
             assert!(runtime.transition_key.unwrap().1 > previous);
+            assert!(runtime.enter_quiet_hint());
         }
         assert!(runtime.transition_tail(&KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)));
         let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
         assert!(!runtime.transition_tail(&left));
+        assert!(!runtime.enter_quiet_hint());
         assert!(!runtime.transition_tail(&press));
+        runtime.guard_transition(KeyCode::Enter);
+        assert!(!runtime.enter_quiet_hint());
+        assert!(runtime.transition_tail(&press));
         runtime.transition_key = Some((KeyCode::Enter, Instant::now() - Duration::from_secs(1)));
+        assert!(!runtime.enter_quiet_hint());
         assert!(!runtime.transition_tail(&press));
     }
 
@@ -490,7 +507,9 @@ mod tests {
             KeyEvent::new_with_kind(KeyCode::Left, KeyModifiers::NONE, KeyEventKind::Release);
         assert!(!runtime.transition_tail(&other));
         assert!(runtime.transition_tail(&press));
+        assert!(!runtime.enter_quiet_hint());
         assert!(runtime.transition_tail(&enter(KeyEventKind::Repeat)));
+        assert!(!runtime.enter_quiet_hint());
         assert!(!runtime.transition_tail(&release));
         assert!(!runtime.transition_tail(&press));
     }

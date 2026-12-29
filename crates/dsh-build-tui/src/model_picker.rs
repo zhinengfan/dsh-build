@@ -216,8 +216,9 @@ impl ModelPicker {
                 return line;
             };
             let room = budget.saturating_sub(line.width() + 4);
-            let effort = effort.unwrap_or_else(|| tr(k::MODEL_EFFORT_AUTO));
-            let effort = shorten_middle(effort, (room / 3).max(1));
+            let effort = effort.unwrap_or_else(|| tr(k::MODEL_OMIT));
+            let spare = room.saturating_sub(display_width(provider) + display_width(id));
+            let effort = shorten_middle(effort, (room / 3).max(spare).max(1));
             let room = room.saturating_sub(display_width(&effort));
             let provider = shorten_middle(
                 provider,
@@ -266,34 +267,25 @@ impl ModelPicker {
         effort: Option<&str>,
         width: Option<usize>,
     ) -> Line<'static> {
-        let effort = effort.unwrap_or_else(|| tr(k::MODEL_EFFORT_AUTO));
-        let parts = [provider, model, effort];
+        use crate::selection::{display_width, shorten_middle};
+        let effort = effort.unwrap_or_else(|| tr(k::MODEL_OMIT));
         let width = width.unwrap_or(usize::MAX);
-        let budget = width.saturating_sub(crate::selection::display_width(label) + 7);
-        let rendered = if parts
-            .iter()
-            .map(|part| crate::selection::display_width(part))
-            .sum::<usize>()
-            <= budget
-        {
-            parts.map(str::to_owned)
+        let full = format!("{label} {provider} / {model} · {effort}");
+        let text = if display_width(&full) <= width {
+            full
         } else {
-            let effort_width = crate::selection::display_width(effort).min(budget / 3);
-            let route_width = budget - effort_width;
-            let provider_width = crate::selection::display_width(provider).min(route_width / 2);
-            [
-                crate::selection::truncate(provider, provider_width),
-                crate::selection::truncate(model, route_width - provider_width),
-                crate::selection::truncate(effort, effort_width),
-            ]
+            let route = format!("{provider}/{model}");
+            let suffix = format!(" · {effort}");
+            let room = width.saturating_sub(display_width(&suffix));
+            if display_width(label) + 1 + display_width(&route) <= room {
+                format!("{label} {route}{suffix}")
+            } else if room >= 3 {
+                format!("{}{suffix}", shorten_middle(&route, room))
+            } else {
+                shorten_middle(&format!("{route}{suffix}"), width)
+            }
         };
-        Line::styled(
-            format!(
-                "{label} {} / {} · {}",
-                rendered[0], rendered[1], rendered[2]
-            ),
-            crate::theme::info(),
-        )
+        Line::styled(text, crate::theme::info())
     }
 
     fn profile_route_change(&self) -> Option<(&SavedModel, &str, &str)> {
@@ -434,9 +426,9 @@ impl ModelPicker {
         let label = tr(k::MODEL_ROUTE_CHANGE);
         let width = width.unwrap_or(usize::MAX);
         let detailed = self.efforts.get(self.cursor.cursor()).map(|pending| {
-            let auto = tr(k::MODEL_EFFORT_AUTO);
-            let previous = saved.reasoning_effort.as_deref().unwrap_or(auto);
-            let pending = pending.id.as_deref().unwrap_or(auto);
+            let default = tr(k::MODEL_OMIT);
+            let previous = saved.reasoning_effort.as_deref().unwrap_or(default);
+            let pending = pending.id.as_deref().unwrap_or(default);
             format!("{label} {from} ({previous}) → {to} ({pending})")
         });
         let routes_width = display_width(&from) + display_width(&to) + 3;
@@ -1094,7 +1086,6 @@ impl ModelPicker {
         self.viewport.wheel(delta, self.stage_rows());
     }
 
-
     /// 渲染为浮层面板内容行（测试可直接断言；`tui` 侧浮层渲染负责不透明底、
     /// 居中与边框标题，同 `config_picker::render_lines` 约定）。
     pub fn render_lines(&self) -> Vec<Line<'static>> {
@@ -1371,7 +1362,7 @@ fn choice_row(
     selected: bool,
 ) -> Line<'static> {
     use crate::selection::{
-        MARKER_GUTTER, choice_name, display_width, fill, marker, shorten_middle,
+        MARKER_GUTTER, choice_name, display_width, fill, focus_marker, shorten_middle,
     };
     use crate::theme;
     let width = width.unwrap_or(usize::MAX);
@@ -1389,10 +1380,7 @@ fn choice_row(
     let name_width =
         available.saturating_sub(provider.as_deref().map_or(0, |p| display_width(p) + 2));
     let mut line = Line::from(vec![
-        Span::styled(
-            marker(selected, theme::single_cell(|g| &g.selection_bar)),
-            theme::focus(),
-        ),
+        focus_marker(selected),
         choice_name(name, name_width, current),
     ]);
     if let Some(provider) = provider {
@@ -1738,6 +1726,31 @@ mod tests {
     }
 
     #[test]
+    fn provider_default_has_one_label_in_the_catalog_and_selected_route() {
+        use crate::i18n::{Locale, LocaleOverride};
+        for locale in [Locale::Zh, Locale::En] {
+            let _locale = LocaleOverride::new(Some(locale));
+            let picker = ModelPicker::from_payload(&json!({
+                "stage": "reasoning", "provider": "demo", "model": "vision-3",
+                "efforts": [{"id":"low"}]
+            }))
+            .unwrap();
+            for width in [40, 60] {
+                let sections = picker.render_sections(Some(width));
+                let default = tr(k::MODEL_OMIT);
+                let (_, last) = sections.list.last().unwrap();
+                assert!(last.to_string().contains(default));
+                let selected = &sections.tail[0];
+                assert!(selected.width() <= width);
+                let selected = selected.to_string();
+                for token in ["demo", "vision-3", default] {
+                    assert!(selected.contains(token), "{selected}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn empty_efforts_offer_no_implicit_apply() {
         let payload = json!({
             "stage": "reasoning",
@@ -1831,7 +1844,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("provider-A / m1") && l.contains(tr(k::MODEL_EFFORT_AUTO))),
+                .any(|l| l.contains("provider-A / m1") && l.contains(tr(k::MODEL_OMIT))),
             "footer 显示待选 Auto: {lines:?}"
         );
 

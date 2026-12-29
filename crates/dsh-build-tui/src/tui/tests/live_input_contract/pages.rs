@@ -149,6 +149,12 @@ fn held_enter_cannot_apply_the_new_effort_page_or_submit_the_chat_draft() {
         KeyEventKind::Release,
     ] {
         p.event(KeyEvent::new_with_kind(Enter, KeyModifiers::NONE, kind));
+        let frame = p.draw();
+        assert_eq!(
+            frame.contains(&tr(k::ENTER_IGNORED_SHORT).replace(' ', "")),
+            kind == KeyEventKind::Press,
+            "{frame}"
+        );
     }
     p.assert_local();
     p.keys(&[Enter]);
@@ -164,9 +170,13 @@ fn held_enter_cannot_apply_the_new_effort_page_or_submit_the_chat_draft() {
 fn empty_results_only_offer_available_commands_and_escape_keeps_the_filter() {
     let _locale = LocaleOverride::new(Some(Locale::Zh));
     let mut p = Panel::new();
+    p.width = 80;
     model_menu(&mut p.model);
     p.draw();
     p.paste("no-such-model");
+    assert!(p.draw().contains("Ctrl+.帮助"));
+    p.width = 44;
+    p.draw();
     p.event(KeyEvent::new(Char('l'), KeyModifiers::CONTROL));
     let actions = p.draw();
     assert!(actions.contains("Enter清空筛选"), "{actions}");
@@ -179,6 +189,38 @@ fn empty_results_only_offer_available_commands_and_escape_keeps_the_filter() {
     p.keys(&[Down, Enter, Down, Enter]);
     assert!(p.model.model_picker().unwrap().filter.is_empty());
     p.assert_local();
+}
+
+#[test]
+fn page_actions_name_the_parent_shortcuts_and_anchor_unavailable_commands() {
+    for locale in [Locale::Zh, Locale::En] {
+        let _locale = LocaleOverride::new(Some(locale));
+        let mut p = Panel::new();
+        p.open_workspace();
+        let initial = p.draw();
+        assert!(initial.contains(&tr(k::SHEET_CLOSE_HINT).replace(' ', "")));
+        for (keys, reason) in [
+            (&[Char('?')][..], k::WS_FIRST_LOCK),
+            (&[Esc, Down, Down, Char('?')][..], k::WS_MISSING_LOCK),
+        ] {
+            let menu = p.keys(keys);
+            assert!(menu.contains("Enter/Ctrl+O"), "{menu}");
+            assert!(
+                menu.contains(&format!("↳{}", tr(reason).replace(' ', ""))),
+                "{menu}"
+            );
+            assert!(
+                menu.contains(&format!("?/Ctrl+.{}", tr(k::PAGE_HELP))),
+                "{menu}"
+            );
+            assert!(!menu.contains("Ctrl+L"), "{menu}");
+        }
+        let discard = p.keys(&[Esc, Up, Char('p'), Esc]);
+        for key in [k::PAGE_ACCEPT, k::WS_CONTINUE_KEY] {
+            assert!(discard.contains(&tr(key).replace(' ', "")), "{discard}");
+        }
+        p.assert_local();
+    }
 }
 
 #[test]
@@ -367,6 +409,16 @@ fn tiny_workspace_can_discard_unstaged_input_even_when_only_one_choice_fits() {
         let keep = p.keys(&[Esc, Esc]);
         let discard = p.keys(&[Right]);
         assert_ne!(keep, discard);
+        if (width, height) == (8, 2) {
+            for (frame, key) in [(&keep, k::WS_TINY_KEEP), (&discard, k::WS_TINY_DISCARD)] {
+                let mut lines = frame.lines();
+                assert!(
+                    lines.next().unwrap().contains(tr(k::WS_TINY_ASK)),
+                    "{frame}"
+                );
+                assert!(lines.next().unwrap().contains(tr(key)), "{frame}");
+            }
+        }
         assert_eq!(
             p.model.sheet.workspace.as_ref().unwrap().input.text(),
             "/work/new"
@@ -393,6 +445,10 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                 let first = p.draw();
                 assert!(first.contains(&format!("▎{cancel}")), "{first}");
                 assert!(first.contains("s-3388") && first.contains('!'), "{first}");
+                assert!(
+                    !first.lines().any(|line| line.trim_matches('│') == "。"),
+                    "{first}"
+                );
                 if width == 24 {
                     let body = p.model.sheet.layout.body;
                     let target = Rect::new(body.x + 2, body.bottom() + 1, 1, 1);
@@ -405,6 +461,10 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                     assert_eq!(p.model.take_delete_decision(), None);
                 }
                 let help = p.keys(&[Char('?')]);
+                assert!(
+                    help.contains(&tr(k::DELETE_HELP_BACK).replace(' ', "")),
+                    "{help}"
+                );
                 let armed = p.keys(&[Esc, Down]);
                 for frame in [&first, &help, &armed] {
                     assert!(
@@ -421,6 +481,25 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                 p.assert_local();
             }
         }
+    }
+}
+
+#[test]
+fn ignored_enter_on_return_is_visible_and_clears_without_sending_the_draft() {
+    for mode in [ScreenMode::Minimal, ScreenMode::Fullscreen] {
+        let mut p = Panel::new();
+        p.model.screen_mode = mode;
+        p.open_delete();
+        p.draw();
+        let feedback = tr(k::ENTER_IGNORED_SHORT).replace(' ', "");
+        assert!(!p.keys(&[Right, Enter]).contains(&feedback));
+        assert!(p.keys(&[Enter]).contains(&feedback));
+        assert_eq!(
+            p.model.take_delete_decision(),
+            Some(DeleteDecision::Confirm)
+        );
+        assert!(!p.keys(&[Left]).contains(&feedback));
+        p.assert_local();
     }
 }
 
@@ -571,7 +650,7 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                     &["主目录", "失效", "!", "常驻进程", "Shell", "▎", "未连接"][..],
                 ),
                 ("effort", &["↳low●", "▎操作"][..]),
-                ("provider", &["↳沿用提供方默认", "low●", "▎操作"][..]),
+                ("provider", &["↳提供方默认", "low●", "▎操作"][..]),
                 (
                     "delete",
                     &[
@@ -628,6 +707,34 @@ fn pages_identify_objects_and_focus_without_dim_or_styles() {
                 )
                 .unwrap();
                 let mut buffer = term.backend().inner.buffer().clone();
+                let bar = buffer
+                    .content
+                    .iter()
+                    .position(|cell| cell.symbol() == "▎")
+                    .unwrap();
+                for cell in &buffer.content[bar..bar + 2] {
+                    assert!(!cell.modifier.contains(Modifier::REVERSED), "{sheet}");
+                }
+                if crate::theme::color_support() == crate::theme::ColorSupport::Mono
+                    && matches!(sheet, "model" | "workspace" | "delete")
+                {
+                    assert!(
+                        buffer.content[bar + 2]
+                            .modifier
+                            .contains(Modifier::REVERSED),
+                        "{sheet}"
+                    );
+                }
+                if sheet == "delete" {
+                    let red = crate::theme::palette().accent_error;
+                    for cell in buffer
+                        .content
+                        .iter()
+                        .filter(|cell| matches!(cell.symbol(), "永" | "!"))
+                    {
+                        assert_eq!(cell.fg, red);
+                    }
+                }
                 for strip in [false, true] {
                     for cell in &mut buffer.content {
                         if crate::theme::color_support() == crate::theme::ColorSupport::Mono {

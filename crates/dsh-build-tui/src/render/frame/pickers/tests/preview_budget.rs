@@ -512,19 +512,19 @@ fn default_model_and_effort_footers_show_save_and_escape_in_both_languages() {
                 let footer = model.sheet.more;
                 let text = &rows[usize::from(footer.y)];
                 let compact_text = text.replace(' ', "");
+                let save = if height == 7 {
+                    k::MODEL_SAVE_APPLY_EXIT
+                } else {
+                    k::MODEL_SAVE_APPLY_FOOTER
+                };
                 assert!(
-                    text.contains("Enter")
-                        && text.contains("Esc")
-                        && compact_text.contains(&tr(k::SHEET_HELP).replace(' ', "")),
+                    compact_text.contains(&tr(save).replace(' ', ""))
+                        && compact_text.contains(&tr(k::SHEET_CLOSE_HINT).replace(' ', ""))
+                        && compact_text.contains(tr(k::PAGE_ACTION_ROW)),
                     "{locale:?}, {stage}, {width}x{height}: {text}"
                 );
                 if height == 7 {
                     assert_preview(&rows, footer, 0);
-                } else {
-                    assert!(
-                        compact_text.contains(&tr(k::MODEL_SAVE_APPLY_FOOTER).replace(' ', "")),
-                        "{text}"
-                    );
                 }
             }
         }

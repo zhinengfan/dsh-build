@@ -1183,7 +1183,12 @@ pub(crate) fn render_model_picker_overlay(
                     .map(|(_, l)| l)
                     .collect::<Vec<_>>(),
                 picker.details_viewport.anchor(),
-                sections.tail.last().map(|line| line.to_string()),
+                sections.tail.last().map(|line| {
+                    super::pages::details_keys(
+                        base.width.saturating_sub(8) as usize,
+                        &line.to_string(),
+                    )
+                }),
             )
         };
         let doc = StaticDoc {
@@ -1220,31 +1225,12 @@ pub(crate) fn render_model_picker_overlay(
     let picker = model.model_picker().unwrap();
     let flat = picker.stage == ModelStage::Flat;
     let profile = picker.scope == Some(ModelPickerScope::Profile);
-    let primary;
     let back = if !picker.filter.is_empty() {
         tr(k::MODEL_CLEAR_HINT)
     } else if picker.previous_flat.is_some() {
         tr(k::MODEL_BACK_HINT)
     } else {
         tr(k::SHEET_CLOSE_HINT)
-    };
-    let footer = if picker.pending_pick.is_some() {
-        tr(k::MODEL_LOADING_EFFORT)
-    } else if !picker.can_confirm() {
-        back
-    } else if profile {
-        if base.height > 9 && base.width >= 56 {
-            tr(k::MODEL_SAVE_APPLY_FOOTER)
-        } else {
-            tr(k::MODEL_SAVE_APPLY_EXIT)
-        }
-    } else {
-        primary = if base.width < 56 {
-            format!("Enter {}  {back}", tr(k::PAGE_SELECT))
-        } else {
-            format!("Enter {}  ↑↓  {back}", tr(k::PAGE_SELECT))
-        };
-        &primary
     };
     let route_rows = usize::from(if profile {
         !flat || picker.default_route_can_change()
@@ -1290,7 +1276,7 @@ pub(crate) fn render_model_picker_overlay(
             focused: false,
             editor: None,
         }),
-        footer: Some(footer.to_string()),
+        footer: Some(String::new()),
         preferred_rows: picker.list_capacity() + route_rows + preview_rows,
         preferred_width: picker.natural_width().max(
             [
@@ -1316,15 +1302,36 @@ pub(crate) fn render_model_picker_overlay(
         Vec::new()
     };
     spec.preferred_rows += summary.len();
-    if picker.pending_pick.is_none() {
-        spec.footer = Some(super::pages::action_footer(
+    spec.footer = Some(if picker.pending_pick.is_some() {
+        super::chrome::fitted_hint(probe.body.width, k::MODEL_LOADING_EFFORT, k::PAGE_CANCEL).into()
+    } else {
+        let confirm = if !picker.can_confirm() {
+            String::new()
+        } else if profile {
+            tr(if base.height > 9 && width >= 50 {
+                k::MODEL_SAVE_APPLY_FOOTER
+            } else {
+                k::MODEL_SAVE_APPLY_EXIT
+            })
+            .into()
+        } else {
+            format!("Enter {}", tr(k::PAGE_SELECT))
+        };
+        let details =
+            if !profile && !picker.filter_focused && width >= 56 && picker.can_open_details() {
+                let (key, label) = crate::shortcuts::PageCommand::Details.binding();
+                format!("{key} {label}")
+            } else {
+                String::new()
+            };
+        super::pages::action_footer(
             width,
-            footer,
+            &super::pages::key_hints(width, &[&confirm, back, &details]),
             action_row,
             picker.filter.is_empty(),
             picker.filter_focused,
-        ));
-    }
+        )
+    });
     let mut layout = SheetFrameLayout::for_mode(base, &spec, model.screen_mode);
     layout.reserve_summary(summary.len(), spec.row_count);
     paint_sheet_frame(frame, &layout, &spec);

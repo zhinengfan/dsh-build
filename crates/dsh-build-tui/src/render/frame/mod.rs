@@ -892,7 +892,7 @@ fn paint_chat_pane(
             let hint_y = area.y;
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    tr(k::SMALL_TIER_HINT),
+                    chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                     crate::theme::muted(),
                 ))),
                 Rect::new(area.x, hint_y, area.width, 1),
@@ -990,7 +990,7 @@ fn paint_chat_pane(
     } else if tier_hint_rows > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                tr(k::SMALL_TIER_HINT),
+                chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                 crate::theme::muted(),
             ))),
             Rect::new(area.x, area.y, area.width, 1),

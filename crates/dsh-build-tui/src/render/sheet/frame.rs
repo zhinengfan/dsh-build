@@ -372,11 +372,13 @@ pub(crate) fn paint_sheet_frame(
         }
         if let Some(last) = layout.tabs.iter().rev().find(|r| !r.is_empty()) {
             let content_right = layout.body.right();
-            if last.right() + 4 <= content_right {
+            let hint = crate::i18n::tr(crate::i18n::k::SHEET_TAB_SWITCH);
+            let width = UnicodeWidthStr::width(hint) as u16;
+            if last.right().saturating_add(width) < content_right {
                 frame.buffer_mut().set_string(
-                    content_right - 3,
+                    content_right - width,
                     last.y,
-                    "Tab",
+                    hint,
                     crate::theme::muted(),
                 );
             }

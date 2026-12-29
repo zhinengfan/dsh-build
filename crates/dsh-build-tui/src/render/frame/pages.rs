@@ -1,7 +1,7 @@
 use super::*;
 use crate::render::sheet::{SheetFrameLayout, SheetFrameSpec, paint_sheet_frame};
-use crate::selection::{display_width, marker, selected, shorten_middle};
-use crate::shortcuts::ShortcutRegistry;
+use crate::selection::{display_width, focus_marker, marker, selected, shorten_middle};
+use crate::shortcuts::{PageCommand, ShortcutRegistry};
 use crate::terminal::Frame;
 use crate::theme;
 use crate::tui::DeleteDecision;
@@ -11,11 +11,44 @@ use crate::tui::ui_runtime::{UiIntent, UiLeaf};
 mod workspace;
 pub(super) use workspace::render as workspace;
 
-fn focus_marker(active: bool) -> Span<'static> {
-    Span::styled(
-        marker(active, theme::single_cell(|g| &g.selection_bar)),
-        theme::focus(),
-    )
+/// Each entry is a complete key and action. Drop optional entries as a unit.
+pub(super) fn key_hints(width: usize, entries: &[&str]) -> String {
+    let mut line = String::new();
+    for entry in entries {
+        let used = display_width(&line) + display_width(entry);
+        let gap = if line.is_empty() {
+            ""
+        } else if used + 2 <= width {
+            "  "
+        } else {
+            " "
+        };
+        if !entry.is_empty() && used + gap.len() <= width {
+            line.push_str(gap);
+            line.push_str(entry);
+        }
+    }
+    line
+}
+
+fn choice_keys(width: usize, stacked: bool, accept: &str, back: &str, help: bool) -> String {
+    let arrows = if stacked { "↑↓" } else { "←→" };
+    let select = format!("{arrows} {}", tr(k::PAGE_SELECT));
+    let extra = format!("? {}", tr(k::PAGE_HELP));
+    let full = format!("{select}  {accept}  {back}");
+    if display_width(&full) <= width {
+        key_hints(width, &[&full, if help { &extra } else { "" }])
+    } else {
+        key_hints(width, &[accept, back, &select])
+    }
+}
+
+pub(super) fn details_keys(width: usize, full: &str) -> String {
+    if display_width(full) <= width {
+        full.into()
+    } else {
+        key_hints(width, &[tr(k::HINT_BACK), tr(k::HINT_SCROLL)])
+    }
 }
 
 pub(super) fn action_footer(
@@ -27,28 +60,31 @@ pub(super) fn action_footer(
 ) -> String {
     let menu = tr(k::PAGE_ACTION_ROW);
     if focused {
-        return format!(
-            "{} {menu}   {}",
-            theme::single_cell(|g| &g.selection_bar),
-            tr(k::PAGE_OPEN)
-        );
+        let marker = theme::single_cell(|g| &g.selection_bar);
+        let open = tr(k::PAGE_OPEN);
+        let row = format!("{marker} {menu}  {open}");
+        return if display_width(&row) <= width {
+            key_hints(width, &[&row, tr(k::HINT_BACK)])
+        } else {
+            format!("{marker} {open}")
+        };
     }
     let direct = if editing { "Ctrl+L" } else { "→/Ctrl+L" };
     let short = if editing { "Ctrl+L" } else { "→" };
-    let help = if empty { tr(k::SHEET_HELP) } else { "Ctrl+." };
+    let help_key = if empty { "?" } else { "Ctrl+." };
+    let help = format!("{help_key} {}", tr(k::PAGE_HELP));
     for hint in [
-        format!("{primary}   {direct} {menu}   {help}"),
+        format!("{primary}  {direct} {menu}  {help}"),
         format!("{primary}  {short} {menu}  {help}"),
         format!("{primary} {short} {menu} {help}"),
+        format!("{primary}  {direct} {menu}"),
         format!("{primary}  {short} {menu}"),
-        format!("{primary}  {help}"),
-        primary.to_owned(),
     ] {
         if display_width(&hint) <= width {
             return hint;
         }
     }
-    format!("Enter  {menu}  Esc")
+    key_hints(width, &[primary, &help])
 }
 
 pub(super) fn paint_footer_focus(frame: &mut Frame<'_>, layout: &SheetFrameLayout, focused: bool) {
@@ -97,14 +133,51 @@ pub(super) fn actions(
 ) {
     let commands = ShortcutRegistry::page(model, sheet);
     let result = model.result_help_available(crate::tui::ResultHelpSource::Sheet(sheet));
+    let mut spec = SheetFrameSpec {
+        title: tr(k::PAGE_ACTIONS).into(),
+        preferred_width: 48,
+        footer: Some(String::new()),
+        ..Default::default()
+    };
+    let width = usize::from(
+        SheetFrameLayout::for_mode(area, &spec, model.screen_mode)
+            .body
+            .width,
+    );
+    let room = width.saturating_sub(crate::selection::MARKER_GUTTER);
+    let (shortcut, label) = PageCommand::Details.binding();
+    let both = format!("Enter/{shortcut}");
+    let details = if sheet != ModalLayer::Workspace {
+        shortcut
+    } else if display_width(&both) + 2 + display_width(label) <= room {
+        &both
+    } else {
+        "Enter"
+    };
+    let key_width = display_width(details) + 2;
     let mut lines = commands
         .iter()
         .enumerate()
         .map(|(i, cmd)| {
             let (keys, label) = cmd.binding();
+            let keys = if *cmd == PageCommand::Details {
+                details
+            } else {
+                keys
+            };
+            let label = if display_width(keys) + 1 + display_width(label) <= room {
+                label
+            } else {
+                match cmd {
+                    PageCommand::Details => tr(k::FOCUS_VIEWER),
+                    PageCommand::Remove => tr(k::WS_SHORT_REMOVE),
+                    _ => label,
+                }
+            };
+            let pad = key_width.min(room.saturating_sub(display_width(label)));
             Line::from(vec![
                 focus_marker(i == model.sheet.action_index),
-                Span::styled(format!("{keys:<9}"), theme::panel_caption()),
+                Span::styled(format!("{keys:<pad$}"), theme::panel_caption()),
                 Span::styled(label, theme::primary_text()),
             ])
         })
@@ -121,34 +194,29 @@ pub(super) fn actions(
         .as_ref()
         .and_then(|w| w.unavailable_reason())
     {
-        lines.push(Line::styled(tr(reason), theme::panel_caption()));
+        let arrow = theme::single_cell(|g| &g.timeline_notice);
+        lines.extend(wrap_line(
+            &Line::styled(format!("{arrow} {}", tr(reason)), theme::panel_caption()),
+            width.max(1),
+        ));
     }
     lines.push(Line::default());
-    if sheet == ModalLayer::Model
-        && model
-            .model_picker()
-            .is_some_and(|p| p.details.is_none() && p.can_confirm())
-    {
-        lines.push(Line::styled(
-            format!("↑↓ Ctrl+P/N  {}", tr(k::MODEL_HELP_MOVE)),
-            theme::panel_caption(),
-        ));
-        lines.push(Line::styled(
-            format!("Enter  {}", tr(k::MODEL_HELP_APPLY)),
-            theme::panel_caption(),
-        ));
-    } else if sheet == ModalLayer::Workspace {
+    if commands.len() > 1 {
         lines.push(Line::styled(tr(k::PAGE_MOVE), theme::panel_caption()));
     }
-    lines.push(Line::styled(tr(k::PAGE_HELP), theme::panel_caption()));
-    let spec = SheetFrameSpec {
-        title: tr(k::PAGE_ACTIONS).into(),
-        preferred_width: 48,
-        preferred_rows: lines.len(),
-        row_count: lines.len(),
-        footer: Some(tr(k::PAGE_KEYS).into()),
-        ..Default::default()
-    };
+    lines.push(Line::styled(
+        format!("? / Ctrl+. {}", tr(k::PAGE_HELP)),
+        theme::panel_caption(),
+    ));
+    spec.preferred_rows = lines.len();
+    spec.row_count = lines.len();
+    spec.footer = Some(choice_keys(
+        width,
+        true,
+        tr(k::PAGE_RUN),
+        tr(k::HINT_BACK),
+        false,
+    ));
     let layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
     paint_sheet_frame(frame, &layout, &spec);
     paint_footer_focus(frame, &layout, false);
@@ -204,25 +272,29 @@ fn compact_panel(frame: &mut Frame<'_>, area: Rect) -> SheetFrameLayout {
     }
 }
 
-fn buttons(frame: &mut Frame<'_>, rect: Rect, labels: [&str; 2], second: bool) -> [Rect; 2] {
+fn buttons(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    labels: [&str; 2],
+    second: bool,
+    severity: Style,
+) -> [Rect; 2] {
     let mut x = rect.x;
     let mut y = rect.y;
     let mut areas = [Rect::default(); 2];
     for (i, text) in labels.into_iter().enumerate() {
         let focused = (i == 1) == second;
-        let style = if i == 1 {
-            theme::warning()
-        } else {
-            theme::primary_text()
+        let style = match (i, focused) {
+            (0, true) => theme::selected_button_style(),
+            (0, false) => theme::primary_text(),
+            (_, true) => severity.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            (_, false) => severity,
         };
-        let mut line = Line::from(vec![
+        let line = Line::from(vec![
             focus_marker(focused),
             Span::styled(text.to_owned(), style),
         ]);
         let width = (line.width() as u16).min(rect.right().saturating_sub(x));
-        if focused {
-            line = line.style(theme::choice_focus_styles().0.add_modifier(Modifier::BOLD));
-        }
         areas[i] = Rect::new(x, y, width, rect.height.min(1));
         if !areas[i].is_empty() {
             frame.render_widget(Paragraph::new(line), areas[i]);
@@ -244,7 +316,7 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         return;
     };
     let narrow = area.width < 40;
-    let spec = SheetFrameSpec {
+    let mut spec = SheetFrameSpec {
         title: tr(if narrow {
             k::DELETE_SHORT_TITLE
         } else {
@@ -253,16 +325,7 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         .into(),
         preferred_rows: if narrow { 14 } else { 10 },
         preferred_width: 58,
-        footer: Some(
-            if help {
-                tr(k::SHEET_HELP_BACK)
-            } else if narrow {
-                "↑↓  Enter  Esc  ?"
-            } else {
-                tr(k::DELETE_KEYS)
-            }
-            .into(),
-        ),
+        footer: Some(String::new()),
         ..Default::default()
     };
     let mut layout = SheetFrameLayout::for_mode(area, &spec, model.screen_mode);
@@ -270,33 +333,42 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     let button_rows = button_rows(labels, layout.body.width);
     let mut tail = layout.reserve_body_tail(button_rows, 0);
     let width = usize::from(layout.body.width);
-    let warning = theme::warning().add_modifier(Modifier::BOLD);
+    let danger = theme::anomaly_text_style();
+    let short_rules = || {
+        tr(k::DELETE_SHORT_RULES)
+            .lines()
+            .map(|line| Line::styled(line, theme::primary_text()))
+            .collect::<Vec<_>>()
+    };
     let mut rules = [k::DELETE_LINKED, k::DELETE_KEPT]
         .into_iter()
         .flat_map(|key| wrap_line(&Line::styled(tr(key), theme::primary_text()), width.max(1)))
         .collect::<Vec<_>>();
     let mut ending = wrap_line(
-        &Line::styled(tr(k::DELETE_IRREVERSIBLE), warning),
+        &Line::styled(tr(k::DELETE_IRREVERSIBLE), danger),
         width.max(1),
     );
-    if help {
+    if help && !narrow {
         ending.extend(wrap_line(
-            &Line::styled(
-                format!("{}  {}", tr(k::PAGE_ACTIONS), tr(k::DELETE_HELP)),
-                theme::focus(),
-            ),
+            &Line::styled(tr(k::DELETE_HELP), theme::focus()),
             width.max(1),
         ));
     }
-    if usize::from(layout.body.height) < 2 + rules.len() + ending.len() {
+    let rule_rows = usize::from(layout.body.height).saturating_sub(2 + ending.len());
+    if narrow
+        && (rules.len() > rule_rows || rules.iter().any(|line| line.width() <= 2))
+        && tr(k::DELETE_SHORT_RULES)
+            .lines()
+            .all(|s| display_width(s) <= width)
+    {
+        rules = short_rules();
+    }
+    if rules.len() > rule_rows {
         // At 24×7, spend every row on identity, consequences and both choices.
         layout = compact_panel(frame, area);
         tail = layout.reserve_body_tail(2, 0);
-        rules = tr(k::DELETE_SHORT_RULES)
-            .lines()
-            .map(|line| Line::styled(line, theme::primary_text()))
-            .collect();
-        let notice = Span::styled(tr(k::DELETE_SHORT_WARNING), warning);
+        rules = short_rules();
+        let notice = Span::styled(tr(k::DELETE_SHORT_WARNING), danger);
         ending.clear();
         if rules.len() == 3 {
             rules[2].push_span("  ");
@@ -305,9 +377,10 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             ending.push(Line::from(notice));
         }
         let keys = if help {
-            tr(k::SHEET_HELP_BACK)
+            tr(k::DELETE_HELP_BACK).into()
         } else {
-            "↑↓ Enter Esc"
+            let room = usize::from(tail.width).saturating_sub(display_width(labels[0]) + 3);
+            choice_keys(room, true, tr(k::PAGE_ACCEPT), tr(k::PAGE_CANCEL), false)
         };
         let hint = Rect::new(tail.x, tail.y, tail.width, 1);
         frame.render_widget(
@@ -317,8 +390,19 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             hint,
         );
     } else {
+        spec.footer = Some(if help {
+            tr(k::DELETE_HELP_BACK).into()
+        } else {
+            choice_keys(
+                width,
+                button_rows > 1,
+                tr(k::PAGE_ACCEPT),
+                tr(k::PAGE_CANCEL),
+                true,
+            )
+        });
         paint_sheet_frame(frame, &layout, &spec);
-        frame.buffer_mut().set_style(layout.header, warning);
+        frame.buffer_mut().set_style(layout.header, danger);
         paint_footer_focus(frame, &layout, false);
     }
     let width = usize::from(layout.body.width);
@@ -368,7 +452,13 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     }
     lines.extend(ending);
     frame.render_widget(Paragraph::new(lines), layout.body);
-    let targets = buttons(frame, tail, labels, prompt.focus == DeleteDecision::Confirm);
+    let targets = buttons(
+        frame,
+        tail,
+        labels,
+        prompt.focus == DeleteDecision::Confirm,
+        danger,
+    );
     prompt.visible = !help;
     let more = layout.footer.unwrap_or_default();
     model
