@@ -266,7 +266,7 @@ export interface CommandBridgeOptions {
    */
   copyTurn?: (turn: number) => void;
   /** explicit `/steer <text>` fallback for terminals without Ctrl+Enter. */
-  steerText?: (text: string) => void;
+  canSteer?: boolean;
   /**
    * `/resume` guard. Returns `null` when the restart may
    * proceed (idle incl. no background job + empty queue + no pending

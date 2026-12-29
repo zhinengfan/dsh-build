@@ -1,37 +1,35 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import { apply as mountPresent } from '@deepseek-ai/dsh-tool-present';
+import { watchUserSettings } from '../config/user-settings.js';
+import type { PluginConfig } from '../types.js';
 
 type PresentedFile = { path: string; description?: string };
 
-/**
- * Keep the Host's executor and its result listener alive for admitted calls.
- * The live setting changes the next step's tool set.
- */
-export function installDeliverables(ctx: Context, enabled: (sessionId: string) => boolean): ((agent: Agent) => void) | undefined {
-  if (ctx.tools.get('present') !== undefined) return;
-  const registry = new AgentToolRegistry();
-  mountPresent(ctx.extend({
-    tools: registry,
-    fs: ctx.get('fs'),
-    workingDirectory: ctx.get('workingDirectory'),
-  }), { maxFiles: 8 });
-  ctx.tools.include(registry);
-  const presets = ctx.get('agentPresets');
-  const refresh = (agent: Agent): void => {
-    const preset = presets?.presetForSession(agent.session) ?? presets?.composedPreset(agent.ctx);
-    const visible = enabled(String(agent.session.id)) && (preset == null || ['standard', 'ptc', 'cordis'].includes(preset));
-    registry.set(agent, visible ? ['present'] : []);
+/** The preset owns present. An Agent restriction covers both native and PTC calls. */
+export function bindPresentSetting(ctx: Context, config: PluginConfig): void {
+  const restrictions = new Map<Agent, () => void>();
+  const release = (agent: Agent) => {
+    const lift = restrictions.get(agent);
+    restrictions.delete(agent);
+    lift?.();
   };
-  ctx.on('agent/created', ({ agent }): undefined => { refresh(agent); });
-  ctx.on('agent-preset/selected', (id) => {
-    const agent = ctx.agents.get(id);
-    if (agent !== undefined) refresh(agent);
-  });
-  for (const agent of ctx.agents.list()) refresh(agent);
-  return refresh;
+  const sync = (agent: Agent) => {
+    if (config.presentEnabled?.get() !== false) release(agent);
+    else if (!restrictions.has(agent)) {
+      restrictions.set(agent, agent.ctx.tools.restrict({ deny: ['present'] }));
+    }
+  };
+  const syncAll = () => {
+    for (const agent of ctx.agents.list()) sync(agent);
+  };
+  ctx.on('agent/created', ({ agent }) => { sync(agent); return undefined; });
+  ctx.on('agent/disposed', ({ agent }) => { release(agent); });
+  watchUserSettings(ctx, syncAll);
+  ctx.effect(() => () => {
+    for (const agent of restrictions.keys()) release(agent);
+  }, 'dsh-build: present restrictions');
+  syncAll();
 }
 
 /** One visible file per path in the finished turn, using its latest declaration. */

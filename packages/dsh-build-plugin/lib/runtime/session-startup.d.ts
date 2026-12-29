@@ -118,7 +118,7 @@ export declare function bootstrapSeedSelection(defaultModel: {
  * which closes it on failure or when the returned handle is disposed. */
 export declare function prepareAgentFork(ctx: Context, config: PluginConfig, source: Session, at: SessionSeq, origin?: 'side'): Promise<PendingFork<AgentHandle>>;
 export declare function attachForkWorkspace(ctx: Context, source: Session, child: Session): Promise<void>;
-export declare function createOrResumeAgent(ctx: Context, config: PluginConfig, logger: Logger, resumeSessionId: string | undefined, strictResume?: boolean): Promise<AgentHandle>;
+export declare function createOrResumeAgent(ctx: Context, config: PluginConfig, logger: Logger, resumeSessionId: string | undefined): Promise<AgentHandle>;
 /**
  * the `chat_start` control payload carries the session cwd as an
  * optional presentation string (never a Cordis Context or DSH
@@ -155,7 +155,7 @@ export declare function sessionResetEvent(sessionId: string, generation?: number
     awaitResumeCommit?: boolean;
 }): PresentationEvent;
 export { archivedSessionIdsOf, pinnedSessionIdsOf, pinnedSessionIdOrderOf, recordSessionOpened, recordSessionSeen, applySessionListBadges, perSessionLiveStatus, liveSessionsStatusOf, } from './session-badges.js';
-export { liveResumeSnapshot, resumePickerLifeRegistered, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, pushResumeSearchResults, runResumeSearch, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';
+export { liveResumeSnapshot, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';
 export type { ResumeNotice, ResumePickerSnapshot, } from './resume-picker-runtime.js';
 export { currentSessionCwdOf } from './state.js';
 export { pushControlNew, inputLockSeq } from './window-control.js';

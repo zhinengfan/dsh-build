@@ -100,7 +100,7 @@ function fullOptions(): CommandBridgeOptions {
     tasksEvent: () => event('tasks_pane_open'),
     copyEvent: () => event('copy_request'),
     copyTurn: () => {},
-    steerText: () => {},
+    canSteer: true,
     resumeGuardHint: () => null,
     resumePickerEvent: async () => event('resume_picker'),
     newSession: () => {},

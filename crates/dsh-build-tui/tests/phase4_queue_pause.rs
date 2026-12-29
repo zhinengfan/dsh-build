@@ -100,7 +100,7 @@ fn failed_turn_with_unclaimed_rows_names_the_pause_and_keeps_the_keyboard() {
     let lines = model.queue_mut().render_lines();
     let strip = lines[1].to_string();
     assert!(strip.contains("队列已暂停"), "{strip}");
-    assert!(strip.contains("1 项未发送"), "{strip}");
+    assert!(strip.contains("2 项未发送"), "{strip}");
     assert!(strip.contains("/queue"), "passive affordance: {strip}");
 
     // Opening the queue hands over the keyboard and advertises the real keys.
@@ -124,10 +124,11 @@ fn failed_turn_with_unclaimed_rows_names_the_pause_and_keeps_the_keyboard() {
 }
 
 #[test]
-fn a_successful_or_cancelled_turn_never_pauses_the_queue() {
+fn completion_and_repaired_interruption_do_not_signal_a_user_stop() {
     for reason in [
         json!({ "kind": "completed" }),
-        json!({ "reason": { "kind": "aborted" } }),
+        json!({ "kind": "interrupted" }),
+        json!({ "kind": "aborted", "reason": { "kind": "disposed" } }),
     ] {
         let mut model = TimelineModel::new();
         model.apply(&ev(1, "turn", json!({ "turn": 1 })));
@@ -149,17 +150,70 @@ fn a_successful_or_cancelled_turn_never_pauses_the_queue() {
 }
 
 #[test]
-fn a_failed_turn_with_only_claimed_or_staged_rows_does_not_pause() {
-    let model = with_turn(
-        true,
-        json!([
-            row("s1", "queued", "host-stepped", "steer", false),
-            row("p1", "queued", "staged", "prompt", false),
-        ]),
+fn user_stop_before_a_late_row_preserves_the_draft_and_issues_one_wake_request() {
+    let mut model = TimelineModel::new();
+    model.apply(&ev(1, "turn", json!({ "turn": 1 })));
+    model.apply(&ev(
+        2,
+        "turn",
+        json!({
+            "turn": 1, "reason": { "kind": "aborted", "reason": { "kind": "user" } }
+        }),
+    ));
+    assert!(model.queue().pause().is_none());
+    model.apply(&queue(json!([row(
+        "late",
+        "queued",
+        "host-queued",
+        "prompt",
+        false
+    )])));
+    assert_eq!(model.queue().pause().unwrap().reason, "已停止");
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    let mut textarea = TextArea::new();
+    textarea.insert_str("draft");
+    model.queue_mut().open();
+    let mut r = key(KeyCode::Char('r'));
+    assert_eq!(
+        press(&mut model, &mut textarea, r),
+        ["queue-resume-unclaimed"]
     );
+    r.kind = crossterm::event::KeyEventKind::Repeat;
+    assert!(press(&mut model, &mut textarea, r).is_empty());
+    assert_eq!(textarea.text(), "draft");
+}
+
+#[test]
+fn next_step_can_wake_without_authorizing_clear_and_claims_offer_neither() {
+    let mut model = with_turn(
+        true,
+        json!([row("s1", "queued", "host-stepped", "steer", false)]),
+    );
+    model.queue_mut().open();
+    let strip = model.queue_mut().render_lines()[1].to_string();
+    assert!(strip.contains("r 继续") && !strip.contains("Ctrl+X"));
+    let mut textarea = TextArea::new();
+    assert!(press(&mut model, &mut textarea, ctrl(KeyCode::Char('x'))).is_empty());
+    assert_eq!(
+        press(&mut model, &mut textarea, key(KeyCode::Char('r'))),
+        ["queue-resume-unclaimed"]
+    );
+    model.apply(&queue(json!([row(
+        "s1",
+        "running",
+        "host-claimed",
+        "steer",
+        false
+    )])));
+    assert!(model.queue().pause().is_none());
+    assert!(!model.queue_has_keyboard());
+    press(&mut model, &mut textarea, key(KeyCode::Char('/')));
+    assert_eq!(textarea.text(), "/");
     assert!(
-        model.queue().pause().is_none(),
-        "nothing unclaimed is waiting, so nothing is paused"
+        model
+            .queue_mut()
+            .handle_key(&key(KeyCode::Char('r')))
+            .is_none()
     );
 }
 

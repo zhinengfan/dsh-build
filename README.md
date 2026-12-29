@@ -40,7 +40,7 @@ Windows x64 用户请使用 WSL + Windows Terminal。在 WSL 内安装并运行 
 
 在 Linux 或 WSL 中运行 `node -p "process.report.getReport().header.glibcVersionRuntime"`，确认 Node.js 检测到的 glibc 版本至少为 `2.36`。
 
-使用与目标架构一致的 Node.js `24.22.3`、DSH `0.3.0-rc.5` 和 pnpm `12.21.0`。
+使用与目标架构一致的 Node.js `24.22.3`、DSH `0.4.0-rc.2` 和 pnpm `12.21.0`。
 
 仅用于交互终端。**请勿装入 Web 或后台服务使用的 profile。** 标准输出不是 TTY 时，插件会让 DSH 以状态码 `1` 退出。
 
@@ -55,15 +55,19 @@ node -p "[process.platform, process.arch, process.version].join(' ')"
 已安装 DSH 和 pnpm 的话，用 `dsh --version` 和 `pnpm --version` 核对版本。版本匹配可直接[安装插件并启动](#安装插件并启动)。需要安装指定版本时，运行以下命令。
 
 ```sh
-npm install --global @deepseek-ai/dsh@0.3.0-rc.5 pnpm@12.21.0
+npm install --global @deepseek-ai/dsh@0.4.0-rc.2 pnpm@12.21.0
 ```
 
 ### 安装插件并启动
 
+本分支需要 DSH `0.4.0-rc.2`。已发布的插件和本地候选包可能使用不同的宿主。通过 npm 安装前，请用下方的 `npm view` 命令检查 `peerDependencies`，确认 `@deepseek-ai/dsh` 精确匹配该版本。如果 npm 上还没有匹配版本，请按[试装步骤](docs/development.md#安装与卸载)安装对应的候选包。
+
 在可信的项目目录中打开终端。示例使用独立的配置名（profile）`dshbuild`。如果这个名称已被占用，把下文的 `dshbuild` 都换成新名称。
 
 ```sh
-dsh plugin --profile dshbuild add --save-exact @dsh-build/tui@0.2.0-alpha.0
+# 把 <插件版本> 换成要安装的准确版本。核对输出后再安装。
+npm view "@dsh-build/tui@<插件版本>" peerDependencies --json
+dsh plugin --profile dshbuild add --save-exact "@dsh-build/tui@<插件版本>"
 dsh dshbuild
 ```
 
@@ -92,7 +96,7 @@ npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
 
 无需登录。在聊天框输入 `/display` 并按 `Enter`，看到**消息显示**（**Message display**）面板就说明插件已加载。
 
-在**显示预设**一行按左右键切换默认、详细和调试。手动勾选显示项后，预设变为**自定义**。按 `Esc` 返回。要退出时输入 `/quit`。
+在**显示预设**一行按左右键切换默认、详细和调试。手动勾选显示项后，预设变为**自定义**。按 `Esc` 返回。要退出时输入 `/quit`。如果仍有草稿、待发消息或运行中的工作，界面会先提示可能丢失的内容。[查看退出和继续发送的按键](docs/Reference/keyboard.md#esc-关闭哪一层)。
 
 ### 首次对话（可选）
 
@@ -100,7 +104,7 @@ npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
 
 ## 升级与卸载
 
-先退出 DSH。升级时，用原 profile 名重新运行[安装命令](#安装插件并启动)，保留 `--save-exact`。要安装其他版本，先确认它包含当前平台的模块，再把 `0.2.0-alpha.0` 换成确切的版本号，避免使用 `^0.2.0-alpha.0` 这样的版本范围。
+先退出 DSH。升级时，用原 profile 名重新运行[安装命令](#安装插件并启动)，保留 `--save-exact`。要安装其他版本，先确认它包含当前平台的模块，再把 `<插件版本>` 换成确切的版本号，避免使用 `^0.2.0-alpha.0` 这样的版本范围。
 
 Intel Mac 和 Linux 首次试装没有旧版可回退。要撤销试装，[从隔离 profile 卸载插件](docs/development.md#卸载)或恢复原来的隔离 profile。
 
@@ -111,6 +115,8 @@ dsh plugin --profile dshbuild remove @dsh-build/tui
 ```
 
 ## 安全与隐私
+
+在 POSIX 系统上，DSH 的 `write` 和 `apply_patch` 新建文本文件时遵循启动进程的 `umask`。常见的 `022` 会生成 `0644`，同机其他用户可能有权读取。需要私有文件时，在启动前运行 `umask 077`，或使用只有本人能进入的目录。TUI 不修改进程的掩码，也不批量更改已有文件的权限。
 
 - Linux 默认用[终端粘贴文本](docs/Reference/input.md#粘贴文本)。应用直接收到 `Ctrl+V` 时不会读取剪贴板中的文本或图片。
 - 应用内拖选或双击选词默认自动复制。要关闭，打开 `/display`，在**环境**中关闭**选中后自动复制**并保存。英文界面对应 **Terminal** 下的 **Copy on select**。

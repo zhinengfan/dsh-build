@@ -187,6 +187,35 @@ pub(crate) enum SwitchDraft {
 }
 
 impl SubmissionRecovery {
+    /// Only pass owners to the quit check. The editor and its contents stay in Rust.
+    pub(crate) fn draft_sessions(&self, command: Option<&str>) -> Vec<String> {
+        let mut ids = self.session_drafts.keys().cloned().collect::<Vec<_>>();
+        ids.extend(self.stashed_drafts.keys().flatten().cloned());
+        ids.extend(
+            self.draft_restore
+                .iter()
+                .filter_map(|draft| draft.session_id.clone()),
+        );
+        for draft in self
+            .pending_text_submits
+            .iter()
+            .chain(&self.text_submit_restore)
+        {
+            if Some(draft.submission_id.as_str()) != command {
+                ids.extend(draft.session_id.clone());
+            }
+        }
+        for draft in &self.pending_image_submits {
+            if Some(draft.submission_id.as_str()) != command {
+                ids.extend(draft.session_id.clone());
+            }
+        }
+        for draft in &self.pending_shell_submits {
+            ids.extend(draft.session_id.clone());
+        }
+        ids
+    }
+
     fn record_text(&mut self, submission_id: String, text: String, session_id: Option<String>) {
         self.pending_text_submits.push(PendingTextSubmit {
             stash_revision: self

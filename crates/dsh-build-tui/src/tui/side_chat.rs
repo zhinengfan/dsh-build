@@ -169,6 +169,16 @@ pub(crate) struct SideDrawer {
 }
 
 impl SideDrawer {
+    pub(crate) fn draft_sessions(&self, ids: &mut Vec<String>) {
+        for (parent, view) in &self.views {
+            if !view.editor.text().is_empty() || !view.model.image_chips().is_empty() {
+                ids.push(view.model.session_id().unwrap_or(parent).to_owned());
+            }
+            ids.extend(view.model.recovery.draft_sessions(None));
+            view.team.draft_sessions(ids);
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.parent.is_some()
     }

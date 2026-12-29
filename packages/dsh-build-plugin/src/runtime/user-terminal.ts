@@ -200,6 +200,10 @@ export class UserTerminalBridge {
     if (failures.length > 0) throw new AggregateError(failures, failures.map(reason).join(', '));
   }
 
+  activeSessionIds(): string[] {
+    return [...this.terminals.keys()].map(session => String(session.id));
+  }
+
   private observeOwner(agent: Agent): void {
     if (this.observedOwners.has(agent)) return;
     this.observedOwners.add(agent);

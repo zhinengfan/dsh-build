@@ -75,8 +75,7 @@ pub struct SubmissionQueueItem {
 }
 
 impl SubmissionQueueItem {
-    /// Already attached to the current step (`next-step`): a bulk resume/clear
-    /// must never touch it, and the row says so.
+    /// Pending for the next step. A wake may consume it, but bulk clear must preserve it.
     pub fn host_stepped(&self) -> bool {
         self.phase == "host-stepped"
     }
@@ -87,8 +86,7 @@ impl SubmissionQueueItem {
         self.phase == "host-claimed"
     }
 
-    /// A durable Inbox `next-turn` row the host has not claimed yet: the only
-    /// host-side rows a paused-queue resume may re-dispatch.
+    /// A durable Inbox `next-turn` row eligible for bulk clear.
     pub fn host_unclaimed(&self) -> bool {
         self.phase == "host-queued"
     }
@@ -105,18 +103,14 @@ pub struct SubmissionQueue {
     auto_opened: bool,
     hover: Option<QueueHover>,
     menu: Option<QueueActionMenu>,
-    /// the queue stopped because the turn ended with a model/network
-    /// failure and unclaimed rows remain. The host does not wake an idle Inbox
-    /// by itself, so the panel names the pause and offers the two safe actions.
-    /// Cleared by a new turn, an empty queue, the resume/clear actions, or a
-    /// session reset — never by presentation alone.
+    /// A slow submission can reach the Inbox after turn/end. Keep this reason
+    /// until the next turn, even when there is nothing to show yet.
     pause: Option<QueuePause>,
     painted: Vec<PaintedRow>,
     view_request: Option<(String, String)>,
 }
 
-/// Why the queue is paused after a failed turn. Presentation only: the
-/// action containers read the same reason the row strip shows.
+/// Localized stop or failure reason, without provider diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePause {
     pub reason: String,
@@ -164,11 +158,6 @@ impl SubmissionQueue {
         {
             self.menu = None;
         }
-        // An empty queue cannot be paused: the pause strip has no
-        // subject and the two actions have no rows to act on.
-        if self.items.is_empty() {
-            self.pause = None;
-        }
         // A pane the 0→N edge opened only ever accompanied real work. Once the
         // last real row is gone (delivered/handed off) it closes again, so a
         // claim receipt never leaves an auto-opened overlay on screen. A pane
@@ -211,17 +200,10 @@ impl SubmissionQueue {
         self.open
     }
 
-    /// 纠偏①（golden 发现①）: keyboard ship follows the
-    /// Tasks auto-open pattern (work_surfaces) — a pane that was opened
-    /// by the 0→N edge and never touched by the user is VISIBLE-ONLY: it must
-    /// not route keys away from the composer (`queue_has_keyboard` dispatch
-    /// arm reads this). Ownership arrives via an explicit user open (`/queue`,
-    /// which clears `auto_opened`) or any key already routed here. Stage 4
-    /// retired the Ctrl+; / Ctrl+4 / Ctrl+' entry chords.
-    /// R-fix (#4a-4)：空队列永不持有键盘 —— 选中/编辑/
-    /// 直发键位失去作用对象，提示条不得再广告（排空残留的另一道保险）。
+    /// A receipt can remain visible after the last claim. It has no actions
+    /// and must let the composer handle the next key immediately.
     pub fn has_keyboard(&self) -> bool {
-        self.open && !self.auto_opened && !self.items.is_empty()
+        self.open && !self.auto_opened && self.active_len() > 0
     }
 
     pub fn open(&mut self) {
@@ -261,13 +243,7 @@ impl SubmissionQueue {
         &self.items
     }
 
-    /// mark the queue as paused after a failed turn. The reason is a short
-    /// localized status, never a raw provider string.
     pub fn set_pause(&mut self, reason: String) {
-        if self.items.is_empty() {
-            self.pause = None;
-            return;
-        }
         self.pause = Some(QueuePause { reason });
     }
 
@@ -276,11 +252,15 @@ impl SubmissionQueue {
     }
 
     pub fn pause(&self) -> Option<&QueuePause> {
-        self.pause.as_ref()
+        self.pause.as_ref().filter(|_| self.active_len() > 0)
     }
 
-    /// Rows still unclaimed on the host: the only rows a paused-queue resume
-    /// may re-dispatch (the notice counts exactly these).
+    fn can_clear(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.host_unclaimed() || (item.phase == "staged" && item.cancellable))
+    }
+
     pub fn unclaimed_host_count(&self) -> usize {
         self.items
             .iter()
@@ -300,19 +280,23 @@ impl SubmissionQueue {
     /// above the rows in dock/overlay/render_lines so both screen modes show
     /// the same honest state.
     fn pause_line(&self, width: usize) -> Line<'static> {
-        let Some(pause) = self.pause.as_ref() else {
+        let Some(pause) = self.pause() else {
             return Line::default();
         };
-        let unclaimed = self.unclaimed_host_count();
-        let keys = if self.has_keyboard() {
-            tr(k::QUEUE_PAUSE_KEYS).to_string()
+        let keys = if !self.has_keyboard() {
+            tr(k::QUEUE_PAUSE_KEYS_PASSIVE)
+        } else if self.can_clear() {
+            tr(k::QUEUE_PAUSE_KEYS)
         } else {
-            tr(k::QUEUE_PAUSE_KEYS_PASSIVE).to_string()
+            match crate::i18n::locale() {
+                crate::i18n::Locale::Zh => "r 继续",
+                crate::i18n::Locale::En => "r resume",
+            }
         };
         let text = format!(
             "{} {}",
             crate::status_symbols::glyph(crate::status_symbols::WARNING),
-            tw!(k::QUEUE_PAUSED, "reason" => pause.reason.clone(), "n" => unclaimed, "keys" => keys)
+            tw!(k::QUEUE_PAUSED, "reason" => pause.reason.clone(), "n" => self.active_len(), "keys" => keys)
         );
         let text = if width == usize::MAX {
             text
@@ -512,13 +496,12 @@ impl SubmissionQueue {
             // Esc/Tab both hand the keyboard back to the composer. Tab keeps
             // the pane visible (Grok dock affordance); Esc hides it.
             (KeyCode::Tab, KeyModifiers::NONE) => self.make_visible_only(),
-            // the two paused-queue actions. `r` re-dispatches only rows the
-            // host has not claimed; Ctrl+X clears only unclaimed rows. Both are
-            // advertised on the pause strip above the rows.
-            (KeyCode::Char('r'), KeyModifiers::NONE) if self.pause.is_some() => {
+            (KeyCode::Char('r'), KeyModifiers::NONE) if self.pause().is_some() => {
                 return Some(TuiAction::queue_resume_unclaimed());
             }
-            (KeyCode::Char('x'), KeyModifiers::CONTROL) if self.pause.is_some() => {
+            (KeyCode::Char('x'), KeyModifiers::CONTROL)
+                if self.pause().is_some() && self.can_clear() =>
+            {
                 return Some(TuiAction::queue_clear_unclaimed());
             }
             (KeyCode::Up, KeyModifiers::NONE) => {
@@ -630,7 +613,7 @@ impl SubmissionQueue {
         }
         // the pause strip owns one row of the budget; the row window
         // follows the selection in what is left (never a hidden pause).
-        let strip = self.pause.as_ref().map(|_| self.pause_line(width));
+        let strip = self.pause().map(|_| self.pause_line(width));
         let height = height
             .max(1)
             .saturating_sub(usize::from(strip.is_some()))
@@ -701,7 +684,7 @@ impl SubmissionQueue {
             ),
         ])];
         // the Minimal overlay carries the same pause strip as the dock.
-        if self.pause.is_some() {
+        if self.pause().is_some() {
             lines.push(self.pause_line(width));
         }
         if self.items.is_empty() {
@@ -1073,7 +1056,7 @@ impl SubmissionQueue {
         ])];
         // the pause strip sits under the title in every renderer, so
         // dock, overlay and full-line surfaces tell the same story.
-        if self.pause.is_some() {
+        if self.pause().is_some() {
             lines.push(self.pause_line(width));
         }
         if self.items.is_empty() {

@@ -5,7 +5,7 @@ import { deliveryAllowed, deliveryToken, retainInputDuringSwitch } from '../runt
 import { buildPermissionPresetsEvent, requestFileReferences, resolveCapability } from '../pickers.js';
 import { copyTextAndReport, pushCommandResult } from '../lifecycle.js';
 import { projectionFor, pushQueueSnapshot, registerQueuedMessage, submitTextViaLane } from '../runtime/queue-actions.js';
-import { observeSubmissionAcceptance } from '../runtime/submission-receipt.js';
+import { deliverSubmission, observeSubmissionAcceptance } from '../runtime/submission-receipt.js';
 import { SIDE_OPERATIONS } from '../commands/catalog.js';
 import { pushControlNew } from '../runtime/window-control.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -22,7 +22,7 @@ import { t } from '../i18n.js';
  * capability gating, queue projection and accepted/rejected receipts cannot
  * diverge.
  */
-export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source) {
+export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source, admitted = agent ? state.submitLane.stopEpoch(agent) : 0) {
     // `inputStopped` is NO LONGER a silent
     // drop — the 's blocker was exactly this return paired with
     // Rust's submit-time draft clear (text gone from UI, action gone from
@@ -146,6 +146,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                     return;
                 }
             }
+            let refusal = t('submit.expired');
             const submit = (content, meta) => {
                 // (teardown/admission race): admission is the one async
                 // window between enqueue and followup — teardown may have run
@@ -173,10 +174,11 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                 registerQueuedMessage(state, message, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
                 const probe = observeSubmissionAcceptance(agent, message.id);
                 try {
-                    if (deliveryMode === 'steer')
-                        agent.steer(message);
-                    else
-                        agent.followup(message);
+                    if (!deliverSubmission(state, agent, admitted, deliveryMode, message)) {
+                        projectionFor(state).forget(message.id);
+                        refusal = t('submit.steer_expired');
+                        return false;
+                    }
                     probe.accepted();
                 }
                 finally {
@@ -188,7 +190,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             };
             if (images.length === 0) {
                 const delivered = submit(text.trim() === '' ? [] : [{ type: 'text', text }]);
-                emitComposerReceipt(receiptState, submissionId, true, delivered ? 'accepted' : 'not-accepted', delivered ? undefined : t('submit.expired'), { submitted: delivered });
+                emitComposerReceipt(receiptState, submissionId, true, delivered ? 'accepted' : 'not-accepted', delivered ? undefined : refusal, { submitted: delivered });
                 return;
             }
             if ((fileBlocks.length > 0 || source || state.sideParent) && typeof attachments?.saveImages !== 'function') {
@@ -236,7 +238,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                     });
                 }
                 else {
-                    rejectImage(outcome.reason);
+                    rejectImage(outcome.kind === 'dropped' ? refusal : outcome.reason);
                 }
             });
         }, (error) => {
@@ -269,7 +271,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
     }
     if (text.trim().length === 0)
         return;
-    submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source);
+    submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source, admitted);
 }
 /**
  * `/login` `/logout` 的第二个词永按 provider 名解析、
@@ -471,6 +473,9 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                 return true;
             }
             const token = deliveryToken(state);
+            const admitted = state.submitLane.stopEpoch(agent);
+            const mode = agent.status === 'running' ? 'steer' : 'queue';
+            const submitSteer = (text) => submitTextViaLane(state, agent, logger, text, mode, action.submissionId, undefined, admitted);
             const session = agent.session;
             const live = () => deliveryAllowed(state, token) && entry.handle.agent === agent && agent.session === session;
             // Strip only owned image anchors before command parsing so a command
@@ -492,7 +497,7 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                 let batch;
                 const admission = carriesAttachments ? trackCommandAdmission(entry) : undefined;
                 try {
-                    const outcome = await withCommandSubmission(session, action.submissionId, () => bridge.execute({ commands }, agent, line, carriesAttachments && !keepPresetImages ? async (signal) => {
+                    const outcome = await withCommandSubmission(session, action.submissionId, () => bridge.execute({ commands, submitSteer }, agent, line, carriesAttachments && !keepPresetImages ? async (signal) => {
                         if (!live())
                             throw new Error(t('submit.expired'));
                         if (images.length > 0) {
@@ -516,7 +521,10 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                         if (!live())
                             throw new Error(t('submit.expired'));
                         return items.sort((a, b) => a.order - b.order).map(item => item.attachment);
-                    } : undefined, admission?.signal));
+                    } : undefined, admission?.signal), action.values);
+                    // The FIFO owns the receipt, including draft recovery on a late stop.
+                    if (outcome.kind === 'submitted')
+                        return;
                     if (outcome.kind === 'executed') {
                         const rejected = outcome.outcome === 'error';
                         if (keepPresetImages && !rejected && action.submissionId !== undefined) {
@@ -561,7 +569,7 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                         return;
                     }
                     if (outcome.kind === 'skill' || outcome.kind === 'not-a-command') {
-                        submitOrdinaryUserMessage(ctx, state, logger, agent, action.line, images, action.submissionId, undefined, files);
+                        submitOrdinaryUserMessage(ctx, state, logger, agent, action.line, images, action.submissionId, undefined, files, undefined, admitted);
                         return;
                     }
                     if (outcome.kind === 'skill-unavailable') {

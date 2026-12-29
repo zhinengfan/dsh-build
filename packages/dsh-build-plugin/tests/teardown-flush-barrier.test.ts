@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import type { PresentationEvent } from '../src/types.js';
 import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
 import { bindHostShutdown, teardown } from '../src/runtime/teardown.js';
@@ -171,7 +172,7 @@ test('hangups during quit cannot claim success before a failed flush', async (t)
   handleTerminalAction(root, state, logger, { type: 'quit', reason: 'hangup' }, null);
   assert.deepEqual(codes, []);
   await state.teardownRun;
-  assert.equal(codes[0], 1);
+  assert.deepEqual(codes, [1]);
   await window.dispose();
   assert.ok(!process.listeners('SIGHUP').includes(hangup));
 });
@@ -272,7 +273,7 @@ test('current window, background table and store child sessions are all flushed'
   const flushed: string[] = [];
   const state = stateOf({
     session: current,
-    handle: { agent: { session: current, inbox: { nextStep: [] }, cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { session: current, inbox: { nextStep: [], nextTurn: [] }, cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
     sessions: {
       list: () => [current, child],
       flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
@@ -283,7 +284,7 @@ test('current window, background table and store child sessions are all flushed'
     {
       sessionId: 'background',
       session: background,
-      handle: { agent: { inbox: { nextStep: [] }, cancel() {}, whenIdle: async () => {} } },
+      handle: { async dispose() {}, agent: { inbox: { nextStep: [], nextTurn: [] }, cancel() {}, whenIdle: async () => {} } },
       durableTurnLoadWatermark: 0,
     },
   ]]) as unknown as RuntimeState['liveSessions'];
@@ -312,7 +313,7 @@ test('a live handle without a session store is never a legal empty teardown', as
   const state = stateOf({
     sessions: null,
     session: null,
-    handle: { agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
   });
   const result = await teardown(state, { kind: 'disposed' }, logger);
   assert.equal(result.ok, false);
@@ -321,7 +322,7 @@ test('a live handle without a session store is never a legal empty teardown', as
   assert.deepEqual(await quit(stateOf({
     sessions: null,
     session: null,
-    handle: { agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
   })), [1]);
 });
 
@@ -331,6 +332,7 @@ test('a live handle session is included even when the window mirror is null', as
     sessions: null,
     session: null,
     handle: {
+      async dispose() {},
       agent: { session: handleSession, cancel() {}, whenIdle: async () => {} },
     } as unknown as RuntimeState['handle'],
   });
@@ -345,7 +347,7 @@ test('a throwing top-level disposer is recorded but does not skip cancel/flush',
   let cancelled = 0;
   const state = stateOf({
     session: current,
-    handle: { agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
     sessions: {
       list: () => [current],
       flush: async () => { flushCalls += 1; return true; },
@@ -365,7 +367,7 @@ test('a throwing background surface is recorded but the other sessions still flu
   const flushed: string[] = [];
   const state = stateOf({
     session: current,
-    handle: { agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { cancel() {}, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
     sessions: {
       list: () => [current, background],
       flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
@@ -376,7 +378,7 @@ test('a throwing background surface is recorded but the other sessions still flu
     {
       sessionId: 'background',
       session: background,
-      handle: { agent: { cancel() {}, whenIdle: async () => {} } },
+      handle: { async dispose() {}, agent: { cancel() {}, whenIdle: async () => {} } },
       snapshotBuilder: { dispose() { throw new Error('background surface boom'); } },
     },
   ]]) as unknown as RuntimeState['liveSessions'];
@@ -398,7 +400,7 @@ test('a synthetic throwing entry accessor is contained: the entry is dropped and
   const current = sessionOf('current');
   const state = stateOf({
     session: current,
-    handle: { agent: { session: current, cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
+    handle: { async dispose() {}, agent: { session: current, cancel() { cancelled += 1; }, whenIdle: async () => {} } } as unknown as RuntimeState['handle'],
     sessions: {
       list: () => [current],
       flush: async () => { flushCalls += 1; return true; },
@@ -577,4 +579,74 @@ test('a pending empty live session without a materialization marker fails closed
   const result = await teardown(state, { kind: 'disposed' }, logger);
   assert.equal(result.ok, false);
   assert.match(result.failures.join('\n'), /empty live session current has no materialization marker/);
+});
+
+test('normal quit keeps the window until losses in every session are confirmed unchanged', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const order: string[] = [];
+  const notices: PresentationEvent[] = [];
+  const session = sessionOf('main');
+  const message = { id: 'id-a', content: 'private message' };
+  const inbox = { nextTurn: [message], nextStep: [] };
+  root.provide('appExit', (code: number) => { order.push('exit-' + code); });
+  root.provide('agents', { list: () => [{ id: 'child', status: 'running' }] });
+  const state = stateOf({
+    session, tuiReady: true,
+    native: {
+      pushEvents: (events: PresentationEvent[]) => notices.push(...events),
+      dispose: () => order.push('terminal'),
+    } as unknown as RuntimeState['native'],
+    sessions: {
+      list: () => [session],
+      flush: async () => { order.push('flush'); return true; },
+    } as unknown as SessionStore,
+    handle: {
+      agent: { session, id: 'main', inbox, cancel: () => order.push('cancel'), whenIdle: async () => {} },
+      async dispose() { order.push('release'); },
+    } as unknown as RuntimeState['handle'],
+    userTerminal: {
+      activeSessionIds: () => ['terminal-session'],
+      hideFor() {},
+      async dispose() { order.push('shell'); },
+    } as unknown as RuntimeState['userTerminal'],
+  });
+  const action = { type: 'quit' as const, values: { draftSessions: ['draft-session'], draftRevision: 1 } };
+  handleTerminalAction(root, state, logger, action, null);
+  assert.equal(state.disposed, false);
+  assert.equal(state.inputStopped, false);
+  const payload = notices[0]?.payload;
+  assert.ok(payload && typeof payload === 'object' && !Array.isArray(payload));
+  assert.equal(payload.quitCancelled, true);
+  const text = String(payload.text);
+  for (const name of ['child', 'main', 'terminal-session', 'draft-session']) assert.ok(text.includes(name), text);
+  assert.ok(!text.includes(message.content));
+  assert.ok(!JSON.stringify(state.quitConfirmation).includes(message.content));
+  assert.deepEqual(order, []);
+  assert.deepEqual(inbox.nextTurn, [message]);
+  message.id = 'id-b';
+  handleTerminalAction(root, state, logger, action, null);
+  assert.equal(notices.length, 2);
+  action.values.draftRevision++;
+  handleTerminalAction(root, state, logger, action, null);
+  assert.equal(notices.length, 3);
+  assert.deepEqual(order, []);
+  handleTerminalAction(root, state, logger, action, null);
+  requestQuit(root, state, logger);
+  await state.teardownRun;
+  assert.deepEqual(order, ['shell', 'cancel', 'flush', 'release', 'terminal', 'exit-0']);
+});
+
+test('a failed peripheral cleanup cannot strand the terminal or a running search', async () => {
+  const controller = new AbortController();
+  let disposals = 0;
+  const state = stateOf({
+    resumeSearch: { controller } as RuntimeState['resumeSearch'],
+    mcpDiagnostics: { close() { throw new Error('diagnostic cleanup'); } } as unknown as RuntimeState['mcpDiagnostics'],
+    native: { dispose() { disposals++; } } as unknown as RuntimeState['native'],
+  });
+  assert.deepEqual(await quit(state), [1]);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(disposals, 1);
+  assert.equal(state.native, null);
 });

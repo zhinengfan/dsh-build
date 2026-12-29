@@ -26,20 +26,13 @@ import type { RuntimeState, RuntimeCallbacks } from './runtime/state.js';
 export { copyTextForUser, type CopyHostOptions } from './runtime/clipboard.js';
 export { pushCommandResult, } from './lifecycle.js';
 export { buildDisplayPickerControlEvent, computeCurrentPermission, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, requestFileReferences, } from './pickers.js';
-export { projectionFor, cancelQueueItem, steerQueueItem, queueItemEditText, editQueueItem, syncQueueItemEdit, sendNowQueueItem, viewQueueItem, settleCancelQueueContinuation, currentQueueItems, resumeUnclaimedQueue, clearUnclaimedQueue, } from './runtime/queue-actions.js';
-export type { QueueDispatchResult, QueueEditSyncResult, ResumeUnclaimedResult, ClearUnclaimedResult, } from './runtime/queue-actions.js';
+export { projectionFor, cancelQueueItem, steerQueueItem, queueItemEditText, editQueueItem, syncQueueItemEdit, sendNowQueueItem, viewQueueItem, currentQueueItems, clearUnclaimedQueue, } from './runtime/queue-actions.js';
+export type { QueueDispatchResult, QueueEditSyncResult, ClearUnclaimedResult, } from './runtime/queue-actions.js';
 export { ForkAdmission, ForkActionIdentity, admitForkBoundary, transitionToFork, logTransitionRollback, switchIntoSession, } from './runtime/session-transition.js';
 export { resolveStartupSessionSetting, resolveStartupSessionAtBoot, archivedSessionIdsOf, pinnedSessionIdsOf, planStartupSession, claimOrCreateAgent, newSessionFromCommand, bootstrapSeedSelection, createOrResumeAgent, chatStartEvent, sessionResetEvent, } from './runtime/session-startup.js';
 export type { RuntimeState } from './runtime/state.js';
 /** Stable Cordis plugin name (also the logger name). */
 export { name } from './identity.js';
-/**
- * `/resume` 全文搜索的单页上限（官方 maxLimit=100；一屏会话列表够用）。
- *
- * `authorization`（login）：宿主 `dsh-base` 自 0.1.7-rc.2 起自带该行，
- * 本组合不需要 patch 行；这里只声明 inject 让插件在 seam 就绪后拿到
- * `ctx.authorization`（在 0.2.0-rc.2 上实测 `list` = 42 条）。
- */
 export declare const inject: string[];
 /**
  * Minimal config schema (composition `config` is the base). Schemastery object

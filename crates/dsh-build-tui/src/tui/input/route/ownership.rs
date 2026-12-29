@@ -21,7 +21,6 @@ pub(super) fn handle_global_quit(
         if model.quit_arm_fresh() {
             model.quit_confirm_armed = None;
             shared.sink.lock().unwrap().push(TuiAction::quit());
-            shared.quit_requested.store(true, Ordering::SeqCst);
         } else {
             model.quit_confirm_armed = Some(Instant::now());
         }

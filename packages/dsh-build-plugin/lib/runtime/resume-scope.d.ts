@@ -20,6 +20,7 @@
  * `undefined` 时表示「不知道」，调用方只能把它放进「全部」；绝不把未知行
  * 静默归入或静默排除。
  */
+import { SessionId } from '@deepseek-ai/dsh-session';
 import type { PickerSession, ResumeGitStatus } from '../types.js';
 import type { CwdIdentity, RepoIdentityResolver } from './repo-identity.js';
 /**
@@ -88,3 +89,5 @@ export declare function applyResumeLocation(row: PickerSession, location: Resume
 /** A project's visible rows depend on their whole fork trees for sibling order,
  * ancestry and unread counts. Disconnected trees can be folded after opening. */
 export declare function projectTreeIds(rows: readonly PickerSession[]): Set<string>;
+/** Intersect the pre-query filter with the rows actually published by this picker. */
+export declare function searchSessionIds(rows: readonly PickerSession[], requested: readonly string[]): SessionId[];

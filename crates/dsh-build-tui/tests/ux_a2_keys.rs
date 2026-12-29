@@ -183,7 +183,7 @@ fn ctrl_q_double_press_confirms_quit_within_window() {
     handle_key(&q, &shared, &mut textarea, &mut model);
     assert_eq!(drain_types(&shared), vec!["quit"]);
     assert!(
-        shared
+        !shared
             .quit_requested
             .load(std::sync::atomic::Ordering::SeqCst)
     );

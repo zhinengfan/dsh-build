@@ -58,18 +58,18 @@ test('detached resume supplies default options but uses the host-restored select
   assert.deepEqual(created, []);
 });
 
-test('strict resume failure propagates without creating a session', async () => {
+test('explicit resume failure propagates without creating a session', async () => {
   const { ctx, created } = harness(async () => { throw new Error('SessionAlreadyOwnedError'); });
   await assert.rejects(
-    createOrResumeAgent(ctx, config, logger, 'session-busy', true),
+    createOrResumeAgent(ctx, config, logger, 'session-busy'),
     /SessionAlreadyOwnedError/,
   );
   assert.deepEqual(created, []);
 });
 
-test('non-strict resume failure creates a new session from the profile default, including effort', async () => {
-  const { ctx, created } = harness(async () => { throw new Error('SessionAlreadyOwnedError'); });
-  const handle = await createOrResumeAgent(ctx, config, logger, 'session-failed');
+test('a new session uses the profile default including effort without attempting resume', async () => {
+  const { ctx, created } = harness(async () => assert.fail('unexpected resume'));
+  const handle = await createOrResumeAgent(ctx, config, logger, undefined);
   assert.equal(created.length, 1);
   assert.deepEqual(created[0]?.agentOptions, defaultSelection);
   assert.deepEqual(handle.agent.model.current(), defaultSelection);

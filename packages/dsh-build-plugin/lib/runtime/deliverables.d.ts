@@ -1,15 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type { PluginConfig } from '../types.js';
 type PresentedFile = {
     path: string;
     description?: string;
 };
-/**
- * Keep the Host's executor and its result listener alive for admitted calls.
- * The live setting changes the next step's tool set.
- */
-export declare function installDeliverables(ctx: Context, enabled: (sessionId: string) => boolean): ((agent: Agent) => void) | undefined;
+/** The preset owns present. An Agent restriction covers both native and PTC calls. */
+export declare function bindPresentSetting(ctx: Context, config: PluginConfig): void;
 /** One visible file per path in the finished turn, using its latest declaration. */
 export declare function presentedFiles(events: readonly SessionEvent[], turn: number): PresentedFile[];
 export {};

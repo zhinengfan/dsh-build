@@ -20,6 +20,7 @@
  * `undefined` 时表示「不知道」，调用方只能把它放进「全部」；绝不把未知行
  * 静默归入或静默排除。
  */
+import { SessionId } from '@deepseek-ai/dsh-session';
 import type { PickerSession, ResumeGitStatus } from '../types.js';
 import type { CwdIdentity, RepoIdentityResolver } from './repo-identity.js';
 
@@ -271,4 +272,10 @@ export function projectTreeIds(rows: readonly PickerSession[]): Set<string> {
     for (const neighbor of neighbors.get(id) ?? []) project.add(neighbor);
   }
   return project;
+}
+
+/** Intersect the pre-query filter with the rows actually published by this picker. */
+export function searchSessionIds(rows: readonly PickerSession[], requested: readonly string[]): SessionId[] {
+  const allowed = new Set(requested);
+  return rows.filter(row => allowed.delete(row.sessionId)).map(row => SessionId(row.sessionId));
 }

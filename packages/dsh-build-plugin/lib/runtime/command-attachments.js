@@ -5,8 +5,12 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { uiLocale } from '../i18n.js';
 const executingSubmission = new AsyncLocalStorage();
-export function withCommandSubmission(session, submissionId, execute) {
-    return submissionId === undefined ? execute() : executingSubmission.run({ session, submissionId }, execute);
+export function commandExitDrafts(session) {
+    const execution = executingSubmission.getStore();
+    return execution?.session === session ? execution.drafts : undefined;
+}
+export function withCommandSubmission(session, submissionId, execute, drafts) {
+    return executingSubmission.run({ session, submissionId, drafts }, execute);
 }
 export class CommandFileReceipts {
     receipts = new Map();

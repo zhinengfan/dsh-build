@@ -174,7 +174,7 @@ export async function transitionToFork(ctx, config, state, logger, requestedBoun
         resumeParent: () => {
             if (state.disposed)
                 throw new Error(t('submit.expired'));
-            return createOrResumeAgent(ctx, config, logger, parentId, true);
+            return createOrResumeAgent(ctx, config, logger, parentId);
         },
         rebindParent: async (parent) => {
             if (!await enterChat(ctx, config, state, logger, parent, true, { restoreSettings: sourceSettings ?? undefined })) {
@@ -489,7 +489,7 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 }
                 else {
                     try {
-                        coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId, true);
+                        coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId);
                     }
                     catch (error) {
                         // The host refused the open (`agents.resume`/migration/write

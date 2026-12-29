@@ -6,9 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { testSession } from './helpers/session.js';
 import { PresentationProjector } from '../src/projection.js';
 import { TerminalController } from '@deepseek-ai/dsh-api-terminal-controller';
-import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { UserTerminalBridge } from '../src/runtime/user-terminal.js';
-import { installUserTerminalTools } from '../src/runtime/user-terminal-tools.js';
 import type { JsonValue, PresentationEvent } from '../src/types.js';
 
 type Payload = Record<string, JsonValue>;
@@ -230,31 +228,16 @@ test('detach drains typed input and separately observes the background process e
   }
 });
 
-test('screen tools read only the originating Session and refuse subagents', async () => {
+test('a user terminal belongs only to its opening session and closes with its agent', async () => {
   const f = await fixture();
-  const definitions = new Map<string, ToolDefinition>();
-  f.ctx.provide('tools', {
-    register: (definition: ToolDefinition) => definitions.set(definition.name, definition),
-  } as never);
-  installUserTerminalTools(f.ctx, f.bridge);
   try {
     f.open(f.a, 'open-for-read');
     const { terminalId } = address(await f.snapshot('open-for-read'));
-    f.processes[0]?.output.write('screen from a');
-    await findEvent(f.events, 'user_terminal_output', value => value.data === 'screen from a');
-    const list = definitions.get('user_terminal_list');
-    const read = definitions.get('user_terminal_read');
-    assert.ok(list);
-    assert.ok(read);
-    const run = (agent: Agent) => ({ agent }) as ToolRunContext;
-
-    assert.match(JSON.stringify(await list.execute({}, run(f.a))), new RegExp(terminalId));
-    assert.match(JSON.stringify(await read.execute({ id: terminalId }, run(f.a))), /screen from a/);
-    assert.doesNotMatch(JSON.stringify(await list.execute({}, run(f.b))), new RegExp(terminalId));
-    await assert.rejects(async () => read.execute({ id: terminalId }, run(f.b)), /No user terminal/);
-    await assert.rejects(async () => list.execute({}, run(f.subagent)), /Subagents cannot read/);
-    await assert.rejects(async () => read.execute({ id: terminalId }, run(f.subagent)), /Subagents cannot read/);
-
+    const terminal = f.controller.list(f.a.id).find(info => info.id === terminalId);
+    assert.ok(terminal);
+    assert.equal(f.bridge.owns(terminal, f.a.session), true);
+    assert.equal(f.bridge.owns(terminal, f.b.session), false);
+    assert.deepEqual(f.controller.list(f.b.id), []);
     await f.a.ctx.fiber.dispose();
     assert.deepEqual(f.controller.list(f.a.id), []);
     assert.equal(f.processes[0]?.terminations(), 1);

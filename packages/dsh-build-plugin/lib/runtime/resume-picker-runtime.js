@@ -1,4 +1,4 @@
-import { liveBlank, observePickerSession, pickerReaders, readValidatedLog, storedBlank } from './resume-summary.js';
+import { liveBlank, observePickerSession, pickerReaders, storedBlank } from './resume-summary.js';
 import { catalogOf } from './session-catalog.js';
 import { ResumePrewarm } from './resume-prewarm.js';
 import { projectionFor } from './submission-queue.js';
@@ -7,21 +7,13 @@ import { RESYNC_CONTROL_SEQ, } from '../types.js';
 import { t } from '../i18n.js';
 import { assembleSessionListRowsWithOrder, freezeSessionListOrder, gatherPickerSnapshot, } from '../session-picker.js';
 import { RepoIdentityResolver } from './repo-identity.js';
-import { applyResumeLocation, projectTreeIds, resolveResumeScopes, resumeGitFacts } from './resume-scope.js';
+import { applyResumeLocation, searchSessionIds, projectTreeIds, resolveResumeScopes, resumeGitFacts } from './resume-scope.js';
 import { RUNNING_JOB_STATUSES } from './snapshot.js';
 import { durableTurnBlocksSwitch, evaluateResumeGuard } from './resume-guard.js';
-import { isCurrentResumeSearch, mergeShellSearchHits, toResumeSearchItems, shellSearchFactsOf, } from './resume-search.js';
+import { streamResumeSearch } from './resume-search.js';
 import { currentLiveEntryOf, currentSessionCwdOf, currentSessionIdOf, } from './state.js';
 import { applySessionListBadges, archivedSessionIdsOf, perSessionLiveStatus, pinnedSessionIdsOf, pinnedSessionIdOrderOf, sessionRunningSessionIds, sessionWaitingSessionIds, } from './session-badges.js';
 import { pushControlNew } from './window-control.js';
-const RESUME_SEARCH_LIMIT = 50;
-/**
- * 自动翻页的总量上限：官方搜索按页返回（`nextCursor`），宿主替 Rust 把页翻完
- * —— 结果帧因此始终是**一帧完整结果**（stale 丢弃逻辑只有 (query, revision)
- * 一对坐标），上限只用来兜住「匹配上千条」的病态语料（250 条足够填满选择器，
- * 再多也无法一屏消费完）。
- */
-const RESUME_SEARCH_MAX_ITEMS = 250;
 /** 进程内仓库身份缓存（TTL 60s；按 cwd 去重、8 路并发、2s soft deadline）。 */
 const resumeRepoResolver = new RepoIdentityResolver();
 const resumeSnapshots = new WeakMap();
@@ -31,19 +23,9 @@ export function liveResumeSnapshot(state) {
     return snapshot !== undefined && !snapshot.destroyed ? snapshot : undefined;
 }
 /**
- * Whether this state ever registered a `/resume` life, including one already
- * closed/applied (destroyed). Callers that only have a revision token (e.g.
- * `resume-search`) use it to reject requests after close while keeping the
- * legacy "no registered life" path for old generators/tests.
- */
-export function resumePickerLifeRegistered(state) {
-    return resumeSnapshots.has(state);
-}
-/**
  * End one open life (close / apply / reset all destroy it): the
  * presentation snapshot is released, the in-flight search is aborted and its
- * receipt slot cleared (late `resume_search_results` then fail the
- * `(query, revision)` currency check), and every later re-push/late mutation
+ * receipt slot cleared, and every later re-push/late mutation
  * is refused by {@link pushResumePicker} / {@link mutateSessionFromPicker}.
  * Idempotent; no session, preference or host-entity state is touched.
  */
@@ -123,8 +105,6 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         ?? (fresh || previous === undefined ? undefined : new Set(previous.archivedIds));
     const archivedNow = trustedArchivedIds === undefined ? [] : [...trustedArchivedIds].sort();
     const activitySeqBySession = prepared?.activity ?? new Map();
-    const shellSearchFacts = prepared?.shellFacts ?? new Map();
-    const pendingShellReads = prepared?.shellReads ?? new Set();
     const catalog = catalogOf(state);
     const opened = prepared?.snapshot ?? await catalog.openSnapshot(ctx.get('sessionPersistence'));
     const enumerated = opened.records;
@@ -154,12 +134,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             return fresh && logger && scope.projectScopeAvailable ? projectTreeIds(rows) : undefined;
         },
         forkSources,
-        ...pickerReaders(ctx, catalog, opened, (id, summary, facts, record) => {
+        ...pickerReaders(ctx, catalog, opened, (id, summary) => {
             activitySeqBySession.set(id, summary.activitySeq);
-            if (facts?.length)
-                shellSearchFacts.set(id, facts);
-            else if (summary.hasShell && record)
-                pendingShellReads.add(id);
         }),
         ...(trustedArchivedIds === undefined ? {} : { archivedSessionIds: trustedArchivedIds }),
         ...(trustedPinnedIds === undefined ? {} : { pinnedSessionIds: trustedPinnedIds }),
@@ -362,6 +338,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             return undefined;
         previous?.remaining?.abort();
         previous?.actionReads.abort();
+        state.resumeSearch?.controller.abort();
+        state.resumeSearch = null;
         snapshot = {
             snapshotId: myRevision,
             revision: myRevision,
@@ -377,8 +355,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             lastPayload: undefined,
             activitySeq: new Map(),
             lightSignature: undefined,
-            shellSearchFacts,
-            pendingShellReads,
+            searchIncomplete: gather.degraded,
             prewarm,
             records: recordById,
             destroyed: false,
@@ -395,6 +372,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         snapshot.remaining?.abort();
         delete snapshot.remaining;
         delete snapshot.loadRemaining;
+        if (snapshot.revision !== myRevision)
+            state.resumeSearch?.controller.abort();
         snapshot.revision = myRevision;
         snapshot.frameRevision = myFrame;
         // 只在帧被接受后写：被丢弃的构建不得把它的新会话位置变成缓存。
@@ -402,8 +381,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         snapshot.pinOrder = pinnedOrder;
         snapshot.archivedIds = archivedNow;
         snapshot.lastCandidates = candidates;
-        snapshot.shellSearchFacts = shellSearchFacts;
-        snapshot.pendingShellReads = pendingShellReads;
+        snapshot.searchIncomplete = gather.degraded;
         snapshot.records = recordById;
     }
     // 打开寿命登记（snapshotId = 本次打开第一帧的 revision，重推
@@ -442,6 +420,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     if (scope.worktreeScopeReason !== undefined) {
         payload.worktreeScopeReason = scope.worktreeScopeReason;
     }
+    if (snapshot.searchIncomplete)
+        payload.searchIncomplete = true;
     if (gather.remaining && logger)
         payload.remainingState = 'loading';
     if (previous?.lastPayload?.remainingState && gather.degraded)
@@ -485,8 +465,6 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
                     gather: all,
                     scope: locations,
                     activity: activitySeqBySession,
-                    shellFacts: shellSearchFacts,
-                    shellReads: pendingShellReads,
                     snapshot: opened,
                     records: snapshot.records,
                 });
@@ -543,6 +521,7 @@ export async function requestResumePickerLoadAll(state, logger, action) {
     // Loading or already loaded: a repeated request changes nothing.
     if (snapshot.loadRemaining === undefined || snapshot.remaining !== undefined)
         return;
+    state.resumeSearch?.controller.abort();
     // A retry after a failed load: transition the visible state back to loading
     // (fresh frame token) so a second failure is visible and Rust leaves the
     // failed state.
@@ -931,88 +910,43 @@ function requestResumePickerRefresh(state, kind) {
             requestResumePickerRefresh(state, queued);
     });
 }
-/**
- * 回推一帧 `resume_search_results`（控制事件；只在 TUI 就绪且未销毁时发）。
- * `items` 只注解 Rust 已持有的行（未知 id 由 Rust 丢弃），`building`/`error`
- * 是两段状态位：前者渲染 loading，后者给一句中性说明并让本地标题过滤兜底。
- */
-export function pushResumeSearchResults(state, payload) {
-    if (state.disposed || !state.tuiReady)
-        return;
-    pushControlNew(state, {
-        seq: RESYNC_CONTROL_SEQ,
-        kind: 'resume_search_results',
-        payload: payload,
-        control: true,
-    });
-}
-/**
- * 官方全文搜索一趟。语义与降级：
- *
- * - `ctx.sessionQuery.searchSessions({ query, limit }, { signal })` 是官方
- *   opt-in 面（我们的 bundle patch 把它从 `openAt: never` 打开成
- *   `first-search` + durable path）；命中压成 `{ sessionId, snippet }`；
- * - 结果必须与当前 (query, revision) 同源，否则丢弃（面板已重推/查询已换）；
- * - 任何失败（服务缺失、搜索被禁用、后端报错、abort）→ 回一帧带 `error` 的
- *   空结果：Rust 继续用本地标题过滤，绝不因为搜索坏了让列表消失。
- */
-export async function runResumeSearch(ctx, state, logger, query, revision, signal, shellFacts = liveResumeSnapshot(state)?.shellSearchFacts) {
+export async function runResumeSearch(ctx, state, action) {
     const snapshot = liveResumeSnapshot(state);
-    const sourceFrameRevision = snapshot?.frameRevision;
-    const pending = snapshot?.pendingShellReads;
-    const target = snapshot?.shellSearchFacts;
-    const finish = (payload) => {
-        if (signal.aborted)
-            return;
-        if (!isCurrentResumeSearch(state.resumeSearch, { query, revision }))
-            return;
-        pushResumeSearchResults(state, { query, revision, sourceFrameRevision, ...payload });
-    };
-    const queryService = ctx.get('sessionQuery');
-    if (queryService === undefined || typeof queryService.searchSessions !== 'function') {
-        // 组合里没有搜索服务：本地标题过滤是唯一路径（明确说出来，不静默）。
-        finish({ items: [], error: t('resume.search.unavailable') });
+    const { revision, snapshotId, searchScope } = action;
+    if (!snapshot || state.disposed || !state.tuiReady || snapshotId !== snapshot.snapshotId
+        || revision !== snapshot.revision || typeof action.query !== 'string'
+        || !Array.isArray(searchScope?.includeSessionIds))
         return;
-    }
-    try {
-        // 自动翻页：把 `nextCursor` 翻完（或到上限），结果始终是一帧完整结果。
-        const items = [];
-        let cursor;
-        let pages = 0;
-        do {
-            const page = await queryService.searchSessions({ query, limit: RESUME_SEARCH_LIMIT, ...(cursor === undefined ? {} : { cursor }) }, { signal });
-            items.push(...toResumeSearchItems(page?.items ?? []));
-            cursor = typeof page?.nextCursor === 'string' && page.nextCursor.length > 0 ? page.nextCursor : undefined;
-            pages += 1;
-        } while (cursor !== undefined && items.length < RESUME_SEARCH_MAX_ITEMS);
-        // Official pages are complete here. Only this successful path may merge
-        // the local Shell supplement; an official failure/abort stays an empty
-        // error frame and is never masked by local hits.
-        if (target && pending && shellFacts === target) {
-            for (const id of pending) {
-                signal.throwIfAborted();
-                try {
-                    const { log } = await readValidatedLog(ctx, SessionId(id), signal);
-                    signal.throwIfAborted();
-                    target.set(id, shellSearchFactsOf(log.events));
-                    pending.delete(id);
-                }
-                catch {
-                    signal.throwIfAborted();
-                    // A vanished or unreadable shell row cannot discard the official hits.
-                }
-            }
-        }
-        const merged = mergeShellSearchHits(items, shellFacts, query);
-        finish({ items: merged });
-        logger.info(`[dsh-build-tui] resume search "${query}" → ${merged.length} hit(s) in ${pages} page(s)${cursor !== undefined ? ' (capped)' : ''}`);
-    }
-    catch (error) {
-        if (signal.aborted)
+    const { queryRevision, scopeRevision, sourceFrameRevision } = searchScope;
+    if (![queryRevision, scopeRevision, sourceFrameRevision].every(n => Number.isSafeInteger(n) && n >= 0)
+        || sourceFrameRevision > snapshot.frameRevision)
+        return;
+    const previous = state.resumeSearch;
+    if (previous && (queryRevision < previous.queryRevision || scopeRevision < previous.scopeRevision
+        || sourceFrameRevision < previous.sourceFrameRevision
+        || (queryRevision === previous.queryRevision && scopeRevision === previous.scopeRevision)))
+        return;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    state.resumeSearch = { queryRevision, scopeRevision, sourceFrameRevision, controller };
+    const query = action.query.trim();
+    let resultFrameRevision = 0;
+    const publish = (result) => {
+        if (state.disposed || !state.tuiReady || controller.signal.aborted || state.resumeSearch?.controller !== controller
+            || snapshot !== liveResumeSnapshot(state) || snapshot.revision !== revision)
             return;
-        logger.warn(`[dsh-build-tui] resume search failed: ${error instanceof Error ? error.message : String(error)}`);
-        finish({ items: [], error: t('resume.search.failed') });
-    }
+        pushControlNew(state, {
+            seq: RESYNC_CONTROL_SEQ, kind: 'resume_search_results', control: true,
+            payload: { query, revision, snapshotId, queryRevision, scopeRevision, sourceFrameRevision,
+                resultFrameRevision: ++resultFrameRevision, ...result },
+        });
+    };
+    if (!query)
+        return publish({ items: [] });
+    if (searchScope.waitingForScope)
+        return publish({ items: [], error: t('resume.search.scope') });
+    const ids = searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds);
+    await streamResumeSearch(ctx, query, ids, snapshot.searchIncomplete, controller.signal, publish);
 }
 /** The host activity families a `WorkspaceActiveSessionError` carries. */
 function activityKindsOf(error) {
@@ -1191,10 +1125,7 @@ export function resumeGuardHint(ctx, state) {
         // 函数 `durableTurnBlocksSwitch` 仍被切换/队列读面消费，输入照折。
         durableTurnOpen: durableTurnBlocksSwitch(entry?.session.snapshotEvents() ?? [], entry?.durableTurnLoadWatermark ?? 0),
         runningBackgroundJobs,
-        // （修正）：queueSize 是切换守卫的
-        // fail-safe 输入，不是显示字段——必须按快照全量计数。
-        // held-only 口径只用于 Rust「队列 N」chip（显示面）。
-        queueSize: projectionFor(state).snapshot(agent, state.submitLane).length,
+        queueSize: projectionFor(state).pendingCount(agent, state.submitLane),
         pendingApprovals: entry?.approvalAnswerer?.pendingCount() ?? 0,
         pendingQuestions: entry?.questionBridge?.pendingCount() ?? 0,
         transitionInProgress: state.transitionCoordinator.inProgress,

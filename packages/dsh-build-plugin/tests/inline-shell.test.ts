@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Context, type Logger } from '@deepseek-ai/cordis';
-import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm';
+import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import { testSession } from './helpers/session.js';
-import { restorePendingShellResults, savePendingShellResults } from '../src/runtime/shell-exit.js';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
+import { hasShellRecord, pendingShellCheckpoint } from '../src/runtime/shell-exit.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ShellExecRequest, ShellExecSpec, ShellRunResult } from '@deepseek-ai/dsh-shell';
 import {
@@ -236,35 +237,20 @@ test('reports a synchronous inbox write failure without losing the execution res
   assert.match(h.warnings[0] ?? '', /fixture rejected inbox write/);
 });
 
-test('normal quit hands off only pending Shells and honors each restored message identity', async t => {
+test('an old checkpoint protects a Shell draft without authorizing a new delivery', async t => {
   const h = makeHarness();
   await h.run('first');
-  await h.run('second');
-  const ordinary = createUserMessage({ content: [], source: { kind: 'user' } });
+  const message = h.injected[0]!;
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   const session = await testSession(ctx, 'shell-exit');
-  const nextStep = [h.injected[0]!, ordinary, h.injected[1]!];
-  const insert = (message: UserMessage, start: number) => session.append('agent/inbox/spliced', {
-    target: 'next-step', start, inserted: [message],
-  });
-  const agent = { session, inbox: { nextStep, nextTurn: [] }, inject(message: UserMessage) {
-    insert(message, nextStep.length);
-    nextStep.push(message);
-  } } as unknown as Agent;
-  nextStep.forEach(insert);
-  savePendingShellResults(agent);
+  session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] });
+  appendPluginRecord(session, 'plugin:dsh-build/pending-shell', [message.id]);
   session.append('agent/inbox/spliced', { target: 'next-step', start: 0,
-    removedCount: nextStep.length, inserted: [], outcome: 'canceled' });
-  nextStep.length = 0;
-  // A previous recovery inserted just the first message before interruption.
-  agent.inject(h.injected[0]!);
-  restorePendingShellResults(agent, session.snapshotEvents());
-  assert.deepEqual(nextStep, h.injected);
-  // A host claim can end before user/message admission. It still consumes the input.
-  session.append('agent/inbox/spliced', { target: 'next-step', start: 0,
-    removedCount: nextStep.length, inserted: [] });
-  nextStep.length = 0;
-  restorePendingShellResults(agent, session.snapshotEvents());
-  assert.deepEqual(nextStep, []);
+    removedCount: 1, inserted: [], outcome: 'canceled' });
+  const history = session.snapshotEvents();
+  assert.equal(hasShellRecord(history), true);
+  assert.deepEqual(pendingShellCheckpoint(history, 0)?.data, [message.id]);
+  assert.equal(pendingShellCheckpoint(history, history.length), undefined);
+  assert.equal(session.seq, history.length);
 });

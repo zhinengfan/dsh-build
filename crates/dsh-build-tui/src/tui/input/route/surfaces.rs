@@ -138,6 +138,15 @@ pub(super) fn handle_work_surfaces_and_queue(
                 model.dirty = true;
                 return KeyDisposition::Consumed;
             }
+            if key.kind != KeyEventKind::Press
+                && matches!(
+                    (key.code, key.modifiers),
+                    (KeyCode::Char('r'), KeyModifiers::NONE)
+                        | (KeyCode::Char('x'), KeyModifiers::CONTROL)
+                )
+            {
+                return KeyDisposition::Consumed;
+            }
             let action = model.queue_mut().handle_key(key);
             if let Some((title, body)) = model.queue_mut().take_view_request() {
                 model.presentation_mut().open_text_viewer(title, body);
@@ -267,7 +276,7 @@ pub(super) fn handoff_tab_to_visible_queue(
     {
         return KeyDisposition::Pass;
     }
-    if !model.queue_open() || model.queue().items().is_empty() {
+    if !model.queue_open() || model.queue().active_len() == 0 {
         return KeyDisposition::Pass;
     }
     model.open_queue();

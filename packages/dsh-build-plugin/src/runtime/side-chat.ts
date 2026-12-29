@@ -205,7 +205,7 @@ export class SideChats {
     const existing = (await query.listSessions())
       .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id))
       .sort((a, b) => b.header.createdAt - a.header.createdAt)[0];
-    if (existing) side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id, true);
+    if (existing) side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id);
   }
 
   private async mount(parent: Agent, side: Side) {
@@ -393,10 +393,14 @@ export class SideChats {
     }
   }
 
-  async stopForExit(cause: Parameters<Agent['cancel']>[0]) {
-    await Promise.all([...this.sides.values()].map(async side => {
+  async stopForExit(cause: Parameters<Agent['cancel']>[0], handles: Set<AgentHandle>) {
+    const results = await Promise.allSettled([...this.sides.values()].map(async side => {
       side.draftQuery?.abort();
-      await side.lane;
+      try {
+        await side.lane;
+      } finally {
+        if (side.handle) handles.add(side.handle);
+      }
       if (side.pane) {
         side.pane.inputStopped = true;
         await side.pane.submitLane.whenIdle();
@@ -409,5 +413,7 @@ export class SideChats {
       // Keep the live session in the host store for the common flush/read-back barrier.
     }));
     this.sides.clear();
+    const failures = results.filter(result => result.status === 'rejected');
+    if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Side cleanup failed');
   }
 }

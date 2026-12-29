@@ -23,6 +23,18 @@ pub(crate) struct TeamWorkspace {
 }
 
 impl TeamWorkspace {
+    pub(crate) fn draft_sessions(&self, ids: &mut Vec<String>) {
+        for (id, view) in &self.members {
+            if view.submitted_draft.is_some()
+                || !view.textarea.text().is_empty()
+                || !view.model.image_chips().is_empty()
+            {
+                ids.push(id.clone());
+            }
+            ids.extend(view.model.recovery.draft_sessions(None));
+        }
+    }
+
     pub(crate) fn draft_for<'a>(
         &'a mut self,
         root: &'a mut TimelineModel,

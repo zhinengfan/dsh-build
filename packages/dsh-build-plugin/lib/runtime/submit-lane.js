@@ -1,23 +1,17 @@
 /**
- * dsh-build — serialized submit lane.
- *
- * The Rust TUI emits `submit` actions; image submits must first run official
- * DSH admission (`admitEncodedImages`), which is asynchronous. DSH queues
- * followups in CALL order, so a detached image admission lets a later text
- * submit call `agent.followup` first — the later prompt precedes the image
- * prompt, and multiple image submits can likewise reorder by admission
- * completion. This lane funnels EVERY user-message submit through one FIFO:
- * each task starts only after the previous one fully settled (for image
- * submits: admission completed AND the message content handed to
- * `agent.followup`), so followup call order is exactly action order.
- */
-/**
  * Serialized FIFO of one-shot submit tasks. `enqueue` never rejects the
  * caller and never wedges the lane: a throwing task is reported and the next
  * task still runs.
  */
 export class SubmitLane {
     tail = Promise.resolve();
+    stops = new WeakMap();
+    stopEpoch(agent) {
+        return this.stops.get(agent) ?? 0;
+    }
+    markStopped(agent) {
+        this.stops.set(agent, this.stopEpoch(agent) + 1);
+    }
     tracked = new Map();
     /**
      * Schedule `task` after every previously-enqueued task settled.
@@ -26,7 +20,7 @@ export class SubmitLane {
      *   session that is now disposed / stopped / replaced is DROPPED instead of
      *   firing against a stale agent (teardown or a session switch in flight).
      * - `task` may be async; the lane waits for it (an image submit must not
-     *   release the slot before `followup` was called).
+     *   release the slot before admission and delivery finish).
      * - `onError` receives task failures (logged by the caller; never surfaces
      *   to the TUI or the terminal streams).
      * `onDrop` (optional): called exactly once when the task is dropped

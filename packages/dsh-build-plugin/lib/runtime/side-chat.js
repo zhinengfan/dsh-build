@@ -207,7 +207,7 @@ export class SideChats {
             .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id))
             .sort((a, b) => b.header.createdAt - a.header.createdAt)[0];
         if (existing)
-            side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id, true);
+            side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id);
     }
     async mount(parent, side) {
         const handle = side.handle;
@@ -426,10 +426,16 @@ export class SideChats {
             }
         }
     }
-    async stopForExit(cause) {
-        await Promise.all([...this.sides.values()].map(async (side) => {
+    async stopForExit(cause, handles) {
+        const results = await Promise.allSettled([...this.sides.values()].map(async (side) => {
             side.draftQuery?.abort();
-            await side.lane;
+            try {
+                await side.lane;
+            }
+            finally {
+                if (side.handle)
+                    handles.add(side.handle);
+            }
             if (side.pane) {
                 side.pane.inputStopped = true;
                 await side.pane.submitLane.whenIdle();
@@ -443,6 +449,9 @@ export class SideChats {
             // Keep the live session in the host store for the common flush/read-back barrier.
         }));
         this.sides.clear();
+        const failures = results.filter(result => result.status === 'rejected');
+        if (failures.length)
+            throw new AggregateError(failures.map(result => result.reason), 'Side cleanup failed');
     }
 }
 //# sourceMappingURL=side-chat.js.map

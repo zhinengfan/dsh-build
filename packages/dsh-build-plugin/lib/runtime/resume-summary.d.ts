@@ -3,7 +3,6 @@ import { SessionId, type Session, type SessionEvent } from '@deepseek-ai/dsh-ses
 import { type SessionObservation } from '@deepseek-ai/dsh-session-query';
 import { type ReadonlySessionData } from '@deepseek-ai/dsh-session-data';
 import { type PersistedSessionRecord, type PickerGatherOptions, type PickerLogFold } from '../session-picker.js';
-import { type ShellSearchFact } from './resume-search.js';
 import type { CatalogSnapshot, SessionCatalog } from './session-catalog.js';
 export interface ResumeSummary extends PickerLogFold {
     activitySeq: number;
@@ -74,7 +73,6 @@ export declare function readValidatedLog(ctx: Context, sessionId: SessionId, sig
 }>;
 export declare function observePickerSession<T>(ctx: Context, id: SessionId, signal: AbortSignal | undefined, read: (observation: SessionObservation) => T | Promise<T>): Promise<T>;
 export declare function readPickerLog(ctx: Context, id: string, record: PersistedSessionRecord, signal?: AbortSignal, proof?: PhysicalReadProof): Promise<PickerLog>;
-/** Startup and the picker share one fold and one cache. Search text stays
- * in the open panel only. A warm summary can defer that text until search. */
-export declare function pickerReaders(ctx: Context, catalog: SessionCatalog, opened: CatalogSnapshot, note: (id: string, summary: ResumeSummary, facts?: readonly ShellSearchFact[], record?: PersistedSessionRecord) => void): Pick<PickerGatherOptions, 'listPersisted' | 'listLive' | 'foldPersisted'>;
+/** Startup and the picker share the same metadata cache. */
+export declare function pickerReaders(ctx: Context, catalog: SessionCatalog, opened: CatalogSnapshot, note: (id: string, summary: ResumeSummary, record?: PersistedSessionRecord) => void): Pick<PickerGatherOptions, 'listPersisted' | 'listLive' | 'foldPersisted'>;
 export {};
