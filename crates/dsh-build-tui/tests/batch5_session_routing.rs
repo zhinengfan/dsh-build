@@ -109,7 +109,7 @@ fn cross_flow_background_stream_never_changes_current_projection() {
         ingress.push(addressed(1, kind::ASSISTANT_MESSAGE, "session-a", "A-答一")),
         PushOutcome::Accepted
     );
-    // The durable audit moves the watermark. Only the live controls mount cards.
+    // The log advances the watermark. Only the live controls mount cards.
     assert_eq!(
         ingress.push(
             PresentationEvent::new(

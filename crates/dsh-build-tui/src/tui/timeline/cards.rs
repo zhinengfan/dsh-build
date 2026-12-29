@@ -13,8 +13,8 @@ impl TimelineModel {
         self.questions.clear();
     }
 
-    /// Audit entries are durable and carry a different ID. Only a live
-    /// control belonging to this window can create or settle a card.
+    /// Only a live control belonging to this window can create or settle a card.
+    /// The durable approval records use a separate ID.
     pub(super) fn apply_interaction(&mut self, ev: &PresentationEvent, minimal: bool) -> bool {
         if !ev.is_control()
             || !matches!(

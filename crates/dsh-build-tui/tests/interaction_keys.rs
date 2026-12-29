@@ -288,8 +288,7 @@ fn question_multi_select_space_toggles_then_enter_previews_the_selection() {
     assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
     assert!(model.has_pending_questions());
-    // Enter selects the cursored option (already checked here) and, on the
-    // last item, opens the whole batch for review.
+    // Enter keeps both selections in the preview.
     let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().unwrap();

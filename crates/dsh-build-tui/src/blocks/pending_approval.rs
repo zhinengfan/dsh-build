@@ -1,7 +1,7 @@
 use ratatui::text::Line;
 use std::sync::Arc;
 
-/// One live approval. Neither the audit ID nor the tool name is a callback key.
+/// One live approval. The local request ID identifies the callback.
 #[derive(Debug)]
 pub(crate) struct PendingApproval {
     pub(crate) binding: crate::dto::RequestBinding,

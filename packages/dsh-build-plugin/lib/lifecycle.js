@@ -1116,7 +1116,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             pushControlNew(state, presets);
         logger.info(logLine);
         recordReplayDelivery();
-        // Replay has audit records, never live callbacks.
+        // Reattach the active prompts after replaying the log.
         entry.approvalAnswerer?.repushPending();
         entry.questionBridge?.repushPending();
         if (firstBind && pendingShellCheckpoint(replaySourceEvents, agent.session.inheritedEventCount)) {

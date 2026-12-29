@@ -65,7 +65,7 @@ const KIND_MAP: Readonly<Record<string, PresentationKind>> = {
   [SHELL_EXIT_RECORD]: 'session_meta',
   [SIDE_CLOSED_RECORD]: 'session_meta',
   'approval/asked': 'approval_request',
-  // Audit IDs pair log records only. Live callbacks travel on the control channel.
+  // These IDs pair log records only. Live callbacks travel on the control channel.
   'approval/decided': 'approval_decided',
   // DSH-owned provider retry lifecycle: Rust only projects the
   // runtime state; it never implements retry/backoff policy.

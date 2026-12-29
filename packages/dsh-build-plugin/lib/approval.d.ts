@@ -1,6 +1,6 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { EntryAddress, PresentationEvent, TuiAction } from './types.js';
-/** The host never hands the approval/asked audit ID to this waterfall.
+/** The host keeps the approval/asked ID separate from this waterfall.
  * Even repeated calls without a callId have distinct callbacks and signals. */
 export declare class ApprovalAnswerer {
     private readonly owner;

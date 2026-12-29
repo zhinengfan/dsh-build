@@ -9,7 +9,7 @@ interface PendingApproval {
   finish(outcome: ApprovalOutcome): void;
 }
 
-/** The host never hands the approval/asked audit ID to this waterfall.
+/** The host keeps the approval/asked ID separate from this waterfall.
  * Even repeated calls without a callId have distinct callbacks and signals. */
 export class ApprovalAnswerer {
   private readonly pending = new Map<string, PendingApproval>();

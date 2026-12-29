@@ -1,5 +1,5 @@
 import { bindRequest, matchesRequest, requestControl } from './runtime/window-control.js';
-/** The host never hands the approval/asked audit ID to this waterfall.
+/** The host keeps the approval/asked ID separate from this waterfall.
  * Even repeated calls without a callId have distinct callbacks and signals. */
 export class ApprovalAnswerer {
     owner;
