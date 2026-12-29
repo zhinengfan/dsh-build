@@ -6,7 +6,7 @@ import type { EventBatcher } from '../batcher.js';
 import type { SubmitLane } from '../runtime/submit-lane.js';
 import type { AgentTransitionCoordinator } from '../runtime/agent-transition.js';
 import type { SubmissionQueueProjection } from '../runtime/submission-queue.js';
-import type { DisplayWindow, NativeBinding, TuiAction } from '../types.js';
+import type { BoundWindow, EntryAddress, NativeBinding, TuiAction } from '../types.js';
 import type { JobOutputThrottleSetting, SessionStartupSetting, StartupModeSetting, ThinkingDefault } from '../config/schema.js';
 import type { DisplayEffective } from '../config/display-catalog.js';
 import type { LanguageSetting } from '../config/language.js';
@@ -60,9 +60,8 @@ export interface OpenCommittedReceipt {
  * 整体留驻，直到显式停止/归档或进程退出。`RuntimeState` 上
  * 不再有这些字段的扁平副本；`activeSessionId` 只是当前窗口的**选择器**。
  */
-export interface LiveSessionEntry {
-    /** Plain-string session id（`String(session.id)`；branded SessionId 不进键）。 */
-    sessionId: string;
+export interface LiveSessionEntry extends EntryAddress {
+    readonly submissions: import('./submission-receipt.js').SubmissionLedger;
     session: Session;
     handle: AgentHandle;
     /**
@@ -280,6 +279,8 @@ export interface RuntimeState {
      * 同源；旧 revision 的结果直接丢弃（面板已换内容）。
      */
     resumePickerRevision: number;
+    /** One list read, cancellable even before the first snapshot exists. */
+    resumeFrameRead?: AbortController;
     /**
      * `/resume` 面板的**帧新鲜度**令牌（每次推送自增，后台刷新也推进）。
      * 与 `resumePickerRevision`（动作/搜索令牌）分开：后台刷新不推进动作令牌，
@@ -321,7 +322,7 @@ export interface RuntimeState {
     /** one shared single-active-agent transition coordinator. */
     transitionCoordinator: AgentTransitionCoordinator<AgentHandle, AgentHandle>;
     /** Last window accepted by native. A preparing bind can change activeSessionId first. */
-    deliveredWindow: DisplayWindow | null;
+    deliveredWindow: BoundWindow | null;
     /** True while an in-process session switch (resume-apply) is running. */
     restartBusy: boolean;
     inputStopped: boolean;

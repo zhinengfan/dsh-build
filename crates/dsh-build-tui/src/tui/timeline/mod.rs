@@ -191,6 +191,7 @@ impl TimelineModel {
             transcript: None,
             transcript_open: false,
             session_id: None,
+            instance: None,
             generation: None,
             turn_clock: TurnClock::default(),
             cancelling: false,

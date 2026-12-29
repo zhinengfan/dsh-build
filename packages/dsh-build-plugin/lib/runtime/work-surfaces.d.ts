@@ -1,3 +1,4 @@
+import type { ReceiptSink } from './submission-receipt.js';
 import { type TeamProjection, type TeamSurface } from './team-session.js';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -218,7 +219,6 @@ export declare class WorkSurfaceBridge {
     private readonly memberQueue;
     private teamSaving;
     private teamSaveError;
-    private readonly memberSends;
     private refreshOwed;
     private readonly abort;
     private readonly disposers;
@@ -338,7 +338,7 @@ export declare class WorkSurfaceBridge {
     private flushJobOutput;
     private exactRoot;
     memberQuoteEvent(child: string, seq: number): Promise<SessionEvent | undefined>;
-    memberAction(action: MemberAction): Promise<void>;
+    memberAction(action: MemberAction, settle?: ReceiptSink): Promise<void>;
     private memberReceipt;
     private isExternalReceipt;
     private pushMemberQueue;

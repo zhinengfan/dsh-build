@@ -1,4 +1,4 @@
-import { type SubmissionSource } from '../runtime/submission-receipt.js';
+import { type ReceiptSink, type SubmissionSource } from '../runtime/submission-receipt.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { type SelectedFile } from '../runtime/command-attachments.js';
@@ -11,7 +11,7 @@ import { type RuntimeState } from '../runtime/state.js';
  * capability gating, queue projection and accepted/rejected receipts cannot
  * diverge.
  */
-export declare function submitOrdinaryUserMessage(ctx: Context, state: RuntimeState, logger: Logger, agent: Agent | null, text: string, images: SubmitImagePayload[], actionSubmissionId: string | undefined, scope: 'queue' | 'steer' | undefined, files?: readonly SelectedFile[], source?: SubmissionSource, admitted?: number): void;
+export declare function submitOrdinaryUserMessage(ctx: Context, state: RuntimeState, logger: Logger, agent: Agent | null, text: string, images: SubmitImagePayload[], actionSubmissionId: string | undefined, scope: 'queue' | 'steer' | undefined, files?: readonly SelectedFile[], source?: SubmissionSource, admitted?: number, receipt?: ReceiptSink): void;
 export declare function handleSubmitAction(ctx: Context, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): boolean;
 type Quote = Extract<TuiAction, {
     type: 'message-quote';

@@ -1,18 +1,8 @@
 import type { ThemeSetting } from "./config/theme.js";
 /**
- * dsh-build — binding contract types (TS half of the wire contract).
- *
- * These types are the JS side of the agreed in-process binding contract
- * (see docs/architecture.md#语言边界 and the
- * The Rust crate `dsh-build-tui` must match them exactly:
- *
- *   startTui({ initialEvents, onAction }): void
- *   pushEvents(events): void
- *   disposevoid
- *
- * PresentationEvent = { seq, kind, payload, control? }
- * TuiAction       = { type:'submit', text, images? } | { type:'cancel' } | { type:'quit' }
- *                 | { type:'resize', cols, rows }  (merge-extensible; see TuiAction)
+ * PresentationEvent and TuiAction are the two directions of the in-process
+ * bridge. NativeBinding is the plugin-facing interface. NativeAddon in
+ * native.ts adds the protocol handshake and one target per control batch.
  */
 
 import type { SelectedFile } from './runtime/command-attachments.js';
@@ -675,11 +665,27 @@ export function maxActivitySeqOf(events: readonly ActivityEventLike[]): number |
   return max;
 }
 
-/** Actions the Rust TUI may emit back into Cordis. */
+/** History replay and preview address. */
 export interface DisplayWindow {
   sessionId: string;
   generation: number;
 }
+
+export interface EntryAddress {
+  readonly sessionId: string;
+  readonly instance: string;
+}
+
+/** History uses DisplayWindow. Actions and control batches also name the live handle. */
+export type BoundWindow = DisplayWindow & EntryAddress;
+export type View = BoundWindow & { pane: 'main' | 'side' | 'member' };
+
+export type RequestBinding = EntryAddress & {
+  kind: 'approval' | 'question' | 'plan-review';
+  requestId: string;
+  revision: number;
+  callId?: string;
+};
 
 export type ModelPickerScope = 'session' | 'profile';
 
@@ -698,7 +704,12 @@ export type ConfigSaveScope = {
 
 export type ExitDrafts = { draftSessions?: string[]; draftRevision?: number; draftSignature?: string };
 
-export type TuiAction = PaneAction & { sideWindow?: { parent: string; generation: number; child?: string } };
+export type TuiAction = PaneAction & {
+  origin?: View;
+  /** Only a submission has attempts. Queue row ids name existing messages. */
+  attempt?: number;
+  sideWindow?: { parent: string; generation: number; child?: string; opening?: string };
+};
 
 export type MessageQuote = {
   type: 'message-quote'; text: string; sessionId: string; fromSeq: number;
@@ -876,21 +887,22 @@ type PaneAction =
    */
   | { type: 'login-close'; revision: number }
   /** Approval answer: `approvalKey` echoes the pending approval node. */
-  | { type: 'approve'; approvalKey: string }
-  | { type: 'deny'; approvalKey: string }
+  | { type: 'approve'; approvalKey: string; requestId?: string; revision?: number }
+  | { type: 'deny'; approvalKey: string; requestId?: string; revision?: number }
   /**
    * Approval request cancellation (grok permission-prompt Ctrl+C): the
    * bridge resolves the request with DSH `'cancelled'` — the tool is denied
    * with an approval-cancelled reason while the turn keeps going.
    */
-  | { type: 'approval-cancel'; approvalKey: string }
+  | { type: 'approval-cancel'; approvalKey: string; requestId?: string; revision?: number }
   /** Ask-User-Question answer: one answer item per question. */
   | {
       type: 'question-answer';
       requestId: string;
+      revision?: number;
       answers: Array<{ id: string; selected: string[]; custom?: string }>;
     }
-  | { type: 'plan-review-decision'; requestId: string; sessionId: string; generation: number;
+  | { type: 'plan-review-decision'; requestId: string; sessionId: string; generation: number; revision?: number;
       value: 'approve' | 'continue' | 'close'; text?: string; approvalKey?: string }
   /**
    * Slash-command execution: the typed line starting with `/`.
@@ -951,8 +963,10 @@ type PaneAction =
    * 做 fail-closed 重验证；缺章仅容忍于「从未发过 session_reset 且 generation
    * 仍为 0」的直启窗口。
    */
-   | {
+  | {
       type: 'fork-apply';
+      /** Explicit timeline cut. Slash commands and rewind have their own selection rules. */
+      scope?: 'timeline';
       boundary?: number;
       sessionId?: string;
       generation?: number;
@@ -1291,7 +1305,7 @@ export interface LoginAttemptPayload {
   };
 }
 
-/** Runtime surface of the compiled napi module (must match Rust exports exactly). */
+/** In-process adapter. The native boundary adds one control header per batch. */
 export interface NativeBinding {
   startTui(options: {
     initialEvents: PresentationEvent[];

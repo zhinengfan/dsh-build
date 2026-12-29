@@ -1055,10 +1055,7 @@ pub fn composer_submit_action(
         if command.trim().is_empty() {
             command.clear();
         }
-        static NEXT_SHELL_SUBMISSION: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT_SHELL_SUBMISSION.fetch_add(1, Ordering::Relaxed);
-        let submission_id = format!("shell-{}-{sequence}", std::process::id());
+        let submission_id = crate::dto::next_submission_id("shell");
         let session_id = model.session_id.clone();
         // Keep the exact source draft for a rejected submission. Image chips
         // stay in the composer and never travel to the terminal.
@@ -1155,9 +1152,7 @@ pub fn composer_submit_action(
     model.reference_chips.clear();
     model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
     if images.is_empty() && files.is_empty() {
-        static SUBMISSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = SUBMISSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let submission_id = format!("text-{}-{sequence}", std::process::id());
+        let submission_id = crate::dto::next_submission_id("text");
         model.note_text_submit(submission_id.clone(), raw);
         model.attach_pending_references(&submission_id, references);
         let mut action = TuiAction::submit(outgoing);
@@ -1167,33 +1162,13 @@ pub fn composer_submit_action(
     }
     // 握手 pending 副本。submissionId 在 DSH 回执里回显，TUI 用它识别
     // 「这条 ack/reject 是给我这条 pending 的」。
-    let submission_id = format!(
-        "img-{}-{}",
-        model.image_counter,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0)
-    );
+    let submission_id = crate::dto::next_submission_id("img");
     model.note_image_submit(submission_id.clone(), raw, chips_snapshot);
     model.attach_pending_references(&submission_id, references);
     let mut action = TuiAction::submit_with_images(outgoing, images, Some(submission_id));
     action.files = (!files.is_empty()).then_some(files);
     action.session_id = model.session_id().map(str::to_owned);
     Some(action)
-}
-
-/// command submission identity. Kept on the input side: the recovery
-/// domain records the pending copy under the id this adapter generates.
-fn command_submission_id() -> String {
-    format!(
-        "cmd-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    )
 }
 
 fn head_command_token(line: &str) -> Option<&str> {
@@ -1297,10 +1272,11 @@ fn submit_composer_command(
     }
     let raw = textarea.text().to_string();
     model.note_composer_edit();
-    let submission_id = command_submission_id();
+    let mut action = TuiAction::command_submit(&line);
+    let submission_id = action.submission_id.as_ref()?;
     let images =
         model.note_command_submission(&raw, submission_id.clone(), textarea, !files.is_empty());
-    model.attach_pending_references(&submission_id, references);
+    model.attach_pending_references(submission_id, references);
     textarea.set_text("");
     model.reference_chips.clear();
     model.menu = None;
@@ -1309,10 +1285,8 @@ fn submit_composer_command(
         model.record_command_mru(name);
     }
     model.arm_pending_input_ownership_if_takes_over(&line);
-    let mut action = TuiAction::command_submit(line);
     action.images = images.filter(|images| !images.is_empty());
     action.files = (!files.is_empty()).then_some(files);
-    action.submission_id = Some(submission_id);
     action.session_id = model.session_id().map(str::to_owned);
     Some(action)
 }

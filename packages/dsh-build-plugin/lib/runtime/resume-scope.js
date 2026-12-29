@@ -130,7 +130,7 @@ export function resumeGitFacts(row) {
 export async function resolveResumeScopes(options) {
     const currentRaw = options.currentCwd?.trim();
     const rowRaws = options.rows.map((row) => row.cwd?.trim() ?? '');
-    const identities = await options.resolver.resolveMany([...rowRaws.filter((raw) => raw.length > 0), ...(currentRaw ? [currentRaw] : [])], options.deadlineMs, options.phase);
+    const identities = await options.resolver.resolveMany([...rowRaws.filter((raw) => raw.length > 0), ...(currentRaw ? [currentRaw] : [])], options.deadlineMs, options.phase, options.signal);
     const current = currentRaw !== undefined && currentRaw.length > 0 ? identities.get(currentRaw) : undefined;
     const scope = currentScopeOf(currentRaw, current);
     const locations = options.rows.map((_row, index) => {

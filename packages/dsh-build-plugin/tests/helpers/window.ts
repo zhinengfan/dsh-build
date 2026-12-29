@@ -6,6 +6,8 @@
  * entry through the same exported table + read-view seam, so a fixture exercises
  * the production ownership path rather than a parallel state shape.
  */
+import { randomUUID } from 'node:crypto';
+import { SubmissionLedger } from '../../src/runtime/submission-receipt.js';
 import type { AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
@@ -116,6 +118,8 @@ export function bindTestWindow(state: RuntimeState, fields: TestWindowFields = {
     const effectiveHandle = legacyHandle ?? ({ async dispose() {}, agent: { session: effectiveSession, cancel() {}, whenIdle: async () => {} } } as unknown as AgentHandle);
     entry = {
       sessionId,
+      instance: randomUUID(),
+      submissions: new SubmissionLedger(),
       session: effectiveSession,
       handle: effectiveHandle,
       modelSelectionIntent: 0,
@@ -167,6 +171,9 @@ export function bindTestWindow(state: RuntimeState, fields: TestWindowFields = {
     if (fields[key] !== undefined) (entry as unknown as Record<string, unknown>)[key] = fields[key];
   }
   state.activeSessionId = sessionId;
+  if (state.deliveredWindow?.sessionId === sessionId && state.deliveredWindow.instance === undefined) {
+    state.deliveredWindow = { ...state.deliveredWindow, instance: entry.instance };
+  }
   installWindowReadViews(state);
   return entry;
 }

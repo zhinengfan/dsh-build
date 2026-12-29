@@ -162,7 +162,7 @@ impl TimelineModel {
         let loading = self.resume_loading.take();
         self.reset_session_projection();
         self.resume_loading = loading;
-        self.adopt_session_identity(Some(incoming.to_owned()));
+        self.adopt_session_identity(Some(incoming.to_owned()), None);
         self.generation = Some(incoming_generation);
         self.presentation.set_session_id(self.session_id.clone());
         self.presentation.begin_history_fold();
@@ -313,7 +313,7 @@ impl TimelineModel {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 self.reset_session_projection();
-                self.adopt_session_identity(incoming_session);
+                self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 self.generation = ev.payload.get("generation").and_then(|v| v.as_u64());
                 if previous_session != self.session_id || previous_generation != self.generation {
                     self.config_saves = Default::default();
@@ -396,7 +396,7 @@ impl TimelineModel {
                 // completion; missing → the process-cwd fallback at use time.
                 self.session_cwd = chat.cwd.filter(|cwd| !cwd.is_empty());
                 let incoming_session = chat.session_id;
-                self.adopt_session_identity(incoming_session);
+                self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 // bind the presentation model's inherited-ship fence
                 // to the session whose replay/live events follow this control.
                 self.presentation.set_session_id(self.session_id.clone());
@@ -725,18 +725,29 @@ impl TimelineModel {
     /// the user switches back. Only copies with no provable owner (created
     /// before any identity was known) are dropped on a genuine id change;
     /// keeping them would let an unowned draft leak into the new session.
-    /// Same-id resets (rollback to the live source) stay conservative, and a
+    /// Same-entry resets (rollback to the live source) stay conservative, and a
     /// missing or empty id is malformed / unproven: both preserve the known
     /// identity and editor epoch instead of manufacturing a
     /// `None`/empty identity that a later same-id `chat_start` would misread
     /// as a change.
-    fn adopt_session_identity(&mut self, incoming: Option<String>) {
+    fn adopt_session_identity(&mut self, incoming: Option<String>, instance: Option<&str>) {
         let Some(incoming) = incoming.filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.session_id.as_deref() == Some(incoming.as_str()) {
+        let same_id = self.session_id.as_deref() == Some(incoming.as_str());
+        let reopened = self
+            .instance
+            .as_deref()
+            .zip(instance)
+            .is_some_and(|(old, new)| old != new);
+        if same_id && !reopened {
+            // First authoritative bind following a preview or a new side drawer.
+            if self.instance.is_none() {
+                self.instance = instance.map(str::to_owned);
+            }
             return;
         }
+        self.instance = instance.map(str::to_owned);
         self.side_chat.hide();
         self.user_terminal.reset();
         self.prompt_history.clear();

@@ -57,7 +57,6 @@ export class UserTerminalBridge {
     terminals = new Map();
     attachments = new Set();
     observedOwners = new WeakSet();
-    submissions = new Set();
     view;
     controller;
     constructor(ctx, push, isCurrent) {
@@ -66,15 +65,10 @@ export class UserTerminalBridge {
         this.isCurrent = isCurrent;
         this.controller = ctx.terminalController;
     }
-    open(agent, action) {
+    open(agent, action, receipt) {
         const sessionId = String(agent.id);
-        if (typeof action.submissionId !== 'string' || action.submissionId.length === 0)
-            return;
-        if (this.submissions.has(action.submissionId))
-            return;
-        this.submissions.add(action.submissionId);
         if (this.lifetime.signal.aborted || !this.isCurrent(agent) || action.sessionId !== sessionId) {
-            this.reject(action, action.sessionId ?? sessionId, t('terminal.session_changed'));
+            this.reject(receipt, action, action.sessionId ?? sessionId, t('terminal.session_changed'));
             return;
         }
         try {
@@ -101,14 +95,14 @@ export class UserTerminalBridge {
             const attachment = {
                 terminal, limits, identity: { sessionId, terminalId: terminal.id, attachmentId: randomUUID() },
                 stop: new AbortController(), visible: true, writable: false,
-                nextSequence: 1, unacknowledged: new Map(), bytes: 0, submit: { action },
+                nextSequence: 1, unacknowledged: new Map(), bytes: 0, submit: { action, receipt },
             };
             this.view = attachment;
             this.attachments.add(attachment);
             attachment.run = this.follow(attachment, size);
         }
         catch (error) {
-            this.reject(action, sessionId, reason(error));
+            this.reject(receipt, action, sessionId, reason(error));
         }
     }
     act(agent, action) {
@@ -229,8 +223,9 @@ export class UserTerminalBridge {
             return;
         this.push({ seq: RESYNC_CONTROL_SEQ, kind, payload, control: true, sessionId });
     }
-    reject(action, sessionId, message) {
-        this.emit('shell-submit-rejected', { submissionId: action.submissionId, sessionId, reason: message }, sessionId);
+    reject(receipt, action, sessionId, message) {
+        receipt({ seq: RESYNC_CONTROL_SEQ, kind: 'shell-submit-rejected', control: true, sessionId,
+            payload: { submissionId: action.submissionId, sessionId, reason: message } });
     }
     settle(attachment, rejection) {
         const submit = attachment.submit;
@@ -240,10 +235,11 @@ export class UserTerminalBridge {
         if (rejection === undefined && submit.action.command !== '') {
             this.recordTerminalInput(attachment.terminal.agent, submit.action.command);
         }
-        this.emit(rejection === undefined ? 'shell-submit-accepted' : 'shell-submit-rejected', {
-            ...attachment.identity, submissionId: submit.action.submissionId,
-            ...(rejection === undefined ? {} : { reason: rejection }),
-        }, attachment.identity.sessionId);
+        submit.receipt({ seq: RESYNC_CONTROL_SEQ, control: true, sessionId: attachment.identity.sessionId,
+            kind: rejection === undefined ? 'shell-submit-accepted' : 'shell-submit-rejected',
+            payload: { ...attachment.identity, submissionId: submit.action.submissionId,
+                ...(rejection === undefined ? {} : { reason: rejection }) },
+        });
         this.finishHidden(attachment);
     }
     recordTerminalInput(agent, command) {

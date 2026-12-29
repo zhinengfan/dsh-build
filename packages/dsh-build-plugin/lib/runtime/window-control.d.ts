@@ -1,5 +1,11 @@
-import { type PresentationEvent } from '../types.js';
+import { type PresentationEvent, type RequestBinding, type TuiAction } from '../types.js';
 import { type RuntimeState } from './state.js';
+/** Check the native callback against the published window, before routing
+ * sessionId (which can instead be the target of a picker or member action). */
+export declare function acceptsNativeAction(state: RuntimeState, action: TuiAction): boolean;
+/** A response must name the exact owner, nonce and revision of the live
+ * callback or authorized record. A display change alone cannot settle it. */
+export declare function matchesRequest(request: RequestBinding, action: TuiAction): boolean;
 /** 单一 control 推送出口（tuiReady 门控，同 pushCommandResult 语义）。
  *
  * 出口盖章 —— 每条 control 事件离场前盖当前会话呈现地址

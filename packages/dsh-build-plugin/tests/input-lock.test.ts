@@ -225,12 +225,12 @@ test('inputStopped 期 image-only submit：按 submissionId 拒绝并让 Rust �
     type: 'submit',
     text: '',
     images: [{ mediaType: 'image/png', data: 'aGVsbG8=' }],
-    submissionId: 'img-residual-only',
+    attempt: 1, submissionId: 'img-residual-only',
   } as TuiAction);
   const rejected = harness.pushed.filter((e) => e.kind === 'image-submit-rejected');
   assert.equal(rejected.length, 1, 'image submit uses its associated reject handshake');
   assert.deepEqual(rejected[0]!.payload, {
-    submissionId: 'img-residual-only',
+    instance: windowOf(harness.state)!.instance, attempt: 1, submissionId: 'img-residual-only',
     reason: 'rejected: session switch in progress',
   });
   assert.equal(harness.pushed.filter((e) => e.kind === 'draft_restore').length, 0, 'do not restore text-only and lose chips');
@@ -245,7 +245,7 @@ test('inputStopped 期 text+image submit：单一 image reject 恢复完整草�
     type: 'submit',
     text: '请看这张图 [Image #1]',
     images: [{ mediaType: 'image/png', data: 'aGVsbG8=' }],
-    submissionId: 'img-residual-with-text',
+    attempt: 1, submissionId: 'img-residual-with-text',
   } as TuiAction);
   assert.equal(harness.pushed.filter((e) => e.kind === 'image-submit-rejected').length, 1);
   assert.equal(harness.pushed.filter((e) => e.kind === 'draft_restore').length, 0, 'the image reject restores both text and chips');
@@ -258,7 +258,7 @@ test('a stale Shell submission is returned to its source conversation', () => {
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
     type: 'shell-execute',
     sessionId: 'shell-source',
-    submissionId: 'shell-residual',
+    attempt: 1, submissionId: 'shell-residual',
     command: 'printf safe',
   });
   const rejected = harness.pushed.filter(e => e.kind === 'shell-submit-rejected');

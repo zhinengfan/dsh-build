@@ -60,7 +60,8 @@ pub(super) fn handle_timeline_gestures(
             && model.fullscreen().fork_selected_turn().is_some() =>
         {
             if let Some(boundary) = model.fullscreen().fork_selected_turn() {
-                let action = TuiAction::fork_apply(Some(boundary));
+                let mut action = TuiAction::fork_apply(Some(boundary));
+                action.scope = Some("timeline".into());
                 // pply 盖 surface identity + Rust-visible
                 // projection revision；TS admission 在 freeze 前 exact 比对。
                 shared

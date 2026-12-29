@@ -141,11 +141,13 @@ pub struct HistoryTracking {
     pub projection_version: u32,
 }
 
-/// Delivers a drained `TuiAction` to the JS side. Returns `true` when the
-/// callback accepted it; `false` means "retry later" (TSFN queue-full) and the
-/// caller re-queues the action preserving order.
+/// Only `false` proves the action never entered the callback queue. A local
+/// enqueue is not a business receipt. A disconnection stops the drain.
 pub trait ActionForwarder: Send + Sync {
     fn forward(&self, action: TuiAction) -> bool;
+    fn disconnected(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -907,6 +909,7 @@ pub struct TimelineModel {
     pub(crate) transcript: Option<ChildTranscript>,
     pub(crate) transcript_open: bool,
     pub(crate) session_id: Option<String>,
+    pub(crate) instance: Option<String>,
     pub(crate) generation: Option<u64>,
     pub dirty: bool,
 }

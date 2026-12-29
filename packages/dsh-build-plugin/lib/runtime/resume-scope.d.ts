@@ -80,6 +80,7 @@ export declare function resolveResumeScopes(options: {
     resolver: Pick<RepoIdentityResolver, 'resolveMany'>;
     deadlineMs?: number | null;
     phase?: 'roots' | 'details';
+    signal?: AbortSignal;
 }): Promise<ResumeScopeSummary>;
 /**
  * 把一行的位置结论写回该行（载荷组装的唯一写点）。字段只在该次探测确实

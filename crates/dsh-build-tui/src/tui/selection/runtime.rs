@@ -799,6 +799,7 @@ fn side_window(ws: &mut Workspace, side: bool) -> Option<SideWindow> {
     Some(SideWindow {
         parent: parent.session_id,
         generation: parent.generation,
+        opening: ws.root.side_chat.opening(),
         child: ws.root.side_chat.reading_parts()?.0.session_id.clone(),
     })
 }

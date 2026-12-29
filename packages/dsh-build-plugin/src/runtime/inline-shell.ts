@@ -8,7 +8,8 @@ import type { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env';
 import type {} from '@deepseek-ai/dsh-working-directory';
 import { t } from '../i18n.js';
 import { pushControlNew } from './window-control.js';
-import type { RuntimeState } from './state.js';
+import type { ReceiptSink } from './submission-receipt.js';
+import { currentLiveEntryOf, type RuntimeState } from './state.js';
 import {
   RESYNC_CONTROL_SEQ,
   SHELL_EVENT_VERSION,
@@ -22,6 +23,7 @@ type Submit = Extract<TuiAction, { type: 'shell-execute' }>;
 
 export interface ActiveInlineShell {
   sessionId: string;
+  receipt: ReceiptSink;
   controller: AbortController;
   running: ShellLifecycleEvent;
   done: Promise<void>;
@@ -39,7 +41,7 @@ function shellEvent(sessionId: string, record: ShellLifecycleEvent): Presentatio
 
 export function repushInlineShells(state: RuntimeState, sessionId: string): void {
   for (const run of state.inlineShells?.values() ?? []) {
-    if (run.sessionId === sessionId) pushControlNew(state, shellEvent(sessionId, run.running));
+    if (run.sessionId === sessionId) run.receipt(shellEvent(sessionId, run.running), 'progress');
   }
 }
 
@@ -59,8 +61,8 @@ export async function stopInlineShells(state: RuntimeState, sessionId?: string):
   if (failures.length > 0) throw new Error(failures.join('; '));
 }
 
-function reject(state: RuntimeState, sessionId: string, submissionId: string, reason: string): void {
-  pushControlNew(state, {
+function reject(receipt: ReceiptSink, sessionId: string, submissionId: string, reason: string): void {
+  receipt({
     seq: RESYNC_CONTROL_SEQ,
     kind: 'shell-submit-rejected',
     payload: { submissionId, reason },
@@ -139,10 +141,11 @@ export async function runInlineShell(
   logger: Logger,
   agent: Agent,
   action: Submit,
+  receipt: ReceiptSink = event => pushControlNew(state, event),
 ): Promise<void> {
   const sessionId = String(agent.id);
   if (state.disposed || state.inputStopped || action.sessionId !== sessionId) {
-    reject(state, action.sessionId ?? sessionId, action.submissionId, t('terminal.session_changed'));
+    reject(receipt, action.sessionId ?? sessionId, action.submissionId, t('terminal.session_changed'));
     return;
   }
 
@@ -153,7 +156,7 @@ export async function runInlineShell(
     logger.warn(`[dsh-build-tui] inline shell service lookup failed: ${errorText(error)}`);
   }
   if (shell == null) {
-    reject(state, sessionId, action.submissionId, t('shell.unavailable'));
+    reject(receipt, sessionId, action.submissionId, t('shell.unavailable'));
     return;
   }
 
@@ -170,9 +173,11 @@ export async function runInlineShell(
   };
   const runs = state.inlineShells ??= new Map();
   const executor = shell;
-  const done = Promise.resolve().then(() => execute(ctx, state, logger, agent, executor, run))
+  const owner = currentLiveEntryOf(state);
+  const canStart = () => !state.disposed && !state.inputStopped && currentLiveEntryOf(state) === owner;
+  const done = Promise.resolve().then(() => execute(ctx, state, logger, agent, executor, run, canStart))
     .finally(() => runs.delete(executionId));
-  const run: ActiveInlineShell = { sessionId, controller, running, done };
+  const run: ActiveInlineShell = { sessionId, controller, running, done, receipt };
   runs.set(executionId, run);
   try {
     await done;
@@ -188,16 +193,18 @@ async function execute(
   agent: Agent,
   shell: ShellExecutor,
   run: ActiveInlineShell,
+  canStart: () => boolean,
 ): Promise<void> {
   const { sessionId, controller: { signal } } = run;
   const { submissionId, command } = run.running;
-  pushControlNew(state, shellEvent(sessionId, run.running));
+  run.receipt(shellEvent(sessionId, run.running), 'progress');
   let spec: ShellExecSpec;
   try {
     if (state.disposed) run.controller.abort();
     spec = await prepare(ctx, shell, agent, command, signal);
     if (state.disposed) run.controller.abort();
     signal.throwIfAborted();
+    if (!canStart()) throw new Error(t('terminal.session_changed'));
   } catch (error) {
     const cancelled = signal.aborted;
     const reason = errorText(error);
@@ -205,23 +212,23 @@ async function execute(
       ? { ...run.running, state: 'cancelled', seq: 1, aborted: true }
       : { ...run.running, state: 'dropped', seq: 1, errorMessage: reason };
     if (cancelled) {
-      publishResult(state, logger, agent, sessionId, record);
+      publishResult(run.receipt, logger, agent, sessionId, record);
     } else {
-      pushControlNew(state, shellEvent(sessionId, record));
-      reject(state, sessionId, submissionId, reason);
+      run.receipt(shellEvent(sessionId, record), 'progress');
+      reject(run.receipt, sessionId, submissionId, reason);
     }
     return;
   }
 
   run.running = { ...run.running, cwd: spec.workdir };
-  pushControlNew(state, {
+  run.receipt({
     seq: RESYNC_CONTROL_SEQ,
     kind: 'shell-submit-accepted',
     payload: { submissionId, sessionId },
     control: true,
     sessionId,
-  });
-  pushControlNew(state, shellEvent(sessionId, run.running));
+  }, 'progress');
+  run.receipt(shellEvent(sessionId, run.running), 'progress');
 
   const settled = { ...run.running, seq: 1 };
   let record: ShellLifecycleEvent;
@@ -256,14 +263,14 @@ async function execute(
       : { ...settled, state: 'error', errorMessage: errorText(error) };
   }
 
-  publishResult(state, logger, agent, sessionId, record);
+  publishResult(run.receipt, logger, agent, sessionId, record);
   if (record.state === 'denied') {
-    reject(state, sessionId, submissionId, t('shell.denied'));
+    reject(run.receipt, sessionId, submissionId, t('shell.denied'));
   }
 }
 
 function publishResult(
-  state: RuntimeState,
+  receipt: ReceiptSink,
   logger: Logger,
   agent: Agent,
   sessionId: string,
@@ -285,5 +292,5 @@ function publishResult(
     const failure = t('shell.result_unsaved');
     visible = { ...record, errorMessage: record.errorMessage ? `${record.errorMessage}\n${failure}` : failure };
   }
-  pushControlNew(state, shellEvent(sessionId, visible));
+  receipt(shellEvent(sessionId, visible), record.state === 'denied' ? 'progress' : undefined);
 }

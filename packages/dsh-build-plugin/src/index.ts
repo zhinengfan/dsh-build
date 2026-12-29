@@ -68,6 +68,7 @@ const LoginAttributionSchema: Schemastery<
 import type {} from '@deepseek-ai/dsh-settings';
 import { suppressHostAutoSettingsPage, UserSettingsLayer } from './config/user-settings.js';
 import type { SessionListState } from './config/user-settings.js';
+import { acceptsNativeAction } from './runtime/window-control.js';
 import { currentLiveEntryOf, installWindowReadViews } from './runtime/state.js';
 import type { RuntimeState, RuntimeCallbacks, SessionPersistenceLike } from './runtime/state.js';
 export { copyTextForUser, type CopyHostOptions } from './runtime/clipboard.js';
@@ -199,7 +200,9 @@ export function composeRuntimeCallbacks(
   logger: Logger,
 ): RuntimeCallbacks {
   return {
-    onAction: (action) => handleAction(ctx, config, state, logger, action),
+    onAction: (action) => {
+      if (acceptsNativeAction(state, action)) handleAction(ctx, config, state, logger, action);
+    },
     modelDirectSwitch: (name, effort) => runModelDirectSwitch(ctx, state, logger, name, effort),
     effortCommand: (arg) => runEffortCommand(ctx, state, logger, arg),
     thinkingCommand: (mode) => runThinkingCommand(state, logger, mode),

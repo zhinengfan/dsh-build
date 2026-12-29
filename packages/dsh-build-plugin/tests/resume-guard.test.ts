@@ -409,6 +409,7 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
   const pushed: PresentationEvent[] = [];
   const queueHint = evaluateResumeGuard({ ...clear, queueSize: 1 })!;
   let hint: string | null = queueHint;
+  let superseded = false;
   const bridge = new CommandBridge(
     (e) => pushed.push(e),
     () => {},
@@ -421,12 +422,15 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
       modelPickerEvent: () => ({ seq: 0xffffffff, kind: 'model_picker', payload: {}, control: true }),
       permissionPickerEvent: () => ({ seq: 0xffffffff, kind: 'permission_picker', payload: {}, control: true }),
       resumeGuardHint: () => hint,
-      resumePickerEvent: async () => ({
-        seq: 0xffffffff,
-        kind: 'resume_picker',
-        payload: { sessions: [{ sessionId: 's1' }], prompt: 'p' },
-        control: true,
-      }),
+      resumePickerEvent: async () => {
+        if (superseded) throw new DOMException('superseded', 'AbortError');
+        return {
+          seq: 0xffffffff,
+          kind: 'resume_picker',
+          payload: { sessions: [{ sessionId: 's1' }], prompt: 'p' },
+          control: true,
+        };
+      },
     },
   );
   const runtime = fakeRuntime();
@@ -451,6 +455,9 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
   const byResume = await bridge.execute({ commands: runtime }, agentForBridge, '/resume');
   const bySessions = await bridge.execute({ commands: runtime }, agentForBridge, '/sessions');
   assert.deepEqual(bySessions, byResume, '打开反馈与 /resume 完全一致');
+  superseded = true;
+  const cancelled = await bridge.execute({ commands: runtime }, agentForBridge, '/resume');
+  assert.deepEqual(cancelled, byResume, 'a cancelled read cannot publish an error over the current picker');
   assert.equal(
     pushed.filter((e) => e.kind === 'resume_picker').length,
     2,
@@ -471,6 +478,17 @@ test('resume-apply：保留臂（提交队列）拒绝 → 只推 command_result
   assert.match((hints[0]!.payload as { text: string }).text, /提交队列/);
   assert.equal(harness.state.disposed, false, 'no teardown ran');
   assert.equal(harness.state.restartBusy, false);
+
+  const steer = makeHarness({ agentStatus: 'running' });
+  const active = steer.state.activeSessionId;
+  Object.assign(steer.state.handle!.agent, { inbox: { nextStep: [{ id: 'steer' }], nextTurn: [] } });
+  handleAction(steer.ctx, steer.config, steer.state, steer.logger, {
+    type: 'resume-apply', sessionId: 'session-target',
+  });
+  assert.equal(steer.state.activeSessionId, active);
+  assert.equal(steer.state.restartBusy, false);
+  assert.deepEqual(steer.pushed.map(e => e.kind), ['command_result']);
+  assert.match((steer.pushed[0]!.payload as { text: string }).text, /提交队列/);
 
   // 忙态臂退役 —— 回合在跑不再拒绝（放行后走切换路径；此处只钉守卫
   // 输入面：agent running → resumeGuardHint 为 null）。
@@ -956,7 +974,7 @@ test('E1 composed callbacks route native input and model/effort commands across 
     await enterChat(ctx, h.config, h.state, h.logger, h.state.handle!, false);
     assert.equal(starts, 1);
     assert.equal(onAction, callbacks.onAction, 'native input receives the composed callback');
-    onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow! });
+    onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow!, origin: { ...h.state.deliveredWindow!, pane: 'main' } });
     assert.equal(h.pushed.at(-1)?.kind, 'resync', 'native callback reaches the existing dispatcher');
     for (const line of ['/model example high', '/effort low']) {
       const result = await h.state.commandBridge!.execute({ commands }, h.state.handle!.agent, line);
@@ -969,7 +987,7 @@ test('E1 composed callbacks route native input and model/effort commands across 
     (target.session as {seq: number}).seq = 10;
     await enterChat(ctx, h.config, h.state, h.logger, { agent: target, dispose: async () => {} } as unknown as AgentHandle, true);
     assert.equal(starts, 1, 'rebind keeps the native TUI and process callback');
-    onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow! });
+    onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow!, origin: { ...h.state.deliveredWindow!, pane: 'main' } });
     assert.equal(h.pushed.at(-1)?.sessionId, 'new-session', 'the retained callback reads the delivered session');
     await h.state.commandBridge!.execute({ commands }, h.state.handle!.agent, '/model second');
     assert.deepEqual(routed.at(-1), ['model', 'second', undefined]);

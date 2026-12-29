@@ -3,6 +3,16 @@ import { ToolPresenter } from './tools.js';
 import type { PresentationEvent } from './types.js';
 /** Join the visible text of an LLM message content block array (text blocks only). */
 export declare function textFromContentBlocks(content: unknown): string | null;
+/**
+ * One presentation projector per plugin instance. Stateful (per-block
+ * assemblers) — create once, use for both the initial replay fold and the live
+ * firehose (events arrive in seq order, so the projection is order-correct).
+ *
+ * 构造时可携带会话呈现地址 —— 折叠/投影出口（`project`、
+ * `projectAssistantStreamFrame`、image/offload 的延迟更新）给每个产出事件
+ * 盖章（幂等；未传址 = 旧行为，事件无址走两侧缺省语义）。projector 的寿命
+ * 是一次 enterChat 绑定（一个会话），构造即绑定其 `session.id`。
+ */
 export declare class PresentationProjector {
     private readonly sessionAddress?;
     private readonly session?;

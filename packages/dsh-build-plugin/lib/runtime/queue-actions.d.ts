@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { QueueItemKind, QueueProjectionItem } from '../runtime/submission-queue.js';
 import { type LiveSessionEntry, type RuntimeState } from '../runtime/state.js';
 import { type SubmissionSource } from './submission-receipt.js';
+import type { ReceiptSink } from './submission-receipt.js';
 export declare function startWorkSurfaces(state: RuntimeState, entry: LiveSessionEntry, agent: Agent, logger: Logger, rootCtx?: Context): void;
 export { projectionFor } from './submission-queue.js';
 export declare function currentQueueItems(state: RuntimeState): QueueProjectionItem[];
@@ -16,7 +17,7 @@ export declare function steerQueueItem(state: RuntimeState, itemId: string): boo
  * 供编辑保存的 staged 重提交复用 —— 语义逐字一致：同一 FIFO lane、同一
  * generation delivery guard、同一投影注册；全文随 metadata 登记供编辑回装）。
  */
-export declare function submitTextViaLane(state: RuntimeState, agent: Agent, logger: Logger, text: string, deliveryMode: 'queue' | 'steer', submissionId?: string, source?: SubmissionSource, admitted?: number): void;
+export declare function submitTextViaLane(state: RuntimeState, agent: Agent, logger: Logger, text: string, deliveryMode: 'queue' | 'steer', submissionId?: string, source?: SubmissionSource, admitted?: number, settle?: ReceiptSink): void;
 /**
  * （Grok queue_pane.rs:363-364 EditSelected / queue_edit.rs
  * enter_queue_edit 同语义）：解析待编辑队列条目的全文并回推

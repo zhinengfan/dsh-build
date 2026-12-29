@@ -627,6 +627,30 @@ pub struct SideWindow {
     pub parent: String,
     pub generation: i64,
     pub child: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+}
+
+#[napi(string_enum)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Pane {
+    #[napi(value = "main")]
+    Main,
+    #[napi(value = "side")]
+    Side,
+    #[napi(value = "member")]
+    Member,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionOrigin {
+    pub session_id: String,
+    pub instance: String,
+    pub generation: i64,
+    pub pane: Pane,
 }
 
 /// Filtered session IDs before title/content matching or viewport clipping.
@@ -641,11 +665,25 @@ pub struct ResumeSearchScope {
     pub waiting_for_scope: bool,
 }
 
+pub(crate) const INITIAL_ATTEMPT: u32 = 1;
+
+/// All composers, including menu shortcuts, share one process-local sequence.
+/// Image counters and wall clock fragments can repeat across windows.
+pub(crate) fn next_submission_id(kind: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{kind}-{}-{seq}", std::process::id())
+}
+
 /// Action flowing Rust → JS (`onAction` callback). Type strings are stable:
 /// `submit`, `cancel`, `quit`, `resize`, `pick`.
 #[napi(object)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TuiAction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ActionOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     #[serde(rename = "type")]
     pub r#type: String,
     /// `submit` — the text the user submitted from the textarea.
@@ -887,6 +925,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1104,6 +1144,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1156,6 +1198,8 @@ impl TuiAction {
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1210,6 +1254,8 @@ impl TuiAction {
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1256,6 +1302,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1302,6 +1350,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1348,6 +1398,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1399,6 +1451,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1451,6 +1505,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1502,6 +1558,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1550,6 +1608,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1602,6 +1662,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1656,6 +1718,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1708,6 +1772,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1754,6 +1820,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1800,6 +1868,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1851,6 +1921,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1901,6 +1973,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1951,6 +2025,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1999,6 +2075,8 @@ impl TuiAction {
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2045,6 +2123,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2096,6 +2176,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2142,6 +2224,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2191,6 +2275,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2246,7 +2332,7 @@ impl TuiAction {
             boundary: None,
             images: None,
             files: None,
-            submission_id: None,
+            submission_id: Some(next_submission_id("cmd")),
             command: None,
             background: None,
             provider: None,
@@ -2257,6 +2343,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2314,6 +2402,8 @@ impl TuiAction {
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current,
@@ -2360,6 +2450,8 @@ impl TuiAction {
             revision: None,
             generation: Some(window.generation),
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2419,6 +2511,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: Some(HashMap::from([(
                 "showTimeline".into(),
@@ -2469,6 +2563,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: Some(values),
             armed_current: None,
@@ -2518,6 +2614,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2567,6 +2665,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2616,6 +2716,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2664,6 +2766,8 @@ impl TuiAction {
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,

@@ -207,6 +207,7 @@ export async function resolveResumeScopes(options: {
   resolver: Pick<RepoIdentityResolver, 'resolveMany'>;
   deadlineMs?: number | null;
   phase?: 'roots' | 'details';
+  signal?: AbortSignal;
 }): Promise<ResumeScopeSummary> {
   const currentRaw = options.currentCwd?.trim();
   const rowRaws = options.rows.map((row) => row.cwd?.trim() ?? '');
@@ -214,6 +215,7 @@ export async function resolveResumeScopes(options: {
     [...rowRaws.filter((raw) => raw.length > 0), ...(currentRaw ? [currentRaw] : [])],
     options.deadlineMs,
     options.phase,
+    options.signal,
   );
   const current =
     currentRaw !== undefined && currentRaw.length > 0 ? identities.get(currentRaw) : undefined;

@@ -4,11 +4,14 @@
 //! 按哪种 clear 语义释放、何时摘除登记」。不新增所有权记账、通用 disposer
 //! 注册表或包装层 —— 条目字段上的显式 disposer 仍是唯一机制。
 
+import { randomUUID } from 'node:crypto';
+import { SubmissionLedger } from './submission-receipt.js';
 import { cancelChangePreviews } from './turn-changes.js';
 import { cancelCommandAdmissions } from './command-attachments.js';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import {
   currentLiveEntryOf,
+  clearSessionWatermark,
   liveTableOf,
   type LiveSessionEntry,
   type RuntimeState,
@@ -117,10 +120,15 @@ export function disposeEntrySurfaces(entry: LiveSessionEntry, opts: { clear: boo
 
 /** 摘除一个已完成拆除的条目登记；当前窗口选择器同步悬空。 */
 export function dropLiveEntry(state: RuntimeState, entry: LiveSessionEntry): void {
+  if (liveTableOf(state).get(entry.sessionId) !== entry) return;
   state.mcpDiagnostics?.close();
   state.userTerminal?.hideFor(entry.handle.agent);
   liveTableOf(state).delete(entry.sessionId);
-  if (state.activeSessionId === entry.sessionId) state.activeSessionId = null;
+  if (state.activeSessionId === entry.sessionId) {
+    state.resumeFrameRead?.abort();
+    state.resumeSearch?.controller.abort();
+    state.activeSessionId = null;
+  }
 }
 
 /** Fork/rewind 老路径：句柄死亡的全量拆除（带 clear）。 */
@@ -147,7 +155,7 @@ export function disposeChatWindowForSwitch(state: RuntimeState): string[] {
 /** 窗口判定：该条目当前是否是被投影到屏幕的会话窗口（batcher sink 的投递
  * 门、后台路径的镜像锁步门都以此为准 —— 表驱动，无第二状态源）。 */
 export function isWindowEntry(state: RuntimeState, entry: LiveSessionEntry): boolean {
-  return state.activeSessionId === entry.sessionId;
+  return currentLiveEntryOf(state) === entry;
 }
 
 /** 取得（或登记）该句柄的活会话表条目。同 id 旧条目句柄不一致 = 外部已把
@@ -169,8 +177,12 @@ export function ensureLiveEntry(
     }
     dropLiveEntry(state, existing);
   }
+  // A failed disposal may retain its watermark until another handle binds.
+  clearSessionWatermark(state, sessionId);
   const entry: LiveSessionEntry = {
     sessionId,
+    instance: randomUUID(),
+    submissions: new SubmissionLedger(),
     session: agent.session,
     handle,
     modelSelectionIntent: 0,
@@ -225,6 +237,10 @@ export function unbindChatWindow(state: RuntimeState, entry: LiveSessionEntry): 
   const failures = disposeObservationSurfaces(entry);
   // 窗口悬空：选择器只指向条目，不持有资源；存活面仍在条目里，等待下一次
   // bind 或 teardown。
-  if (isWindowEntry(state, entry)) state.activeSessionId = null;
+  if (isWindowEntry(state, entry)) {
+    state.resumeFrameRead?.abort();
+    state.resumeSearch?.controller.abort();
+    state.activeSessionId = null;
+  }
   return failures;
 }

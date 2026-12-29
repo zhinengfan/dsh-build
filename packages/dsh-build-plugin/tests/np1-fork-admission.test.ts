@@ -230,7 +230,7 @@ test('N-P1 准入：盖章 session id 必须等于 active session —— 异会�
 test('N-P1 准入：generation 盖章比对 deliveredWindow —— 缺章容忍仅限直启 generation 0 窗口', () => {
   // TS 发过 session_reset（deliveredWindow=1）：缺章/旧章/未来章都拒绝。
   const rebound = makeHarness(busySecondTurnSession());
-  rebound.state.deliveredWindow = { sessionId: String(rebound.state.activeSessionId), generation: 1 };
+  rebound.state.deliveredWindow = { sessionId: String(rebound.state.activeSessionId), instance: windowOf(rebound.state)!.instance, generation: 1 };
   assert.equal(admitForkBoundary(rebound.state, 2, { sessionId: 'session-src' }), null, 'missing stamp after a reset → stale');
   assert.equal(
     admitForkBoundary(rebound.state, 2, {
@@ -276,7 +276,7 @@ test('N-P1 准入：generation 盖章比对 deliveredWindow —— 缺章容忍�
   // pre-dispose rollback 语义：coordinator 推进而未发 session_reset ——
   // Rust 的章停留在旧值，比对基准是 deliveredWindow 而非 coordinator。
   const rolledBack = makeHarness(busySecondTurnSession());
-  rolledBack.state.deliveredWindow = { sessionId: String(rolledBack.state.activeSessionId), generation: 1 };
+  rolledBack.state.deliveredWindow = { sessionId: String(rolledBack.state.activeSessionId), instance: windowOf(rolledBack.state)!.instance, generation: 1 };
   rolledBack.state.transitionCoordinator = { generation: 2 } as unknown as typeof rolledBack.state.transitionCoordinator;
   assert.equal(
     admitForkBoundary(rolledBack.state, 2, {

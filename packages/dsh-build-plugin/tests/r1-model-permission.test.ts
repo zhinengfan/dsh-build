@@ -309,7 +309,7 @@ test('image handshake：text-only route 在 admission 前拒绝，保留草稿�
     type: 'submit',
     text: '[Image #1] 看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'sub-1',
+    attempt: 1, submissionId: 'sub-1',
   });
   await new Promise((r) => setTimeout(r, 15));
 
@@ -338,7 +338,7 @@ test('image degraded without a store: sent text stays out of the composer, image
     type: 'submit',
     text: '带图文字',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'img-degraded-text',
+    attempt: 1, submissionId: 'img-degraded-text',
   });
   await new Promise((r) => setTimeout(r, 20));
 
@@ -386,12 +386,13 @@ test('missing attachment storage restores the whole side question without sendin
   const ctx = llmCtx({ llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } });
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit', text: 'Describe this [Image #1]', images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'side-image',
+    attempt: 1, submissionId: 'side-image',
   });
   await state.submitLane.whenIdle();
   assert.deepEqual(followups, []);
   assert.deepEqual(pushed.find(event => event.kind === 'image-submit-rejected')?.payload,
-    { submissionId: 'side-image', reason: 'Attachments are unavailable.' });
+    { instance: windowOf(state)!.instance, attempt: 1, submissionId: 'side-image',
+      recipient: windowOf(state)!.sessionId, reason: 'Attachments are unavailable.' });
 });
 
 test('image-only degraded without a store: nothing is restored into the composer but chips stay recoverable', async () => {
@@ -412,7 +413,7 @@ test('image-only degraded without a store: nothing is restored into the composer
     // The real composer sends the chip anchor, not an empty string.
     text: '[Image #1] ',
     images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
-    submissionId: 'img-degraded-only',
+    attempt: 1, submissionId: 'img-degraded-only',
   });
   await new Promise((r) => setTimeout(r, 20));
 
@@ -629,6 +630,7 @@ test('lane 方向 a：slow model-apply 先到，image submit 后到 —— capab
   // 后到的 image submit 入队：lane 串行，apply 未 settle 前 image submit 等待。
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-resolved', attempt: 1,
     text: '看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
@@ -691,6 +693,7 @@ test('lane 方向 b：slow image admission 先到，model-apply 后到 —— �
   // 先 image submit：capability + admission 尚未 settle（deferred）。
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-model', attempt: 1,
     text: '看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });

@@ -372,7 +372,14 @@ export function registerTuiCommands(registerCommand, agent, options, cwd, onExit
                 const hint = options.resumeGuardHint?.() ?? null;
                 if (hint !== null)
                     return { kind: 'error', text: hint };
-                pushControl(await options.resumePickerEvent());
+                const frame = await options.resumePickerEvent().catch(error => {
+                    // Closing or replacing a picker retires the read silently. A real
+                    // failure still follows the command's error path.
+                    if (!(error instanceof DOMException && error.name === 'AbortError'))
+                        throw error;
+                });
+                if (frame)
+                    pushControl(frame);
                 return { kind: 'success' };
             };
             for (const alias of ['resume', 'sessions']) {

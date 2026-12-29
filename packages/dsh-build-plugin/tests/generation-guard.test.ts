@@ -271,6 +271,35 @@ test('generation guard: text submit after a committed transition is delivered on
 });
 
 
+test('a transition during image capability lookup stops before attachment storage', async () => {
+  const agent = makeFakeAgent();
+  const h = makeHarness(agent);
+  let switched = false;
+  let writes = 0;
+  let followups = 0;
+  agent.followup = () => { followups++; };
+  Object.assign(h.ctx, {
+    get: (key: string) => {
+      if (key === 'llm') return {
+        resolveModelInfo: async () => {
+          await triggerTransition(h);
+          switched = true;
+          return { inputModalities: ['text', 'image'] };
+        },
+      };
+      if (key === 'attachments') return { saveImages: async () => { writes++; return []; } };
+    },
+  });
+  handleAction(h.ctx, h.config, h.state, loggerStub(), {
+    type: 'submit', submissionId: 'image-model-change', attempt: 1, text: 'image',
+    images: [{ mediaType: 'image/png', data: 'aGk=' }],
+  });
+  await h.state.submitLane.whenIdle();
+  assert.equal(switched, true);
+  assert.equal(writes, 0);
+  assert.equal(followups, 0);
+});
+
 test('generation guard: image submit is dropped when a transition commits during admission', async () => {
   const agent = makeFakeAgent();
   const harness = makeHarness(agent);
@@ -279,6 +308,7 @@ test('generation guard: image submit is dropped when a transition commits during
 
   // Rig the attachments store to be a deferred promise: the lane task holds
   // the slot while `saveImages` is in-flight.
+  let admissionStarted = false;
   let resolveStore: () => void;
   const storeDeferred = new Promise<void>((resolve) => {
     resolveStore = () => resolve();
@@ -291,6 +321,7 @@ test('generation guard: image submit is dropped when a transition commits during
     if (name === 'attachments') {
       return {
         saveImages: async (_inputs?: unknown[]): Promise<typeof REF[]> => {
+          admissionStarted = true;
           await storeDeferred;
           return [REF];
         },
@@ -314,12 +345,14 @@ test('generation guard: image submit is dropped when a transition commits during
   // Admit the image submit (the lane task is now async, holding the slot).
   handleAction(harness.ctx, harness.config, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-transition', attempt: 1,
     text: 'stale image submit',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
   // Give the lane task a tick to start (the `saveImages` is now pending).
   await new Promise((resolve) => setTimeout(resolve, 5));
 
+  assert.equal(admissionStarted, true);
   // Trigger a REAL transition mid-flight (the lane task is still in-flight).
   await triggerTransition(harness);
 

@@ -443,9 +443,11 @@ export function chatStartEvent(
   branchSource?: { id: string; title?: string },
   replayThroughSeq?: number,
   generation?: number,
+  instance?: string,
 ): PresentationEvent & { payload: Record<string, JsonValue> } {
   const payload: Record<string, JsonValue> = { sessionId: agentId };
   if (generation !== undefined) payload.generation = generation;
+  if (instance !== undefined) payload.instance = instance;
   if (cwd) payload.cwd = cwd;
   // 会话标题（退出摘要面；TS 折自 Session Log 的
   // `session/title`，仅呈现，缺失缺省）。
@@ -500,10 +502,11 @@ export function chatStartEvent(
 export function sessionResetEvent(
   sessionId: string,
   generation?: number,
-  options?: { sessionSwitch?: boolean; draftPrefill?: string; awaitResumeCommit?: boolean },
+  options?: { sessionSwitch?: boolean; draftPrefill?: string; awaitResumeCommit?: boolean; instance?: string },
 ): PresentationEvent {
   const payload: Record<string, JsonValue> = { sessionId };
   if (generation !== undefined) payload.generation = generation;
+  if (options?.instance !== undefined) payload.instance = options.instance;
   if (options?.sessionSwitch === true) payload.sessionSwitch = true;
   if (options?.awaitResumeCommit === true) payload.awaitResumeCommit = true;
   if (options?.draftPrefill !== undefined && options.draftPrefill.length > 0) {

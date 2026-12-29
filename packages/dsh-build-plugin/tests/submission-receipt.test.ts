@@ -6,7 +6,11 @@ import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
-import { handleAction } from '../src/index.js';
+import { composeRuntimeCallbacks, handleAction } from '../src/index.js';
+import { claimSubmission, flushSubmissionReceipts, SubmissionLedger } from '../src/runtime/submission-receipt.js';
+import { dropLiveEntry, ensureLiveEntry } from '../src/runtime/live-entry.js';
+import { acceptsNativeAction, matchesRequest } from '../src/runtime/window-control.js';
+import { deliveryAllowed, deliveryToken } from '../src/runtime/session-transition.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
@@ -151,7 +155,7 @@ test('U2: lock-race submit retains its submission identity', async () => {
   try {
     h.state.inputStopped = true;
     handleAction(h.ctx, {} as never, h.state, h.logger, {
-      type: 'submit', text: 'residual', submissionId: 'text-lock',
+      type: 'submit', text: 'residual', attempt: 1, submissionId: 'text-lock',
     } as TuiAction);
     assert.equal(h.receipts()[0]?.submissionId, 'text-lock');
     assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
@@ -159,6 +163,15 @@ test('U2: lock-race submit retains its submission identity', async () => {
   } finally { await h.ctx.fiber.dispose(); }
 });
 
+
+test('a local queue edit cannot stand in for a composer operation', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  submitTextViaLane(h.state, h.agent, h.logger, 'updated queue row', 'queue');
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.receipts(), []);
+});
 
 test('U2: queue-edit handoff failures without a composer ID remain visible', async () => {
   const h = await harness('after');
@@ -171,4 +184,187 @@ test('U2: queue-edit handoff failures without a composer ID remain visible', asy
     assert.match(String((result.payload as Record<string, unknown>).text), /post-append/);
     assert.equal(h.calls.length, 1);
   } finally { await h.ctx.fiber.dispose(); }
+});
+
+function nativeHarness(h: Awaited<ReturnType<typeof harness>>) {
+  const entry = windowOf(h.state)!;
+  const { sessionId, instance } = entry;
+  const origin = { sessionId, instance, generation: 0, pane: 'main' as const };
+  h.state.deliveredWindow = origin;
+  const { onAction } = composeRuntimeCallbacks(h.ctx, { batchDelayMs: 1 }, h.state, h.logger);
+  const action = { type: 'submit' as const, text: 'prompt', submissionId: 'op', attempt: 1, origin };
+  return { entry, origin, onAction, action };
+}
+
+test('one outstanding attempt per ID, a monotonic settled watermark and independent IDs', () => {
+  const ledger = new SubmissionLedger();
+  for (const invalid of [0, -1, 0.1, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(ledger.begin('a', invalid), undefined);
+  }
+  assert.equal(ledger.begin('', 1), undefined);
+  const first = ledger.begin('a', 1)!;
+  assert.equal(ledger.begin('a', 1), undefined);
+  assert.equal(ledger.begin('a', 2), undefined);
+  assert.equal(ledger.begin('b', 1)!(), true);
+  assert.equal(first(), true);
+  const next = ledger.begin('a', 3)!;
+  assert.equal(first(), false);
+  assert.equal(ledger.begin('a', 3), undefined);
+  assert.equal(next(), true);
+  for (const prior of [1, 2, 3]) assert.equal(ledger.begin('a', prior), undefined);
+  assert.equal(ledger.canBegin('a', 4), true);
+});
+
+test('native writes require the published view and an attempt, duplicate callbacks never re-enter the host', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { onAction, action, origin } = nativeHarness(h);
+  onAction({ type: 'submit', text: action.text, submissionId: action.submissionId, origin });
+  onAction({ type: 'submit', text: action.text, submissionId: action.submissionId, attempt: 1 });
+  onAction({ ...action, origin: { ...origin, generation: 1 } });
+  onAction({ ...action, origin: { ...origin, pane: 'side' } });
+  onAction({ ...action, origin: { ...origin, sessionId: 'foreign' } });
+  onAction({ ...action, origin: { ...origin, instance: 'expired' } });
+  assert.equal(h.state.submitLane.snapshot().length, 0);
+  const member = { type: 'member-submit' as const, sessionId: origin.sessionId, generation: origin.generation,
+    submissionId: 'member', attempt: 1, childSessionId: 'child', text: 'input', origin: { ...origin, pane: 'member' as const } };
+  assert.equal(acceptsNativeAction(h.state, member), true);
+  assert.equal(acceptsNativeAction(h.state, { ...member, origin }), false);
+  assert.equal(acceptsNativeAction(h.state, { ...member, childSessionId: '' }), false);
+  assert.equal(acceptsNativeAction(h.state, { ...member, generation: 1 }), false);
+  onAction(action);
+  onAction(action);
+  onAction({ ...action, attempt: 2 });
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.calls.length, 1);
+  onAction(action);
+  onAction({ ...action, attempt: 2 });
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.receipts().map(r => [r.instance, r.attempt, r.acceptance]), [
+    [origin.instance, 1, 'accepted'], [origin.instance, 2, 'accepted'],
+  ]);
+});
+
+test('same session ID, new handle: neither disposal nor a late outcome can reach the replacement', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, origin, action, onAction } = nativeHarness(h);
+  assert.equal(ensureLiveEntry(h.state, entry.handle), entry);
+  const token = deliveryToken(h.state);
+  assert.equal(deliveryAllowed(h.state, token), true);
+  const oldReceipt = claimSubmission(h.state, action)!;
+  const replacement = ensureLiveEntry(h.state, { ...entry.handle, agent: { ...h.agent } as Agent });
+  assert.equal(replacement.sessionId, entry.sessionId);
+  assert.notEqual(replacement.instance, entry.instance);
+  h.state.activeSessionId = replacement.sessionId;
+  h.state.deliveredWindow = { ...origin, instance: replacement.instance };
+  dropLiveEntry(h.state, entry);
+  assert.equal(windowOf(h.state), replacement);
+  assert.equal(deliveryAllowed(h.state, token), false);
+  assert.equal(claimSubmission(h.state, action), undefined);
+  onAction(action);
+  const current = { ...action, origin: { ...origin, instance: replacement.instance } };
+  onAction(current);
+  oldReceipt({ kind: 'submission-receipt', control: true, seq: 0, payload: { submissionId: action.submissionId, acceptance: 'not-accepted' } });
+  assert.deepEqual(h.receipts(), []);
+  assert.equal(replacement.submissions.canBegin(action.submissionId, 2), false);
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.receipts().map(r => [r.instance, r.attempt, r.acceptance]), [[replacement.instance, 1, 'accepted']]);
+});
+
+test('a main draft sent to another entry settles on the main composer with the recipient message ID', async t => {
+  const main = await harness('success');
+  const side = await harness('after');
+  t.after(() => main.ctx.fiber.dispose());
+  t.after(() => side.ctx.fiber.dispose());
+  const { action, entry } = nativeHarness(main);
+  const receipt = claimSubmission(main.state, action);
+  assert.ok(receipt);
+  submitTextViaLane(side.state, side.agent, side.logger, action.text, 'queue', action.submissionId,
+    { state: main.state, agent: main.agent, current: () => true }, undefined, receipt);
+  await side.state.submitLane.whenIdle();
+  assert.equal(main.calls.length, 0);
+  assert.equal(side.calls.length, 1);
+  assert.deepEqual(side.receipts(), []);
+  assert.notEqual(entry.sessionId, side.agent.session.id);
+  assert.deepEqual(main.receipts().map(r => [r.instance, r.recipient, r.acceptance, r.messageId]),
+    [[entry.instance, side.agent.session.id, 'accepted', (side.calls[0]!.message as { id: string }).id]]);
+  assert.equal(claimSubmission(main.state, action), undefined);
+});
+
+test('host handoff may switch views: settle on the source and deliver once when that instance returns', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, origin, action, onAction } = nativeHarness(h);
+  const host = h.agent.followup;
+  Object.assign(h.agent, {
+    followup(message: Parameters<Agent['followup']>[0]) {
+      host(message);
+      h.state.activeSessionId = null;
+      h.state.deliveredWindow = { sessionId: 'other', generation: 1, instance: 'B' };
+    },
+  });
+  onAction(action);
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.receipts(), []);
+  assert.equal(entry.submissions.deferred.length, 1);
+  assert.equal(entry.submissions.canBegin(action.submissionId, 1), false);
+  h.state.activeSessionId = entry.sessionId;
+  flushSubmissionReceipts(h.state, entry);
+  assert.deepEqual(h.receipts(), []);
+  h.state.deliveredWindow = { ...origin, generation: 2 };
+  flushSubmissionReceipts(h.state, entry);
+  flushSubmissionReceipts(h.state, entry);
+  assert.deepEqual(h.receipts().map(r => [r.instance, r.recipient, r.acceptance, r.messageId]),
+    [[entry.instance, entry.sessionId, 'accepted', (h.calls[0]!.message as { id: string }).id]]);
+});
+
+for (const status of ['queue-full', 'timeout', 'disconnected']) {
+  test('transport failure after handoff never repeats a business write or ambiguous receipt: ' + status, async t => {
+    const h = await harness('success');
+    t.after(() => h.ctx.fiber.dispose());
+    const { entry, onAction, action } = nativeHarness(h);
+    let attempts = 0;
+    h.state.native!.pushEvents = batch => {
+      if (batch.some(event => event.kind === 'submission-receipt')) {
+        attempts++;
+        throw new Error(status);
+      }
+    };
+    onAction(action);
+    await h.state.submitLane.whenIdle();
+    onAction(action);
+    await h.state.submitLane.whenIdle();
+    flushSubmissionReceipts(h.state, entry);
+    assert.equal(h.calls.length, 1);
+    assert.equal(attempts, 1);
+    assert.equal(entry.submissions.canBegin(action.submissionId, 1), false);
+  });
+}
+
+test('request matching requires the exact entry, request kind, nonce, revision and optional tool call', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { origin } = nativeHarness(h);
+  const request = { ...origin, kind: 'approval' as const, requestId: 'n', revision: 2, callId: 'call' };
+  const answer = { type: 'approve' as const, approvalKey: 'call', origin, requestId: 'n', revision: 2 };
+  assert.equal(matchesRequest(request, answer), true);
+  assert.equal(matchesRequest(request, { ...answer, origin: { ...origin, generation: 2 } }), true);
+  assert.equal(matchesRequest(request, { ...answer, origin: { ...origin, instance: 'new' } }), false);
+  assert.equal(matchesRequest(request, { ...answer, approvalKey: 'other' }), false);
+  assert.equal(matchesRequest(request, { ...answer, revision: 1 }), false);
+  assert.equal(matchesRequest(request, { ...answer, requestId: 'past' }), false);
+  assert.equal(matchesRequest({ ...request, kind: 'plan-review' }, answer), false);
+  const review = { ...request, kind: 'plan-review' as const };
+  const decision = { ...answer, type: 'plan-review-decision' as const, value: 'approve' as const,
+    sessionId: origin.sessionId, generation: origin.generation };
+  assert.equal(matchesRequest(review, decision), true);
+  assert.equal(matchesRequest(review, { ...decision, sessionId: 'other' }), false);
+  assert.equal(matchesRequest(review, { ...decision, requestId: 'other' }), false);
+  const question = { ...origin, kind: 'question' as const, requestId: 'q', revision: 0 };
+  assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', revision: 0, answers: [] }), true);
+  assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', answers: [] }), false);
 });

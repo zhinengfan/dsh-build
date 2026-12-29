@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { WebTerminalInfo } from '@deepseek-ai/dsh-api-terminal-controller';
 import { type PresentationEvent, type TuiAction } from '../types.js';
+import type { ReceiptSink } from './submission-receipt.js';
 type Submit = Extract<TuiAction, {
     type: 'shell-execute';
 }>;
@@ -17,11 +18,10 @@ export declare class UserTerminalBridge {
     private readonly terminals;
     private readonly attachments;
     private readonly observedOwners;
-    private readonly submissions;
     private view?;
     private readonly controller;
     constructor(ctx: Context, push: (event: PresentationEvent) => void, isCurrent: (agent: Agent) => boolean);
-    open(agent: Agent, action: Submit): void;
+    open(agent: Agent, action: Submit, receipt: ReceiptSink): void;
     act(agent: Agent | null, action: TerminalAction): void;
     /** Unbind the exact window without interrupting its process or a sent command's receipt. */
     hideFor(agent: Agent): void;

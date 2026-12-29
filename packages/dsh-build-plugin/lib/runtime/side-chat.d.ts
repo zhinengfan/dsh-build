@@ -3,6 +3,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
 import { SIDE_CLOSED_RECORD, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
 import { type RuntimeState } from './state.js';
+import type { ReceiptSink } from './submission-receipt.js';
 declare module '@deepseek-ai/dsh-session/types' {
     interface PluginRecordMap {
         [SIDE_CLOSED_RECORD]: {
@@ -21,6 +22,7 @@ export declare class SideChats {
     constructor(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, bindPane: (handle: AgentHandle, publish: (events: PresentationEvent[]) => void) => Promise<RuntimeState>);
     private side;
     private window;
+    accepts(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): boolean;
     private push;
     private show;
     open(parent: Agent): void;
@@ -34,8 +36,9 @@ export declare class SideChats {
     private preparePane;
     submitFromMain(parent: Agent, action: Extract<TuiAction, {
         type: 'submit';
-    }>): Promise<void>;
+    }>, receipt?: ReceiptSink): Promise<void>;
     quotePane(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): RuntimeState | undefined;
+    private childAction;
     interact(parent: Agent | null, action: TuiAction, address: NonNullable<TuiAction['sideWindow']>): void;
     refreshSharedSettings(source: RuntimeState): void;
     stopForExit(cause: Parameters<Agent['cancel']>[0], handles: Set<AgentHandle>): Promise<void>;

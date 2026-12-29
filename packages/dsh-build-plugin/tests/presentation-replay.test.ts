@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { loadRawAddon } from './helpers/native.js';
 import { PresentationProjector } from '../src/projection.js';
 import { toPresentationEvent } from '../src/event-fold.js';
 import type { JsonValue, PresentationEvent } from '../src/types.js';
@@ -656,4 +657,40 @@ test('projection: a settled inbox shell and its delivered user/message both map 
     data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
   });
   assert.equal(new PresentationProjector().fold([bookkeeping])[0]!.kind, 'session_meta');
+});
+
+test('RC2 turn end facts survive TS live replay, N-API, serde and a Rust warm history restore', () => {
+  const native = loadRawAddon();
+  const answer = replayFixture().find(e => e.type === 'assistant/message')!;
+  const start: FixtureEvent = { type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } };
+  const step = { type: 'step/start', seq: 2, time: 2, data: { turn: 1, step: 1 } };
+  const final = { ...answer, seq: 3, time: 3 };
+  const laterTool = { type: 'tool/result', surfaceOp: 'append', seq: 4, time: 4,
+    data: { turn: 1, step: 1, message: { role: 'tool', content: [{ type: 'text', text: 'tool result' }] } } };
+  const empty = { ...final, data: { turn: 1, step: 1,
+    message: { role: 'assistant', content: [{ type: 'text', text: '   ' }, { type: 'reasoning', text: 'thought' }] } } };
+  const retry = { type: 'llm/retry', seq: 4, time: 4, data: { turn: 1, step: 1 } };
+  const check = (kind: string, inputs: FixtureEvent[], hasText: boolean | null, unavailable: string | null) => {
+    const reason = { kind, detail: { code: 7 } };
+    const end = { type: 'turn/end', seq: 9, time: 9, data: { turn: 1, reason } };
+    const events = [...inputs, end].map(sessionEvent);
+    const replay = new PresentationProjector('source').fold(events);
+    const projector = new PresentationProjector('source');
+    const live = events.map(event => projector.project(event));
+    assert.deepEqual(replay, live);
+    assert.deepEqual((live.at(-1)!.payload as Record<string, unknown>).reason, reason);
+    const expected = [{ turn: 1, boundary: 9, reason: kind, hasFinalAssistantText: hasText, unavailable }];
+    assert.deepEqual(native.testTurnEnds(live, false), expected);
+    assert.deepEqual(native.testTurnEnds(replay, true), expected);
+  };
+  for (const kind of ['completed', 'aborted', 'max-tokens', 'error', 'interrupted', 'blocked', 'extension']) {
+    check(kind, [start, step, final, laterTool], true, kind === 'interrupted' ? 'interrupted' : null);
+  }
+  check('aborted', [start, step, { ...final, data: { ...final.data as object, interrupted: true } }], true, null);
+  check('completed', [start, step, empty], false, 'no-assistant-text');
+  check('completed', [start, step, final, retry], false, 'no-assistant-text');
+  check('completed', [start, step, final, { ...retry, data: { turn: 1, step: 2 } }], true, null);
+  check('error', [start, step, { ...final, type: 'assistant/attempt' }], false, 'no-assistant-text');
+  check('error', [step, final], null, 'incomplete-projection');
+  assert.deepEqual(native.testTurnEnds(new PresentationProjector().fold([start, step, final].map(sessionEvent)), true), []);
 });

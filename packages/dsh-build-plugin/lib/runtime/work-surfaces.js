@@ -189,7 +189,6 @@ export class WorkSurfaceBridge {
     memberQueue = new SubmissionQueueProjection();
     teamSaving = false;
     teamSaveError;
-    memberSends = new Set();
     refreshOwed = false;
     abort = new AbortController();
     disposers = [];
@@ -1077,7 +1076,7 @@ export class WorkSurfaceBridge {
             cut[Symbol.dispose]();
         }
     }
-    async memberAction(action) {
+    async memberAction(action, settle) {
         const { agent, sessionId, generation, subagents, team } = this.options;
         if (action.sessionId !== sessionId || action.generation !== generation || this.disposed)
             return;
@@ -1122,9 +1121,6 @@ export class WorkSurfaceBridge {
                 this.notice(t('team.interrupt_requested'));
                 return;
             }
-            if (this.memberSends.has(action.submissionId))
-                return;
-            this.memberSends.add(action.submissionId);
             if (action.type === 'member-rename') {
                 if (resident === undefined)
                     throw new Error(t('ws.error.member_active_required'));
@@ -1146,22 +1142,22 @@ export class WorkSurfaceBridge {
                 }, this.abort.signal);
                 if (this.transcript === selected)
                     this.bindTranscriptTail(selected);
-                this.memberReceipt(action, undefined, receipt.messageId);
+                this.memberReceipt(action, settle, undefined, receipt.messageId);
                 return;
             }
-            this.memberReceipt(action);
+            this.memberReceipt(action, settle);
         }
         catch (error) {
             if (action.type === 'member-cancel')
                 this.error('interrupt', error);
             else
-                this.memberReceipt(action, describeMemberFailure(error));
+                this.memberReceipt(action, settle, describeMemberFailure(error));
         }
     }
-    memberReceipt(action, reason, messageId) {
-        if (this.disposed || !this.options.live())
+    memberReceipt(action, settle, reason, messageId) {
+        if (!settle && (this.disposed || !this.options.live()))
             return;
-        this.options.push({
+        (settle ?? this.options.push)({
             seq: RESYNC_CONTROL_SEQ,
             kind: 'member_receipt',
             payload: {

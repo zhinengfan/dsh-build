@@ -34,6 +34,7 @@ import { ThinkingSetting } from './config/thinking-setting.js';
  */
 const LoginAttributionSchema = z.object({ autoProfiles: z.dict(z.boolean()) }).volatile();
 import { suppressHostAutoSettingsPage, UserSettingsLayer } from './config/user-settings.js';
+import { acceptsNativeAction } from './runtime/window-control.js';
 import { currentLiveEntryOf, installWindowReadViews } from './runtime/state.js';
 export { copyTextForUser } from './runtime/clipboard.js';
 export { pushCommandResult, } from './lifecycle.js';
@@ -110,7 +111,10 @@ export const Config = z.object({
 /** Bind process-level dispatch without making lifecycle import its composition root. */
 export function composeRuntimeCallbacks(ctx, config, state, logger) {
     return {
-        onAction: (action) => handleAction(ctx, config, state, logger, action),
+        onAction: (action) => {
+            if (acceptsNativeAction(state, action))
+                handleAction(ctx, config, state, logger, action);
+        },
         modelDirectSwitch: (name, effort) => runModelDirectSwitch(ctx, state, logger, name, effort),
         effortCommand: (arg) => runEffortCommand(ctx, state, logger, arg),
         thinkingCommand: (mode) => runThinkingCommand(state, logger, mode),

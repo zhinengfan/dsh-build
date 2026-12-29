@@ -3,7 +3,7 @@ import { ResumeNotice } from './runtime/session-startup.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
-import type { DisplayWindow, ExitDrafts, ModelPickerScope, PresentationEvent } from './types.js';
+import type { BoundWindow, ExitDrafts, ModelPickerScope, PresentationEvent } from './types.js';
 import type { ScopeId } from './config/scopes.js';
 import { ToolPresenter } from './tools.js';
 export declare function buildDisplayPickerControlEvent(state: RuntimeState, projection?: boolean): PresentationEvent;
@@ -143,7 +143,7 @@ export declare function buildPermissionPresetsEvent(ctx: Context, state: Runtime
 export declare function refreshPermissionCatalogSurfaces(ctx: Context, state: RuntimeState): void;
 /** The read-only Session surface used by the resync product path. */
 export declare function buildResyncEvent(session: SessionSnapshotSource, tools: ToolPresenter | null, { window, fromSeq, origin }: {
-    window: DisplayWindow;
+    window: BoundWindow;
     fromSeq: number;
     origin: 'rust-request' | 'host-gap';
 }): PresentationEvent;

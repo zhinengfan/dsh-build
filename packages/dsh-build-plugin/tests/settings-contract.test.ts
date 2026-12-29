@@ -900,6 +900,7 @@ test('an unsettled write keeps its place after timeout and ignores stale intent 
   const h = makeHarness({ store });
   try {
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const address = { sessionId: token.identity.sessionId, generation: token.generation };
     commitSettings(h.state, { ...address, requestId: '1', scope: 'user', patch: { language: 'zh' } },
       token, (result) => results.push(result), 5);
@@ -1006,6 +1007,7 @@ test('a confirmed save updates a switched-away live session without reopening it
     await updateWorkspaceSection(workspaceSettingsPath(h.dir), () => ({ language: 'zh' }));
     const source = bindTestWindow(h.state, { configStore: store })!;
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const results: SettingsSettlement[] = [];
     commitSettings(h.state, { ...token.identity, generation: token.generation, requestId: '1',
       scope: 'user', patch: { language: 'en' },
@@ -1073,6 +1075,7 @@ test('late success applies the original choice after waiting', async () => {
     await updateWorkspaceSection(workspaceSettingsPath(h.dir), () => ({ language: 'zh' }));
     bindTestWindow(h.state, { configStore: store });
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const results: SettingsSettlement[] = [];
     const finished = new Promise<void>((resolve) => {
       commitSettings(h.state, { ...token.identity, generation: token.generation, requestId: '1',
@@ -1316,6 +1319,7 @@ test('project writes merge unrelated status items and reject a stale item or dis
       display?: { preset: 'verbose' };
     }) => new Promise<SettingsSettlement>((resolve) => {
       const token = deliveryToken(h.state);
+      assert.ok(token.identity);
       commitSettings(h.state, {
         sessionId: token.identity.sessionId!,
         generation: token.generation,

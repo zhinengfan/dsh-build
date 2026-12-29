@@ -2,7 +2,85 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import { messageId } from './submission-queue.js';
-import type { RuntimeState } from './state.js';
+import type { PresentationEvent, TuiAction } from '../types.js';
+import { currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from './state.js';
+import { pushControlNew } from './window-control.js';
+
+export type ReceiptSink = (event: PresentationEvent, phase?: 'progress') => void;
+
+/** One ledger per live handle. IDs are opaque (commands, images, shell, etc.),
+ * so only attempts within one ID are ordered. Never retain the input. */
+export class SubmissionLedger {
+  private readonly attempts = new Map<string, { pending?: number; settled: number }>();
+  readonly deferred: PresentationEvent[] = [];
+
+  canBegin(id: string, attempt: number): boolean {
+    const cursor = this.attempts.get(id);
+    return !!id && Number.isSafeInteger(attempt) && attempt > 0
+      && !cursor?.pending && (!cursor || attempt > cursor.settled);
+  }
+
+  begin(id: string, attempt: number): (() => boolean) | undefined {
+    if (!this.canBegin(id, attempt)) return;
+    const cursor = this.attempts.get(id) ?? { settled: 0 };
+    cursor.pending = attempt;
+    this.attempts.set(id, cursor);
+    return () => {
+      if (cursor.pending !== attempt) return false;
+      cursor.settled = attempt;
+      delete cursor.pending;
+      return true;
+    };
+  }
+}
+
+/** The host outcome belongs to the source entry even if the recipient is
+ * another pane. Visibility controls delivery of the receipt only. */
+export function claimSubmission(
+  state: RuntimeState,
+  action: Pick<TuiAction, 'attempt' | 'origin'> & { submissionId?: string },
+): ReceiptSink | undefined {
+  const { submissionId, attempt } = action;
+  // Local actions without a composer draft have no pending copy to settle.
+  if (submissionId === undefined && !action.origin) return event => pushControlNew(state, event);
+  const entry = currentLiveEntryOf(state);
+  if (!entry || submissionId === undefined || attempt === undefined) return;
+  if (action.origin && (action.origin.sessionId !== entry.sessionId
+    || action.origin.instance !== entry.instance)) return;
+  const finish = entry.submissions.begin(submissionId, attempt);
+  if (!finish) return;
+  let settled = false;
+  return (event, phase) => {
+    const data = event.payload;
+    if (!data || typeof data !== 'object' || Array.isArray(data) || data.submissionId !== submissionId) {
+      throw new Error('Submission receipt identity mismatch');
+    }
+    if (settled) return;
+    if (phase === 'progress') {
+      if (currentLiveEntryOf(state) !== entry) return;
+    } else {
+      if (!finish()) return;
+      settled = true;
+    }
+    if (state.disposed || liveTableOf(state).get(entry.sessionId) !== entry) return;
+    entry.submissions.deferred.push({
+      ...event,
+      sessionId: entry.sessionId,
+      payload: { ...data, instance: entry.instance, attempt },
+    });
+    flushSubmissionReceipts(state, entry);
+  };
+}
+
+export function flushSubmissionReceipts(state: RuntimeState, entry: LiveSessionEntry): void {
+  const { deferred } = entry.submissions;
+  while (deferred.length && !state.disposed && state.tuiReady && state.native
+    && currentLiveEntryOf(state) === entry && (!state.deliveredWindow || state.deliveredWindow.instance === entry.instance)) {
+    // A throwing bridge may already have accepted this receipt. Never replay
+    // it or run the submission again in response to the transport error.
+    pushControlNew(state, deferred.shift()!);
+  }
+}
 
 /** Composer that owns a draft submitted to another pane. */
 export interface SubmissionSource {

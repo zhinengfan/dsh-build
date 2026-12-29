@@ -377,10 +377,12 @@ export async function createOrResumeAgent(ctx, config, logger, resumeSessionId) 
  * parent's Session Log when resolvable) — so the TUI can show a dim
  * 「从 <title> 分支」 header marker. A root session carries neither.
  */
-export function chatStartEvent(agentId, cwd, imageLimits, lineage, startupScreenMode, title, branchSource, replayThroughSeq, generation) {
+export function chatStartEvent(agentId, cwd, imageLimits, lineage, startupScreenMode, title, branchSource, replayThroughSeq, generation, instance) {
     const payload = { sessionId: agentId };
     if (generation !== undefined)
         payload.generation = generation;
+    if (instance !== undefined)
+        payload.instance = instance;
     if (cwd)
         payload.cwd = cwd;
     // 会话标题（退出摘要面；TS 折自 Session Log 的
@@ -438,6 +440,8 @@ export function sessionResetEvent(sessionId, generation, options) {
     const payload = { sessionId };
     if (generation !== undefined)
         payload.generation = generation;
+    if (options?.instance !== undefined)
+        payload.instance = options.instance;
     if (options?.sessionSwitch === true)
         payload.sessionSwitch = true;
     if (options?.awaitResumeCommit === true)

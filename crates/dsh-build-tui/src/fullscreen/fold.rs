@@ -928,13 +928,20 @@ impl PresentationModel {
                         self.keep_following_after_growth();
                     }
                     self.turn_start_time = None;
-                    // record completed turns (header id → turn
-                    // number) for fork arming and the hint-bar landing point.
                     if let Some(node_id) = turn_node_id
-                        && reason.get("kind").and_then(|k| k.as_str()) == Some("completed")
-                        && let Some(turn_number) = end_turn
+                        && let Some(turn) = *turn
+                        && let Some(kind) = reason["kind"].as_str().filter(|s| !s.is_empty())
                     {
-                        self.completed_turn_numbers.insert(node_id, turn_number);
+                        self.turn_ends.insert(
+                            node_id,
+                            TurnEnd {
+                                turn,
+                                boundary: event.seq,
+                                reason: kind.to_owned(),
+                                has_final_assistant_text: event.payload["hasFinalAssistantText"]
+                                    .as_bool(),
+                            },
+                        );
                     }
                     let block = failure_block(reason);
                     // A turn/end is the hard lifecycle boundary. Live

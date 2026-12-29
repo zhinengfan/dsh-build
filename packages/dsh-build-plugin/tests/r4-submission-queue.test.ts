@@ -1582,7 +1582,7 @@ function stampedHarness(): {
   const newAgent = makeAgent('session-new', newTurn);
   const { state, events } = stateWith(newAgent);
   bindTestWindow(state, { handle: { agent: newAgent } as unknown as AgentHandle });
-  state.deliveredWindow = { sessionId: 'session-new', generation: 1 };
+  state.deliveredWindow = { sessionId: 'session-new', instance: windowOf(state)!.instance, generation: 1 };
   state.transitionCoordinator = {
     generation: 1,
     inProgress: false,

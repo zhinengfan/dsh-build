@@ -69,7 +69,7 @@ impl PresentationModel {
             scrollbar_drag: false,
             shell_nodes: HashMap::new(),
             shell_notice_message_ids: HashSet::new(),
-            completed_turn_numbers: HashMap::new(),
+            turn_ends: HashMap::new(),
             turn_starts: Vec::new(),
             turn_outcomes: HashMap::new(),
             last_rail: None,
@@ -236,7 +236,7 @@ impl PresentationModel {
             pending_group_hooks: std::mem::take(&mut self.pending_group_hooks),
             shell_nodes: std::mem::take(&mut self.shell_nodes),
             shell_notice_message_ids: std::mem::take(&mut self.shell_notice_message_ids),
-            completed_turn_numbers: std::mem::take(&mut self.completed_turn_numbers),
+            turn_ends: std::mem::take(&mut self.turn_ends),
             turn_starts: std::mem::take(&mut self.turn_starts),
             turn_outcomes: std::mem::take(&mut self.turn_outcomes),
             pending_compaction_start: self.pending_compaction_start.take(),
@@ -317,7 +317,7 @@ impl PresentationModel {
         self.pending_group_hooks = history.pending_group_hooks;
         self.shell_nodes = history.shell_nodes;
         self.shell_notice_message_ids = history.shell_notice_message_ids;
-        self.completed_turn_numbers = history.completed_turn_numbers;
+        self.turn_ends = history.turn_ends;
         self.turn_starts = history.turn_starts;
         self.turn_outcomes = history.turn_outcomes;
         self.pending_compaction_start = history.pending_compaction_start;
@@ -689,7 +689,7 @@ impl PresentationModel {
         let closing = self.nodes[index..].iter().find(|node| {
             node.kind == FullscreenNodeKind::Turn && (node.id != id || node.turn_closed)
         })?;
-        if !self.completed_turn_numbers.contains_key(&closing.id) {
+        if self.turn_end(closing.id)?.reason != "completed" {
             return None;
         }
         Some(closing)
@@ -699,7 +699,7 @@ impl PresentationModel {
     /// the focus is on Timeline, return that turn's boundary seq (the
     /// authoritative boundary for `pply`). Returns `None` otherwise.
     pub fn fork_selected_turn(&self) -> Option<u32> {
-        self.armed_fork_turn_node().map(|node| node.seq)
+        Some(self.turn_end(self.armed_fork_turn_node()?.id)?.boundary)
     }
 
     /// ④: the armed fork target's turn number for the hint
@@ -707,7 +707,11 @@ impl PresentationModel {
     /// the bar shows no `f` entry at all.
     pub fn fork_selected_turn_number(&self) -> Option<u64> {
         let node = self.armed_fork_turn_node()?;
-        self.completed_turn_numbers.get(&node.id).copied()
+        Some(self.turn_end(node.id)?.turn)
+    }
+
+    pub fn turn_end(&self, closing_node_id: u64) -> Option<&TurnEnd> {
+        self.turn_ends.get(&closing_node_id)
     }
 
     pub(crate) fn minimal_live_snapshot(&self) -> MinimalLiveSnapshot {

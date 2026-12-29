@@ -7,6 +7,7 @@ import { type RuntimeState } from './state.js';
 export type ResumeNotice = string | undefined;
 /** One open picker. Mutations and light refreshes use its last published rows. */
 export interface ResumePickerSnapshot {
+    ownsView(): boolean;
     /** The first frame's revision of this open; re-pushes keep it. */
     snapshotId: number;
     /** Action/search token within this life: open + user action re-pushes advance

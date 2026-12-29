@@ -121,7 +121,7 @@ export function handleConfigSave(ctx: Context, state: RuntimeState, action: Extr
   const origin = { sessionId: action.sessionId, generation: action.generation };
   if (token === null) {
     const visible = deliveryToken(state);
-    if (visible.generation !== action.generation || visible.identity.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
+    if (visible.generation !== action.generation || visible.identity?.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
       pushConfigSettlement(state, origin, { requestId: action.requestId, saved: {}, pending: false,
         text: t('settings.source_closed'), outcome: 'error' });
     }

@@ -39,7 +39,8 @@
  *                       injected context/notice and never a human bubble).
  *   assistant_chunk   → { text: string, thinking?: string }  (full projection, replace semantics)
  *   assistant_message → { content: string, thinking?: string } (settles the committed frontier)
- *   turn/end          → event.data verbatim + `turnUsage?: TurnTokenUsage`
+ *   turn/end          → event.data verbatim + `hasFinalAssistantText?: boolean`
+ *                       for a complete turn, and `turnUsage?: TurnTokenUsage`
  *                       (official `deriveTurnTokenUsage` over this turn's
  *                       durable events; absent when it cannot be proven)
  *   tool_call         → { name, callId?, arguments?: string, view }
@@ -415,16 +416,30 @@ function projectInboxShellEvent(event, base) {
     }
     return null;
 }
-/**
- * One presentation projector per plugin instance. Stateful (per-block
- * assemblers) — create once, use for both the initial replay fold and the live
- * firehose (events arrive in seq order, so the projection is order-correct).
- *
- * 构造时可携带会话呈现地址 —— 折叠/投影出口（`project`、
- * `projectAssistantStreamFrame`、image/offload 的延迟更新）给每个产出事件
- * 盖章（幂等；未传址 = 旧行为，事件无址走两侧缺省语义）。projector 的寿命
- * 是一次 enterChat 绑定（一个会话），构造即绑定其 `session.id`。
- */
+/** RC2 keeps the last finalized message for each step. A retry clears that
+ * step only. Later tool calls cannot change an earlier step's answer. */
+function finalAssistantText(events, turn) {
+    const seen = new Set();
+    for (let i = events.length - 1; i >= 0; i--) {
+        const item = events[i];
+        if (!item)
+            continue;
+        const kind = item.type; // llm/retry comes from an optional host extension.
+        if (kind !== 'assistant/message' && kind !== 'llm/retry')
+            continue;
+        const data = item.data;
+        if (!data || typeof data !== 'object' || !('turn' in data) || data.turn !== turn
+            || !('step' in data) || typeof data.step !== 'number' || !Number.isSafeInteger(data.step)
+            || seen.has(data.step) || (item.type === 'assistant/message' && item.surfaceOp !== 'append'))
+            continue;
+        seen.add(data.step);
+        if (item.type === 'assistant/message' && Array.isArray(item.data.message?.content)
+            && item.data.message.content.some(block => block?.type === 'text'
+                && typeof block.text === 'string' && block.text.trim() !== ''))
+            return true;
+    }
+    return false;
+}
 /**
  * Per-turn decode duration (ms) and output token count derived strictly from
  * this turn's durable Session Log events using the official `dsh-session-stats`
@@ -535,6 +550,16 @@ function deriveTurnDecodeStats(events) {
     }
     return undefined;
 }
+/**
+ * One presentation projector per plugin instance. Stateful (per-block
+ * assemblers) — create once, use for both the initial replay fold and the live
+ * firehose (events arrive in seq order, so the projection is order-correct).
+ *
+ * 构造时可携带会话呈现地址 —— 折叠/投影出口（`project`、
+ * `projectAssistantStreamFrame`、image/offload 的延迟更新）给每个产出事件
+ * 盖章（幂等；未传址 = 旧行为，事件无址走两侧缺省语义）。projector 的寿命
+ * 是一次 enterChat 绑定（一个会话），构造即绑定其 `session.id`。
+ */
 export class PresentationProjector {
     sessionAddress;
     session;
@@ -818,12 +843,17 @@ export class PresentationProjector {
         if (this.session && !changes && typeof payload.turn === 'number') {
             this.changeTargets.set(payload.turn, { targetSeq: event.seq, files });
         }
-        if (usage === undefined && decode === undefined && files.length === 0 && !changes)
+        const start = events[0];
+        const hasFinalAssistantText = start?.type === 'turn/start' && typeof payload.turn === 'number'
+            && start.data.turn === payload.turn && event.data.reason?.kind
+            ? finalAssistantText(events, payload.turn) : undefined;
+        if (hasFinalAssistantText === undefined && usage === undefined && decode === undefined && files.length === 0 && !changes)
             return projected;
         return {
             ...projected,
             payload: {
                 ...payload,
+                ...(hasFinalAssistantText === undefined ? {} : { hasFinalAssistantText }),
                 ...(usage === undefined ? {} : { turnUsage: usage }),
                 ...(decode === undefined
                     ? {}

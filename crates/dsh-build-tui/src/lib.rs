@@ -3,9 +3,10 @@
 //! napi module name: `dsh_build_tui` (artifact `dsh_build_tui.*.node`).
 //!
 //! Exports (napi, camelCased):
-//! - `startTui(opts: { initialEvents: PresentationEvent[], onAction: (action: TuiAction) => void }): void`
-//! - `pushEvents(events: PresentationEvent[]): void`
-//! - `disposevoid`
+//! - `bridgeProtocolVersion(): number`
+//! - `startTui(opts: { protocolVersion: number, initialEvents: PresentationEvent[], onAction: (action: TuiAction) => void }): void`
+//! - `pushEvents(events: PresentationEvent[], frame: ControlFrame): void`
+//! - `dispose(): void`
 //!
 //! Threading contract (Reference/07 §Node-API): the TUI runs on a dedicated
 //! thread; it never touches `napi_env`/`napi_value`. Callbacks into JS go
@@ -82,6 +83,7 @@ pub fn set_status_frame_for_tests(frame: usize) {
 /// dispose) run on the JS thread and serialize on this mutex; the TUI thread
 /// only touches `shared` (ingress/sink/quit) and the forwarder.
 struct Bridge {
+    controls: bridge::ControlStream,
     shared: Arc<SharedState>,
     forwarder: Arc<TsfnForwarder>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -96,21 +98,47 @@ struct TsfnForwarder {
     active: AtomicBool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Handoff {
+    Enqueued,
+    NotEnqueued,
+    Disconnected,
+}
+
+fn handoff(status: Status) -> Handoff {
+    match status {
+        Status::Ok => Handoff::Enqueued,
+        Status::QueueFull => Handoff::NotEnqueued,
+        _ => Handoff::Disconnected,
+    }
+}
+
 impl ActionForwarder for TsfnForwarder {
+    fn disconnected(&self) -> bool {
+        !self.active.load(Ordering::SeqCst)
+    }
+
     fn forward(&self, action: TuiAction) -> bool {
-        if !self.active.load(Ordering::SeqCst) {
-            // Aborted by disposedrop silently (the host is shutting down).
+        if self.disconnected() {
             return true;
         }
-        match self
-            .tsfn
-            .call(action, ThreadsafeFunctionCallMode::NonBlocking)
-        {
-            Status::Ok => true,
-            // QueueFull / Closing: caller retains and retries.
-            _ => false,
+        match handoff(
+            self.tsfn
+                .call(action, ThreadsafeFunctionCallMode::NonBlocking),
+        ) {
+            Handoff::Enqueued => true,
+            Handoff::NotEnqueued => false,
+            Handoff::Disconnected => {
+                self.active.store(false, Ordering::SeqCst);
+                true
+            }
         }
     }
+}
+
+#[napi]
+pub fn bridge_protocol_version() -> u32 {
+    bridge::PROTOCOL_VERSION
 }
 
 static BRIDGE: OnceLock<Mutex<Option<Bridge>>> = OnceLock::new();
@@ -128,6 +156,7 @@ fn lock_bridge() -> napi::Result<std::sync::MutexGuard<'static, Option<Bridge>>>
 /// Options for `startTui`.
 #[napi(object)]
 pub struct StartTuiOptions {
+    pub protocol_version: Option<f64>,
     /// Session events already folded from the session log (see Reference/02 §3:
     /// fold `session.events` first, then subscribe the live firehose). In
     /// picker mode this is empty — the initial events arrive with the
@@ -167,6 +196,11 @@ fn start_with(
     mut options: StartTuiOptions,
     run: fn(&SharedState, &dyn tui::ActionForwarder, Option<PickerOptions>) -> std::io::Result<()>,
 ) -> Result<()> {
+    if options.protocol_version != Some(f64::from(bridge::PROTOCOL_VERSION)) {
+        return Err(Error::from_reason("bridge protocol mismatch"));
+    }
+    let controls =
+        bridge::ControlStream::start(&options.initial_events).map_err(Error::from_reason)?;
     let mut guard = lock_bridge()?;
     if guard.is_some() {
         return Err(Error::from_reason(
@@ -208,6 +242,7 @@ fn start_with(
         .map_err(|e| Error::from_reason(format!("failed to spawn TUI thread: {e}")))?;
 
     *guard = Some(Bridge {
+        controls,
         shared,
         forwarder,
         join: Some(join),
@@ -245,9 +280,11 @@ fn is_queue_snapshot(events: &[PresentationEvent]) -> bool {
 /// messages get priority — see `bridge.rs`. Seq gaps / overflow are logged here
 /// and set the resync-requested flag consumed by the TUI.
 #[napi]
-pub fn push_events(events: Vec<PresentationEvent>) -> Result<()> {
-    let guard = lock_bridge()?;
-    let Some(bridge) = guard.as_ref() else {
+pub fn push_events(events: Vec<PresentationEvent>, frame: JsonValue) -> Result<()> {
+    let frame =
+        serde_json::from_value(frame).map_err(|_| Error::from_reason("invalid bridge frame"))?;
+    let mut guard = lock_bridge()?;
+    let Some(bridge) = guard.as_mut() else {
         return Err(Error::from_reason(
             "dsh_build_tui not started; call startTui first",
         ));
@@ -256,13 +293,19 @@ pub fn push_events(events: Vec<PresentationEvent>) -> Result<()> {
         || bridge.join.as_ref().is_none_or(|join| join.is_finished());
     // The UI can exit before JS receives the forwarded quit. A standalone
     // queue refresh has no recipient then. Keep all other stopped-UI errors.
-    if bridge.shared.quit_requested.load(Ordering::SeqCst) && is_queue_snapshot(&events) {
-        return Ok(());
-    }
-    if stopped {
+    let final_queue =
+        bridge.shared.quit_requested.load(Ordering::SeqCst) && is_queue_snapshot(&events);
+    if stopped && !final_queue {
         return Err(Error::from_reason(
             "dsh_build_tui UI thread stopped; presentation events are no longer accepted",
         ));
+    }
+    bridge
+        .controls
+        .accept(frame, &events)
+        .map_err(Error::from_reason)?;
+    if final_queue {
+        return Ok(());
     }
     let mut ingress = bridge.shared.ingress.lock().unwrap();
     for ev in events {
@@ -603,7 +646,7 @@ pub fn dispose() -> Result<()> {
 }
 
 /// Diagnostic snapshot of the live bridge (diagnostic hook — NOT part of
-/// the binding contract; the loader requires only startTui/pushEvents/dispose).
+/// the binding contract; the loader separately checks the protocol version).
 /// Returns queue state, seq bookkeeping, drop/gap counters, and whether the
 /// TUI thread is still running.
 #[napi(object)]
@@ -713,4 +756,68 @@ pub fn debug_stats() -> Result<DebugStats> {
         history_fold_us: snapshot.history_fold_us.map(|value| value as f64),
         tui_alive,
     })
+}
+
+/// Exercise the same DTO conversion, turn fold and prefix restore used in the
+/// product. This test export reports only classifications and log coordinates.
+#[cfg(feature = "napi-tests")]
+#[napi]
+pub fn test_turn_ends(events: Vec<PresentationEvent>, history: bool) -> Result<JsonValue> {
+    use fullscreen::{BranchUnavailable, PresentationModel};
+    let mut model = PresentationModel::new();
+    if history {
+        model.begin_history_fold();
+    }
+    for event in events {
+        let encoded =
+            serde_json::to_value(&event).map_err(|_| Error::from_reason("event encode"))?;
+        let decoded: PresentationEvent =
+            serde_json::from_value(encoded).map_err(|_| Error::from_reason("event decode"))?;
+        if event != decoded {
+            return Err(Error::from_reason("event round trip"));
+        }
+        model.apply(&decoded);
+    }
+    if history {
+        model.end_history_fold();
+        let prefix = model.take_pure_history();
+        model = PresentationModel::new();
+        model.restore_pure_history(prefix);
+    }
+    Ok(JsonValue::Array(
+        model
+            .nodes()
+            .iter()
+            .filter_map(|node| {
+                let end = model.turn_end(node.id)?;
+                let unavailable = match end.timeline_branch() {
+                    Ok(_) => None,
+                    Err(BranchUnavailable::Interrupted) => Some("interrupted"),
+                    Err(BranchUnavailable::NoAssistantText) => Some("no-assistant-text"),
+                    Err(BranchUnavailable::IncompleteProjection) => Some("incomplete-projection"),
+                };
+                Some(serde_json::json!({
+                    "turn": end.turn,
+                    "boundary": end.boundary,
+                    "reason": end.reason,
+                    "hasFinalAssistantText": end.has_final_assistant_text,
+                    "unavailable": unavailable,
+                }))
+            })
+            .collect(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_proven_non_enqueue_is_retryable() {
+        assert_eq!(handoff(Status::Ok), Handoff::Enqueued);
+        assert_eq!(handoff(Status::QueueFull), Handoff::NotEnqueued);
+        for status in [Status::Closing, Status::GenericFailure, Status::Cancelled] {
+            assert_eq!(handoff(status), Handoff::Disconnected);
+        }
+    }
 }

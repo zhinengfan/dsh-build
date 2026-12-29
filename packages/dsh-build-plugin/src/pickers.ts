@@ -31,7 +31,7 @@ import { AgentTransitionCoordinator, describeTransitionError } from './runtime/a
 import { SubmissionQueueProjection, messageId } from './runtime/submission-queue.js';
 import type { QueueItemKind } from './runtime/submission-queue.js';
 import { RESYNC_CONTROL_SEQ } from './types.js';
-import type { DisplayWindow, ExitDrafts, JsonValue, ModelPickerScope, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
+import type { BoundWindow, ExitDrafts, JsonValue, ModelPickerScope, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
 import {
   SettingsNamespaceSchema,
   normalizeLanguageSection,
@@ -689,7 +689,7 @@ export function refreshPermissionCatalogSurfaces(ctx: Context, state: RuntimeSta
 export function buildResyncEvent(
   session: SessionSnapshotSource,
   tools: ToolPresenter | null,
-  { window, fromSeq, origin }: { window: DisplayWindow; fromSeq: number; origin: 'rust-request' | 'host-gap' },
+  { window, fromSeq, origin }: { window: BoundWindow; fromSeq: number; origin: 'rust-request' | 'host-gap' },
 ): PresentationEvent {
   const log = session.snapshotEvents();
   const snapshot = new PresentationProjector(window.sessionId, session)

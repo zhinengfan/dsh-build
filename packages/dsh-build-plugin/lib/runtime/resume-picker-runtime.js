@@ -20,7 +20,7 @@ const resumeSnapshots = new WeakMap();
 /** The live (non-destroyed) snapshot for this state, if one is registered. */
 export function liveResumeSnapshot(state) {
     const snapshot = resumeSnapshots.get(state);
-    return snapshot !== undefined && !snapshot.destroyed ? snapshot : undefined;
+    return snapshot !== undefined && !snapshot.destroyed && snapshot.ownsView() ? snapshot : undefined;
 }
 /**
  * End one open life (close / apply / reset all destroy it): the
@@ -30,6 +30,8 @@ export function liveResumeSnapshot(state) {
  * Idempotent; no session, preference or host-entity state is touched.
  */
 export function releaseResumeSnapshot(state) {
+    state.resumeFrameRead?.abort();
+    delete state.resumeFrameRead;
     const snapshot = resumeSnapshots.get(state);
     if (snapshot === undefined || snapshot.destroyed)
         return;
@@ -43,9 +45,13 @@ export function releaseResumeSnapshot(state) {
 }
 /** Build the initial Resume picker control event. */
 export async function buildResumePickerControlEvent(ctx, state, notice, logger) {
+    releaseResumeSnapshot(state);
     const event = await buildResumePickerFrame(ctx, state, notice, undefined, logger);
-    if (event === undefined) {
-        throw new Error('resume picker open returned no frame');
+    const snapshot = liveResumeSnapshot(state);
+    const payload = event?.payload;
+    if (!event || !snapshot || !payload || typeof payload !== 'object' || Array.isArray(payload)
+        || snapshot.snapshotId !== payload.snapshotId) {
+        throw new DOMException('resume picker open superseded', 'AbortError');
     }
     return event;
 }
@@ -65,6 +71,34 @@ export function recordsForFrame(prepared, enumerated) {
     return records;
 }
 async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepared) {
+    const life = refresh?.life;
+    if (state.disposed || (refresh && life !== liveResumeSnapshot(state))
+        || (life && !notice && life.actionBuilds > 0)
+        || (prepared && (!life?.remaining || life.remaining.signal.aborted)))
+        return;
+    state.resumeFrameRead?.abort();
+    const controller = new AbortController();
+    state.resumeFrameRead = controller;
+    const signal = prepared && life?.remaining
+        ? AbortSignal.any([controller.signal, life.remaining.signal]) : controller.signal;
+    try {
+        return await readResumePickerFrame(ctx, state, signal, notice, refresh, logger, prepared);
+    }
+    catch (error) {
+        if (!signal.aborted)
+            throw error;
+        return;
+    }
+    finally {
+        if (state.resumeFrameRead === controller)
+            delete state.resumeFrameRead;
+    }
+}
+async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger, prepared) {
+    const entry = currentLiveEntryOf(state);
+    const window = state.deliveredWindow;
+    const ownsView = () => !state.disposed && window === state.deliveredWindow && entry === currentLiveEntryOf(state);
+    const active = () => ownsView() && !signal.aborted && (!refresh?.life || refresh.life.ownsView());
     // Snapshot of the open life at build start: the frame is dropped later if the
     // life ended or another push superseded it (token check in `pushResumePicker`),
     // so this read is the order we are allowed to carry forward.
@@ -107,6 +141,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     const activitySeqBySession = prepared?.activity ?? new Map();
     const catalog = catalogOf(state);
     const opened = prepared?.snapshot ?? await catalog.openSnapshot(ctx.get('sessionPersistence'));
+    if (!active())
+        return undefined;
     const enumerated = opened.records;
     const sessionList = currentLiveEntryOf(state)?.configStore?.readSessionList() ?? {};
     const forkSources = new Map();
@@ -122,11 +158,12 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         : new ResumePrewarm(ctx);
     let scope = prepared?.scope;
     let gather = prepared?.gather ?? await gatherPickerSnapshot({
+        signal,
         foreground: async (rows) => {
             // Every distinct directory must be classified before claiming the project
             // is complete. Individual Git probes retain their timeout.
             const resolved = await resolveResumeScopes({
-                rows, currentCwd: currentSessionCwdOf(state), resolver: resumeRepoResolver, deadlineMs: null, phase: 'roots',
+                rows, currentCwd: currentSessionCwdOf(state), resolver: resumeRepoResolver, deadlineMs: null, phase: 'roots', signal,
             });
             scope = resolved;
             rows.forEach((row, i) => applyResumeLocation(row, resolved.locations[i]));
@@ -152,15 +189,19 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     const detailRows = gather.sessions.filter(row => row.worktreePath && row.cwd
         && (!gather.remaining || row.inCurrentProject || row.inCurrentWorktree));
     if (detailRows.length) {
-        const details = await resumeRepoResolver.resolveMany(detailRows.map(row => row.cwd.trim()), null, 'details', prepared ? previous?.remaining?.signal : undefined);
+        const details = await resumeRepoResolver.resolveMany(detailRows.map(row => row.cwd.trim()), null, 'details', signal);
         for (const row of detailRows)
             Object.assign(row, resumeGitFacts(details.get(row.cwd.trim())));
     }
     // Frame 1 (and every non-prepared re-push) persists what this pass computed.
     // The flush merges onto the whole catalog: entries of projects not visited
     // here are never dropped; only a complete full-corpus pass may prune.
+    if (!active())
+        return undefined;
     if (!prepared)
         await catalog.flush();
+    if (!active())
+        return undefined;
     let candidates = gather.sessions;
     if (prepared) {
         candidates = candidates.map(row => {
@@ -316,7 +357,9 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     }
     // Gathering awaits host reads. A close/reset or a new command open can end
     // this refresh's life during that window: never register or push its frame.
-    if (refresh !== undefined && (state.disposed || !state.tuiReady || resumeSnapshots.get(state) !== refresh.life || previous?.destroyed === true))
+    if (!active())
+        return undefined;
+    if (refresh !== undefined && (!state.tuiReady || resumeSnapshots.get(state) !== refresh.life || previous?.destroyed === true))
         return undefined;
     // 帧接受判定（A）：
     // - 已有开始更晚的帧落地（`life.frameRevision >= myFrame`）→ 本帧是旧内容；
@@ -341,6 +384,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         state.resumeSearch?.controller.abort();
         state.resumeSearch = null;
         snapshot = {
+            ownsView,
             snapshotId: myRevision,
             revision: myRevision,
             actionReads: new AbortController(),
@@ -840,7 +884,7 @@ export async function buildResumePickerLightEvent(ctx, state) {
     const signature = resumePickerLightSignature(badged);
     if (signature === snapshot.lightSignature)
         return undefined;
-    if (resumeSnapshots.get(state) !== snapshot || snapshot.destroyed)
+    if (liveResumeSnapshot(state) !== snapshot)
         return undefined;
     // An action re-push is in flight or started while we were patching: its
     // (host-truth) frame wins; drop this older projection.
@@ -989,7 +1033,7 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     if (state.disposed || typeof id !== 'string' || !id)
         return;
     const life = resumeSnapshots.get(state);
-    if (life?.destroyed || (snapshotId !== undefined && snapshotId !== life?.snapshotId))
+    if (life !== liveResumeSnapshot(state) || (snapshotId !== undefined && snapshotId !== life?.snapshotId))
         return;
     const openedRevision = life?.revision;
     const repush = (notice, outcome = 'error') => pushResumePicker(ctx, state, logger, notice, { life, outcome });
@@ -999,7 +1043,7 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     const refuseDraft = () => repush(t(archive ? 'resume.archive_refused_draft' : 'resume.stale_refused'));
     const unreadable = () => repush(t('resume.state_unreadable', { id }));
     function admitted() {
-        if (state.disposed || life?.destroyed || resumeSnapshots.get(state) !== life)
+        if (state.disposed || life?.destroyed || liveResumeSnapshot(state) !== life)
             return false;
         const row = life?.lastRows.find(item => item.sessionId === id);
         if (life?.revision !== openedRevision || (revision !== undefined && revision !== openedRevision)

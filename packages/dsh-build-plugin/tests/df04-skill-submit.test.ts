@@ -46,14 +46,14 @@ async function harness(options: { skillFound: boolean; lookupFails?: boolean }) 
   const ctx = new Context();
   const session = await testSession(ctx, `df04-${options.skillFound ? 'skill' : options.lookupFails === true ? 'unavailable' : 'unknown'}`);
   const events: PresentationEvent[] = [];
-  const messages: Array<{ content: unknown[] }> = [];
+  const messages: Array<{ id: string; content: unknown[] }> = [];
   const agent = {
     id: 'agent-1',
     ctx,
     session,
     status: 'idle',
-    followup: (message: { content: unknown[] }) => messages.push(message),
-    steer: (message: { content: unknown[] }) => messages.push(message),
+    followup: (message: { id: string; content: unknown[] }) => messages.push(message),
+    steer: (message: { id: string; content: unknown[] }) => messages.push(message),
   } as unknown as Agent;
   const registered = new Map<string, { name: string; description: string }>();
   const commands: CommandRuntimeLike = {
@@ -149,7 +149,7 @@ test('head skill with an image chip reuses ordinary admission + SubmitLane', asy
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-1',
+        attempt: 1, submissionId: 'cmd-img-1',
       },
     );
     await settle();
@@ -173,6 +173,11 @@ test('head skill with an image chip reuses ordinary admission + SubmitLane', asy
         && (event.payload as { submissionId?: string }).submissionId === 'cmd-img-1',
     );
     assert.equal(accepted.length, 1, 'existing image receipt flow is reused');
+    const payload = accepted[0]!.payload;
+    assert.ok(payload && typeof payload === 'object' && !Array.isArray(payload));
+    assert.equal(payload.recipient, h.agent.session.id);
+    assert.ok(h.messages[0]!.id);
+    assert.equal(payload.messageId, h.messages[0]!.id);
   } finally {
     await h.close();
   }
@@ -187,7 +192,7 @@ test('a thrown skill lookup keeps the text draft and never calls the model', asy
       {} as PluginConfig,
       h.state,
       logger,
-      { type: 'command-submit', line: '/demo-skill', submissionId: 'cmd-text-1' },
+      { type: 'command-submit', line: '/demo-skill', attempt: 1, submissionId: 'cmd-text-1' },
     );
     await settle();
     await h.state.submitLane.whenIdle();
@@ -224,7 +229,7 @@ test('a thrown skill lookup keeps image chips recoverable', async () => {
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-3',
+        attempt: 1, submissionId: 'cmd-img-3',
       },
     );
     await settle();
@@ -253,7 +258,7 @@ test('unknown head slash with images is rejected back, never sent as text', asyn
         type: 'command-submit',
         line: '/not-a-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-2',
+        attempt: 1, submissionId: 'cmd-img-2',
       },
     );
     await settle();

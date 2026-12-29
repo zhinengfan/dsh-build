@@ -1484,6 +1484,7 @@ test('全量 gather 期间宿主 pin 再变化：不会被误记为已观察，�
 
 test('轻量刷新：live 标题与活动未读就地更新，零 Session Log 读取且序不变', async () => {
   const harness = refreshHarness();
+  bindTestWindow(harness.state);
   const first = await openPicker(harness);
   const listCallsAfterOpen = harness.listCalls;
   const readCalls: string[] = [];
@@ -1641,6 +1642,7 @@ test('宿主 pin/归档变化立即采用新序：置顶浮顶、取消置顶回
 
 test('1s watch：轻量刷新按活动点亮未读（不读日志），store 变化才全量重推', async () => {
   const harness = refreshHarness();
+  bindTestWindow(harness.state);
   // 带 logger 打开 → 启动打开期 watch（1s 轻量投影 + pin/归档 getter 比对）。
   const frame = await buildResumePickerControlEvent(
     harness.ctx,
@@ -1856,4 +1858,63 @@ test('同词切筛选与清空取消上一请求，迟到的查询、范围和�
     sourceFrameRevision: frame.frameRevision, resultFrameRevision: 1, items: [],
   });
   releaseResumeSnapshot(harness.state);
+});
+
+for (const action of ['close', 'reopen', 'switch', 'exit'] as const) {
+  test('an outstanding initial read cannot publish after ' + action, async () => {
+    const gate = deferredListGate([1]);
+    const h = refreshHarness(gate);
+    const { sessionId, instance } = bindTestWindow(h.state)!;
+    h.state.deliveredWindow = { sessionId, instance, generation: 1 };
+    const old = buildResumePickerControlEvent(h.ctx, h.state);
+    const rejected = assert.rejects(old, /superseded|abort/i);
+    await gate.entered;
+    const signal = h.state.resumeFrameRead!.signal;
+    if (action === 'close') releaseResumeSnapshot(h.state);
+    if (action === 'switch') h.state.deliveredWindow = { sessionId, instance, generation: 2 };
+    if (action === 'exit') h.state.disposed = true;
+    const newer = action === 'reopen' ? await buildResumePickerControlEvent(h.ctx, h.state) : undefined;
+    if (action === 'close' || action === 'reopen') assert.equal(signal.aborted, true);
+    gate.release();
+    await rejected;
+    assert.equal(h.state.resumeFrameRead, undefined);
+    assert.equal(liveResumeSnapshot(h.state)?.snapshotId, (newer?.payload as PickerPayload | undefined)?.snapshotId);
+    assert.deepEqual(h.pushed, []);
+    releaseResumeSnapshot(h.state);
+  });
+}
+
+test('a refresh reading the same session cannot commit after a display generation change', async () => {
+  const gate = deferredListGate([2]);
+  const h = refreshHarness(gate);
+  const { sessionId, instance } = bindTestWindow(h.state)!;
+  h.state.deliveredWindow = { sessionId, instance, generation: 1 };
+  await openPicker(h);
+  const previous = liveResumeSnapshot(h.state)!;
+  const revision = previous.revision;
+  const refresh = buildResumePickerRefreshEvent(h.ctx, h.state);
+  await gate.entered;
+  h.state.deliveredWindow = { sessionId, instance, generation: 2 };
+  gate.release();
+  assert.equal(await refresh, undefined);
+  assert.equal(liveResumeSnapshot(h.state), undefined);
+  assert.equal(previous.revision, revision);
+  releaseResumeSnapshot(h.state);
+});
+
+test('a new full read aborts the previous read even before the newer list has returned', async () => {
+  const gate = deferredListGate([2, 3]);
+  const h = refreshHarness(gate);
+  await openPicker(h);
+  const first = buildResumePickerRefreshEvent(h.ctx, h.state);
+  await gate.entered;
+  const signal = h.state.resumeFrameRead!.signal;
+  const second = buildResumePickerRefreshEvent(h.ctx, h.state);
+  assert.equal(signal.aborted, true);
+  assert.equal(h.state.resumeFrameRead!.signal.aborted, false);
+  gate.release();
+  assert.equal(await first, undefined);
+  assert.ok(await second);
+  assert.equal(h.state.resumeFrameRead, undefined);
+  releaseResumeSnapshot(h.state);
 });

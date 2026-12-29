@@ -44,7 +44,12 @@ impl TimelineModel {
             .recovery
             .text_submit_restore
             .iter()
-            .position(|pending| self.restore_owner_is_current(pending.session_id.as_deref()))
+            .position(|pending| {
+                self.restore_owner_is_current(
+                    pending.session_id.as_deref(),
+                    pending.instance.as_deref(),
+                )
+            })
         else {
             return false;
         };
@@ -158,10 +163,7 @@ impl TimelineModel {
         // session the user switched away from stays queued and is applied if
         // they switch back; it never leaks into the new composer.
         let Some(position) = self.recovery.draft_restore.iter().position(|draft| {
-            draft
-                .session_id
-                .as_deref()
-                .is_none_or(|id| self.session_id.as_deref() == Some(id))
+            self.restore_owner_is_current(draft.session_id.as_deref(), draft.instance.as_deref())
         }) else {
             return false;
         };

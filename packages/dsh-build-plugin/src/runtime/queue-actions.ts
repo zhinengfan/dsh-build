@@ -4,7 +4,6 @@ import { deliveryAllowed, deliveryToken } from './session-transition.js';
 //! Moved out of `index.ts` (runtime/queue-actions.ts).
 
 import { pushControlNew } from './window-control.js';
-import { randomUUID } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -83,7 +82,7 @@ import { MemberRuns, WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { JobsSurface, SessionQuerySurface, SubagentSurface } from '../runtime/work-surfaces.js';
 import { currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from '../runtime/state.js';
 import { deliverSubmission, observeSubmissionAcceptance, type SubmissionSource } from './submission-receipt.js';
-import type { SubmissionAcceptance } from './submission-receipt.js';
+import type { ReceiptSink, SubmissionAcceptance } from './submission-receipt.js';
 
 export function startWorkSurfaces(
   state: RuntimeState,
@@ -176,8 +175,9 @@ export function currentQueueItems(state: RuntimeState): QueueProjectionItem[] {
 
 export function pushQueueSnapshot(state: RuntimeState): void {
   if (state.disposed || state.sideParent?.disposed || state.native === null || !state.tuiReady) return;
-  const items = currentQueueItems(state);
   const entry = currentLiveEntryOf(state);
+  if (state.deliveredWindow && entry?.instance !== state.deliveredWindow.instance) return;
+  const items = currentQueueItems(state);
   const events: PresentationEvent[] = [];
   if (state.sideParent && entry?.commandBridge) {
     const registry = entry.handle.agent.ctx?.get('commands');
@@ -239,21 +239,20 @@ export function submitTextViaLane(
   submissionId?: string,
   source?: SubmissionSource,
   admitted = state.submitLane.stopEpoch(agent),
+  settle?: ReceiptSink,
 ): void {
-  const live = (): boolean =>
-    (source?.current() ?? true) && !state.disposed && !state.inputStopped && currentLiveEntryOf(state)?.handle?.agent === agent;
-  const token = deliveryToken(state);
-  const laneError = (error: unknown): void =>
-    logger.error(
-      `[dsh-build-tui] submit lane task failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`,
-    );
+  const entry = currentLiveEntryOf(state);
+  const generation = state.transitionCoordinator.generation;
+  const ownsLane = () => !state.disposed && entry !== null && currentLiveEntryOf(state) === entry
+    && entry.handle.agent === agent && state.transitionCoordinator.generation === generation;
+  const showQueue = () => { if (ownsLane()) pushQueueSnapshot(state); };
+  const live = () => (source?.current() ?? true) && ownsLane() && !state.inputStopped;
   const draft = { text };
   const message = createUserMessage({
     content: [{ type: 'text', text }],
     source: { kind: 'user' },
   });
-  const queuedId = messageId(message) ?? `prompt-${randomUUID()}`;
-  const receiptId = submissionId ?? queuedId;
+  const queuedId = message.id;
   /**
    * Queue-row live editing mutates `draft.text` in place; the message handed
    * to DSH is rebuilt from the same identity at lane-turn time, so the staged
@@ -265,21 +264,23 @@ export function submitTextViaLane(
   });
   let acceptance: SubmissionAcceptance = 'not-accepted';
   const receipt = (reason?: string, restore = true): void => {
-    // Late results belong to their source surface, never to the newly bound
-    // session. Rust also resolves only the matching pending submission ID.
-    if (!source && (state.disposed || currentLiveEntryOf(state)?.handle?.agent !== agent
-      || state.transitionCoordinator.generation !== token.generation)) return;
-    if (submissionId === undefined && reason !== undefined && restore) {
-      // Queue-edit callers have no composer-owned pending copy. Their failure
-      // still needs a visible status, without claiming a draft was restored.
+    // Composer operations always settle on their captured entry, even if the
+    // host changed the visible window synchronously inside followup().
+    if (!settle && !source && !ownsLane()) return;
+    if (submissionId === undefined) {
+      // A queue edit has a host message ID but no composer operation.
+      if (reason === undefined || !restore) return;
       pushCommandResult(state, `${t(`submit.${acceptance}`)}: ${reason}`, acceptance === 'accepted' ? 'warning' : 'error');
       return;
     }
-    pushControlNew(source?.state ?? state, {
+    const send = settle ?? ((event: PresentationEvent) => pushControlNew(source?.state ?? state, event));
+    send({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'submission-receipt',
       payload: {
-        submissionId: receiptId,
+        submissionId,
+        ...(entry ? { recipient: entry.sessionId } : {}),
+        ...(acceptance === 'accepted' ? { messageId: message.id } : {}),
         acceptance,
         ...(reason === undefined ? {} : { reason }),
         restore: restore && (!source || acceptance !== 'unknown'),
@@ -298,9 +299,7 @@ export function submitTextViaLane(
   state.submitLane.enqueue(
     live,
     () => {
-      // generation delivery guard (final delivery boundary) — the lane's
-      // live() above is only the admission gate.
-      if (!live() || !deliveryAllowed(state, token)) {
+      if (!live()) {
         projectionFor(state).forget(queuedId);
         receipt(t('submit.expired'));
         return;
@@ -318,15 +317,15 @@ export function submitTextViaLane(
         probe.dispose();
       }
       receipt();
-      pushQueueSnapshot(state);
+      showQueue();
     },
     (error: unknown) => {
       // A throwing handoff may already have committed its Inbox splice.
       // Preserve accepted metadata; otherwise remove the local ghost row.
       if (acceptance !== 'accepted') projectionFor(state).forget(queuedId);
       receipt(error instanceof Error ? error.message : String(error));
-      pushQueueSnapshot(state);
-      laneError(error);
+      showQueue();
+      logger.error('[dsh-build-tui] text handoff failed');
     },
     () => {
       projectionFor(state).forget(queuedId);
@@ -334,7 +333,7 @@ export function submitTextViaLane(
       // liveness drop restores it only on the still-bound source surface.
       const cancelled = live();
       receipt(t(source && cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
-      pushQueueSnapshot(state);
+      showQueue();
     },
     {
       id: queuedId,
@@ -343,9 +342,9 @@ export function submitTextViaLane(
         draft.text = next;
         const meta = projectionFor(state).rowMetadata(queuedId);
         projectionFor(state).register(queuedId, meta?.kind ?? 'prompt', next, next);
-        pushQueueSnapshot(state);
+        showQueue();
       },
-      onChange: () => pushQueueSnapshot(state),
+      onChange: showQueue,
     },
   );
 }

@@ -1,3 +1,4 @@
+import type { ReceiptSink } from './submission-receipt.js';
 import { type LiveSessionEntry, type OpenCommittedReceipt } from './state.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { PluginConfig } from '../types.js';
@@ -68,41 +69,23 @@ export declare function logTransitionRollback(logger: Logger, outcome: {
  * delivery guard 沿用 ——旧 generation 的异步交付在窗口内全部被拒。
  */
 export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined): Promise<OpenCommittedReceipt | undefined>;
-/** Capture the generation + session/agent identity at admission time. */
+/** A presentation token never owns the outcome of a host submission. */
 export declare function deliveryToken(state: RuntimeState): {
-    ownerWindow: import("../types.js").DisplayWindow | null | undefined;
     generation: number;
-    identity: {
-        sessionId: string;
-        agentRef: object;
-    };
-    entry: LiveSessionEntry | null;
+    identity: null;
+    entry: null;
+    window: import("../types.js").BoundWindow | null;
+    ownerWindow: import("../types.js").BoundWindow | null | undefined;
 } | {
     entry: LiveSessionEntry;
     generation: number;
     identity: import("../runtime/agent-transition.js").DeliveryIdentity;
-    ownerWindow: import("../types.js").DisplayWindow | null | undefined;
+    window: import("../types.js").BoundWindow | null;
+    ownerWindow: import("../types.js").BoundWindow | null | undefined;
 };
-/** Final-delivery check: same generation, live state, identity unchanged.
- *
- * When neither handle nor session is bound, no transition could have
- * committed (the coordinator requires both to exist), so the guard passes
- * and the delivery proceeds under the `live()` gate alone. */
 export declare function deliveryAllowed(state: RuntimeState, token: ReturnType<typeof deliveryToken>): boolean;
-/**
- * fail-closed recovery for an action that reached the host
- * while `inputStopped`. The silent `return` dropped the draft AFTER Rust had
- * already cleared the composer. A plain submit has no Rust-side identity, so
- * it uses `draft_restore`; image submits have an identity and
- * must use their existing reject handshakes so Rust can restore the complete
- * pending copy with image chips.
- *
- * This is deliberately a reject, not an automatic resend. Retrying here
- * would retarget input into whichever session wins the transition and would
- * make the TUI own delivery policy. Rust keeps the pending copy and
- * restores it at the frame-top restore boundary, where newer user input is
- * never overwritten.
- */
+/** Pair a frozen submit with the pending draft held by its source composer.
+ * A switch never authorizes sending it again to the winning session. */
 export declare function retainInputDuringSwitch(state: RuntimeState, input: {
     kind: 'text';
     text: string;
@@ -111,4 +94,4 @@ export declare function retainInputDuringSwitch(state: RuntimeState, input: {
     kind: 'image';
     text: string;
     submissionId?: string;
-}): void;
+}, receipt?: ReceiptSink): void;

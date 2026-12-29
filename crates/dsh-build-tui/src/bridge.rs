@@ -50,10 +50,128 @@ fn session_address_of(payload: &crate::dto::JsonValue) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DisplayWindow {
     pub session_id: String,
     pub generation: i64,
+}
+
+pub(crate) const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct BoundWindow {
+    #[serde(flatten)]
+    pub window: DisplayWindow,
+    pub instance: String,
+}
+
+impl BoundWindow {
+    fn from_payload(value: &crate::dto::JsonValue) -> Option<Self> {
+        let window = DisplayWindow::from_payload(value)?;
+        let instance = value.get("instance")?.as_str()?.to_owned();
+        (!instance.is_empty() && window.generation <= 9_007_199_254_740_991)
+            .then_some(Self { window, instance })
+    }
+}
+
+/// One header per push. Dedicated history chunks still use DisplayWindow.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ControlFrame {
+    protocol_version: u32,
+    frame_no: u32,
+    target: BoundWindow,
+}
+
+#[derive(Default)]
+pub(crate) struct ControlStream {
+    frame_no: u32,
+    target: Option<BoundWindow>,
+}
+
+impl ControlStream {
+    pub fn start(events: &[PresentationEvent]) -> Result<Self, &'static str> {
+        Ok(Self {
+            frame_no: 0,
+            target: Self::validate(None, events)?,
+        })
+    }
+
+    pub fn accept(
+        &mut self,
+        frame: ControlFrame,
+        events: &[PresentationEvent],
+    ) -> Result<(), &'static str> {
+        if frame.protocol_version != PROTOCOL_VERSION {
+            return Err("bridge protocol mismatch");
+        }
+        if self.frame_no.checked_add(1) != Some(frame.frame_no) {
+            return Err("bridge frame out of order");
+        }
+        let target = Self::validate(self.target.as_ref(), events)?;
+        if target.as_ref() != Some(&frame.target) {
+            return Err("bridge target mismatch");
+        }
+        self.frame_no = frame.frame_no;
+        self.target = target;
+        Ok(())
+    }
+
+    fn validate(
+        current: Option<&BoundWindow>,
+        events: &[PresentationEvent],
+    ) -> Result<Option<BoundWindow>, &'static str> {
+        let mut target = current.cloned();
+        for (index, ev) in events.iter().enumerate() {
+            if matches!(ev.kind.as_str(), kind::CHAT_START | kind::SESSION_RESET) {
+                let next = BoundWindow::from_payload(&ev.payload).ok_or("bridge target missing")?;
+                if !ev.is_control() || ev.session_id.as_ref() != Some(&next.window.session_id) {
+                    return Err("bridge bind mismatch");
+                }
+                // A replay retry can repeat the very same reset. A new target
+                // must lead the batch and advance the display generation.
+                if target.as_ref() != Some(&next)
+                    && (index != 0
+                        || target
+                            .as_ref()
+                            .is_some_and(|old| next.window.generation <= old.window.generation))
+                {
+                    return Err("bridge stale bind");
+                }
+                target = Some(next);
+                continue;
+            }
+            let bound = target.as_ref().ok_or("bridge target missing")?;
+            if ev.kind == kind::RESYNC {
+                if !ev.is_control()
+                    || BoundWindow::from_payload(&ev.payload).as_ref() != Some(bound)
+                    || ev.session_id.as_ref() != Some(&bound.window.session_id)
+                {
+                    return Err("bridge resync target mismatch");
+                }
+            } else if matches!(
+                ev.kind.as_str(),
+                kind::SESSION_PREVIEW | kind::SESSION_PREVIEW_CLEAR
+            ) {
+                let preview =
+                    DisplayWindow::from_payload(&ev.payload).ok_or("bridge preview missing")?;
+                if !ev.is_control()
+                    || ev.session_id.as_ref() != Some(&preview.session_id)
+                    || preview.generation <= bound.window.generation
+                {
+                    return Err("bridge preview mismatch");
+                }
+            } else if ev
+                .session_id
+                .as_ref()
+                .is_some_and(|id| id != &bound.window.session_id)
+            {
+                return Err("bridge event target mismatch");
+            }
+        }
+        Ok(target)
+    }
 }
 
 impl DisplayWindow {
@@ -675,10 +793,19 @@ impl Ingress {
             return HistoryBatchOutcome::Stale;
         }
         if events.iter().any(|event| {
-            event
-                .session_id
-                .as_ref()
-                .is_some_and(|addr| addr != session_id)
+            (event.is_control() && event.kind != kind::USER_MESSAGE_UPDATE)
+                || matches!(
+                    event.kind.as_str(),
+                    kind::SESSION_RESET
+                        | kind::CHAT_START
+                        | kind::SESSION_PREVIEW
+                        | kind::SESSION_PREVIEW_CLEAR
+                        | kind::RESYNC
+                )
+                || event
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|addr| addr != session_id)
         }) {
             batch.foreign_frames += 1;
             self.history_stale_frames += 1;
@@ -1077,6 +1204,7 @@ pub struct IngressStats {
 /// on the next drain, in order.
 #[derive(Debug)]
 pub struct ActionSink {
+    source: Option<BoundWindow>,
     /// Actions retained because the JS callback reported queue-full; drained
     /// first so ordering is preserved across backpressure.
     pending: VecDeque<TuiAction>,
@@ -1089,6 +1217,7 @@ pub struct ActionSink {
 impl ActionSink {
     pub fn new() -> Self {
         Self {
+            source: None,
             pending: VecDeque::new(),
             durable: VecDeque::new(),
             delta: None,
@@ -1096,9 +1225,69 @@ impl ActionSink {
         }
     }
 
+    /// Bind the model that has actually applied the controls, never a future
+    /// reset still waiting in ingress. Already enqueued actions retain origin.
+    pub(crate) fn bind(
+        &mut self,
+        id: Option<&str>,
+        instance: Option<&str>,
+        generation: Option<u64>,
+    ) {
+        let (Some(id), Some(instance), Some(generation)) =
+            (id, instance, generation.and_then(|n| i64::try_from(n).ok()))
+        else {
+            self.source = None;
+            return;
+        };
+        if self.source.as_ref().is_some_and(|old| {
+            old.instance == instance
+                && old.window.session_id == id
+                && old.window.generation == generation
+        }) {
+            return;
+        }
+        self.source = Some(BoundWindow {
+            window: DisplayWindow {
+                session_id: id.into(),
+                generation,
+            },
+            instance: instance.into(),
+        });
+    }
+
     /// Push an action. `resize` → delta tier (latest wins); everything else →
     /// durable tier (ordered, never dropped).
-    pub fn push(&mut self, action: TuiAction) {
+    pub fn push(&mut self, mut action: TuiAction) {
+        if let Some(source) = self.source.as_ref() {
+            use crate::dto::{ActionOrigin, Pane};
+            let origin = action.origin.get_or_insert_with(|| ActionOrigin {
+                session_id: source.window.session_id.clone(),
+                instance: source.instance.clone(),
+                generation: source.window.generation,
+                pane: Pane::Main,
+            });
+            // TeamWorkspace converts a captured composer action before its
+            // second push. The root entry stays the same.
+            origin.pane = if action.r#type.starts_with("member-") {
+                Pane::Member
+            } else if action.side_window.is_some() {
+                Pane::Side
+            } else {
+                Pane::Main
+            };
+            if action.submission_id.is_some()
+                && matches!(
+                    action.r#type.as_str(),
+                    "submit"
+                        | "command-submit"
+                        | "member-submit"
+                        | "member-rename"
+                        | "shell-execute"
+                )
+            {
+                action.attempt = Some(crate::dto::INITIAL_ATTEMPT);
+            }
+        }
         if action.is_resize() {
             if self.delta.is_some() {
                 self.coalesced_deltas += 1;
@@ -1120,6 +1309,13 @@ impl ActionSink {
     /// the latest resize delta. A failed resize must never delay a later
     /// submit/cancel/quit action.
     pub fn drain(&mut self) -> Vec<TuiAction> {
+        self.drain_prepared(|_| {})
+    }
+
+    /// Capture any model-dependent fields exactly once. A QueueFull retry
+    /// must not acquire a different target or drafts after a window change.
+    pub(crate) fn drain_prepared(&mut self, prepare: impl FnMut(&mut TuiAction)) -> Vec<TuiAction> {
+        self.durable.iter_mut().for_each(prepare);
         let mut out = Vec::with_capacity(self.pending.len() + self.durable.len() + 1);
         let mut pending_delta = None;
         for action in self.pending.drain(..) {
@@ -1803,6 +1999,50 @@ mod unit_tests {
         assert_eq!(drained[2].r#type, "resize");
         assert_eq!(drained[2].cols, Some(100));
         assert_eq!(drained[2].rows, Some(30));
+    }
+
+    #[test]
+    fn bound_actions_keep_their_original_owner_and_attempt_on_queue_full() {
+        let mut sink = ActionSink::new();
+        sink.bind(Some("same"), Some("one"), Some(3));
+        sink.push(TuiAction::command_submit("/help"));
+        let action = sink
+            .drain_prepared(|a| a.generation = Some(3))
+            .pop()
+            .unwrap();
+        let before = json!(action);
+        assert_eq!(
+            before["origin"],
+            json!({"sessionId":"same","instance":"one","generation":3,"pane":"main"})
+        );
+        assert_eq!(before["attempt"], 1);
+        assert!(action.submission_id.is_some());
+        sink.requeue(action);
+        sink.bind(Some("same"), Some("two"), Some(4));
+        let mut side = TuiAction::submit("first");
+        side.submission_id = Some("side-op".into());
+        side.side_window = Some(crate::dto::SideWindow {
+            parent: "same".into(),
+            generation: 4,
+            child: None,
+            opening: Some("opening".into()),
+        });
+        sink.push(side);
+        let mut member = TuiAction::submit("second");
+        member.r#type = "member-submit".into();
+        member.submission_id = Some("member-op".into());
+        sink.push(member);
+        sink.push(TuiAction::cancel());
+        let batch = sink.drain_prepared(|a| a.generation = Some(4));
+        assert_eq!(json!(batch[0]), before);
+        for (index, pane) in [(1, "side"), (2, "member")] {
+            assert_eq!(
+                json!(batch[index].origin),
+                json!({"sessionId":"same","instance":"two","generation":4,"pane":pane})
+            );
+            assert_eq!(batch[index].attempt, Some(1));
+        }
+        assert_eq!(batch[3].attempt, None);
     }
 
     #[test]

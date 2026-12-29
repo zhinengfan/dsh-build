@@ -550,6 +550,11 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             }
         }
         if let TuiMode::Chat(model) = &mut mode {
+            shared.sink.lock().unwrap().bind(
+                model.session_id.as_deref(),
+                model.instance.as_deref(),
+                model.generation,
+            );
             flush_control_actions(model, &mut textarea, shared);
         }
         // 1.5 Fold any SEALED dedicated history batch. `drain_work()` above
@@ -876,24 +881,22 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         ) {
             shared.sink.lock().unwrap().push(result);
         }
-        let actions = shared.sink.lock().unwrap().drain();
+        let actions = shared.sink.lock().unwrap().drain_prepared(|action| {
+            if action.side_window.is_none()
+                && let TuiMode::Chat(model) = &mode
+            {
+                match action.r#type.as_str() {
+                    "subagent-transcript-open" => team.note_opening(action, model),
+                    "quit" | "command-submit" => model.attach_exit_drafts(&textarea, &team, action),
+                    _ => {}
+                }
+            }
+        });
         if actions.iter().any(|action| action.r#type == "quit") {
             quit_started.get_or_insert_with(Instant::now);
         }
         let mut remaining = actions.into_iter();
-        while let Some(mut action) = remaining.next() {
-            if action.side_window.is_none()
-                && action.r#type == "subagent-transcript-open"
-                && let TuiMode::Chat(model) = &mode
-            {
-                team.note_opening(&mut action, model);
-            }
-            if action.side_window.is_none()
-                && matches!(action.r#type.as_str(), "quit" | "command-submit")
-                && let TuiMode::Chat(model) = &mode
-            {
-                model.attach_exit_drafts(&textarea, &team, &mut action);
-            }
+        while let Some(action) = remaining.next() {
             if !forwarder.forward(action.clone()) {
                 // TSFN queue-full: retain the failed action AND every action
                 // after it. Requeue in reverse because requeue inserts at the
@@ -905,6 +908,12 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                     shared.sink.lock().unwrap().requeue(action);
                 }
                 break;
+            }
+            if forwarder.disconnected() && !shared.quit_requested.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "action bridge closed",
+                ));
             }
         }
 

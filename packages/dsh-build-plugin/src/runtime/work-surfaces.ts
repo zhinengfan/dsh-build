@@ -1,5 +1,6 @@
 import { t } from '../i18n.js';
 import { SubmissionQueueProjection } from './submission-queue.js';
+import type { ReceiptSink } from './submission-receipt.js';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { ToolPresenter } from '../tools.js';
@@ -426,7 +427,6 @@ export class WorkSurfaceBridge {
   private readonly memberQueue = new SubmissionQueueProjection();
   private teamSaving = false;
   private teamSaveError: string | undefined;
-  private readonly memberSends = new Set<string>();
   private refreshOwed = false;
   private readonly abort = new AbortController();
   private readonly disposers: Array<() => void> = [];
@@ -1276,7 +1276,7 @@ export class WorkSurfaceBridge {
     }
   }
 
-  async memberAction(action: MemberAction): Promise<void> {
+  async memberAction(action: MemberAction, settle?: ReceiptSink): Promise<void> {
     const { agent, sessionId, generation, subagents, team } = this.options;
     if (action.sessionId !== sessionId || action.generation !== generation || this.disposed) return;
     if (action.type === 'team-mode') {
@@ -1316,8 +1316,6 @@ export class WorkSurfaceBridge {
         this.notice(t('team.interrupt_requested'));
         return;
       }
-      if (this.memberSends.has(action.submissionId)) return;
-      this.memberSends.add(action.submissionId);
       if (action.type === 'member-rename') {
         if (resident === undefined) throw new Error(t('ws.error.member_active_required'));
         await renameSession(resident.ctx, resident.session, action.text);
@@ -1335,23 +1333,24 @@ export class WorkSurfaceBridge {
           content,
         }, this.abort.signal);
         if (this.transcript === selected) this.bindTranscriptTail(selected);
-        this.memberReceipt(action, undefined, receipt.messageId);
+        this.memberReceipt(action, settle, undefined, receipt.messageId);
         return;
       }
-      this.memberReceipt(action);
+      this.memberReceipt(action, settle);
     } catch (error) {
       if (action.type === 'member-cancel') this.error('interrupt', error);
-      else this.memberReceipt(action, describeMemberFailure(error));
+      else this.memberReceipt(action, settle, describeMemberFailure(error));
     }
   }
 
   private memberReceipt(
     action: Extract<MemberAction, { type: 'member-submit' | 'member-rename' }>,
+    settle: ReceiptSink | undefined,
     reason?: string,
     messageId?: string,
   ): void {
-    if (this.disposed || !this.options.live()) return;
-    this.options.push({
+    if (!settle && (this.disposed || !this.options.live())) return;
+    (settle ?? this.options.push)({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'member_receipt',
       payload: {

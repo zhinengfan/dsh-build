@@ -760,7 +760,8 @@ for (const phase of ['duringFork', 'duringDispose', 'handoff', 'attach', 'replay
     const h = runtimeHarness();
     try {
       if (phase === 'duringFork' || phase === 'duringDispose') {
-        h.controls[phase] = () => { h.state.deliveredWindow = { sessionId: 'source', generation: 12 }; };
+        const { instance } = windowOf(h.state)!;
+        h.controls[phase] = () => { h.state.deliveredWindow = { sessionId: 'source', instance, generation: 12 }; };
       } else if (phase === 'attach') {
         h.controls.workspace = { resolveBySession: () => ({ sessionIds: ['source'], attachSession: async () => {
           h.lifecycle.push('attach');

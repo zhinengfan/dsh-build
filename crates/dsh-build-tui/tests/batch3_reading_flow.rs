@@ -359,6 +359,8 @@ fn fork_apply_constructor_defaults_to_unstamped_identity_and_revision() {
     assert_eq!(whole.session_id, None);
     assert_eq!(whole.generation, None);
     assert_eq!(whole.projection_revision, None);
+    assert_eq!(whole.scope, None);
+    assert_eq!(whole.origin, None);
 
     let turn = dsh_build_tui::dto::TuiAction::fork_apply(Some(5));
     assert_eq!(turn.r#type, "fork-apply");

@@ -249,7 +249,7 @@ test('预设面板与提交都遵守宿主 blank、运行态和两条输入队�
     const nextTurn = options.nextTurn ?? [];
     const h = makeHarness({ ...options, nextTurn, presets });
     const agent = windowOf(h.state)!.handle.agent;
-    const window = h.state.deliveredWindow = { sessionId: agent.id, generation: h.state.transitionCoordinator.generation };
+    const window = h.state.deliveredWindow = { sessionId: agent.id, instance: windowOf(h.state)!.instance, generation: h.state.transitionCoordinator.generation };
     await pushAgentPreset(h.ctx, h.state, agent, 'picker');
     const payload = h.pushed.find(event => event.kind === 'agent_preset_picker')?.payload;
     assert.equal((payload as { defaultOnly: boolean }).defaultOnly, locked);

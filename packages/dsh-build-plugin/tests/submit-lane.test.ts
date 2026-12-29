@@ -211,6 +211,7 @@ test('a slow image admission is never overtaken by a later text submit', async (
   const config = {} as Parameters<typeof handleAction>[1];
   handleAction(ctx, config, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-first', attempt: 1,
     text: '[Image #1] 看看这张图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
@@ -254,11 +255,13 @@ test('image submits keep chip order across admission latencies', async () => {
 
   handleAction(ctx, config, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-a', attempt: 1,
     text: '[Image #1] 第一张',
     images: [{ mediaType: 'image/png', data: 'QQ==' }],
   });
   handleAction(ctx, config, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-b', attempt: 1,
     text: '[Image #1] 第二张',
     images: [{ mediaType: 'image/jpeg', data: 'Qg==' }],
   });
@@ -299,17 +302,27 @@ test('teardown during admission drops the submit instead of firing at a stale ag
   const followups: unknown[] = [];
   const agent = { followup: (message: unknown) => followups.push(message) };
   const state = stateWithAgent(agent);
+  let admissionStarted = false;
+  const store = {
+    saveImages: async () => {
+      admissionStarted = true;
+      await sleep(40);
+      return [REF_A];
+    },
+  };
   const ctx = {
-    get: (key: string): unknown => (key === 'attachments' ? slowStore(40) : undefined),
+    get: (key: string): unknown => key === 'attachments' ? store : key === 'llm' ? llmStub : undefined,
   } as unknown as Context;
   const config = {} as Parameters<typeof handleAction>[1];
 
   handleAction(ctx, config, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-teardown', attempt: 1,
     text: '[Image #1] 看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
   await sleep(5); // admission still in flight
+  assert.equal(admissionStarted, true);
   state.disposed = true; // teardown during admission
   await sleep(120);
 
@@ -428,7 +441,7 @@ test('a queued image dropped by an input freeze gets one source rejection before
     type: 'submit',
     text: '[Image #1] 冻结前排队的图片',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'img-fork-freeze-queued',
+    attempt: 1, submissionId: 'img-fork-freeze-queued',
   });
   // `freezeInput` sets inputStopped before it awaits `submitLane.whenIdle()`.
   state.inputStopped = true;
@@ -541,12 +554,12 @@ test('停止前的慢图片和文字按原顺序静默入队，旧插话退回�
     : name === 'llm' ? llmStub : name === 'commands' ? commands : undefined } as unknown as Context;
   const send = (action: Parameters<typeof handleAction>[4]) =>
     handleAction(ctx, {} as Parameters<typeof handleAction>[1], state, loggerStub(), action);
-  send({ type: 'submit', text: '[Image #1] first', submissionId: 'one',
+  send({ type: 'submit', text: '[Image #1] first', attempt: 1, submissionId: 'one',
     images: [{ mediaType: 'image/png', data: 'aGk=' }] });
   await started;
-  send({ type: 'submit', text: 'second', submissionId: 'two' });
-  send({ type: 'submit', text: 'direction', scope: 'steer', submissionId: 'three' });
-  send({ type: 'command-submit', line: '/steer direction', submissionId: 'four' });
+  send({ type: 'submit', text: 'second', attempt: 1, submissionId: 'two' });
+  send({ type: 'submit', text: 'direction', scope: 'steer', attempt: 1, submissionId: 'three' });
+  send({ type: 'command-submit', line: '/steer direction', attempt: 1, submissionId: 'four' });
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.ok(!events.some(e => e.kind === 'submission-receipt'));
   send({ type: 'cancel' });

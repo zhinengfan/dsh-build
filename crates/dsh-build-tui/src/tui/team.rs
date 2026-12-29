@@ -6,6 +6,24 @@ pub(crate) use panel::TeamPanel;
 use panel::{Navigation, label, member_path};
 pub(crate) use panel::{member_mode_label, transcript_activity_label};
 
+/// The parent entry owns member operations even while another view is mounted.
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct MemberKey {
+    parent: Option<String>,
+    instance: Option<String>,
+    child: String,
+}
+
+impl MemberKey {
+    fn new(root: &TimelineModel, child: String) -> Self {
+        Self {
+            parent: root.session_id.clone(),
+            instance: root.instance.clone(),
+            child,
+        }
+    }
+}
+
 struct MemberView {
     model: TimelineModel,
     textarea: TextArea,
@@ -17,14 +35,15 @@ struct MemberView {
 
 #[derive(Default)]
 pub(crate) struct TeamWorkspace {
-    members: HashMap<String, MemberView>,
-    active: Option<String>,
+    members: HashMap<MemberKey, MemberView>,
+    active: Option<MemberKey>,
     opening: Option<(String, Option<super::composer_references::DraftKey>)>,
 }
 
 impl TeamWorkspace {
     pub(super) fn collect_quit_drafts(&self, drafts: &mut submission_recovery::QuitDrafts) {
-        for (id, view) in &self.members {
+        for (key, view) in &self.members {
+            let id = &key.child;
             drafts.collect(&view.model, &view.textarea, Some(id), None);
             if let Some(backup) = &view.submitted_draft {
                 drafts.add(id, ("member", &view.pending, &backup.text));
@@ -52,10 +71,11 @@ impl TeamWorkspace {
         if root.draft_key().as_ref() == Some(key) {
             return self.active.is_none().then_some((root, editor));
         }
-        if !transcript && self.active.as_ref() != Some(&key.window.session_id) {
+        let target = MemberKey::new(root, key.window.session_id.clone());
+        if !transcript && self.active.as_ref() != Some(&target) {
             return None;
         }
-        let member = self.members.get_mut(&key.window.session_id)?;
+        let member = self.members.get_mut(&target)?;
         if member.pending.is_some() || member.model.draft_key().as_ref() != Some(key) {
             return None;
         }
@@ -103,7 +123,7 @@ impl TeamWorkspace {
                     .opening
                     .take()
                     .map(|(id, _)| id)
-                    .or_else(|| self.active.clone())
+                    .or_else(|| self.active.as_ref().map(|key| key.child.clone()))
                 {
                     shared
                         .sink
@@ -145,10 +165,6 @@ impl TeamWorkspace {
             kind::SESSION_RESET => {
                 self.active = None;
                 self.opening = None;
-                for view in self.members.values_mut() {
-                    view.pending = None;
-                    view.submitted_draft = None;
-                }
                 root.team_panel = None;
                 root.team_open_requested = false;
             }
@@ -196,9 +212,11 @@ impl TeamWorkspace {
                     return true;
                 }
                 let id = snapshot.child_session_id;
+                let board = panel.board.clone();
+                let key = MemberKey::new(root, id.clone());
                 let view = self
                     .members
-                    .entry(id.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| MemberView {
                         model: TimelineModel::new(),
                         textarea: TextArea::new(),
@@ -207,7 +225,6 @@ impl TeamWorkspace {
                         submitted_draft: None,
                         revision: 0,
                     });
-                let board = panel.board.clone();
                 let child_model = &mut view.model;
                 let anchor = child_model.presentation.anchor();
                 let follow = child_model.presentation.follow();
@@ -262,7 +279,7 @@ impl TeamWorkspace {
                     panel.member_path = member_path(&board, &id);
                 }
                 view.revision = snapshot.revision;
-                self.active = Some(id);
+                self.active = Some(key);
                 root.dirty = true;
                 return true;
             }
@@ -276,8 +293,9 @@ impl TeamWorkspace {
                 if let Some(update) = parse_transcript_update(&ev.payload)
                     && root.session_id() == Some(&update.parent_session_id)
                     && root.generation == Some(update.generation)
-                    && self.active.as_deref() == Some(&update.child_session_id)
-                    && let Some(view) = self.members.get_mut(&update.child_session_id)
+                    && let Some(key) = &self.active
+                    && key.child == update.child_session_id
+                    && let Some(view) = self.members.get_mut(key)
                     && update.revision > view.revision
                 {
                     Self::update_model_label(&mut view.model, &update.events);
@@ -302,7 +320,7 @@ impl TeamWorkspace {
                             .payload
                             .get("generation")
                             .and_then(|value| value.as_u64())
-                    && self.active.as_deref()
+                    && self.active.as_ref().map(|key| key.child.as_str())
                         == payload_str(&ev.payload, "childSessionId").as_deref()
                     && let Some((model, _)) = self.current()
                 {
@@ -313,16 +331,15 @@ impl TeamWorkspace {
                 return true;
             }
             "member_receipt" => {
-                if let Some(id) = payload_str(&ev.payload, "childSessionId")
-                    && let Some(view) = self.members.get_mut(&id)
+                if super::submission_recovery::matches_receipt(
+                    root.instance.as_deref(),
+                    &ev.payload,
+                ) && let Some(id) = payload_str(&ev.payload, "childSessionId")
+                    && root.session_id() == payload_str(&ev.payload, "sessionId").as_deref()
+                    && let Some(view) = self.members.get_mut(&MemberKey::new(root, id))
                     && view.pending.as_deref()
                         == payload_str(&ev.payload, "submissionId").as_deref()
                     && view.pending.is_some()
-                    && view.model.generation
-                        == ev
-                            .payload
-                            .get("generation")
-                            .and_then(|value| value.as_u64())
                 {
                     view.pending = None;
                     let backup = view.submitted_draft.take();
@@ -378,8 +395,9 @@ impl TeamWorkspace {
         if self.active.is_none() {
             return false;
         }
-        let id = self.active.clone().expect("active member id");
-        let view = self.members.get_mut(&id).expect("active member view");
+        let member = self.active.as_ref().expect("active member id");
+        let id = member.child.clone();
+        let view = self.members.get_mut(member).expect("active member view");
         let model = &mut view.model;
         if super::forward_terminal_key(key, shared, model) {
             return true;
@@ -463,15 +481,14 @@ impl TeamWorkspace {
                     break;
                 }
             }
-            let submission_id = action.submission_id.clone().unwrap_or_else(|| {
-                static MEMBER_SUBMISSION: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let seq = MEMBER_SUBMISSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("member-{}-{seq}", std::process::id())
-            });
+            let Some(submission_id) = action.submission_id.as_ref() else {
+                if let Some(backup) = backup {
+                    model.apply_draft_stash(&mut view.textarea, backup);
+                }
+                break;
+            };
             action.child_session_id = Some(id.clone());
-            action.submission_id = Some(submission_id.clone());
-            view.pending = Some(submission_id);
+            view.pending = Some(submission_id.clone());
             view.submitted_draft = backup.clone();
             shared.sink.lock().unwrap().push(panel.stamp(action));
         }
@@ -501,10 +518,11 @@ impl TeamWorkspace {
         probe: &PendingPasteProbe,
         outcome: PasteProbeOutcome,
     ) -> Option<PasteProbeOutcome> {
-        if let Some(view) = probe
-            .session_id
+        if let Some(view) = self
+            .active
             .as_ref()
-            .and_then(|id| self.members.get_mut(id))
+            .filter(|key| Some(&key.child) == probe.session_id.as_ref())
+            .and_then(|key| self.members.get_mut(key))
             && view.model.generation == probe.generation
         {
             if view.pending.is_none() {
@@ -800,6 +818,75 @@ mod tests {
     }
 
     #[test]
+    fn member_result_belongs_to_the_parent_entry_even_after_rebinding() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        let reset = |instance, generation| {
+            control(
+                kind::SESSION_RESET,
+                json!({"sessionId":"root","instance":instance,"generation":generation}),
+            )
+        };
+        root.apply(&reset("source", 3));
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .bind(Some("root"), Some("source"), Some(3));
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        render_for_mouse(workspace.current().unwrap().0, 100, 30);
+        workspace.current().unwrap().1.set_text("member draft");
+        workspace.key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut root,
+            &shared,
+        );
+        let action = shared.sink.lock().unwrap().drain().pop().unwrap();
+        assert_eq!(action.r#type, "member-submit");
+        assert_eq!(action.origin.unwrap().pane, crate::dto::Pane::Member);
+        let pending = MemberKey::new(&root, "member".into());
+        let receipt = |instance, attempt| {
+            control(
+                "member_receipt",
+                json!({
+                    "sessionId":"root", "childSessionId":"member", "generation":3,
+                    "submissionId":action.submission_id, "instance":instance, "attempt":attempt,
+                    "accepted":true
+                }),
+            )
+        };
+        let other = reset("other", 4);
+        workspace.apply(&other, &mut root);
+        root.apply(&other);
+        workspace.apply(&receipt("source", 1), &mut root);
+        workspace.apply(&receipt("other", 1), &mut root);
+        assert!(workspace.members[&pending].pending.is_some());
+        let back = reset("source", 5);
+        workspace.apply(&back, &mut root);
+        root.apply(&back);
+        workspace.apply(&receipt("source", 2), &mut root);
+        assert!(workspace.members[&pending].pending.is_some());
+        workspace.apply(&receipt("source", 1), &mut root);
+        assert!(workspace.members[&pending].pending.is_none());
+        let mut quit = TuiAction::quit();
+        root.attach_exit_drafts(&editor, &workspace, &mut quit);
+        assert!(
+            quit.values.is_none(),
+            "no duplicate pending copy in the member composer"
+        );
+    }
+
+    #[test]
     fn hidden_member_draft_edits_invalidate_quit_confirmation() {
         let mut workspace = TeamWorkspace::default();
         let mut root = TimelineModel::new();
@@ -825,7 +912,10 @@ mod tests {
         let before = quit(&workspace);
         assert_eq!(before["draftSessions"], json!(["member"]));
         assert_eq!(before, quit(&workspace));
-        let view = workspace.members.get_mut("member").unwrap();
+        let view = workspace
+            .members
+            .get_mut(&MemberKey::new(&root, "member".into()))
+            .unwrap();
         view.textarea.set_text("private revision");
         view.model.sync_composer_after_edit(&view.textarea);
         let after = quit(&workspace);

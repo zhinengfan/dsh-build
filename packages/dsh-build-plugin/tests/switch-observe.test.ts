@@ -1410,9 +1410,13 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   const h = makeHarness();
   await bindInitial(h);
   const onAction = h.state.callbacks!.onAction;
+  const origin = () => ({ ...h.state.deliveredWindow!, pane: 'main' as const });
+  const windows = new Map<number, ReturnType<typeof origin>>();
   const requestResync = (sessionId: string, generation: number) => {
-    const action = { type: 'resync' as const, sessionId, generation, fromSeq: 0 };
-    onAction(action);
+    if (!windows.has(generation)) {
+      windows.set(generation, { sessionId, generation, instance: liveTableOf(h.state).get(sessionId)!.instance, pane: 'main' });
+    }
+    onAction({ type: 'resync', sessionId, generation, fromSeq: 0, origin: windows.get(generation)! });
   };
   const resyncs = () => h.pushed.filter((event) => event.kind === 'resync');
   const native = h.state.native!;
@@ -1440,7 +1444,7 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   };
 
   const rolledBack = nextReceipt();
-  onAction({ type: 'resume-apply', sessionId: 'session-b' });
+  onAction({ type: 'resume-apply', origin: origin(), sessionId: 'session-b' });
   assert.deepEqual((await rolledBack).payload, {});
   assert.deepEqual(attemptedBindReplies, ['session-a'],
     'the preparing target cannot claim the delivered source window');
@@ -1455,7 +1459,7 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   assert.equal(resyncs().length, before + 1);
 
   const succeeded = nextReceipt();
-  onAction({ type: 'resume-apply', sessionId: 'session-b' });
+  onAction({ type: 'resume-apply', origin: origin(), sessionId: 'session-b' });
   assert.deepEqual((await succeeded).payload, { sessionId: 'session-b', generation: 3 });
   const recent = h.pushed.filter((event) => event.kind === 'session_reset' && event.sessionId === 'session-b').at(-1);
   assert.equal((recent?.payload as Record<string, unknown>)?.awaitResumeCommit, true);
@@ -1472,7 +1476,7 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   assert.equal((hostSnapshot?.payload as Record<string, unknown>).lastSeq, 2);
 
   const rejected = nextReceipt();
-  onAction({ type: 'resume-apply', sessionId: '' });
+  onAction({ type: 'resume-apply', origin: origin(), sessionId: '' });
   assert.deepEqual((await rejected).payload, {});
   await teardown(h.state, { kind: 'disposed' }, h.logger);
 });

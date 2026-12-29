@@ -121,10 +121,11 @@ test('0.1.2-rc.1 resync product path reads the official snapshotEvents() surface
         data: { turn: 1, reason: { kind: 'completed' } },
       })];
     },
-  }, null, { window: { sessionId: 's', generation: 0 }, fromSeq: 0, origin: 'rust-request' });
+  }, null, { window: { sessionId: 's', instance: 'opened', generation: 0 }, fromSeq: 0, origin: 'rust-request' });
 
   assert.equal(snapshotReads, 1, 'resync uses the official immutable snapshot accessor');
   const payload = resync.payload as { lastSeq: number; events: Array<{ seq: number; kind: string }> };
+  assert.equal(Reflect.get(payload, 'instance'), 'opened');
   assert.equal(payload.lastSeq, 0);
   assert.deepEqual(payload.events.map(({ seq, kind }) => [seq, kind]), [[0, 'turn']]);
 });

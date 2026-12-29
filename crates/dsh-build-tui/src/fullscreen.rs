@@ -1947,12 +1947,9 @@ pub struct PresentationModel {
     /// lifecycle. The following official user_message is folded into the
     /// existing Shell node instead of being misattributed as a human bubble.
     shell_notice_message_ids: HashSet<String>,
-    /// Turn header node id → turn number for turns
-    /// that completed successfully (reason.kind == "completed"). Used by
-    /// `fork_selected_turn` to arm the contextual fork ONLY for completed
-    /// turns and by the hint bar to show the live landing turn (`f 从第 N
-    /// 回合分支`); any node belonging to such a turn arms the fork.
-    completed_turn_numbers: HashMap<u64, u64>,
+    /// Closing header id → log facts. The rail's display tone loses the
+    /// distinction between a user stop and a crash repair.
+    turn_ends: HashMap<u64, TurnEnd>,
     /// 回合导航：全部回合的组头锚（turn/start 侧，事件序）。轮跳
     /// （⇧H/⇧L）、/jump、rail tick、当前回合指示共用这一份锚表；会话重置随
     /// `PresentationModel::new()` 归零。
@@ -2210,6 +2207,35 @@ pub(crate) struct TurnEndBoundary {
     pub(crate) unfinished_call: Option<u64>,
 }
 
+/// The enclosing view owns the source instance and projection revision.
+/// Only durable facts may move with a cached history prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnd {
+    pub turn: u64,
+    pub boundary: u32,
+    pub reason: String,
+    pub has_final_assistant_text: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchUnavailable {
+    Interrupted,
+    NoAssistantText,
+    IncompleteProjection,
+}
+
+impl TurnEnd {
+    /// Eligibility of the content only. Host access is checked at action time.
+    pub fn timeline_branch(&self) -> Result<u32, BranchUnavailable> {
+        match (self.reason.as_str(), self.has_final_assistant_text) {
+            ("interrupted", _) => Err(BranchUnavailable::Interrupted),
+            (_, None) => Err(BranchUnavailable::IncompleteProjection),
+            (_, Some(false)) => Err(BranchUnavailable::NoAssistantText),
+            (_, Some(true)) => Ok(self.boundary),
+        }
+    }
+}
+
 /// 回合结束态（rail tick 着色 + /jump 行前缀）。官方 TurnEndReason 词
 /// 表（`failure_block` 同源）：completed → 成功；error/max-tokens → 失败；
 /// aborted/interrupted → 取消；blocked 与未来新增 kind → 中性（
@@ -2351,7 +2377,7 @@ pub struct PureHistory {
     pub(crate) pending_group_hooks: HashSet<(String, String)>,
     pub(crate) shell_nodes: HashMap<String, u64>,
     pub(crate) shell_notice_message_ids: HashSet<String>,
-    pub(crate) completed_turn_numbers: HashMap<u64, u64>,
+    pub(crate) turn_ends: HashMap<u64, TurnEnd>,
     pub(crate) turn_starts: Vec<TurnAnchor>,
     pub(crate) turn_outcomes: HashMap<u64, TurnOutcome>,
     pub(crate) pending_compaction_start: Option<PendingCompactionStart>,
@@ -2486,7 +2512,12 @@ impl PureHistory {
         total += self.turn_starts.capacity() * std::mem::size_of::<TurnAnchor>();
         total += self.turn_outcomes.capacity()
             * (std::mem::size_of::<u64>() + std::mem::size_of::<TurnOutcome>());
-        total += self.completed_turn_numbers.capacity() * std::mem::size_of::<(u64, u64)>();
+        total += self.turn_ends.capacity() * std::mem::size_of::<(u64, TurnEnd)>();
+        total += self
+            .turn_ends
+            .values()
+            .map(|end| end.reason.capacity())
+            .sum::<usize>();
         total += self
             .shell_nodes
             .iter()

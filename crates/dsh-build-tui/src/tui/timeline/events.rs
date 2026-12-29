@@ -211,7 +211,7 @@ impl TimelineModel {
                 if let Some(block) = ShellBlock::from_event_payload(&ev.payload)
                     && let Some(id) = block.submission_id.as_deref()
                 {
-                    self.cleanup_shell_terminal(id, &block.state);
+                    self.cleanup_shell_terminal(id, &block.state, &ev.payload);
                 }
                 return;
             }
@@ -1038,7 +1038,7 @@ impl TimelineModel {
                             // The submissionId from the durable event is used
                             // to identify which pending entry to remove.
                             if let Some(sub_id) = &block.submission_id {
-                                self.cleanup_shell_terminal(sub_id, &block.state);
+                                self.cleanup_shell_terminal(sub_id, &block.state, &ev.payload);
                             }
                             // Queued/running live in the live viewport
                             // from `shell_blocks` — they do NOT enter `pending`

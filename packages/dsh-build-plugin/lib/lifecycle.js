@@ -45,6 +45,7 @@ import { readPlanGoal } from './runtime/plan-goal.js';
 import { installConsoleCapture, releaseConsoleCapture } from './runtime/diagnostics.js';
 import { pushAgentPreset } from './runtime/agent-preset.js';
 import { disposeEntrySurfaces, dropLiveEntry, ensureLiveEntry, isWindowEntry } from './runtime/live-entry.js';
+import { flushSubmissionReceipts } from './runtime/submission-receipt.js';
 import { advanceSessionWatermark, currentLiveEntryOf, currentSessionIdOf, liveTableOf, sessionWatermark } from './runtime/state.js';
 export function captureChatSurfaceOwnership(state) {
     const entry = currentLiveEntryOf(state);
@@ -91,9 +92,8 @@ function configControlEvents(state, sessionId) {
  * 升级只推新 kind)。
  */
 function pushConfigs(state) {
-    if (state.native === null || !state.tuiReady)
+    if (state.native === null || !state.tuiReady || state.deliveredWindow?.instance !== currentLiveEntryOf(state)?.instance)
         return;
-    // control 出口盖当前会话址（无绑定会话不盖章 —— 缺省语义）。
     const events = configControlEvents(state, currentSessionIdOf(state));
     if (events.length === 0)
         return;
@@ -164,7 +164,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     const entryCreated = entryBefore !== entry;
     const firstBind = entry.projector === null;
     const chatSessionId = entry.sessionId;
-    const candidate = { sessionId: chatSessionId, generation: state.transitionCoordinator.generation };
+    const candidate = { sessionId: chatSessionId, instance: entry.instance, generation: state.transitionCoordinator.generation };
     // Retire the old observation before the replay awaits, even on a direct
     // rebind of the same handle. A normal switch already did this at unbind.
     const previous = currentLiveEntryOf(state);
@@ -274,7 +274,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         // interaction 桥 sink 盖本绑定会话址。
         // sink 加窗口门 —— 后台条目的桥输出不得画到当前屏幕。
         entry.questionBridge = new QuestionBridge((event) => {
-            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry)) {
+            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry) && state.deliveredWindow?.instance === entry.instance) {
                 state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
             }
         });
@@ -287,7 +287,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         entry.commandBridge = new CommandBridge((event) => {
             // interaction 桥 sink 盖本绑定会话址。
             // sink 加窗口门（同上）。
-            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry)) {
+            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry) && state.deliveredWindow?.instance === entry.instance) {
                 state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
             }
         }, () => requestQuit(ctx, state, logger, commandExitDrafts(agent.session)), {
@@ -705,7 +705,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // status_snapshot lane 盖本绑定会话址（snapshot.ts
             // 的生产者不在本片白名单，出口在此盖章）。
             // 窗口门 —— 后台条目零推送。
-            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry)) {
+            if (state.native !== null && state.tuiReady && isWindowEntry(state, entry) && state.deliveredWindow?.instance === entry.instance) {
                 state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
             }
         });
@@ -810,7 +810,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // 1s 轻量刷新据此点亮未读；行序由 TS 结构合并保持，后台活动不重排。
             // 放在窗口门之前：后台会话也必须点亮它们的未读/运行徽标。
             noteResumePickerActivity(state, boundSessionId, activitySeqs);
-            if (!isWindowEntry(state, entry) || state.deliveredWindow?.sessionId !== boundSessionId)
+            if (!isWindowEntry(state, entry) || state.deliveredWindow?.instance !== entry.instance)
                 return;
             if (state.native === null || !state.tuiReady) {
                 recordSessionSeen(ctx, state, logger, {
@@ -890,6 +890,8 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // projection stop: durable events for the current or a background session are
     // still folded/accounted during a transition window.
     const handleLiveSessionEvent = (session, event) => {
+        if (liveTableOf(state).get(chatSessionId) !== entry)
+            return;
         // the catalog identity is (composed preset, effective cwd), so
         // both axes invalidate through the existing public session-event
         // consumption (no disk watcher): a same-Agent cwd change, and the
@@ -951,7 +953,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             entry.workSurfaces?.reseed(String(agent.session.id), resyncLog);
             const resyncActivity = maxActivitySeqOf(resyncLog.filter((candidate) => candidate.seq >= expected));
             const window = state.deliveredWindow;
-            if (window?.sessionId === chatSessionId) {
+            if (window?.instance === entry.instance) {
                 entryBatcher.push(buildResyncEvent(agent.session, entry.toolPresenter, {
                     window, fromSeq: expected, origin: 'host-gap',
                 }), resyncActivity);
@@ -1088,6 +1090,12 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // source order: model_detail → permission ring → log → replay receipt →
     // pending-question repush → settings/queue/status/work-surface tail.
     const finishBind = (logLine) => {
+        flushSubmissionReceipts(state, entry);
+        // Installation can publish before this entry owns the terminal.
+        if (entry.commandBridge && commandsRegistry) {
+            entry.commandBridge.refresh({ commands: commandsRegistry }, agent);
+            entry.commandBridge.refreshSkills();
+        }
         // chat 入口即推一次 model_detail（current 精确路由 + capability）。
         const cur = agent.model.current();
         if (cur !== undefined)
@@ -1153,6 +1161,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // log is large enough to have overflowed the live ring.
             const transport = deliverReplayBatch(state, { sessionId: chatSessionId, generation }, [
                 sessionResetEvent(chatSessionId, generation, {
+                    instance: entry.instance,
                     sessionSwitch: opts?.sessionSwitch === true,
                     draftPrefill: opts?.draftPrefill,
                     awaitResumeCommit: opts?.awaitResumeCommit,
@@ -1164,7 +1173,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 ...configControlEvents(state, chatSessionId),
                 chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state),
                 // 当前会话标题（退出摘要面）。
-                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq),
+                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance),
             ], initialEvents, logger);
             publishWindow();
             finishBind(`[dsh-build-tui] chat started with ${initialEvents.length} initial events (session_reset g${generation})`);
@@ -1211,7 +1220,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // ingress drains the control tier first, then the durable replay (via the
             // dedicated history-batch transport when the log is large).
             initialEvents: [
-                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation),
+                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation, entry.instance),
                 ...configControlEvents(state, chatSessionId),
             ],
             onAction: callbacks.onAction,
@@ -1223,18 +1232,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         // depend on this publication. A refused/failed seal must leave both
         // `deliveredWindow` and the session watermark untouched.
         publishWindow();
-        // （取证）：直启路径的 slash 菜单零候选修复。
-        // `commandBridge.install` 在 bootstrap 早期执行，其首次 `refresh()` 的
-        // registry 视图推送早于 `tuiReady`，被单一 control 推出口的 ready 门控
-        // 丢弃（/resume 路径的 picker TUI 先于 enterChat 就绪，install 时已
-        // ready，故无此问题）。TUI 就绪后补发一次 registry 快照 —— 视图
-        // 仍完全来自官方 ctx.commands（无硬编码子集），只是补齐时序。
-        if (entry.commandBridge !== null && commandsRegistry !== undefined) {
-            entry.commandBridge.refresh({ commands: commandsRegistry }, agent);
-            // the initial skill catalog observation may also have settled
-            // before `tuiReady` and been dropped by the ready gate; refetch now.
-            entry.commandBridge.refreshSkills();
-        }
         finishBind(`[dsh-build-tui] TUI started with ${initialEvents.length} initial events`);
         return true;
     }

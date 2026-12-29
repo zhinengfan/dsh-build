@@ -1,6 +1,22 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
-import type { RuntimeState } from './state.js';
+import type { PresentationEvent, TuiAction } from '../types.js';
+import { type LiveSessionEntry, type RuntimeState } from './state.js';
+export type ReceiptSink = (event: PresentationEvent, phase?: 'progress') => void;
+/** One ledger per live handle. IDs are opaque (commands, images, shell, etc.),
+ * so only attempts within one ID are ordered. Never retain the input. */
+export declare class SubmissionLedger {
+    private readonly attempts;
+    readonly deferred: PresentationEvent[];
+    canBegin(id: string, attempt: number): boolean;
+    begin(id: string, attempt: number): (() => boolean) | undefined;
+}
+/** The host outcome belongs to the source entry even if the recipient is
+ * another pane. Visibility controls delivery of the receipt only. */
+export declare function claimSubmission(state: RuntimeState, action: Pick<TuiAction, 'attempt' | 'origin'> & {
+    submissionId?: string;
+}): ReceiptSink | undefined;
+export declare function flushSubmissionReceipts(state: RuntimeState, entry: LiveSessionEntry): void;
 /** Composer that owns a draft submitted to another pane. */
 export interface SubmissionSource {
     state: RuntimeState;

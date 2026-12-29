@@ -141,7 +141,7 @@ export declare function chatStartEvent(agentId: string, cwd: string | undefined,
 }, startupScreenMode?: 'fullscreen' | 'minimal', title?: string, branchSource?: {
     id: string;
     title?: string;
-}, replayThroughSeq?: number, generation?: number): PresentationEvent & {
+}, replayThroughSeq?: number, generation?: number, instance?: string): PresentationEvent & {
     payload: Record<string, JsonValue>;
 };
 /**
@@ -153,6 +153,7 @@ export declare function sessionResetEvent(sessionId: string, generation?: number
     sessionSwitch?: boolean;
     draftPrefill?: string;
     awaitResumeCommit?: boolean;
+    instance?: string;
 }): PresentationEvent;
 export { archivedSessionIdsOf, pinnedSessionIdsOf, pinnedSessionIdOrderOf, recordSessionOpened, recordSessionSeen, applySessionListBadges, perSessionLiveStatus, liveSessionsStatusOf, } from './session-badges.js';
 export { liveResumeSnapshot, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';

@@ -8,7 +8,7 @@ import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
-import { bindTestWindow } from './helpers/window.js';
+import { bindTestWindow, windowOf } from './helpers/window.js';
 
 setUiLocale('zh');
 const row = (id: string, kind = 'user') => ({ id, source: { kind }, content: [{ type: 'text', text: id }] });
@@ -80,7 +80,7 @@ test('准备慢项时合并继续请求，交接前重查实例、停止代次�
     act(resume);
     assert.deepEqual(calls, []);
     if (change === 'agent') bindTestWindow(state, { handle: { agent: { ...agent } } as unknown as AgentHandle });
-    if (change === 'generation') state.deliveredWindow = { sessionId: agent.id, generation: 1 };
+    if (change === 'generation') state.deliveredWindow = { sessionId: agent.id, instance: windowOf(state)!.instance, generation: 1 };
     if (change === 'empty') agent.inbox.nextTurn.length = 0;
     if (change === 'stop') act({ type: 'cancel' });
     if (change === 'disposed') state.disposed = true;

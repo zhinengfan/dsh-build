@@ -2,6 +2,7 @@ import { stopInlineShells } from './inline-shell.js';
 import { enterChat, pushCommandResult } from '../lifecycle.js';
 //! Moved out of `index.ts` (runtime/session-transition.ts).
 
+import type { ReceiptSink } from './submission-receipt.js';
 import { inputLockSeq, pushControlNew } from './window-control.js';
 import { recordSessionOpened } from './session-badges.js';
 import { disposeChatBindings, disposeChatWindowForSwitch, ensureLiveEntry, unbindChatWindow } from './live-entry.js';
@@ -681,7 +682,8 @@ export async function switchIntoSession(
               await coldTargetHandle.dispose();
               // Watermark is cleared only after the handle disposal actually
               // succeeded; a failed handle keeps its accounting truthful.
-              clearSessionWatermark(state, String(coldTargetHandle.agent.session.id));
+              const id = String(coldTargetHandle.agent.session.id);
+              if (!liveTableOf(state).has(id)) clearSessionWatermark(state, id);
               coldTargetHandle = undefined;
             } catch (cleanupError) {
               // 清理失败**不得抢走**原 `enterChat` 异常。
@@ -738,7 +740,8 @@ export async function switchIntoSession(
         try {
           await targetHandle.dispose();
           coldTargetHandle = undefined;
-          clearSessionWatermark(state, String(targetHandle.agent.session.id));
+          const id = String(targetHandle.agent.session.id);
+          if (!liveTableOf(state).has(id)) clearSessionWatermark(state, id);
         } catch (cleanupError) {
           logger.error(
             `[dsh-build-tui] cold target handle cleanup failed during switch: ${describeTransitionError(cleanupError)}`,
@@ -889,68 +892,26 @@ function clearResumeViewport(
   }
 }
 
-// Reject stale generations before delivery.
-// The coordinator's `capture`/`accepts` are the contract's delivery guard:
-// capture AT ADMISSION time (identity as of the action), `accepts` AT the
-// final delivery boundary (identity now). The queue/admission `live()` gate
-// alone is NOT enough — a real transition can commit in the async window
-// between admission and delivery, so every final delivery re-checks.
-//
-// generation 语义保持「全局 generation +
-// per-session 身份+水位」—— `capture`/`accepts` 已比较 `(sessionId,
-// agentRef)` 身份（agent-transition.ts），本片不改 agent-transition.ts；按
-// 会话的另一半记账在投递水位表（state.sessionWatermarks，经 runtime/state 的
-// helper 读写），本节只需维持消费语义等价：同 generation + 同
-// `(sessionId, agentRef)` 才投递。
-/** A no-op coordinator identity used before a handle exists (the capture
- * identity is meaningless there — the guard is only meaningful once a handle
- * is bound). */
-
-const NOOP_IDENTITY: { sessionId: string; agentRef: object } = { sessionId: '', agentRef: {} };
-
-/** Capture the generation + session/agent identity at admission time. */
-
+/** A presentation token never owns the outcome of a host submission. */
 export function deliveryToken(state: RuntimeState) {
   const entry = currentLiveEntryOf(state);
-  const ownerWindow = state.sideParent?.deliveredWindow;
+  const view = { window: state.deliveredWindow, ownerWindow: state.sideParent?.deliveredWindow };
   if (entry === null) {
-    return {
-      ownerWindow,
-      generation: state.transitionCoordinator.generation,
-      identity: NOOP_IDENTITY,
-      entry: null as LiveSessionEntry | null,
-    };
+    return { ...view, generation: state.transitionCoordinator.generation, identity: null, entry };
   }
   return {
-    ownerWindow,
-    ...state.transitionCoordinator.capture({
-      sessionId: entry.sessionId,
-      agentRef: entry.handle.agent,
-    }),
+    ...view,
+    ...state.transitionCoordinator.capture({ sessionId: entry.sessionId, agentRef: entry.handle.agent }),
     entry,
   };
 }
-/** Final-delivery check: same generation, live state, identity unchanged.
- *
- * When neither handle nor session is bound, no transition could have
- * committed (the coordinator requires both to exist), so the guard passes
- * and the delivery proceeds under the `live()` gate alone. */
 
 export function deliveryAllowed(state: RuntimeState, token: ReturnType<typeof deliveryToken>): boolean {
   const entry = currentLiveEntryOf(state);
+  if (state.disposed || state.inputStopped || state.deliveredWindow !== token.window) return false;
   if (state.sideParent && (state.sideParent.inputStopped || state.sideParent.deliveredWindow !== token.ownerWindow)) return false;
-  if (token.entry === null) {
-    // No bound window means no transition ever committed; allow delivery.
-    return !state.disposed && !state.inputStopped;
-  }
-  return (
-    entry === token.entry
-    && state.transitionCoordinator.accepts(token, {
-      sessionId: entry.sessionId,
-      agentRef: entry.handle.agent,
-    })
-    && !state.disposed && !state.inputStopped
-  );
+  return token.entry !== null && entry === token.entry
+    && state.transitionCoordinator.accepts(token, { sessionId: entry.sessionId, agentRef: entry.handle.agent });
 }
 
 function acquireInputLock(state: RuntimeState, reason: 'fork' | 'switch'): string {
@@ -993,30 +954,18 @@ function releaseInputLock(state: RuntimeState): void {
   });
 }
 
-/**
- * fail-closed recovery for an action that reached the host
- * while `inputStopped`. The silent `return` dropped the draft AFTER Rust had
- * already cleared the composer. A plain submit has no Rust-side identity, so
- * it uses `draft_restore`; image submits have an identity and
- * must use their existing reject handshakes so Rust can restore the complete
- * pending copy with image chips.
- *
- * This is deliberately a reject, not an automatic resend. Retrying here
- * would retarget input into whichever session wins the transition and would
- * make the TUI own delivery policy. Rust keeps the pending copy and
- * restores it at the frame-top restore boundary, where newer user input is
- * never overwritten.
- */
-
+/** Pair a frozen submit with the pending draft held by its source composer.
+ * A switch never authorizes sending it again to the winning session. */
 export function retainInputDuringSwitch(
   state: RuntimeState,
   input:
     | { kind: 'text'; text: string; submissionId?: string }
     | { kind: 'image'; text: string; submissionId?: string },
+  receipt: ReceiptSink = event => pushControlNew(state, event),
 ): void {
   if (state.disposed) return;
   if (input.kind === 'text' && input.submissionId !== undefined) {
-    pushControlNew(state, {
+    receipt({
       seq: RESYNC_CONTROL_SEQ, kind: 'submission-receipt',
       payload: { submissionId: input.submissionId, acceptance: 'not-accepted', reason: 'session switch in progress' },
       control: true,
@@ -1026,7 +975,7 @@ export function retainInputDuringSwitch(
   if (input.kind === 'image' && input.submissionId !== undefined && input.submissionId.trim().length > 0) {
     // The Rust composer owns the pending image copy. Pair the residual action
     // with its ID so `image-submit-rejected` restores both text and chips.
-    pushControlNew(state, {
+    receipt({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'image-submit-rejected',
       payload: {
@@ -1036,10 +985,7 @@ export function retainInputDuringSwitch(
       control: true,
     });
   } else if (input.kind === 'text' && input.text.trim().length > 0) {
-    // Text-only (and malformed/legacy image actions without an ID — same
-    // draft_restore fallback, merged per the) has no Rust
-    // handshake slot. Keep the old generic restore family as the
-    // compatibility fallback; current Rust image submits always carry an ID.
+    // Local text such as a sanitized login verb has no pending operation.
     pushControlNew(state, {
       seq: RESYNC_CONTROL_SEQ,
       kind: 'draft_restore',

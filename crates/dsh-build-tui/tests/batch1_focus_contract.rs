@@ -201,6 +201,8 @@ fn timeline_unarmed_f_reflows_and_armed_f_emits_fork_apply() {
     let actions = shared.sink.lock().unwrap().drain();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].r#type, "fork-apply");
+    assert_eq!(actions[0].scope.as_deref(), Some("timeline"));
+    assert_eq!(actions[0].projection_revision, model.applied_seq());
     assert_eq!(actions[0].boundary, Some(4));
     assert_eq!(textarea.text(), "", "armed f never leaks into the draft");
 }

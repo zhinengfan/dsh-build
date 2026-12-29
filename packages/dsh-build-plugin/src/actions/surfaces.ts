@@ -6,6 +6,7 @@ import { liveTableOf, currentLiveEntryOf, type RuntimeState } from '../runtime/s
 import { buildResyncEvent, requestQuit } from '../pickers.js';
 import { handleTuiFatal, requestHangup } from '../runtime/teardown.js';
 import { pushControlNew } from '../runtime/window-control.js';
+import { claimSubmission } from '../runtime/submission-receipt.js';
 import { runInlineShell } from '../runtime/inline-shell.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -45,7 +46,12 @@ export function handleWorkSurfaceAction(ctx: Context, state: RuntimeState, logge
     case 'member-rename': {
       const work = currentLiveEntryOf(state)?.workSurfaces;
       if (state.disposed || state.inputStopped || work === null || work === undefined) return true;
-      void work.memberAction(action);
+      if (action.type === 'member-submit' || action.type === 'member-rename') {
+        const receipt = claimSubmission(state, action);
+        if (receipt) void work.memberAction(action, receipt);
+      } else {
+        void work.memberAction(action);
+      }
       return true;
     }
     case 'job-kill': {
@@ -165,7 +171,7 @@ export function handleResyncAction(state: RuntimeState, action: TuiAction): bool
       if (window === null || window.sessionId !== action.sessionId || window.generation !== action.generation ||
           state.native === null || !state.tuiReady) return true;
       const entry = liveTableOf(state).get(window.sessionId);
-      if (entry === undefined) return true;
+      if (entry === undefined || entry.instance !== window.instance) return true;
       state.native.pushEvents([buildResyncEvent(entry.session, entry.toolPresenter, {
         window, fromSeq: action.fromSeq, origin: 'rust-request',
       })]);
@@ -189,30 +195,24 @@ export function handleTerminalAction(ctx: Context, state: RuntimeState, logger: 
       return true;
     case 'shell-execute': {
       if (state.disposed) return true;
-      if (agent === null) {
-        const sessionId = action.sessionId ?? state.activeSessionId ?? undefined;
+      if (agent === null || action.sessionId !== agent.id) {
         pushControlNew(state, {
-          seq: RESYNC_CONTROL_SEQ,
-          kind: 'shell-submit-rejected',
+          seq: RESYNC_CONTROL_SEQ, kind: 'shell-submit-rejected', control: true, sessionId: action.sessionId,
           payload: { submissionId: action.submissionId, reason: t('terminal.session_changed') },
-          control: true,
-          sessionId,
         });
-      } else if (action.command.trim() === '') {
-        if (state.userTerminal === undefined) {
-          const sessionId = action.sessionId ?? state.activeSessionId ?? undefined;
-          pushControlNew(state, {
-            seq: RESYNC_CONTROL_SEQ,
-            kind: 'shell-submit-rejected',
-            payload: { submissionId: action.submissionId, reason: t('terminal.session_changed') },
-            control: true,
-            sessionId,
-          });
-        } else {
-          state.userTerminal.open(agent, action);
-        }
+        return true;
+      }
+      const receipt = claimSubmission(state, action);
+      if (!receipt) return true;
+      if (action.command.trim() !== '') {
+        void runInlineShell(ctx, state, logger, agent, action, receipt);
+      } else if (state.userTerminal) {
+        state.userTerminal.open(agent, action, receipt);
       } else {
-        void runInlineShell(ctx, state, logger, agent, action);
+        receipt({
+          seq: RESYNC_CONTROL_SEQ, kind: 'shell-submit-rejected', control: true,
+          payload: { submissionId: action.submissionId, reason: t('terminal.session_changed') },
+        });
       }
       break;
     }

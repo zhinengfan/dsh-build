@@ -17,6 +17,18 @@ use std::sync::LazyLock;
 mod payload;
 mod restore;
 
+// Rust issues one initial attempt per new composer ID. Requeueing an action
+// after TSFN QueueFull preserves that same attempt.
+pub(crate) fn matches_receipt(instance: Option<&str>, payload: &serde_json::Value) -> bool {
+    match instance {
+        Some(owner) => {
+            payload["instance"].as_str() == Some(owner)
+                && payload["attempt"].as_u64() == Some(u64::from(crate::dto::INITIAL_ATTEMPT))
+        }
+        None => payload.get("instance").is_none() && payload.get("attempt").is_none(),
+    }
+}
+
 /// 图片提交握手中的 composer 草稿副本。`submissionId` 与
 /// `TuiAction::submit_with_images` 的 `submission_id` 槽位一致，DSH 侧
 /// admission 回执（`image-submit-accepted` / `image-submit-rejected`）用
@@ -25,6 +37,7 @@ mod restore;
 pub struct PendingImageSubmit {
     references: super::composer_references::SavedReferences,
     pub submission_id: String,
+    instance: Option<String>,
     stash_revision: Option<u64>,
     pub raw_text: String,
     pub chips: Vec<ImageChip>,
@@ -38,6 +51,7 @@ pub struct PendingImageSubmit {
 pub(crate) struct PendingTextSubmit {
     references: super::composer_references::SavedReferences,
     pub(crate) submission_id: String,
+    instance: Option<String>,
     stash_revision: Option<u64>,
     pub(crate) text: String,
     /// Empty-composer ownership at submit time; later edits relinquish it.
@@ -56,6 +70,7 @@ pub(crate) struct PendingTextSubmit {
 #[derive(Debug, Clone)]
 pub struct PendingShellSubmit {
     pub submission_id: String,
+    instance: Option<String>,
     stash_revision: Option<u64>,
     /// 原始 `!command` 草稿（含 `!` 前缀），用于 rejected 后恢复 composer。
     pub raw_text: String,
@@ -93,6 +108,7 @@ enum ShellSubmitKind {
 /// 待重建的 composer 草稿（图片 rejected 与 pre-step 读失败共用）。
 #[derive(Debug, Clone)]
 pub struct DraftRestore {
+    instance: Option<String>,
     references: super::composer_references::SavedReferences,
     pub text: String,
     pub chips: Vec<ImageChip>,
@@ -139,6 +155,7 @@ impl Default for DraftRestore {
             references: Vec::new(),
             chips: Vec::new(),
             session_id: None,
+            instance: None,
             recovery: false,
             recovery_image_count: None,
             diagnostics: Vec::new(),
@@ -270,8 +287,15 @@ impl QuitDrafts {
 }
 
 impl SubmissionRecovery {
-    fn record_text(&mut self, submission_id: String, text: String, session_id: Option<String>) {
+    fn record_text(
+        &mut self,
+        submission_id: String,
+        text: String,
+        session_id: Option<String>,
+        instance: Option<String>,
+    ) {
         self.pending_text_submits.push(PendingTextSubmit {
+            instance,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -292,8 +316,10 @@ impl SubmissionRecovery {
         raw_text: String,
         chips: Vec<ImageChip>,
         session_id: Option<String>,
+        instance: Option<String>,
     ) {
         self.pending_image_submits.push(PendingImageSubmit {
+            instance,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -313,9 +339,11 @@ impl SubmissionRecovery {
         command: String,
         chips: Vec<ImageChip>,
         session_id: Option<String>,
+        instance: Option<String>,
         kind: ShellSubmitKind,
     ) {
         self.pending_shell_submits.push(PendingShellSubmit {
+            instance,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -331,27 +359,39 @@ impl SubmissionRecovery {
         });
     }
 
-    fn take_text_slot(&mut self, submission_id: &str) -> Option<PendingTextSubmit> {
-        let index = self
-            .pending_text_submits
-            .iter()
-            .position(|pending| pending.submission_id == submission_id)?;
+    fn take_text_slot(
+        &mut self,
+        submission_id: &str,
+        payload: &serde_json::Value,
+    ) -> Option<PendingTextSubmit> {
+        let index = self.pending_text_submits.iter().position(|pending| {
+            pending.submission_id == submission_id
+                && matches_receipt(pending.instance.as_deref(), payload)
+        })?;
         Some(self.pending_text_submits.remove(index))
     }
 
-    fn take_image_slot(&mut self, submission_id: &str) -> Option<PendingImageSubmit> {
-        let index = self
-            .pending_image_submits
-            .iter()
-            .position(|pending| pending.submission_id == submission_id)?;
+    fn take_image_slot(
+        &mut self,
+        submission_id: &str,
+        payload: &serde_json::Value,
+    ) -> Option<PendingImageSubmit> {
+        let index = self.pending_image_submits.iter().position(|pending| {
+            pending.submission_id == submission_id
+                && matches_receipt(pending.instance.as_deref(), payload)
+        })?;
         Some(self.pending_image_submits.remove(index))
     }
 
-    fn take_shell_slot(&mut self, submission_id: &str) -> Option<PendingShellSubmit> {
-        let index = self
-            .pending_shell_submits
-            .iter()
-            .position(|pending| pending.submission_id == submission_id)?;
+    fn take_shell_slot(
+        &mut self,
+        submission_id: &str,
+        payload: &serde_json::Value,
+    ) -> Option<PendingShellSubmit> {
+        let index = self.pending_shell_submits.iter().position(|pending| {
+            pending.submission_id == submission_id
+                && matches_receipt(pending.instance.as_deref(), payload)
+        })?;
         Some(self.pending_shell_submits.remove(index))
     }
 
@@ -461,8 +501,38 @@ impl TimelineModel {
 
     /// Snapshot the current editor context for a normal text submission.
     pub(crate) fn note_text_submit(&mut self, submission_id: String, text: String) {
-        self.recovery
-            .record_text(submission_id, text, self.session_id.clone());
+        // TeamWorkspace owns the complete member draft and receives its
+        // member_receipt. No composer receipt will follow for the same ID.
+        if self
+            .team_panel
+            .as_ref()
+            .is_some_and(team::TeamPanel::is_member)
+        {
+            return;
+        }
+        self.recovery.record_text(
+            submission_id,
+            text,
+            self.session_id.clone(),
+            self.instance.clone(),
+        );
+    }
+
+    /// A new drawer can accept Enter before its child has been created.
+    /// Only its own opening's first bind may attach these pending copies.
+    pub(super) fn bind_side_submissions(&mut self, child: &str, instance: &str) {
+        let bind = |session: &mut Option<String>, owner: &mut Option<String>| {
+            if owner.is_none() && session.as_deref().is_none_or(|id| id == child) {
+                *session = Some(child.into());
+                *owner = Some(instance.into());
+            }
+        };
+        for pending in &mut self.recovery.pending_text_submits {
+            bind(&mut pending.session_id, &mut pending.instance);
+        }
+        for pending in &mut self.recovery.pending_image_submits {
+            bind(&mut pending.session_id, &mut pending.instance);
+        }
     }
 
     /// Snapshot the current editor context for an image submission.
@@ -472,8 +542,20 @@ impl TimelineModel {
         raw_text: String,
         chips: Vec<ImageChip>,
     ) {
-        self.recovery
-            .record_image(submission_id, raw_text, chips, self.session_id.clone());
+        if self
+            .team_panel
+            .as_ref()
+            .is_some_and(team::TeamPanel::is_member)
+        {
+            return;
+        }
+        self.recovery.record_image(
+            submission_id,
+            raw_text,
+            chips,
+            self.session_id.clone(),
+            self.instance.clone(),
+        );
     }
 
     pub(crate) fn attach_pending_references(
@@ -507,6 +589,7 @@ impl TimelineModel {
             command,
             chips,
             self.session_id.clone(),
+            self.instance.clone(),
             ShellSubmitKind::Legacy { background },
         );
     }
@@ -524,6 +607,7 @@ impl TimelineModel {
             command,
             chips,
             self.session_id.clone(),
+            self.instance.clone(),
             ShellSubmitKind::UserTerminal,
         );
     }
@@ -608,8 +692,9 @@ impl TimelineModel {
     /// A restore copy may act on the composer only while its source session is
     /// current. `None` is the legacy unowned family and follows the current
     /// binding (unowned copies are dropped on a genuine identity change).
-    fn restore_owner_is_current(&self, session_id: Option<&str>) -> bool {
+    fn restore_owner_is_current(&self, session_id: Option<&str>, instance: Option<&str>) -> bool {
         session_id.is_none_or(|id| self.session_id.as_deref() == Some(id))
+            && instance.is_none_or(|owner| self.instance.as_deref() == Some(owner))
     }
 
     pub(crate) fn resolve_text_submission(&mut self, payload: &serde_json::Value) {
@@ -620,11 +705,12 @@ impl TimelineModel {
         if !matches!(acceptance, Some("accepted" | "not-accepted" | "unknown")) {
             return;
         }
-        let Some(mut pending) = self.recovery.take_text_slot(id) else {
+        let Some(mut pending) = self.recovery.take_text_slot(id, payload) else {
             return;
         };
         let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-        let owner_is_current = self.restore_owner_is_current(pending.session_id.as_deref());
+        let owner_is_current = self
+            .restore_owner_is_current(pending.session_id.as_deref(), pending.instance.as_deref());
         if acceptance == Some("accepted") {
             if payload.get("submitted").and_then(|value| value.as_bool()) == Some(true) {
                 self.recovery
@@ -660,6 +746,7 @@ impl TimelineModel {
             if payload.get("deferUntilEmpty").and_then(|v| v.as_bool()) == Some(true) {
                 self.recovery.draft_restore.push(DraftRestore {
                     session_id: pending.session_id,
+                    instance: pending.instance,
                     text: pending.text,
                     references: pending.references,
                     defer_until_empty: true,
@@ -678,7 +765,7 @@ impl TimelineModel {
         let Some(sid) = payload.get("submissionId").and_then(|v| v.as_str()) else {
             return;
         };
-        if let Some(pending) = self.recovery.take_image_slot(sid)
+        if let Some(pending) = self.recovery.take_image_slot(sid, payload)
             && payload.get("submitted").and_then(|value| value.as_bool()) == Some(true)
         {
             self.recovery
@@ -702,7 +789,7 @@ impl TimelineModel {
         let Some(sid) = payload.get("submissionId").and_then(|v| v.as_str()) else {
             return None;
         };
-        let Some(pending) = self.recovery.take_image_slot(sid) else {
+        let Some(pending) = self.recovery.take_image_slot(sid, payload) else {
             // 不匹配（更早的 pending 仍在途，或回执重复）：不碰任何 pending。
             return None;
         };
@@ -711,7 +798,8 @@ impl TimelineModel {
             .and_then(|v| v.as_str())
             .unwrap_or_else(|| tr(k::PASTE_IMAGE_SUBMIT_FAILED))
             .to_string();
-        let owner_is_current = self.restore_owner_is_current(pending.session_id.as_deref());
+        let owner_is_current = self
+            .restore_owner_is_current(pending.session_id.as_deref(), pending.instance.as_deref());
         if payload.get("submitted").and_then(|value| value.as_bool()) == Some(true) {
             self.recovery
                 .clear_sent_stash(&pending.session_id, pending.stash_revision);
@@ -739,6 +827,7 @@ impl TimelineModel {
         if !text.is_empty() || !pending.chips.is_empty() {
             self.recovery.draft_restore.push(DraftRestore {
                 session_id: pending.session_id,
+                instance: pending.instance,
                 text,
                 chips: pending.chips,
                 defer_until_empty: !pending.references.is_empty() || sid.starts_with("cmd-"),
@@ -784,19 +873,15 @@ impl TimelineModel {
         let Some(id) = payload.get("submissionId").and_then(|value| value.as_str()) else {
             return;
         };
-        // An existing attachment can accept another command without a
-        // fresh snapshot. Keep the open intent if the first snapshot is
-        // still in transit.
+        let submissions = &mut self.recovery.pending_shell_submits;
+        let Some(index) = submissions.iter().position(|pending| {
+            pending.submission_id == id && matches_receipt(pending.instance.as_deref(), payload)
+        }) else {
+            return;
+        };
         if self.user_terminal.is_open() {
             self.user_terminal.settle_request(id);
         }
-        let submissions = &mut self.recovery.pending_shell_submits;
-        let Some(index) = submissions
-            .iter()
-            .position(|pending| pending.submission_id == id)
-        else {
-            return;
-        };
         if submissions[index].user_terminal {
             let pending = submissions.remove(index);
             if !pending.command.is_empty() {
@@ -820,19 +905,21 @@ impl TimelineModel {
         let Some(sid) = payload.get("submissionId").and_then(|v| v.as_str()) else {
             return;
         };
-        self.user_terminal.settle_request(sid);
-        let Some(pending) = self.recovery.take_shell_slot(sid) else {
+        let Some(pending) = self.recovery.take_shell_slot(sid, payload) else {
             // 不匹配（更早的 pending 仍在途，或回执重复）：不碰任何 pending。
             return;
         };
+        self.user_terminal.settle_request(sid);
         let reason = payload
             .get("reason")
             .and_then(|v| v.as_str())
             .unwrap_or_else(|| tr(k::SHELL_SUBMIT_REJECTED))
             .to_string();
-        let owner_is_current = self.restore_owner_is_current(pending.session_id.as_deref());
+        let owner_is_current = self
+            .restore_owner_is_current(pending.session_id.as_deref(), pending.instance.as_deref());
         self.recovery.draft_restore.push(DraftRestore {
             session_id: pending.session_id,
+            instance: pending.instance,
             text: pending.raw_text,
             preserved_composer_chips: !pending.chips.is_empty(),
             chips: pending.chips,
@@ -850,7 +937,12 @@ impl TimelineModel {
     /// clean up here — they are followed by a `shell-submit-rejected` control
     /// which handles the restore. This prevents double-processing and
     /// out-of-order issues.
-    pub(crate) fn cleanup_shell_terminal(&mut self, submission_id: &str, state: &str) {
+    pub(crate) fn cleanup_shell_terminal(
+        &mut self,
+        submission_id: &str,
+        state: &str,
+        payload: &serde_json::Value,
+    ) {
         // Only clean up on terminal states that indicate final completion.
         // Denied/dropped are handled by the rejected control path.
         let is_terminal_cleanup = matches!(state, "success" | "error" | "cancelled");
@@ -859,7 +951,7 @@ impl TimelineModel {
         }
         // Note: We do NOT queue a draft restore here — the shell has
         // completed (not been rejected), so there's nothing to restore.
-        self.recovery.take_shell_slot(submission_id);
+        self.recovery.take_shell_slot(submission_id, payload);
     }
 
     /// Test/DTO hook: command-shaped image submissions awaiting a host
@@ -893,5 +985,78 @@ impl TimelineModel {
     #[doc(hidden)]
     pub fn pending_shell_submits(&self) -> &[PendingShellSubmit] {
         &self.recovery.pending_shell_submits
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bind(model: &mut TimelineModel, instance: &str, generation: u64) {
+        model.apply(
+            &PresentationEvent::new(
+                u32::MAX,
+                "session_reset",
+                json!({"sessionId":"same","instance":instance,"generation":generation}),
+            )
+            .with_control(true),
+        );
+        assert_eq!(model.instance.as_deref(), Some(instance));
+    }
+
+    #[test]
+    fn reused_id_does_not_let_an_old_receipt_consume_or_restore_the_new_copy() {
+        let mut model = TimelineModel::new();
+        bind(&mut model, "old", 1);
+        model.note_text_submit("id".into(), "first".into());
+        bind(&mut model, "new", 2);
+        model.note_text_submit("id".into(), "second".into());
+        let reject = |instance: &str, attempt: u32| {
+            json!({
+                "submissionId":"id", "acceptance":"not-accepted", "instance":instance, "attempt":attempt
+            })
+        };
+        model.resolve_text_submission(&reject("old", 1));
+        model.resolve_text_submission(&reject("new", 2));
+        model.resolve_text_submission(&json!({"submissionId":"id","acceptance":"accepted"}));
+        assert_eq!(model.recovery.pending_text_submits.len(), 1);
+        let mut editor = TextArea::new();
+        assert!(!model.consume_text_submit_restore(&mut editor));
+        assert!(editor.text().is_empty());
+        model.resolve_text_submission(&reject("new", 1));
+        model.resolve_text_submission(&reject("new", 1));
+        assert!(model.recovery.pending_text_submits.is_empty());
+        assert!(model.consume_text_submit_restore(&mut editor));
+        assert_eq!(editor.text(), "second");
+        assert!(!model.consume_text_submit_restore(&mut editor));
+        bind(&mut model, "old", 3);
+        let mut original = TextArea::new();
+        assert!(model.consume_text_submit_restore(&mut original));
+        assert_eq!(original.text(), "first");
+    }
+
+    #[test]
+    fn shell_and_image_slots_reject_missing_wrong_or_late_owners() {
+        let mut model = TimelineModel::new();
+        bind(&mut model, "new", 2);
+        model.note_image_submit("image".into(), "caption".into(), vec![]);
+        model.note_shell_submit("shell".into(), "!cmd".into(), "cmd".into(), vec![], false);
+        for (instance, attempt) in [("old", 1), ("new", 2), ("", 1)] {
+            model.resolve_pending_image_submit(
+                &json!({"submissionId":"image","instance":instance,"attempt":attempt}),
+            );
+            model.accept_shell_submit(
+                &json!({"submissionId":"shell","instance":instance,"attempt":attempt}),
+            );
+        }
+        assert_eq!(model.pending_image_submit_count(), 1);
+        assert!(!model.pending_shell_submits()[0].accepted);
+        model.resolve_pending_image_submit(
+            &json!({"submissionId":"image","instance":"new","attempt":1}),
+        );
+        model.accept_shell_submit(&json!({"submissionId":"shell","instance":"new","attempt":1}));
+        assert_eq!(model.pending_image_submit_count(), 0);
+        assert!(model.pending_shell_submits()[0].accepted);
     }
 }
