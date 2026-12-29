@@ -1078,8 +1078,12 @@ export class WorkSurfaceBridge {
     }
     async memberAction(action, settle) {
         const { agent, sessionId, generation, subagents, team } = this.options;
-        if (action.sessionId !== sessionId || action.generation !== generation || this.disposed)
+        if (action.sessionId !== sessionId || action.generation !== generation || this.disposed) {
+            if (settle && (action.type === 'member-submit' || action.type === 'member-rename')) {
+                this.memberReceipt(action, settle, t('submit.expired'));
+            }
             return;
+        }
         if (action.type === 'team-mode') {
             if (this.transcript?.interactive || team === undefined || this.teamSaving)
                 return;

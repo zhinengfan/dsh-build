@@ -21,7 +21,6 @@ pub(crate) struct SideView {
     model: TimelineModel,
     editor: TextArea,
     editor_state: TextAreaState,
-    last_receipt: Option<String>,
     input: SharedState,
     team: team::TeamWorkspace,
 }
@@ -34,13 +33,13 @@ impl SideView {
             model,
             editor: TextArea::new(),
             editor_state: Default::default(),
-            last_receipt: None,
             input: SharedState::new(),
             team: Default::default(),
         }
     }
     fn forward(&mut self, parent: &str, generation: u64, shared: &SharedState) {
         for mut event in self.input.sink.lock().unwrap().drain() {
+            self.model.note_submission_attempt(&event);
             self.team.note_opening(&mut event, &self.model);
             event.side_window = Some(crate::dto::SideWindow {
                 parent: parent.into(),
@@ -95,17 +94,12 @@ impl SideView {
         let Some(id) = receipt["submissionId"].as_str() else {
             return;
         };
-        if self.last_receipt.as_deref() == Some(id)
-            || (self.opening.is_some()
-                && receipt["attempt"].as_u64() != Some(u64::from(crate::dto::INITIAL_ATTEMPT)))
+        if (self.opening.is_some() && receipt.get("attempt").is_none())
+            || !self.model.matches_side_receipt(id, receipt)
         {
             return;
         }
         if let Some(kind) = receipt["receiptKind"].as_str() {
-            if receipt["instance"].as_str() != self.model.instance.as_deref() {
-                return;
-            }
-            self.last_receipt = Some(id.into());
             let reason = receipt["reason"].as_str();
             let acceptance = if receipt["accepted"] == true {
                 "accepted"
@@ -116,7 +110,9 @@ impl SideView {
                 serde_json::json!({"submissionId": id, "acceptance": acceptance, "reason": reason});
             if self.model.instance.is_some() {
                 payload["instance"] = receipt["instance"].clone();
-                payload["attempt"] = receipt["attempt"].clone();
+            }
+            if let Some(attempt) = receipt.get("attempt") {
+                payload["attempt"] = attempt.clone();
             }
             self.model
                 .apply(&PresentationEvent::new(u32::MAX, kind, payload).with_control(true));
@@ -722,6 +718,43 @@ mod tests {
             &[],
         );
         assert!(quit_values(&root).is_null());
+    }
+
+    #[test]
+    fn the_same_side_id_can_settle_a_later_attempt_only_once() {
+        let mut root = TimelineModel::new();
+        let mut side = SideView::new();
+        side.opening = Some("opening".into());
+        let out = SharedState::new();
+        out.sink
+            .lock()
+            .unwrap()
+            .bind(Some("parent"), Some("owner"), Some(1));
+        root.side_chat.views.insert("parent".into(), side);
+        for attempt in [1, 2] {
+            let view = root.side_chat.views.get_mut("parent").unwrap();
+            view.model.note_text_submit("op".into(), "draft".into());
+            let mut action = TuiAction::submit("draft");
+            action.submission_id = Some("op".into());
+            action.attempt = Some(attempt);
+            view.input.sink.lock().unwrap().push(action);
+            view.forward("parent", 1, &out);
+            assert_eq!(out.sink.lock().unwrap().drain()[0].attempt, Some(attempt));
+            let mut receipt = serde_json::json!({
+                "submissionId":"op", "receiptKind":"submission-receipt", "accepted":true
+            });
+            view.receipt(&receipt);
+            receipt["attempt"] = serde_json::json!(attempt - 1);
+            view.receipt(&receipt);
+            assert!(!quit_values(&root).is_null());
+            let view = root.side_chat.views.get_mut("parent").unwrap();
+            receipt["attempt"] = serde_json::json!(attempt);
+            view.receipt(&receipt);
+            receipt["reason"] = serde_json::json!("duplicate");
+            view.receipt(&receipt);
+            assert!(view.model.command_hint.is_none());
+            assert!(quit_values(&root).is_null());
+        }
     }
 
     #[test]

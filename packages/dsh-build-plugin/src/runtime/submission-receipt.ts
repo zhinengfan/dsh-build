@@ -11,13 +11,33 @@ export type ReceiptSink = (event: PresentationEvent, phase?: 'progress') => void
 /** One ledger per live handle. IDs are opaque (commands, images, shell, etc.),
  * so only attempts within one ID are ordered. Never retain the input. */
 export class SubmissionLedger {
-  private readonly attempts = new Map<string, { pending?: number; settled: number }>();
+  private readonly attempts = new Map<string, {
+    pending?: number;
+    settled: number;
+    parent?: { attempt: number; finish: () => void };
+  }>();
   readonly deferred: PresentationEvent[] = [];
 
   canBegin(id: string, attempt: number): boolean {
     const cursor = this.attempts.get(id);
     return !!id && Number.isSafeInteger(attempt) && attempt > 0
-      && !cursor?.pending && (!cursor || attempt > cursor.settled);
+      && !cursor?.pending && (!cursor || attempt > cursor.settled)
+      && (!cursor?.parent || cursor.parent.attempt === attempt);
+  }
+
+  hasSettled(id: string, attempt: number): boolean {
+    const cursor = this.attempts.get(id);
+    return !!cursor && attempt <= cursor.settled;
+  }
+
+  /** Bind the parent's pending slot before dispatch. Only this attempt may
+   * claim the child slot, and only its final receipt settles both entries. */
+  linkParent(id: string, attempt: number, finish: () => void): boolean {
+    const cursor = this.attempts.get(id) ?? { settled: 0 };
+    if (cursor.parent || !this.canBegin(id, attempt)) return false;
+    cursor.parent = { attempt, finish };
+    this.attempts.set(id, cursor);
+    return true;
   }
 
   begin(id: string, attempt: number): (() => boolean) | undefined {
@@ -29,6 +49,9 @@ export class SubmissionLedger {
       if (cursor.pending !== attempt) return false;
       cursor.settled = attempt;
       delete cursor.pending;
+      const parent = cursor.parent;
+      delete cursor.parent;
+      parent?.finish();
       return true;
     };
   }

@@ -195,15 +195,15 @@ export function handleTerminalAction(ctx: Context, state: RuntimeState, logger: 
       return true;
     case 'shell-execute': {
       if (state.disposed) return true;
+      const receipt = claimSubmission(state, action);
+      if (!receipt) return true;
       if (agent === null || action.sessionId !== agent.id) {
-        pushControlNew(state, {
-          seq: RESYNC_CONTROL_SEQ, kind: 'shell-submit-rejected', control: true, sessionId: action.sessionId,
+        receipt({
+          seq: RESYNC_CONTROL_SEQ, kind: 'shell-submit-rejected', control: true,
           payload: { submissionId: action.submissionId, reason: t('terminal.session_changed') },
         });
         return true;
       }
-      const receipt = claimSubmission(state, action);
-      if (!receipt) return true;
       if (action.command.trim() !== '') {
         void runInlineShell(ctx, state, logger, agent, action, receipt);
       } else if (state.userTerminal) {

@@ -7,7 +7,8 @@ import { handleAction } from '../src/index.js';
 import { SideChats, sideBoundary } from '../src/runtime/side-chat.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
-import { bindTestWindow, windowOf } from './helpers/window.js';
+import { bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
+import { claimSubmission } from '../src/runtime/submission-receipt.js';
 
 const prefix: SessionEvent[] = [
   { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
@@ -148,6 +149,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   assert.ok(opened && typeof opened === 'object' && 'opening' in opened && typeof opened.opening === 'string');
   const owner = { parent: id, generation: 4, child: sent.sessionId, opening: opened.opening };
   assert.equal(chats.accepts(parent, owner), true);
+  assert.equal(chats.accepts(parent, JSON.parse(JSON.stringify({ ...owner, child: null }))), true);
   assert.equal(chats.accepts(parent, { ...owner, opening: 'previous' }), false);
   assert.equal(chats.accepts(parent, { ...owner, generation: 3 }), false);
   assert.equal(chats.accepts(parent, { ...owner, child: 'other' }), false);
@@ -176,6 +178,81 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   }
   assert.deepEqual(delivered, ['original']);
 
+});
+
+test('side delegation reserves the root through child settlement and refuses A after B and child replacement', async () => {
+  const id = SessionId('parent');
+  const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
+    readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
+  } } as unknown as Agent;
+  const events: PresentationEvent[] = [];
+  const state = { deliveredWindow: { sessionId: id, generation: 1 }, tuiReady: true,
+    native: { pushEvents(batch: PresentationEvent[]) { events.push(...batch); } },
+  } as unknown as RuntimeState;
+  const root = bindTestWindow(state, { handle: { agent: parent } })!;
+  const ctx = {
+    get(name: string) {
+      if (name === 'sessionQuery') return { listSessions: async () => [] };
+      if (name === 'workspaceRegistry') return { resolveBySession: () => undefined };
+      if (name === 'agents') return { createFromData: async (session: { id: string }) =>
+        ({ agent: { id: session.id, session: { ...session, header: { origin: 'side' } } } }) };
+    },
+    sessions: { flush: async () => true },
+  } as unknown as Context;
+  const calls: string[] = [];
+  let delayed!: Extract<TuiAction, { type: 'submit' }>;
+  const result = (submissionId: string): PresentationEvent => ({
+    seq: 0, kind: 'submission-receipt', control: true, payload: { submissionId, acceptance: 'accepted' },
+  });
+  const pane = { tuiReady: false, callbacks: { onAction(action: TuiAction) {
+    if (action.type !== 'submit' && action.type !== 'command-submit') return;
+    calls.push(String(action.submissionId));
+    if (action.type === 'submit' && action.submissionId === 'A' && action.attempt === 1) delayed = action;
+    else claimSubmission(pane, action)!(result(action.submissionId!));
+  } } } as unknown as RuntimeState;
+  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+    const { sessionId, instance } = bindTestWindow(pane, { handle })!;
+    pane.deliveredWindow = { sessionId, instance, generation: 1 };
+    return pane;
+  });
+  const address = { parent: id, generation: 1 };
+  const send = (submissionId: string, attempt = 1) =>
+    chats.interact(parent, { type: 'submit', submissionId, attempt, text: 'side' }, address);
+  send('A');
+  assert.equal(root.submissions.canBegin('A', 2), false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(windowOf(pane)!.submissions.canBegin('A', 2), false);
+  const finishA = claimSubmission(pane, delayed);
+  assert.ok(finishA);
+  finishA(result('A'), 'progress');
+  send('B');
+  send('A', 2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['A', 'B']);
+  assert.equal(root.submissions.canBegin('A', 2), false);
+  assert.equal(root.submissions.canBegin('B', 1), false);
+  assert.equal(root.submissions.canBegin('B', 2), true);
+  const child = windowOf(pane)!;
+  clearTestWindow(pane);
+  const replacement = bindTestWindow(pane, { sessionId: child.sessionId })!;
+  pane.deliveredWindow = { sessionId: child.sessionId, instance: replacement.instance, generation: 2 };
+  finishA(result('A'));
+  assert.equal(root.submissions.canBegin('A', 2), true);
+  send('A');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['A', 'B']);
+  assert.equal(events.at(-1)?.kind, 'side_receipt');
+  assert.partialDeepStrictEqual(events.at(-1)?.payload, { submissionId: 'A', attempt: 1, status: 'stale' });
+  send('A', 2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['A', 'B', 'A']);
+  assert.equal(root.submissions.canBegin('A', 2), false);
+  const copy = { type: 'command-submit', submissionId: 'C', attempt: 1, line: '/copy 1' } as const;
+  chats.interact(parent, copy, { ...address, child: child.sessionId });
+  chats.interact(parent, copy, { ...address, child: child.sessionId });
+  assert.deepEqual(calls, ['A', 'B', 'A', 'C']);
+  assert.equal(root.submissions.canBegin('C', 1), false);
+  assert.equal(root.submissions.canBegin('C', 2), true);
 });
 
 test('a side handle returned to an expired window is reused without sending the old input', async () => {

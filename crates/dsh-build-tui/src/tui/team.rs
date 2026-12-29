@@ -29,6 +29,7 @@ struct MemberView {
     textarea: TextArea,
     textarea_state: TextAreaState,
     pending: Option<String>,
+    pending_attempt: u32,
     submitted_draft: Option<DraftStash>,
     revision: u64,
 }
@@ -222,6 +223,7 @@ impl TeamWorkspace {
                         textarea: TextArea::new(),
                         textarea_state: TextAreaState::default(),
                         pending: None,
+                        pending_attempt: crate::dto::INITIAL_ATTEMPT,
                         submitted_draft: None,
                         revision: 0,
                     });
@@ -331,15 +333,17 @@ impl TeamWorkspace {
                 return true;
             }
             "member_receipt" => {
-                if super::submission_recovery::matches_receipt(
-                    root.instance.as_deref(),
-                    &ev.payload,
-                ) && let Some(id) = payload_str(&ev.payload, "childSessionId")
+                if let Some(id) = payload_str(&ev.payload, "childSessionId")
                     && root.session_id() == payload_str(&ev.payload, "sessionId").as_deref()
                     && let Some(view) = self.members.get_mut(&MemberKey::new(root, id))
                     && view.pending.as_deref()
                         == payload_str(&ev.payload, "submissionId").as_deref()
                     && view.pending.is_some()
+                    && super::submission_recovery::matches_receipt(
+                        root.instance.as_deref(),
+                        view.pending_attempt,
+                        &ev.payload,
+                    )
                 {
                     view.pending = None;
                     let backup = view.submitted_draft.take();
@@ -489,6 +493,7 @@ impl TeamWorkspace {
             };
             action.child_session_id = Some(id.clone());
             view.pending = Some(submission_id.clone());
+            view.pending_attempt = action.attempt.unwrap_or(crate::dto::INITIAL_ATTEMPT);
             view.submitted_draft = backup.clone();
             shared.sink.lock().unwrap().push(panel.stamp(action));
         }
@@ -877,6 +882,15 @@ mod tests {
         workspace.apply(&receipt("source", 2), &mut root);
         assert!(workspace.members[&pending].pending.is_some());
         workspace.apply(&receipt("source", 1), &mut root);
+        assert!(workspace.members[&pending].pending.is_none());
+        let view = workspace.members.get_mut(&pending).unwrap();
+        view.pending = action.submission_id.clone();
+        view.pending_attempt = 2;
+        for attempt in [0, 1, 3] {
+            workspace.apply(&receipt("source", attempt), &mut root);
+            assert!(workspace.members[&pending].pending.is_some());
+        }
+        workspace.apply(&receipt("source", 2), &mut root);
         assert!(workspace.members[&pending].pending.is_none());
         let mut quit = TuiAction::quit();
         root.attach_exit_drafts(&editor, &workspace, &mut quit);

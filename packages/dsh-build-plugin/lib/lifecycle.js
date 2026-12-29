@@ -115,18 +115,14 @@ export function prependInitialConfig(state, initialEvents, sessionId) {
  * absent = neutral (no prefix, gray). Backward compatible both ways.
  */
 export function pushCommandResult(state, text, outcome, toast = false) {
-    if (state.native === null || !state.tuiReady)
+    if (state.deliveredWindow && currentLiveEntryOf(state)?.sessionId !== state.deliveredWindow.sessionId)
         return;
-    // control 出口盖当前会话址（切换反馈在 dispose 窗口发出时
-    // 无绑定会话 → 不盖章，缺省语义按当前活动会话处理）。
-    state.native.pushEvents([
-        withSessionAddress({
-            seq: RESYNC_CONTROL_SEQ,
-            kind: 'command_result',
-            payload: { text, ...(outcome === undefined ? {} : { outcome }), ...(toast && { toast }) },
-            control: true,
-        }, currentSessionIdOf(state)),
-    ]);
+    pushControlNew(state, {
+        seq: RESYNC_CONTROL_SEQ,
+        kind: 'command_result',
+        payload: { text, ...(outcome === undefined ? {} : { outcome }), ...(toast && { toast }) },
+        control: true,
+    });
 }
 export function copyTextAndReport(state, action) {
     const root = state.sideParent ?? state;

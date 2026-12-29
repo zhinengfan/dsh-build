@@ -24,6 +24,7 @@ import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
 import { pickerObservation, pickerProjections, waitForResumePicker } from './helpers/resume-picker.js';
+import { buildResumePickerControlEvent, liveResumeSnapshot } from '../src/runtime/resume-picker-runtime.js';
 
 setUiLocale('zh');
 
@@ -150,11 +151,12 @@ function makeHarness(options: Options = {}) {
 }
 
 const archive = async (harness: ReturnType<typeof makeHarness>, sessionId = 'session-target') => {
+  await buildResumePickerControlEvent(harness.ctx, harness.state);
+  const { snapshotId, revision } = liveResumeSnapshot(harness.state)!;
   const since = harness.pushed.length;
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-archive',
-    sessionId,
-  } as TuiAction);
+    type: 'resume-archive', sessionId, snapshotId, revision,
+  });
   return (await waitForResumePicker(harness.pushed, since))?.payload as
     { notice?: string; sessions?: unknown[] } | undefined;
 };

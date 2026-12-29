@@ -116,6 +116,23 @@ const msg = (childSessionId: string, submissionId: string) => ({
   ...window, childSessionId, submissionId, text: 'member input',
 });
 
+test('early member refusals settle claimed submissions, including after disposal', async () => {
+  const { bridge, requests, events } = fixture();
+  const receipts: PresentationEvent[] = [];
+  const settle = (event: PresentationEvent) => { receipts.push(event); };
+  await bridge.memberAction({ ...msg('one', 'generation'), generation: 6 }, settle);
+  await bridge.memberAction({ ...msg('one', 'session'), sessionId: 'previous' }, settle);
+  bridge.dispose();
+  await bridge.memberAction({ ...msg('one', 'disposed'), type: 'member-rename' }, settle);
+  assert.deepEqual(receipts.map(({ kind, payload }) => {
+    assert.ok(payload && typeof payload === 'object' && !Array.isArray(payload));
+    assert.ok(payload.reason);
+    return [kind, payload.childSessionId, payload.submissionId, payload.accepted];
+  }), ['generation', 'session', 'disposed'].map(id => ['member_receipt', 'one', id, false]));
+  assert.deepEqual(requests, []);
+  assert.equal(events.some(event => event.kind === 'member_receipt'), false);
+});
+
 test('cold member submission never targets root and an in-flight receipt stays with its original member', async () => {
   const { bridge, requests, events, setAdmission, interruptions } = fixture();
   await bridge.start();

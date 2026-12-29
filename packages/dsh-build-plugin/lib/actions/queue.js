@@ -23,7 +23,7 @@ function queueActionTarget(state, action) {
     if (window === null || window.sessionId !== action.sessionId
         || window.generation !== action.generation)
         return { ok: false };
-    if (entry === null || entry.sessionId !== action.sessionId)
+    if (entry === null || entry.sessionId !== action.sessionId || window.instance !== entry.instance)
         return { ok: false };
     if ((state.transitionCoordinator?.generation ?? 0) !== action.generation)
         return { ok: false };

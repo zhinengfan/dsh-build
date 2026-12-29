@@ -7,6 +7,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { composeRuntimeCallbacks, handleAction } from '../src/index.js';
+import { handleTerminalAction } from '../src/actions/surfaces.js';
+import { pushCommandResult } from '../src/lifecycle.js';
 import { claimSubmission, flushSubmissionReceipts, SubmissionLedger } from '../src/runtime/submission-receipt.js';
 import { dropLiveEntry, ensureLiveEntry } from '../src/runtime/live-entry.js';
 import { acceptsNativeAction, matchesRequest } from '../src/runtime/window-control.js';
@@ -367,4 +369,46 @@ test('request matching requires the exact entry, request kind, nonce, revision a
   const question = { ...origin, kind: 'question' as const, requestId: 'q', revision: 0 };
   assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', revision: 0, answers: [] }), true);
   assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', answers: [] }), false);
+});
+
+test('terminal refusals require the source claim and settle each attempt only once', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, origin } = nativeHarness(h);
+  const action = { type: 'shell-execute' as const, command: 'pwd', sessionId: entry.sessionId,
+    origin, submissionId: 'terminal', attempt: 1 };
+  const send = (input: TuiAction, agent: Agent | null) =>
+    handleTerminalAction(h.ctx, h.state, h.logger, input, agent);
+  send(action, null);
+  send(action, null);
+  send({ ...action, sessionId: 'foreign', attempt: 2 }, h.agent);
+  send({ ...action, origin: { ...origin, instance: 'old' }, attempt: 3 }, null);
+  h.state.activeSessionId = null;
+  send({ ...action, attempt: 3 }, null);
+  assert.equal(entry.submissions.canBegin(action.submissionId, 2), false);
+  assert.equal(entry.submissions.canBegin(action.submissionId, 3), true);
+  const refusals = h.events.filter(e => e.kind === 'shell-submit-rejected');
+  assert.deepEqual(refusals.map(({ sessionId, payload }) => {
+    assert.ok(payload && typeof payload === 'object' && !Array.isArray(payload));
+    assert.ok(payload.reason);
+    return [sessionId, payload.instance, payload.submissionId, payload.attempt];
+  }), [1, 2].map(attempt => [entry.sessionId, entry.instance, 'terminal', attempt]));
+});
+
+test('command results wait for the selected entry to match the published window', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, origin } = nativeHarness(h);
+  h.state.deliveredWindow = { ...origin, instance: 'old' };
+  pushCommandResult(h.state, 'stale');
+  h.state.deliveredWindow = origin;
+  h.state.activeSessionId = 'other';
+  pushCommandResult(h.state, 'elsewhere');
+  h.state.activeSessionId = null;
+  pushCommandResult(h.state, 'detached');
+  assert.equal(h.events.length, 0);
+  h.state.activeSessionId = entry.sessionId;
+  pushCommandResult(h.state, 'visible', 'success', true);
+  assert.deepEqual(h.events.map(e => [e.sessionId, e.kind, e.payload]),
+    [[entry.sessionId, 'command_result', { text: 'visible', outcome: 'success', toast: true }]]);
 });

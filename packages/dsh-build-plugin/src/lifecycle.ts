@@ -186,20 +186,13 @@ export function pushCommandResult(
   outcome?: CommandOutcome,
   toast = false,
 ): void {
-  if (state.native === null || !state.tuiReady) return;
-  // control 出口盖当前会话址（切换反馈在 dispose 窗口发出时
-  // 无绑定会话 → 不盖章，缺省语义按当前活动会话处理）。
-  state.native.pushEvents([
-    withSessionAddress(
-      {
-        seq: RESYNC_CONTROL_SEQ,
-        kind: 'command_result',
-        payload: { text, ...(outcome === undefined ? {} : { outcome }), ...(toast && { toast }) } as JsonValue,
-        control: true,
-      },
-      currentSessionIdOf(state),
-    ),
-  ]);
+  if (state.deliveredWindow && currentLiveEntryOf(state)?.sessionId !== state.deliveredWindow.sessionId) return;
+  pushControlNew(state, {
+    seq: RESYNC_CONTROL_SEQ,
+    kind: 'command_result',
+    payload: { text, ...(outcome === undefined ? {} : { outcome }), ...(toast && { toast }) } as JsonValue,
+    control: true,
+  });
 }
 
 export function copyTextAndReport(state: RuntimeState, action: Extract<TuiAction, { type: 'copy' | 'selection-copy' }>): void {

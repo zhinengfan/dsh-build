@@ -9,7 +9,22 @@ export class SubmissionLedger {
     canBegin(id, attempt) {
         const cursor = this.attempts.get(id);
         return !!id && Number.isSafeInteger(attempt) && attempt > 0
-            && !cursor?.pending && (!cursor || attempt > cursor.settled);
+            && !cursor?.pending && (!cursor || attempt > cursor.settled)
+            && (!cursor?.parent || cursor.parent.attempt === attempt);
+    }
+    hasSettled(id, attempt) {
+        const cursor = this.attempts.get(id);
+        return !!cursor && attempt <= cursor.settled;
+    }
+    /** Bind the parent's pending slot before dispatch. Only this attempt may
+     * claim the child slot, and only its final receipt settles both entries. */
+    linkParent(id, attempt, finish) {
+        const cursor = this.attempts.get(id) ?? { settled: 0 };
+        if (cursor.parent || !this.canBegin(id, attempt))
+            return false;
+        cursor.parent = { attempt, finish };
+        this.attempts.set(id, cursor);
+        return true;
     }
     begin(id, attempt) {
         if (!this.canBegin(id, attempt))
@@ -22,6 +37,9 @@ export class SubmissionLedger {
                 return false;
             cursor.settled = attempt;
             delete cursor.pending;
+            const parent = cursor.parent;
+            delete cursor.parent;
+            parent?.finish();
             return true;
         };
     }

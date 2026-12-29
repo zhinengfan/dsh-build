@@ -17,16 +17,21 @@ use std::sync::LazyLock;
 mod payload;
 mod restore;
 
-// Rust issues one initial attempt per new composer ID. Requeueing an action
-// after TSFN QueueFull preserves that same attempt.
-pub(crate) fn matches_receipt(instance: Option<&str>, payload: &serde_json::Value) -> bool {
-    match instance {
-        Some(owner) => {
-            payload["instance"].as_str() == Some(owner)
-                && payload["attempt"].as_u64() == Some(u64::from(crate::dto::INITIAL_ATTEMPT))
-        }
-        None => payload.get("instance").is_none() && payload.get("attempt").is_none(),
-    }
+pub(crate) fn matches_receipt(
+    instance: Option<&str>,
+    expected_attempt: u32,
+    payload: &serde_json::Value,
+) -> bool {
+    let owner_matches = match instance {
+        Some(owner) => payload["instance"].as_str() == Some(owner),
+        None => payload.get("instance").is_none(),
+    };
+    let attempt_matches = match payload.get("attempt") {
+        Some(attempt) => attempt.as_u64() == Some(u64::from(expected_attempt)),
+        // Only the original, unaddressed in-process controls omit both fields.
+        None => instance.is_none() && expected_attempt == crate::dto::INITIAL_ATTEMPT,
+    };
+    owner_matches && expected_attempt > 0 && attempt_matches
 }
 
 /// 图片提交握手中的 composer 草稿副本。`submissionId` 与
@@ -38,6 +43,7 @@ pub struct PendingImageSubmit {
     references: super::composer_references::SavedReferences,
     pub submission_id: String,
     instance: Option<String>,
+    attempt: u32,
     stash_revision: Option<u64>,
     pub raw_text: String,
     pub chips: Vec<ImageChip>,
@@ -52,6 +58,7 @@ pub(crate) struct PendingTextSubmit {
     references: super::composer_references::SavedReferences,
     pub(crate) submission_id: String,
     instance: Option<String>,
+    attempt: u32,
     stash_revision: Option<u64>,
     pub(crate) text: String,
     /// Empty-composer ownership at submit time; later edits relinquish it.
@@ -71,6 +78,7 @@ pub(crate) struct PendingTextSubmit {
 pub struct PendingShellSubmit {
     pub submission_id: String,
     instance: Option<String>,
+    attempt: u32,
     stash_revision: Option<u64>,
     /// 原始 `!command` 草稿（含 `!` 前缀），用于 rejected 后恢复 composer。
     pub raw_text: String,
@@ -296,6 +304,7 @@ impl SubmissionRecovery {
     ) {
         self.pending_text_submits.push(PendingTextSubmit {
             instance,
+            attempt: crate::dto::INITIAL_ATTEMPT,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -320,6 +329,7 @@ impl SubmissionRecovery {
     ) {
         self.pending_image_submits.push(PendingImageSubmit {
             instance,
+            attempt: crate::dto::INITIAL_ATTEMPT,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -344,6 +354,7 @@ impl SubmissionRecovery {
     ) {
         self.pending_shell_submits.push(PendingShellSubmit {
             instance,
+            attempt: crate::dto::INITIAL_ATTEMPT,
             stash_revision: self
                 .stashed_drafts
                 .get(&session_id)
@@ -366,7 +377,7 @@ impl SubmissionRecovery {
     ) -> Option<PendingTextSubmit> {
         let index = self.pending_text_submits.iter().position(|pending| {
             pending.submission_id == submission_id
-                && matches_receipt(pending.instance.as_deref(), payload)
+                && matches_receipt(pending.instance.as_deref(), pending.attempt, payload)
         })?;
         Some(self.pending_text_submits.remove(index))
     }
@@ -378,7 +389,7 @@ impl SubmissionRecovery {
     ) -> Option<PendingImageSubmit> {
         let index = self.pending_image_submits.iter().position(|pending| {
             pending.submission_id == submission_id
-                && matches_receipt(pending.instance.as_deref(), payload)
+                && matches_receipt(pending.instance.as_deref(), pending.attempt, payload)
         })?;
         Some(self.pending_image_submits.remove(index))
     }
@@ -390,7 +401,7 @@ impl SubmissionRecovery {
     ) -> Option<PendingShellSubmit> {
         let index = self.pending_shell_submits.iter().position(|pending| {
             pending.submission_id == submission_id
-                && matches_receipt(pending.instance.as_deref(), payload)
+                && matches_receipt(pending.instance.as_deref(), pending.attempt, payload)
         })?;
         Some(self.pending_shell_submits.remove(index))
     }
@@ -497,6 +508,55 @@ impl TimelineModel {
         let signature = format!("{:016x}", DRAFT_HASH.hash_one(&drafts.changes));
         values.insert("draftSessions".into(), serde_json::json!(drafts.sessions));
         values.insert("draftSignature".into(), signature.into());
+    }
+
+    fn pending_attempt_mut(&mut self, id: &str) -> Option<&mut u32> {
+        let slots = &mut self.recovery;
+        if let Some(p) = slots
+            .pending_text_submits
+            .iter_mut()
+            .find(|p| p.submission_id == id && p.instance == self.instance)
+        {
+            return Some(&mut p.attempt);
+        }
+        if let Some(p) = slots
+            .pending_image_submits
+            .iter_mut()
+            .find(|p| p.submission_id == id && p.instance == self.instance)
+        {
+            return Some(&mut p.attempt);
+        }
+        slots
+            .pending_shell_submits
+            .iter_mut()
+            .find(|p| p.submission_id == id && p.instance == self.instance)
+            .map(|p| &mut p.attempt)
+    }
+
+    /// Only an explicit outgoing attempt advances a draft. A transport requeue
+    /// retains the same number and a receipt can never change it.
+    pub(super) fn note_submission_attempt(&mut self, action: &TuiAction) {
+        if let (Some(id), Some(attempt)) = (&action.submission_id, action.attempt)
+            && attempt > crate::dto::INITIAL_ATTEMPT
+            && matches!(
+                action.r#type.as_str(),
+                "submit" | "command-submit" | "shell-execute"
+            )
+            && action
+                .origin
+                .as_ref()
+                .is_none_or(|origin| self.instance.as_ref() == Some(&origin.instance))
+            && let Some(expected) = self.pending_attempt_mut(id)
+        {
+            *expected = (*expected).max(attempt);
+        }
+    }
+
+    pub(super) fn matches_side_receipt(&mut self, id: &str, receipt: &serde_json::Value) -> bool {
+        let Some(expected) = self.pending_attempt_mut(id).copied() else {
+            return false;
+        };
+        matches_receipt(self.instance.as_deref(), expected, receipt)
     }
 
     /// Snapshot the current editor context for a normal text submission.
@@ -875,7 +935,8 @@ impl TimelineModel {
         };
         let submissions = &mut self.recovery.pending_shell_submits;
         let Some(index) = submissions.iter().position(|pending| {
-            pending.submission_id == id && matches_receipt(pending.instance.as_deref(), payload)
+            pending.submission_id == id
+                && matches_receipt(pending.instance.as_deref(), pending.attempt, payload)
         }) else {
             return;
         };
@@ -1034,6 +1095,53 @@ mod ownership_tests {
         let mut original = TextArea::new();
         assert!(model.consume_text_submit_restore(&mut original));
         assert_eq!(original.text(), "first");
+    }
+
+    #[test]
+    fn only_the_expected_attempt_can_settle_text_image_and_shell_copies() {
+        let mut model = TimelineModel::new();
+        bind(&mut model, "owner", 1);
+        model.note_text_submit("text".into(), "draft".into());
+        model.note_image_submit("image".into(), "caption".into(), vec![]);
+        model.note_shell_submit("shell".into(), "!cmd".into(), "cmd".into(), vec![], false);
+        let mut text = TuiAction::submit("draft");
+        text.submission_id = Some("text".into());
+        for mut action in [
+            text,
+            TuiAction::submit_with_images("caption", vec![], Some("image".into())),
+            TuiAction::shell_execute("shell", "cmd"),
+        ] {
+            for attempt in [2, 1] {
+                action.attempt = Some(attempt);
+                model.note_submission_attempt(&action);
+            }
+        }
+        let receipt = |id, attempt: Option<u32>| {
+            let mut payload = json!({"submissionId":id,"instance":"owner","acceptance":"accepted"});
+            if let Some(attempt) = attempt {
+                payload["attempt"] = json!(attempt);
+            }
+            payload
+        };
+        for attempt in [None, Some(0), Some(1), Some(3)] {
+            model.resolve_text_submission(&receipt("text", attempt));
+            model.resolve_pending_image_submit(&receipt("image", attempt));
+            model.accept_shell_submit(&receipt("shell", attempt));
+            model.restore_pending_shell_submit(&receipt("shell", attempt));
+            assert_eq!(model.recovery.pending_text_submits.len(), 1);
+            assert_eq!(model.pending_image_submit_count(), 1);
+            assert!(!model.pending_shell_submits()[0].accepted);
+        }
+        model.resolve_text_submission(&receipt("text", Some(2)));
+        model.resolve_pending_image_submit(&receipt("image", Some(2)));
+        model.accept_shell_submit(&receipt("shell", Some(2)));
+        assert!(model.recovery.pending_text_submits.is_empty());
+        assert_eq!(model.pending_image_submit_count(), 0);
+        assert!(model.pending_shell_submits()[0].accepted);
+        model.cleanup_shell_terminal("shell", "success", &receipt("shell", Some(1)));
+        assert_eq!(model.pending_shell_submits().len(), 1);
+        model.cleanup_shell_terminal("shell", "success", &receipt("shell", Some(2)));
+        assert!(model.pending_shell_submits().is_empty());
     }
 
     #[test]

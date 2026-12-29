@@ -883,8 +883,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
         let actions = shared.sink.lock().unwrap().drain_prepared(|action| {
             if action.side_window.is_none()
-                && let TuiMode::Chat(model) = &mode
+                && let TuiMode::Chat(model) = &mut mode
             {
+                model.note_submission_attempt(action);
                 match action.r#type.as_str() {
                     "subagent-transcript-open" => team.note_opening(action, model),
                     "quit" | "command-submit" => model.attach_exit_drafts(&textarea, &team, action),

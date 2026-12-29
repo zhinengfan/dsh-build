@@ -9,6 +9,10 @@ export declare class SubmissionLedger {
     private readonly attempts;
     readonly deferred: PresentationEvent[];
     canBegin(id: string, attempt: number): boolean;
+    hasSettled(id: string, attempt: number): boolean;
+    /** Bind the parent's pending slot before dispatch. Only this attempt may
+     * claim the child slot, and only its final receipt settles both entries. */
+    linkParent(id: string, attempt: number, finish: () => void): boolean;
     begin(id: string, attempt: number): (() => boolean) | undefined;
 }
 /** The host outcome belongs to the source entry even if the recipient is

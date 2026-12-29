@@ -1606,6 +1606,18 @@ test('a stale stamped clear never mutates the new session queue', () => {
   );
 });
 
+test('a matching queue session and generation cannot override a stale instance', () => {
+  const { state, entries, calls } = stampedHarness();
+  state.deliveredWindow = { sessionId: 'session-new', instance: 'previous', generation: 1 };
+  for (const type of ['queue-resume-unclaimed', 'queue-clear-unclaimed'] as const) {
+    handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
+      type, sessionId: 'session-new', generation: 1,
+    });
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(entries.newTurn.length, 1);
+});
+
 test('a stamped clear from the CURRENT window still operates', () => {
   const { state, entries } = stampedHarness();
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {

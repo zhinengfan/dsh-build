@@ -481,14 +481,16 @@ test('toggle-pin 对已归档行被宿主拒绝（竞态兜底）：分类呈现
   assert.match(payload?.notice ?? '', /已归档，置顶被拒绝/);
 });
 
-test('toggle-pin 无 token（旧生成端）在有寿命时按 id+分类核对后照常工作', async () => {
+test('an open picker refuses a mutation missing its snapshot ID even with the current revision', async () => {
   const harness = makeHarness();
-  await openPicker(harness);
-  const payload = await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real' });
-  assert.deepEqual(harness.calls, ['pin:session-real'], '处理端先行迁移：无 token 不拒绝合法请求');
+  const frame = await openPicker(harness);
+  await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real', revision: frame.revision });
+  assert.deepEqual(harness.calls, []);
+  assert.equal(pickerCount(harness), 1);
+  const payload = await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real', snapshotId: frame.snapshotId });
+  assert.deepEqual(harness.calls, ['pin:session-real']);
   assert.match(payload?.notice ?? '', /已置顶/);
 });
-
 
 test('resume-close 释放寿命：迟到的动作与回推不得重开面板', async () => {
   const harness = makeHarness();
@@ -668,12 +670,12 @@ test('无绑定会话：currentSessionId 不发（Rust fail-open 不猜）', asy
 test('close 与在飞构建竞速：迟到回推整帧丢弃，且不留下幽灵活寿命（R3 §4）', async () => {
   const gate = deferredListGate();
   const harness = makeHarness({ deferredList: gate });
-  await openPicker(harness); // 首开（list() 第 1 次调用：直通）。
+  const frame = await openPicker(harness); // 首开（list() 第 1 次调用：直通）。
   const before = pickerCount(harness);
   // 动作往返重推（list() 第 2 次调用：挂起在构建中段）。
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
     type: 'resume-toggle-pin',
-    sessionId: 'session-real',
+    sessionId: 'session-real', snapshotId: frame.snapshotId, revision: frame.revision,
   });
   await gate.entered;
   // 构建在飞时 close 到达：寿命就此终止。
@@ -966,11 +968,12 @@ test('守卫④：行分类不符 —— toggle-pin 对已判草稿的行 fail-o
   assert.equal(payload?.notice, t('resume.stale_refused'));
 });
 
-test('从未登记寿命的组合（旧生成端/降级路径）保持既有行为：token 缺失不拒绝', async () => {
+test('a mutation cannot open or write through a picker that never existed', async () => {
   const harness = makeHarness();
-  const payload = await act(harness, { type: 'resume-pin', sessionId: 'session-real' });
-  assert.deepEqual(harness.calls, ['pin:session-real'], '无寿命可对 → 行内权威守卫照跑');
-  assert.match(payload?.notice ?? '', /已置顶/);
+  await act(harness, { type: 'resume-pin', sessionId: 'session-real' });
+  await act(harness, { type: 'resume-pin', sessionId: 'session-real', snapshotId: 1 });
+  assert.deepEqual(harness.calls, []);
+  assert.equal(pickerCount(harness), 0);
 });
 
 // revision optional 迁移（处理端半边）：resume-search 缺/过期 token 一律丢 ─

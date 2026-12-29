@@ -1285,7 +1285,7 @@ impl ActionSink {
                         | "shell-execute"
                 )
             {
-                action.attempt = Some(crate::dto::INITIAL_ATTEMPT);
+                action.attempt.get_or_insert(crate::dto::INITIAL_ATTEMPT);
             }
         }
         if action.is_resize() {
@@ -2043,6 +2043,19 @@ mod unit_tests {
             assert_eq!(batch[index].attempt, Some(1));
         }
         assert_eq!(batch[3].attempt, None);
+    }
+
+    #[test]
+    fn explicit_attempt_survives_push_and_transport_requeue() {
+        let mut sink = ActionSink::new();
+        sink.bind(Some("root"), Some("owner"), Some(1));
+        let mut action = TuiAction::command_submit("/help");
+        action.attempt = Some(2);
+        sink.push(action);
+        let sent = sink.drain().pop().unwrap();
+        assert_eq!(sent.attempt, Some(2));
+        sink.requeue(sent);
+        assert_eq!(sink.drain().pop().unwrap().attempt, Some(2));
     }
 
     #[test]

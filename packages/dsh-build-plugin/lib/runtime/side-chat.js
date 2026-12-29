@@ -64,7 +64,7 @@ export class SideChats {
         const side = this.sides.get(parent);
         return !!side && side.opening === address.opening && address.parent === parent.id
             && this.window(parent)?.generation === address.generation
-            && (address.child === undefined || side.handle?.agent.id === address.child);
+            && (address.child == null || side.handle?.agent.id === address.child);
     }
     push(parent, kind, payload = {}) {
         const window = this.window(parent);
@@ -193,7 +193,7 @@ export class SideChats {
     snapshot(parent, side) {
         const session = side.handle?.agent.session;
         this.push(parent, 'side_snapshot', {
-            child: session?.id ?? null, receipt: side.receipt ?? null,
+            child: session?.id ?? null, receipt: side.lastLocalReceipt ?? null,
         });
     }
     async restore(parent, side) {
@@ -352,12 +352,6 @@ export class SideChats {
                 side.pane.callbacks.onAction(this.childAction(side.pane, inner));
             return;
         }
-        // A bound /copy N has no admission work. Reserve its write before later root actions.
-        if (inner.type === 'command-submit' && address.child && side.pane?.callbacks && !side.pending
-            && !inner.images?.length && !inner.files?.length && parseCommand(inner.line)?.name === 'copy') {
-            side.pane.callbacks.onAction(this.childAction(side.pane, { ...inner, sessionId: address.child }));
-            return;
-        }
         // Fork/rewind replace the active session. A side drawer has exactly one child identity.
         if (((inner.type === 'model-apply' || inner.type === 'model-pick-model') && inner.scope === 'profile')
             || inner.type === 'config-save' || inner.type.startsWith('agent-preset-') || inner.type === 'team-mode'
@@ -372,39 +366,69 @@ export class SideChats {
         const id = submits ? inner.submissionId : undefined;
         const attempt = inner.attempt;
         const owner = currentLiveEntryOf(this.state);
-        if (id && (attempt === undefined || !owner))
+        if (!owner || (id !== undefined && (!id || attempt === undefined)))
             return;
         const operation = id && attempt !== undefined ? { submissionId: id, attempt } : undefined;
+        const finish = operation && owner.submissions.begin(operation.submissionId, operation.attempt);
+        if (operation && !finish) {
+            // Serialize the reply with a local command that may still be opening the drawer.
+            side.lane = side.lane.then(() => {
+                if (this.sides.get(parent) !== side)
+                    return;
+                const last = side.lastLocalReceipt;
+                if (last?.submissionId === operation.submissionId && last.attempt === operation.attempt) {
+                    this.push(parent, 'side_receipt', last);
+                }
+                else if (owner.submissions.hasSettled(operation.submissionId, operation.attempt)) {
+                    this.push(parent, 'side_receipt', { ...operation, status: 'stale' });
+                }
+                else {
+                    this.logger.debug?.('[dsh-build-tui] side submission pending');
+                }
+            });
+            return;
+        }
+        let delegated = false;
+        const forward = (action) => {
+            const pane = side.pane;
+            const child = pane && currentLiveEntryOf(pane);
+            if (!child || !pane?.callbacks)
+                throw new Error(t('side.unavailable'));
+            const routed = this.childAction(pane, action);
+            if (operation && finish) {
+                if (!child.submissions.linkParent(operation.submissionId, operation.attempt, finish)) {
+                    throw new Error(t('submit.expired'));
+                }
+                side.lastLocalReceipt = undefined;
+            }
+            delegated = true;
+            pane.callbacks.onAction(routed);
+        };
+        const copyNow = inner.type === 'command-submit' && address.child && side.pane?.callbacks && !side.pending
+            && !inner.images?.length && !inner.files?.length && parseCommand(inner.line)?.name === 'copy';
         const receiptKind = inner.type === 'shell-execute' ? 'shell-submit-rejected'
             : (inner.type === 'command-submit' || inner.type === 'submit') && (inner.files?.length || inner.images?.length)
                 ? 'image-submit-rejected' : 'submission-receipt';
         const prefix = side.handle ? [] : parent.session.snapshotEvents();
-        side.lane = side.lane.then(async () => {
-            if (this.sides.get(parent) !== side)
-                return;
-            if (operation && side.receipt?.submissionId === operation.submissionId && side.receipt.attempt === operation.attempt) {
-                if (side.receipt.receiptKind)
-                    this.push(parent, 'side_receipt', side.receipt);
+        const admit = async () => {
+            if (this.sides.get(parent) !== side) {
+                finish?.();
                 return;
             }
-            // Until a child exists, local management/refusals belong to this
-            // opening's root entry. A delegated write is claimed by its child.
-            if (operation && !owner?.submissions.canBegin(operation.submissionId, operation.attempt))
-                return;
             const settleLocal = (result) => {
-                if (!operation || !owner?.submissions.begin(operation.submissionId, operation.attempt)?.())
+                if (!operation || !finish?.())
                     return;
                 const instance = side.pane?.deliveredWindow?.instance;
-                side.receipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
+                side.lastLocalReceipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
                 if (this.sides.get(parent) === side)
-                    this.push(parent, 'side_receipt', side.receipt);
+                    this.push(parent, 'side_receipt', side.lastLocalReceipt);
             };
             const current = () => this.window(parent) === window && this.sides.get(parent) === side;
             try {
+                if (copyNow)
+                    return forward({ ...inner, sessionId: address.child });
                 await this.restore(parent, side);
                 if (!current())
-                    throw new Error(t('submit.expired'));
-                if (this.sides.get(parent) !== side)
                     throw new Error(t('submit.expired'));
                 if (inner.type === 'shell-execute')
                     throw new Error(t('side.main_command', { name: 'shell' }));
@@ -413,11 +437,11 @@ export class SideChats {
                     const bridge = currentLiveEntryOf(this.state)?.commandBridge;
                     if (!registry || !bridge)
                         throw new Error(t('side.unavailable'));
-                    const operation = bridge.sideOperation(registry, parent, inner.line);
-                    if (operation !== undefined) {
+                    const command = bridge.sideOperation(registry, parent, inner.line);
+                    if (command !== undefined) {
                         if (inner.files?.length || inner.images?.length)
                             throw new Error(t('side.operation_attachments'));
-                        this.command(parent, operation, true, inner.line);
+                        this.command(parent, command, true, inner.line);
                         settleLocal({ accepted: true, receiptKind: 'submission-receipt' });
                         return;
                     }
@@ -428,24 +452,23 @@ export class SideChats {
                 const child = await this.preparePane(parent, side, prefix, current);
                 if (submits)
                     inner.sessionId = child.id;
-                if (!side.pane?.callbacks)
-                    throw new Error(t('side.unavailable'));
-                // Forwarding is not acceptance. Only the pane can report that.
-                const routed = this.childAction(side.pane, inner);
-                if (operation)
-                    side.receipt = operation;
-                side.pane.callbacks.onAction(routed);
+                forward(inner);
             }
             catch (error) {
                 const reason = error instanceof Error ? error.message : String(error);
-                if (operation && side.receipt === operation)
+                if (operation && delegated)
                     return;
                 if (operation)
                     settleLocal({ accepted: false, reason, receiptKind });
                 else if (current())
                     this.push(parent, 'side_notice', { message: reason });
             }
-        });
+        };
+        // A bound /copy N must reserve its write before later root actions.
+        if (copyNow)
+            void admit();
+        else
+            side.lane = side.lane.then(admit);
     }
     refreshSharedSettings(source) {
         for (const pane of [this.state, ...Array.from(this.sides.values(), side => side.pane)]) {

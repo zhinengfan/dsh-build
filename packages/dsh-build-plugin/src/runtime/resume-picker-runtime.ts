@@ -1203,8 +1203,8 @@ export async function mutateSessionFromPicker(
   const { sessionId: id = '', snapshotId, revision } = action;
   if (state.disposed || typeof id !== 'string' || !id) return;
   const life = resumeSnapshots.get(state);
-  if (life !== liveResumeSnapshot(state) || (snapshotId !== undefined && snapshotId !== life?.snapshotId)) return;
-  const openedRevision = life?.revision;
+  if (!life || life !== liveResumeSnapshot(state) || snapshotId !== life.snapshotId) return;
+  const openedRevision = life.revision;
   const repush = (notice: string, outcome: 'success' | 'error' = 'error'): void =>
     pushResumePicker(ctx, state, logger, notice, { life, outcome });
   const archive = action.type === 'resume-archive';
@@ -1217,7 +1217,7 @@ export async function mutateSessionFromPicker(
     if (state.disposed || life?.destroyed || liveResumeSnapshot(state) !== life) return false;
     const row = life?.lastRows.find(item => item.sessionId === id);
     if (life?.revision !== openedRevision || (revision !== undefined && revision !== openedRevision)
-      || (life && !row) || (restore && row && !row.archived)) {
+      || !row || (restore && !row.archived)) {
       repush(t('resume.stale_refused'));
     } else if (archive && currentSessionIdOf(state) === id) {
       repush(t('resume.archive_refused_current'));
