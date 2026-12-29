@@ -7,7 +7,6 @@ import { pushControlNew } from './session-startup.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
 import { currentLiveEntryOf } from './state.js';
 const SETTINGS_ENTRY = 'agent-preset-registry';
-const LEGACY_PRESET = 'standard';
 export function composePreset(ctx, mode) {
     const presets = ctx.get('agentPresets');
     const id = mode === 'new' ? presets?.defaultId : undefined;
@@ -16,7 +15,7 @@ export function composePreset(ctx, mode) {
         setup: async (agentCtx, agent) => {
             if (presets === undefined)
                 return;
-            const target = id ?? presets.presetForSession(agent.session) ?? LEGACY_PRESET;
+            const target = id ?? presets.presetForSession(agent.session) ?? presets.defaultId;
             await presets.mount(agentCtx, target);
         },
     };

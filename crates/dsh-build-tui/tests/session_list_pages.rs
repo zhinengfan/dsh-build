@@ -64,7 +64,14 @@ fn mixed_payload() -> serde_json::Value {
 }
 
 fn tab(picker: &mut ResumePicker) {
-    assert!(picker.handle_key(&key(KeyCode::Tab)).is_none());
+    let action = picker.handle_key(&key(KeyCode::Tab));
+    if picker.query.is_empty() {
+        assert!(action.is_none());
+    } else {
+        let action = action.unwrap();
+        assert_eq!(action.r#type, "resume-search");
+        assert_eq!(action.query.as_deref(), Some(picker.query.text()));
+    }
 }
 
 fn letters(picker: &mut ResumePicker, text: &str) {

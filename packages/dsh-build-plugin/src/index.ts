@@ -36,7 +36,7 @@ import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
 import { UserTerminalBridge } from './runtime/user-terminal.js';
-import { installUserTerminalTools } from './runtime/user-terminal-tools.js';
+import { bindPresentSetting } from './runtime/deliverables.js';
 import { pushControlNew } from './runtime/session-startup.js';
 import { SubmitLane } from './runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from './runtime/agent-transition.js';
@@ -91,15 +91,12 @@ export {
     syncQueueItemEdit,
     sendNowQueueItem,
     viewQueueItem,
-    settleCancelQueueContinuation,
     currentQueueItems,
-    resumeUnclaimedQueue,
     clearUnclaimedQueue,
 } from './runtime/queue-actions.js';
 export type {
     QueueDispatchResult,
     QueueEditSyncResult,
-    ResumeUnclaimedResult,
     ClearUnclaimedResult,
 } from './runtime/queue-actions.js';
 export {
@@ -128,13 +125,6 @@ export type { RuntimeState } from './runtime/state.js';
 /** Stable Cordis plugin name (also the logger name). */
 export { name } from './identity.js';
 
-/**
- * `/resume` 全文搜索的单页上限（官方 maxLimit=100；一屏会话列表够用）。
- *
- * `authorization`（login）：宿主 `dsh-base` 自 0.1.7-rc.2 起自带该行，
- * 本组合不需要 patch 行；这里只声明 inject 让插件在 seam 就绪后拿到
- * `ctx.authorization`（在 0.2.0-rc.2 上实测 `list` = 42 条）。
- */
 export const inject = ['agents', 'sessions', 'sessionData', 'agentDefaultModel', 'settings', 'tools', 'userQuestions', 'authorization', 'terminalController'];
 
 /**
@@ -357,7 +347,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
       throw error;
     }
   });
-  installUserTerminalTools(ctx, state.userTerminal);
+  bindPresentSetting(ctx, config);
   thinkingSetting.setOnChange(() => currentLiveEntryOf(state)?.recomputeConfigs?.());
 
   state.callbacks = composeRuntimeCallbacks(ctx, config, state, logger);

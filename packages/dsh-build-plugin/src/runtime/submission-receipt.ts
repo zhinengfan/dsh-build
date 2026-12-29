@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import { messageId } from './submission-queue.js';
 import type { RuntimeState } from './state.js';
 
@@ -9,6 +9,22 @@ export interface SubmissionSource {
   state: RuntimeState;
   agent: Agent;
   current(): boolean;
+}
+
+/** Return false before handing off an expired steer so the composer keeps its original draft. */
+export function deliverSubmission(
+  state: RuntimeState, agent: Agent, admitted: number, mode: 'queue' | 'steer', message: UserMessage,
+): boolean {
+  const stopped = state.submitLane.stopEpoch(agent) !== admitted;
+  if (mode === 'steer') {
+    if (stopped || agent.status !== 'running') return false;
+    agent.steer(message);
+  } else if (stopped) {
+    agent.send(message, 'next-turn', false);
+  } else {
+    agent.followup(message);
+  }
+  return true;
 }
 
 export type SubmissionAcceptance = 'accepted' | 'not-accepted' | 'unknown';

@@ -224,7 +224,7 @@ export function handleTerminalAction(ctx: Context, state: RuntimeState, logger: 
     case 'quit': {
       if (action.reason === 'hangup' && requestHangup(state, ctx.get('appExit'))) return true;
       logger.info('[dsh-build-tui] quit requested by TUI');
-      requestQuit(ctx, state, logger);
+      requestQuit(ctx, state, logger, action.values);
       break;
     }
     default:

@@ -132,6 +132,80 @@ fn frame(model: &mut TimelineModel, width: u16, height: u16) -> String {
 }
 
 #[test]
+fn a_new_row_after_the_last_claim_waits_for_explicit_queue_focus() {
+    let receipt = json!({
+        "id": "q1", "kind": "prompt", "state": "running", "phase": "host-claimed",
+        "summary": "sent", "cancellable": false, "steerable": false,
+    });
+    for focus in ["tab", "click", "/queue", "ctrl-g"] {
+        let mut model = TimelineModel::new();
+        model.screen_mode = ScreenMode::Fullscreen;
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        model.apply(&control(
+            "submission_queue_open",
+            json!({"items": [full_prompt("q1", "first")]}),
+        ));
+        assert!(model.queue_has_keyboard());
+        model.apply(&queue_payload(json!([receipt])));
+        assert!(model.queue_open() && !model.queue_has_keyboard());
+        editor.insert_str("draft1");
+        let items = json!([full_prompt("q2", "next"), receipt]);
+        model.apply(&queue_payload(items.clone()));
+        assert!(model.queue_open() && !model.queue_has_keyboard());
+        for code in [KeyCode::Backspace, KeyCode::Char('x')] {
+            handle_key(&key(code), &shared, &mut editor, &mut model);
+        }
+        assert_eq!(editor.text(), "draftx");
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+
+        match focus {
+            "tab" => handle_key(&key(KeyCode::Tab), &shared, &mut editor, &mut model),
+            "click" => {
+                frame(&mut model, 100, 30);
+                let row = model.queue().row_rect("q2").unwrap();
+                let click = MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: row.x + 3,
+                    row: row.y,
+                    modifiers: KeyModifiers::NONE,
+                };
+                assert!(model.handle_queue_mouse(&click).unwrap().action.is_none());
+            }
+            "/queue" => model.apply(&control("submission_queue_open", json!({"items":items}))),
+            "ctrl-g" => {
+                let toggle = ctrl(KeyCode::Char('g'));
+                handle_key(&toggle, &shared, &mut editor, &mut model);
+                assert!(!model.queue_open());
+                handle_key(&toggle, &shared, &mut editor, &mut model);
+            }
+            _ => unreachable!(),
+        }
+        assert!(model.queue_has_keyboard(), "{focus}");
+        handle_key(&key(KeyCode::Char('x')), &shared, &mut editor, &mut model);
+        let actions = shared.sink.lock().unwrap().drain();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].r#type, "queue-cancel");
+        assert_eq!(actions[0].submission_id.as_deref(), Some("q2"));
+        assert_eq!(editor.text(), "draftx");
+    }
+}
+
+#[test]
+fn untouched_queue_auto_closes_on_claim_and_reopens_without_the_keyboard() {
+    let mut model = TimelineModel::new();
+    let receipt = json!({"id":"q1","kind":"prompt","phase":"host-claimed","summary":"sent"});
+    model.apply(&queue_payload(json!([full_prompt("q1", "first")])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    model.apply(&queue_payload(json!([receipt])));
+    assert!(!model.queue_open());
+    model.apply(&queue_payload(json!([full_prompt("q2", "next"), receipt])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    model.apply(&queue_payload(json!([full_prompt("q2", "next")])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+}
+
+#[test]
 fn the_retired_ctrl_chords_never_take_the_queue_but_a_plain_quote_still_types() {
     let mut model = TimelineModel::new();
     model.screen_mode = ScreenMode::Fullscreen;

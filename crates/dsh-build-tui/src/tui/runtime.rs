@@ -273,6 +273,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     }
 
     let mut terminal_copy = super::terminal_copy::TerminalCopy::new(headless);
+    let mut quit_started: Option<Instant> = None;
 
     // Startup phase: picker first when candidate sessions were
     // supplied; the chat phase starts on the `chat_start` control event.
@@ -392,6 +393,12 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let mut ordinary = Vec::new();
         let mut controls = Vec::new();
         for ev in events {
+            if ev.kind == kind::COMMAND_RESULT
+                && ev.control == Some(true)
+                && ev.payload["quitCancelled"] == true
+            {
+                quit_started = None;
+            }
             match ev.kind.as_str() {
                 kind::TERMINAL_COPY if ev.control == Some(true) => {
                     if let Some(result) = terminal_copy.start(
@@ -870,6 +877,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             shared.sink.lock().unwrap().push(result);
         }
         let actions = shared.sink.lock().unwrap().drain();
+        if actions.iter().any(|action| action.r#type == "quit") {
+            quit_started.get_or_insert_with(Instant::now);
+        }
         let mut remaining = actions.into_iter();
         while let Some(mut action) = remaining.next() {
             if action.side_window.is_none()
@@ -877,6 +887,12 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 && let TuiMode::Chat(model) = &mode
             {
                 team.note_opening(&mut action, model);
+            }
+            if action.side_window.is_none()
+                && matches!(action.r#type.as_str(), "quit" | "command-submit")
+                && let TuiMode::Chat(model) = &mode
+            {
+                model.attach_exit_drafts(&textarea, &team, &mut action);
             }
             if !forwarder.forward(action.clone()) {
                 // TSFN queue-full: retain the failed action AND every action
@@ -897,6 +913,15 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             // accepted by the TSFN; a QueueFull requeue keeps the loop alive
             // so the retained action is retried next iteration.
             break;
+        }
+
+        // A stalled JS thread cannot call dispose. Returning drops the terminal
+        // guard before the worker attempts to notify the host of the failure.
+        if quit_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15)) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "quit timed out waiting for the host",
+            ));
         }
 
         // 3.5: drain a completed clipboard probe (Ctrl+V) and apply it

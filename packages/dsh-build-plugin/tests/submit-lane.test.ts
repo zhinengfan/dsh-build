@@ -16,6 +16,7 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { handleAction } from '../src/index.js';
+import { CommandBridge } from '../src/commands.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 import type { RuntimeState } from '../src/index.js';
 import type { PresentationEvent } from '../src/types.js';
@@ -508,4 +509,59 @@ test('the submit lane preserves expanded quote lines and literal labels exactly 
   const [message] = messages;
   assert.ok(message && typeof message === 'object' && 'content' in message);
   assert.deepEqual(message.content, [{ type: 'text', text }]);
+});
+
+test('停止前的慢图片和文字按原顺序静默入队，旧插话退回确认，新发才唤醒', async () => {
+  const calls: string[] = [];
+  const events: PresentationEvent[] = [];
+  const agent = {
+    id: 'session-test', status: 'running', inbox: { nextStep: [], nextTurn: [] },
+    cancel() { calls.push('stop'); this.status = 'idle'; },
+    send(message: { content: { type: string }[] }, target: string, wake: boolean) {
+      calls.push([message.content[0]?.type, target, wake].join('/'));
+    },
+    steer() { calls.push('steer'); },
+    followup() { calls.push('followup'); },
+  };
+  const state = stateWithAgent(agent);
+  state.tuiReady = true;
+  state.native = { pushEvents: (batch: PresentationEvent[]) => events.push(...batch), dispose() {}, startTui() {} };
+  let release!: () => void;
+  let start!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const attachments = { saveImages: async () => { start(); await gate; return [REF_A]; } };
+  const commands = { list: () => [{ name: 'steer', description: '' }] };
+  const unused = () => assert.fail('unexpected picker');
+  windowOf(state)!.commandBridge = new CommandBridge(() => {}, () => {}, {
+    canSteer: true, displayPickerEvent: unused, statusPickerEvent: unused, screenModeEvent: unused,
+    expandEvent: unused, rewindPickerEvent: unused, modelPickerEvent: unused, permissionPickerEvent: unused,
+  });
+  const ctx = { get: (name: string) => name === 'attachments' ? attachments
+    : name === 'llm' ? llmStub : name === 'commands' ? commands : undefined } as unknown as Context;
+  const send = (action: Parameters<typeof handleAction>[4]) =>
+    handleAction(ctx, {} as Parameters<typeof handleAction>[1], state, loggerStub(), action);
+  send({ type: 'submit', text: '[Image #1] first', submissionId: 'one',
+    images: [{ mediaType: 'image/png', data: 'aGk=' }] });
+  await started;
+  send({ type: 'submit', text: 'second', submissionId: 'two' });
+  send({ type: 'submit', text: 'direction', scope: 'steer', submissionId: 'three' });
+  send({ type: 'command-submit', line: '/steer direction', submissionId: 'four' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.ok(!events.some(e => e.kind === 'submission-receipt'));
+  send({ type: 'cancel' });
+  release();
+  await state.submitLane.whenIdle();
+  assert.deepEqual(calls, ['stop', 'image/next-turn/false', 'text/next-turn/false']);
+  for (const id of ['three', 'four']) {
+    const receipts = events.filter(e => e.kind === 'submission-receipt')
+      .map(e => e.payload as { submissionId: string; acceptance: string; restore: boolean })
+      .filter(receipt => receipt.submissionId === id);
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0]!.acceptance, 'not-accepted');
+    assert.equal(receipts[0]!.restore, true);
+  }
+  send({ type: 'submit', text: 'new' });
+  await state.submitLane.whenIdle();
+  assert.equal(calls.at(-1), 'followup');
 });

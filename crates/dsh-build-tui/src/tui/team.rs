@@ -23,6 +23,15 @@ pub(crate) struct TeamWorkspace {
 }
 
 impl TeamWorkspace {
+    pub(super) fn collect_quit_drafts(&self, drafts: &mut submission_recovery::QuitDrafts) {
+        for (id, view) in &self.members {
+            drafts.collect(&view.model, &view.textarea, Some(id), None);
+            if let Some(backup) = &view.submitted_draft {
+                drafts.add(id, ("member", &view.pending, &backup.text));
+            }
+        }
+    }
+
     pub(crate) fn draft_for<'a>(
         &'a mut self,
         root: &'a mut TimelineModel,
@@ -788,6 +797,41 @@ mod tests {
             );
             workspace.active = None;
         }
+    }
+
+    #[test]
+    fn hidden_member_draft_edits_invalidate_quit_confirmation() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        let (_, member) = workspace.current().unwrap();
+        member.set_text("private message");
+        workspace.active = None;
+        let quit = |team: &TeamWorkspace| {
+            let mut action = TuiAction::quit();
+            root.attach_exit_drafts(&editor, team, &mut action);
+            json!(action.values)
+        };
+        let before = quit(&workspace);
+        assert_eq!(before["draftSessions"], json!(["member"]));
+        assert_eq!(before, quit(&workspace));
+        let view = workspace.members.get_mut("member").unwrap();
+        view.textarea.set_text("private revision");
+        view.model.sync_composer_after_edit(&view.textarea);
+        let after = quit(&workspace);
+        assert_ne!(after, before);
+        assert_eq!(after["draftSessions"], before["draftSessions"]);
+        assert!(!after.to_string().contains("private"));
     }
 
     #[test]

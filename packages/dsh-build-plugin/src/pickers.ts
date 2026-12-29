@@ -6,12 +6,12 @@ import type { AppearanceScopeValues, SettingsFieldPayload } from './config/scope
 import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials';
 import type { FileReferenceServiceLike } from './runtime/command-attachments.js';
 import type { SessionReferenceResolver } from '@deepseek-ai/dsh-session-reference';
-import { teardown } from './runtime/teardown.js';
+import { confirmQuit, teardown } from './runtime/teardown.js';
 import { activeModelSelectionOf, activeSessionOf, currentLiveEntryOf, type LiveSessionEntry, type RuntimeState, sameModelSelection } from './runtime/state.js';
 //! Moved out of `index.ts` (pickers.ts).
 
 import { inputLockSeq } from './runtime/session-startup.js';
-import { ResumeNotice, bootstrapSeedSelection, buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, newSessionFromCommand, planStartupSession, pushControlNew, pushResumeSearchResults, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, runResumeSearch, sessionResetEvent } from './runtime/session-startup.js';
+import { ResumeNotice, bootstrapSeedSelection, buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, newSessionFromCommand, planStartupSession, pushControlNew, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
 import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
@@ -31,7 +31,7 @@ import { AgentTransitionCoordinator, describeTransitionError } from './runtime/a
 import { SubmissionQueueProjection, messageId } from './runtime/submission-queue.js';
 import type { QueueItemKind } from './runtime/submission-queue.js';
 import { RESYNC_CONTROL_SEQ } from './types.js';
-import type { DisplayWindow, JsonValue, ModelPickerScope, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
+import type { DisplayWindow, ExitDrafts, JsonValue, ModelPickerScope, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
 import {
   SettingsNamespaceSchema,
   normalizeLanguageSection,
@@ -86,11 +86,6 @@ import { GitInfoCache } from './runtime/git-info.js';
 import { RuntimeSnapshotBuilder, RUNNING_JOB_STATUSES } from './runtime/snapshot.js';
 import type { JobsLike, ProjectionsLike, SessionLike } from './runtime/snapshot.js';
 import { durableTurnBlocksSwitch, evaluateResumeGuard } from './runtime/resume-guard.js';
-import {
-  isCurrentResumeSearch,
-  toResumeSearchItems,
-} from './runtime/resume-search.js';
-import type { ResumeSearchItem } from './runtime/resume-search.js';
 import { WorkSurfaceBridge } from './runtime/work-surfaces.js';
 import type { JobsSurface, SessionQuerySurface, SubagentSurface } from './runtime/work-surfaces.js';
 
@@ -726,7 +721,9 @@ export function buildResyncEvent(
  * teardown promise, so it can never exit 0 ahead of the flush.
  */
 
-export function requestQuit(ctx: Context, state: RuntimeState, logger: Logger): void {
+export function requestQuit(ctx: Context, state: RuntimeState, logger: Logger, drafts?: ExitDrafts): void {
+  if (state.exitRequested || (!state.teardownRun && !confirmQuit(ctx, state, drafts))) return;
+  state.exitRequested = true;
   void teardown(state, { kind: 'user' }, logger)
     .then((result) => {
       const exit = ctx.get('appExit') as ((code?: number) => void) | undefined;

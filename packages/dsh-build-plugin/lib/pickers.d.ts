@@ -3,7 +3,7 @@ import { ResumeNotice } from './runtime/session-startup.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
-import type { DisplayWindow, ModelPickerScope, PresentationEvent } from './types.js';
+import type { DisplayWindow, ExitDrafts, ModelPickerScope, PresentationEvent } from './types.js';
 import type { ScopeId } from './config/scopes.js';
 import { ToolPresenter } from './tools.js';
 export declare function buildDisplayPickerControlEvent(state: RuntimeState, projection?: boolean): PresentationEvent;
@@ -154,7 +154,7 @@ export declare function buildResyncEvent(session: SessionSnapshotSource, tools: 
  * was unproven. A second quit while the first is still running joins the same
  * teardown promise, so it can never exit 0 ahead of the flush.
  */
-export declare function requestQuit(ctx: Context, state: RuntimeState, logger: Logger): void;
+export declare function requestQuit(ctx: Context, state: RuntimeState, logger: Logger, drafts?: ExitDrafts): void;
 export declare function requestFileReferences(ctx: Context, state: RuntimeState, logger: Logger, query: string, revision: number, sessionId?: string, pathOnly?: boolean | 'diff-path'): void;
 export declare function queryFileReferences(ctx: Context, logger: Logger, agent: Agent, query: string, revision: number, pathOnly: boolean | 'diff-path', signal: AbortSignal, deliver: (event: PresentationEvent) => void): void;
 /** Route one TuiAction from the Rust TUI into Cordis/DSH. Exported for the

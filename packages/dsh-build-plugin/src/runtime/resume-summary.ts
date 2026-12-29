@@ -7,9 +7,8 @@ import { readColdSessionLog, type SessionObservation } from '@deepseek-ai/dsh-se
 import { ReadonlyArraySessionData, type ReadonlySessionData } from '@deepseek-ai/dsh-session-data';
 import { foldPickerLog, type PersistedSessionRecord, type PickerGatherOptions, type PickerLogFold } from '../session-picker.js';
 import { maxActivitySeqOf } from '../types.js';
-import { pendingShellCheckpoint } from './shell-exit.js';
+import { hasShellRecord, pendingShellCheckpoint } from './shell-exit.js';
 import { currentProjection } from './projection-read.js';
-import { shellSearchFactsOf, type ShellSearchFact } from './resume-search.js';
 import type { CatalogSnapshot, SessionCatalog } from './session-catalog.js';
 import { fileRevision, CURRENT_SESSION_FORMAT_VERSION } from './resume-log-index.js';
 
@@ -133,6 +132,9 @@ export function inputIsClear(
     const projections = ctx.get('sessions')?.messageProjections ?? currentSessionMessageProjections;
     if (hasSurface ?? (foldSurface(events, projections).nodes.length > 0)) return false;
     if (pendingShellCheckpoint(events, data.inheritedEventCount)) return false;
+    // A blank session has no turn to account for a claim.
+    if (events.some(event => event.type === 'agent/inbox/spliced'
+      && (event.data.removedCount ?? 0) > 0 && event.data.outcome !== 'canceled')) return false;
     const cut = ctx.get('sessionProjections')?.getProjections(data, ['inbox']);
     const inbox = currentProjection(cut, 'inbox');
     return inbox && inbox['next-step'].length === 0 && inbox['next-turn'].length === 0;
@@ -212,28 +214,26 @@ export async function readPickerLog(
   return { ...storedLog(ctx, data, log.events, hasSurface), revision };
 }
 
-/** Startup and the picker share one fold and one cache. Search text stays
- * in the open panel only. A warm summary can defer that text until search. */
+/** Startup and the picker share the same metadata cache. */
 export function pickerReaders(
   ctx: Context,
   catalog: SessionCatalog,
   opened: CatalogSnapshot,
-  note: (id: string, summary: ResumeSummary, facts?: readonly ShellSearchFact[], record?: PersistedSessionRecord) => void,
+  note: (id: string, summary: ResumeSummary, record?: PersistedSessionRecord) => void,
 ): Pick<PickerGatherOptions, 'listPersisted' | 'listLive' | 'foldPersisted'> {
   const sessions = ctx.get('sessions');
-  function summarize(log: PickerLog, facts: readonly ShellSearchFact[]): ResumeSummary {
+  function summarize(log: PickerLog): ResumeSummary {
     return {
       ...foldPickerLog(log.events, log),
       activitySeq: maxActivitySeqOf(log.events) ?? -1,
-      hasShell: facts.length > 0,
+      hasShell: hasShellRecord(log.events),
       ...(log.inputClear !== undefined ? { inputClear: log.inputClear } : {}),
     };
   }
   function liveSummary(session: Session): ResumeSummary {
     const events = session.snapshotEvents();
-    const facts = shellSearchFactsOf(events);
-    const summary = summarize({ events, inheritedEventCount: session.inheritedEventCount, blank: liveBlank(ctx, session) }, facts);
-    note(session.header.id, summary, facts);
+    const summary = summarize({ events, inheritedEventCount: session.inheritedEventCount, blank: liveBlank(ctx, session) });
+    note(session.header.id, summary);
     return summary;
   }
   return {
@@ -242,16 +242,14 @@ export function pickerReaders(
       header: session.header, summarize: () => liveSummary(session),
     }))),
     async foldPersisted(id, record, signal) {
-      let facts: readonly ShellSearchFact[] | undefined;
       const summary = await catalog.read(id, record, async proof => {
         const log = await readPickerLog(ctx, id, record, signal, proof);
-        facts = shellSearchFactsOf(log.events);
-        return { ...summarize(log, facts), revision: log.revision };
+        return { ...summarize(log), revision: log.revision };
       }, opened);
       // An owner may have attached during the read, including on a cache hit.
       const live = sessions?.get?.(SessionId(id));
       if (live) return liveSummary(live);
-      note(id, summary, facts, record);
+      note(id, summary, record);
       return summary;
     },
   };

@@ -15,7 +15,7 @@ import {
 } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t } from '../src/i18n.js';
-import { clearUnclaimedQueue, resumeUnclaimedQueue } from '../src/runtime/queue-actions.js';
+import { clearUnclaimedQueue } from '../src/runtime/queue-actions.js';
 import { CLAIM_RECEIPT_MS, isContextInjection } from '../src/runtime/submission-queue.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { QUEUE_SNAPSHOT_TEXT_MAX, SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
@@ -126,6 +126,7 @@ test('strict remove-then-steer converges on a claim race without duplicate deliv
   };
   const state = {
     handle: { agent },
+    transitionCoordinator: new AgentTransitionCoordinator(),
     submitLane: new SubmitLane(),
     queueProjection: new SubmissionQueueProjection(),
     native: null,
@@ -169,9 +170,9 @@ test('host delivery keeps busy queue and explicit steer paths distinct', async (
     inputStopped: false,
     handle: { agent },
     session: null,
+    transitionCoordinator: new AgentTransitionCoordinator(),
     submitLane: new SubmitLane(),
     queueProjection: new SubmissionQueueProjection(),
-    transitionCoordinator: new AgentTransitionCoordinator(),
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -222,6 +223,7 @@ function stateWith(
   const state = {
     handle: { agent },
     session: null,
+    transitionCoordinator: new AgentTransitionCoordinator(),
     submitLane: new SubmitLane(),
     queueProjection: new SubmissionQueueProjection(),
     native: {
@@ -1376,158 +1378,6 @@ test('queue snapshot names the observable authority states', () => {
   ]);
 });
 
-test('resume dispatches exactly the unclaimed tail and leaves every other row in place', () => {
-  const first = { id: 'm1', content: [{ type: 'text', text: '第一条' }, { type: 'image' }] };
-  const second = { id: 'm2', content: [{ type: 'text', text: '第二条' }] };
-  const claimed = { id: 's1', content: [{ type: 'text', text: '已插话' }] };
-  const { state, calls, nextTurn, nextStep } = pauseHarness({
-    nextStep: [claimed],
-    nextTurn: [first, second],
-  });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.equal(result.itemId, 'm2', 'the tail wakes the driver; head order is kept');
-  assert.equal(result.remaining, 1, 'only the untouched head remains queued');
-  assert.deepEqual(calls, ['followup:m2']);
-  assert.deepEqual(
-    nextTurn.map((message) => (message as { id: string }).id),
-    ['m1'],
-    'the untouched row keeps its slot, identity and attachments',
-  );
-  assert.deepEqual(nextStep, [claimed], 'claimed next-step rows are never touched');
-  assert.equal((first.content as unknown[]).length, 2, 'the head attachment is intact');
-});
-
-test('a claimed identity that leaves the queue during the pass is never re-dispatched', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  // The host claims the tail between our pick and our remove.
-  const inbox = (state as unknown as { handle: { agent: { inbox: { remove: (id: string) => boolean } } } })
-    .handle.agent.inbox;
-  const remove = inbox.remove;
-  inbox.remove = (id: string) => {
-    const index = nextTurn.findIndex((message) => (message as { id: string }).id === id);
-    if (index < 0) return false;
-    nextTurn.splice(index, 1);
-    return true;
-  };
-  // Claim m2 before the dispatch (a synchronous listener before our call).
-  nextTurn.pop();
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.deepEqual(calls, ['followup:m1']);
-  assert.deepEqual(nextTurn, [], 'nothing was resurrected');
-  void remove;
-});
-
-test('a repeated resume press never re-dispatches the identity already sent', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  const agent = (state as unknown as { handle: { agent: { followup: (message: unknown) => void } } })
-    .handle.agent;
-  agent.followup = (message: unknown) => {
-    calls.push(`followup:${(message as { id: string }).id}`);
-  };
-  const firstResult = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(firstResult.status, 'resent');
-  assert.equal((firstResult as { itemId: string }).itemId, 'm2');
-  assert.deepEqual(nextTurn.map((message) => (message as { id: string }).id), ['m1']);
-  const secondResult = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(secondResult.status, 'resent');
-  assert.deepEqual(
-    calls,
-    ['followup:m2', 'followup:m1'],
-    'each identity is dispatched at most once',
-  );
-  assert.equal(
-    resumeUnclaimedQueue(state, queueEditLogger).status,
-    'empty',
-    'an empty queue has nothing left to re-dispatch',
-  );
-});
-
-test('a throw after the host claimed the dispatched row never re-inserts it', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  const agent = (state as unknown as {
-    handle: { agent: { followup: (message: unknown) => void } };
-  }).handle.agent;
-  const ctxListeners: Array<(payload: { agent?: unknown; message?: unknown }) => void> = [];
-  (agent as unknown as { ctx: unknown }).ctx = {
-    on: (_name: string, listener: (payload: { agent?: unknown; message?: unknown }) => void) => {
-      ctxListeners.push(listener);
-      return () => {};
-    },
-  };
-  agent.followup = (message: unknown) => {
-    // The pinned host claims the identity, then throws.
-    const claimedId = (message as { id: string }).id;
-    calls.push(`followup:${claimedId}`);
-    for (const listener of ctxListeners) listener({ agent, message });
-    throw new Error('host claimed then refused');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent', 'a claimed delivery is reported as sent');
-  assert.deepEqual(
-    nextTurn.map((message) => (message as { id: string }).id),
-    ['m1'],
-    'the claimed identity is not re-inserted',
-  );
-});
-
-test('a throw with no usable evidence channel is never blind-inserted', () => {
-  const first = message('m1', '第一条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first] });
-  const agent = (state as unknown as { handle: { agent: { followup: () => void } } }).handle.agent;
-  // No `ctx.on` at all: both channels are unavailable.
-  agent.followup = () => {
-    calls.push('followup');
-    throw new Error('refused after an unknown point');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'failed');
-  assert.equal((result as { outcome: string }).outcome, 'uncertain');
-  assert.deepEqual(nextTurn, [], 'uncertainty is reported, never re-inserted');
-});
-
-test('a discard notification after the throw is not resurrected', () => {
-  const first = message('m1', '第一条');
-  const { state, nextTurn } = pauseHarness({ nextTurn: [first] });
-  const agent = (state as unknown as {
-    handle: { agent: { followup: () => void } };
-  }).handle.agent;
-  const listeners: Array<{ name: string; run: (payload: { agent?: unknown; message?: unknown }) => void }> = [];
-  (agent as unknown as { ctx: unknown }).ctx = {
-    on: (name: string, listener: (payload: { agent?: unknown; message?: unknown }) => void) => {
-      listeners.push({ name, run: listener });
-      return () => {};
-    },
-  };
-  agent.followup = () => {
-    for (const listener of listeners) {
-      if (listener.name === 'agent/inbox/discarded') listener.run({ agent, message: first });
-    }
-    throw new Error('canceled while dispatching');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'failed');
-  assert.equal((result as { outcome: string }).outcome, 'discarded');
-  assert.deepEqual(nextTurn, [], 'a discarded identity is never brought back');
-});
-
-test('resume refuses while a turn runs and when the session is switching', () => {
-  const { state, calls } = pauseHarness({ nextTurn: [message('m1', 'a')], status: 'running' });
-  assert.equal(resumeUnclaimedQueue(state, queueEditLogger).status, 'running');
-  assert.deepEqual(calls, []);
-  const idle = pauseHarness({ nextTurn: [message('m1', 'a')] });
-  idle.state.transitionCoordinator = { inProgress: true } as never;
-  assert.equal(resumeUnclaimedQueue(idle.state, queueEditLogger).status, 'unavailable');
-  assert.deepEqual(idle.calls, []);
-});
-
 test('clear removes staged drafts and unclaimed rows but keeps claimed ones', () => {
   const lane = new SubmitLane();
   const projection = new SubmissionQueueProjection();
@@ -1646,49 +1496,6 @@ test('clear never touches a claimed identity and reports only what it removed', 
   );
 });
 
-test('resume and clear act only on the CURRENT session after a switch', () => {
-  // Old agent still holds rows; the live window now points at a new agent.
-  const oldTurn = [message('old1', '旧会话排队')];
-  const oldAgent = {
-    status: 'idle',
-    inbox: { nextStep: [], nextTurn: oldTurn, remove: () => true },
-    followup: () => assert.fail('the old session must never be dispatched'),
-  };
-  const newTurn = [message('new1', '新会话排队')];
-  const calls: string[] = [];
-  const newAgent = {
-    status: 'idle',
-    inbox: {
-      nextStep: [],
-      nextTurn: newTurn,
-      remove: (id: string) => {
-        const index = newTurn.findIndex((item) => (item as { id: string }).id === id);
-        if (index < 0) return false;
-        newTurn.splice(index, 1);
-        return true;
-      },
-      append: () => undefined,
-      splice: () => undefined,
-    },
-    followup: (item: unknown) => calls.push(`followup:${(item as { id: string }).id}`),
-  };
-  const { state } = stateWith(newAgent);
-  // Rebind the live window to the new agent, keeping the old rows alive.
-  bindTestWindow(state, { handle: { agent: newAgent } as unknown as AgentHandle });
-  void oldAgent;
-  const resumed = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(resumed.status, 'resent');
-  assert.deepEqual(calls, ['followup:new1']);
-  assert.deepEqual(
-    oldTurn.map((item) => (item as { id: string }).id),
-    ['old1'],
-    'the old session queue is untouched',
-  );
-  const cleared = clearUnclaimedQueue(state);
-  assert.equal(cleared.host + cleared.staged, 0, 'nothing left in the current session');
-});
-
-
 function injected(id: string, text: string): unknown {
   return {
     id,
@@ -1696,31 +1503,6 @@ function injected(id: string, text: string): unknown {
     source: { kind: 'dsh-build' },
   };
 }
-
-test('resume never dispatches a host injection and never hops a user row over it', () => {
-  const user = message('u1', '真实用户排队');
-  const host = injected('h1', 'manual shell carrier');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [user, host] });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'blocked', 'a non-user tail has no safe wake seam');
-  assert.deepEqual(calls, [], 'nothing was dispatched');
-  assert.deepEqual(
-    nextTurn.map((item) => (item as { id: string }).id),
-    ['u1', 'h1'],
-    'the user row did not jump past the injected tail',
-  );
-  assert.equal((result as { remaining: number }).remaining, 1, 'remaining counts user rows only');
-});
-
-test('resume dispatches the tail when it is a real user row, even with injections above', () => {
-  const host = injected('h1', 'manual shell carrier');
-  const user = message('u1', '真实用户排队');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [host, user] });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.deepEqual(calls, ['followup:u1']);
-  assert.deepEqual(nextTurn.map((item) => (item as { id: string }).id), ['h1']);
-});
 
 test('clear keeps host injections and reports the real user-row counts', () => {
   const user = message('u1', '用户一');
@@ -1750,14 +1532,10 @@ test('clear keeps host injections and reports the real user-row counts', () => {
   );
 });
 
-test('an old human row without a source field is still clearable and resumable', () => {
+test('an old human row without a source field is still clearable', () => {
   const legacy = { id: 'old1', content: [{ type: 'text', text: '无 source 的人类消息' }] };
-  const { state, calls } = pauseHarness({ nextTurn: [legacy] });
-  const resumed = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(resumed.status, 'resent');
-  assert.deepEqual(calls, ['followup:old1']);
-  const { state: second } = pauseHarness({ nextTurn: [legacy] });
-  assert.equal(clearUnclaimedQueue(second).host, 1);
+  const { state } = pauseHarness({ nextTurn: [legacy] });
+  assert.equal(clearUnclaimedQueue(state).host, 1);
 });
 
 test('a claim receipt is not projected for an injected identity', () => {
@@ -1799,7 +1577,7 @@ function stampedHarness(): {
       append: () => undefined,
       splice: () => undefined,
     },
-    followup: (item: unknown) => calls.push(`followup:${(item as { id: string }).id}`),
+    wake: () => calls.push('wake'),
   });
   const newAgent = makeAgent('session-new', newTurn);
   const { state, events } = stateWith(newAgent);
@@ -1837,7 +1615,7 @@ test('a stamped clear from the CURRENT window still operates', () => {
 });
 
 test('a same-session older generation is refused, the current generation works', () => {
-  const { state, entries } = stampedHarness();
+  const { state, entries, calls, events } = stampedHarness();
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
     type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 0,
   });
@@ -1845,7 +1623,10 @@ test('a same-session older generation is refused, the current generation works',
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
     type: 'queue-resume-unclaimed', sessionId: 'session-new', generation: 1,
   });
-  assert.deepEqual(entries.newTurn, [], 'the current stamp resumes for real');
+  assert.deepEqual(calls, ['wake']);
+  assert.deepEqual(entries.newTurn, [message('new1', '新会话排队')]);
+  assert.ok(events.some(event => event.kind === 'command_result'
+    && (event.payload as { text?: string }).text === t('queue.resume_requested')));
 });
 
 test('a missing or partial stamp fails closed with a visible refusal', () => {
@@ -1879,4 +1660,26 @@ test('a frozen transition refuses stamped actions even with a matching window', 
     type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1,
   });
   assert.deepEqual(entries.newTurn.map((item) => (item as { id: string }).id), ['new1']);
+});
+
+test('队列转插话时若移除监听器同步停止，原件回原位，不插话、不唤醒', () => {
+  const rows = [message('a', 'a'), message('b', 'b'), message('c', 'c')];
+  const before = [...rows];
+  const agent = {
+    status: 'running', ctx: quietCtx,
+    inbox: {
+      nextStep: [], nextTurn: rows,
+      remove: () => {
+        rows.splice(1, 1);
+        state.submitLane.markStopped(agent as unknown as Agent);
+        return true;
+      },
+      splice: (_target: string, at: number, count: number, inserted: unknown[]) => rows.splice(at, count, ...inserted),
+    },
+    steer: () => assert.fail('old steer must not wake the Agent'),
+  };
+  const { state } = stateWith(agent);
+  assert.equal(steerQueueItem(state, 'b'), false);
+  assert.deepEqual(rows, before);
+  assert.strictEqual(rows[1], before[1]);
 });

@@ -21,16 +21,7 @@ import type { DisplayItemId, DisplayPresetId } from './config/display-catalog.js
 import type { ScopeId } from './config/scopes.js';
 import type { JobOutputThrottleSetting, SessionStartupSetting, StartupModeSetting } from './config/schema.js';
 import type { StatusItemId } from './config/status-catalog.js';
-/**
- * dsh-build declares its own producer kind in the merge-extensible
- * `MessageSourceMap` (0.1.7-rc.2 contract: "each producer declares its own
- * `kind` in its own module; there is no shared catch-all `plugin` kind"). The
- * manual-shell carrier `user/message`s use `source: { kind: 'dsh-build' }` —
- * the structured provenance the old `{ kind: 'plugin', plugin: 'dsh-build' }`
- * carried — and consumers fall through unknown kinds (the carrier text states
- * the provenance explicitly as well).
- */
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
     interface MessageSourceMap {
         'dsh-build': {
             kind: 'dsh-build';
@@ -629,6 +620,11 @@ export type ConfigSaveScope = {
     /** Oldest outstanding preview in the originating window at the time of this edit. */
     pendingFrom?: number;
 };
+export type ExitDrafts = {
+    draftSessions?: string[];
+    draftRevision?: number;
+    draftSignature?: string;
+};
 export type TuiAction = PaneAction & {
     sideWindow?: {
         parent: string;
@@ -699,6 +695,7 @@ type PaneAction = {
 } | {
     type: 'quit';
     reason?: 'hangup';
+    values?: ExitDrafts;
 } | {
     type: 'fatal';
     text: string;
@@ -826,20 +823,18 @@ type PaneAction = {
  | {
     type: 'resume-hover';
     sessionId?: string;
-}
-/**
- * `/resume` 全文搜索请求：Rust 的搜索输入行每次
- * 提交查询时发出。`revision` 必填且必须等于当前面板的 revision ——
- * 处理端不再把缺失的 revision 默认成当前值（ optional 迁移：
- * 缺 token/过期 token 一律丢弃）。宿主立刻回一帧 `building: true`，再用
- * 官方 `ctx.sessionQuery.searchSessions` 的结果回推 `resume-search-results`；
- * 取消靠 AbortController + (query, revision) 双条件，旧查询的结果永远丢弃。
- */
- | {
+} | {
     type: 'resume-search';
     query: string;
     revision: number;
-    snapshotId?: number;
+    snapshotId: number;
+    searchScope: {
+        queryRevision: number;
+        scopeRevision: number;
+        sourceFrameRevision: number;
+        includeSessionIds: string[];
+        waitingForScope: boolean;
+    };
 }
 /**
  * `/login`（contract）：listing 的 Enter。`revision` 必须等于 Rust
@@ -919,6 +914,7 @@ type PaneAction = {
  */
  | {
     type: 'command-submit';
+    values?: ExitDrafts;
     line: string;
     images?: SubmitImagePayload[];
     files?: SelectedFile[];
@@ -1148,16 +1144,7 @@ type PaneAction = {
     type: 'queue-send-now';
     submissionId: string;
 }
-/**
- * Stage 4：a failed turn left unclaimed queue rows. Re-dispatch only the
- * rows still unclaimed in the live Inbox (never a claimed/started identity),
- * and report the host's real per-row result.
- *
- * These two act on the WHOLE remaining queue, so they carry the producing
- * window's exact identity (`sessionId` + the last applied `generation`). The
- * host fails closed when it is missing or no longer the delivered window
- * (session switch, same-session generation bump, frozen transition).
- */
+/** Ask the stamped Agent to wake its Inbox. The host alone claims and delivers rows. */
  | {
     type: 'queue-resume-unclaimed';
     sessionId?: string;

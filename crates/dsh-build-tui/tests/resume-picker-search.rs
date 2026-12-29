@@ -10,7 +10,7 @@
 //!   左右/Home/End 移动、粘贴只取单行；`↓` 转入列表到**首项**、`↑` 到**末项**
 //!   并保留查询词；`Enter` **执行**高亮行（当前会话只关面板，其余切换）；
 //!   `Esc` 有词清空并回列表、无词只回列表；每次查询变化都 emit
-//!   `resume-search { query, revision }`，其余键一律吞掉；
+//!   `resume-search { query, revision, snapshotId, searchScope }`，其余键一律吞掉；
 //! - 可见行 = union(本地 title/id/snippet 匹配, 远端命中 id 集)，顺序仍是
 //!   载荷序（搜索是过滤，不重排）；
 //! - `resume_search_results { query, revision, items, building?, error? }`：
@@ -75,12 +75,25 @@ fn open_model(payload: serde_json::Value) -> TimelineModel {
     model
 }
 
+fn response(model: &mut TimelineModel, mut frame: serde_json::Value) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT_FRAME: AtomicU32 = AtomicU32::new(1);
+    let request = model.resume_picker().unwrap().search_request();
+    let scope = request.search_scope.unwrap();
+    frame["snapshotId"] = json!(request.snapshot_id);
+    frame["queryRevision"] = json!(scope.query_revision);
+    frame["scopeRevision"] = json!(scope.scope_revision);
+    frame["sourceFrameRevision"] = json!(scope.source_frame_revision);
+    frame["resultFrameRevision"] = json!(NEXT_FRAME.fetch_add(1, Ordering::Relaxed));
+    model.apply(&control(kind::RESUME_SEARCH_RESULTS, frame));
+}
+
 /// 推一帧 `resume_search_results`（默认就是探针那一帧：building 之后的命中）。
 fn push_results(model: &mut TimelineModel, query: &str, revision: u32, items: serde_json::Value) {
-    model.apply(&control(
-        kind::RESUME_SEARCH_RESULTS,
+    response(
+        model,
         json!({ "query": query, "revision": revision, "items": items }),
-    ));
+    );
 }
 
 /// 逐字符输入（与 tmux `send-keys -l` 同粒度：每个字符一次按键 + 一次 emit）。
@@ -199,9 +212,10 @@ fn backspace_down_and_esc_layering() {
     assert_eq!(picker.query.text(), "fla", "查询保留");
     assert!(model.resume_picker_open(), "转回列表不关面板");
 
-    // 搜索行里与编辑无关的键仍被吞掉（不发动作 = 不外溢到 composer）。
-
-    assert!(handle_resume_picker_key(&key(KeyCode::Tab), &mut model).is_empty());
+    let actions = handle_resume_picker_key(&key(KeyCode::Tab), &mut model);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].r#type, "resume-search");
+    assert_eq!(actions[0].query.as_deref(), Some("fla"));
 
     // Esc：有词 = 清空（发空查询）**并**回列表；面板不关。
     let action = handle_resume_picker_key(&key(KeyCode::Esc), &mut model)
@@ -481,8 +495,10 @@ fn local_filter_runs_before_any_results_arrive() {
     );
     assert!(!text.contains("草稿会话"), "草稿行不匹配查询: {text}");
 
-    // 本地零命中 → 空状态说「没有匹配查询的会话」，不是「没有可恢复的会话」。
     type_text(&mut model, "-zzz");
+    let searching = lines_text(&model.resume_picker().unwrap().render_lines());
+    assert!(!searching.contains("没有匹配"));
+    push_results(&mut model, "plain_title-zzz", 7, json!([]));
     let picker = model.resume_picker().unwrap();
     assert_eq!(picker.row_count(), 0);
     let text = lines_text(&picker.render_lines());
@@ -675,10 +691,10 @@ fn building_line_replaces_the_result_line_until_the_next_frame() {
     let mut model = open_model(payload());
 
     type_text(&mut model, TOKEN);
-    model.apply(&control(
-        kind::RESUME_SEARCH_RESULTS,
+    response(
+        &mut model,
         json!({ "query": TOKEN, "revision": 7, "items": [], "building": true }),
-    ));
+    );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
     assert!(
         text.contains("正在检索（首次搜索需建立索引）…"),
@@ -698,10 +714,10 @@ fn building_line_replaces_the_result_line_until_the_next_frame() {
 
     // en locale 的同一行（探针可能抓 en 帧）。
     dsh_build_tui::i18n::set_locale(dsh_build_tui::i18n::Locale::En);
-    model.apply(&control(
-        kind::RESUME_SEARCH_RESULTS,
+    response(
+        &mut model,
         json!({ "query": TOKEN, "revision": 7, "items": [], "building": true }),
-    ));
+    );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
     assert!(
         text.contains("Searching (the first search builds the index)…"),
@@ -715,15 +731,15 @@ fn error_line_is_dim_and_the_local_filter_keeps_working() {
     let mut model = open_model(payload());
 
     type_text(&mut model, "plain_title");
-    model.apply(&control(
-        kind::RESUME_SEARCH_RESULTS,
+    response(
+        &mut model,
         json!({
             "query": "plain_title",
             "revision": 7,
             "items": [],
             "error": "全文搜索不可用：只按标题匹配"
         }),
-    ));
+    );
     let picker = model.resume_picker().unwrap();
     let lines = picker.render_lines();
     let text = lines_text(&lines);
@@ -819,15 +835,13 @@ fn stale_result_frames_are_ignored_completely() {
         "revision 不匹配 → 丢弃"
     );
 
-    // building 帧同样受 (query, revision) 双条件约束：过期帧不点亮加载行。
-    model.apply(&control(
-        kind::RESUME_SEARCH_RESULTS,
+    // 过期消息不能改变当前请求的状态。
+    let previous = model.resume_picker().unwrap().search_status.clone();
+    response(
+        &mut model,
         json!({ "query": TOKEN, "revision": 6, "items": [], "building": true }),
-    ));
-    assert!(
-        model.resume_picker().unwrap().search_status.is_none(),
-        "过期 building 丢弃"
     );
+    assert_eq!(model.resume_picker().unwrap().search_status, previous);
 
     // 当前帧照常应用（证明上面的丢弃不是「怎么都不生效」）。
     push_results(

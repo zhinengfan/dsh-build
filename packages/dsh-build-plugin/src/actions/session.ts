@@ -5,8 +5,6 @@ import {
   mutateSessionFromPicker,
   liveResumeSnapshot,
   noteResumePickerHover,
-  resumePickerLifeRegistered,
-  pushResumeSearchResults,
   releaseResumeSnapshot,
   requestResumePickerLoadAll,
   runResumeSearch,
@@ -105,45 +103,9 @@ export function handleResumeOrRewindAction(ctx: Context, config: PluginConfig, s
       break;
     }
 
-    case 'resume-search': {
-      // `/resume` 的全文搜索。Rust 每次提交查询都会
-      // 发本动作；宿主先回一帧 `building`（首次搜索要建索引，面板必须显示
-      // loading），再用官方 `ctx.sessionQuery.searchSessions` 的结果回推。
-      // 取消：abort 上一查询 + (query, revision) 双条件丢弃旧结果。
-      const query = typeof action.query === 'string' ? action.query.trim() : '';
-      // （optional 迁移，处理端半边）：revision 是必填同源 token ——
-      // 缺失不再默认成当前值（那会让无 token 的请求永远命中），过期即丢。
-      // 生成端的必填化随 dto.rs 切片同批落地。
-      const revision = typeof action.revision === 'number' ? action.revision : Number.NaN;
-      // 判据是**最后一个已落地帧**的动作/搜索令牌（Rust 当前持有的也是它），
-      // 不是动作构建开始时预留的 `state.resumePickerRevision`：动作重推的全量
-      // gather 在飞、或该构建异常失败时，面板仍停在上一个有效 revision，搜索
-      // 必须继续可用（预留号只服务构建自己的 `myRevision`）。
-      const live = liveResumeSnapshot(state);
-      if (live === undefined && resumePickerLifeRegistered(state)) {
-        // 寿命已 close/apply/reset：迟到的搜索不得在没有面板时再起一趟。
-        logger.info('[dsh-build-tui] resume search dropped: the picker life has closed');
-        return true;
-      }
-      const appliedRevision = live?.revision ?? state.resumePickerRevision;
-      if (revision !== appliedRevision) {
-        logger.info(`[dsh-build-tui] resume search dropped: stale or missing revision ${String(action.revision)}`);
-        return true;
-      }
-      state.resumeSearch?.controller.abort();
-      state.resumeSearch = null;
-      if (query.length === 0) {
-        // 清空查询 = 回到全量行表（零搜索调用）。
-        pushResumeSearchResults(state, { query: '', revision, items: [] });
-        return true;
-      }
-      const controller = new AbortController();
-      state.resumeSearch = { query, revision, controller };
-      // 立刻回一帧 building（首击建索引/检索中都有反馈，不装作卡死）。
-      pushResumeSearchResults(state, { query, revision, items: [], building: true });
-      void runResumeSearch(ctx, state, logger, query, revision, controller.signal);
+    case 'resume-search':
+      void runResumeSearch(ctx, state, action);
       return true;
-    }
 
     case 'resume-archive':
     case 'resume-unarchive':

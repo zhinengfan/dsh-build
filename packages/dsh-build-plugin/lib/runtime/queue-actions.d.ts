@@ -16,7 +16,7 @@ export declare function steerQueueItem(state: RuntimeState, itemId: string): boo
  * 供编辑保存的 staged 重提交复用 —— 语义逐字一致：同一 FIFO lane、同一
  * generation delivery guard、同一投影注册；全文随 metadata 登记供编辑回装）。
  */
-export declare function submitTextViaLane(state: RuntimeState, agent: Agent, logger: Logger, text: string, deliveryMode: 'queue' | 'steer', submissionId?: string, source?: SubmissionSource): void;
+export declare function submitTextViaLane(state: RuntimeState, agent: Agent, logger: Logger, text: string, deliveryMode: 'queue' | 'steer', submissionId?: string, source?: SubmissionSource, admitted?: number): void;
 /**
  * （Grok queue_pane.rs:363-364 EditSelected / queue_edit.rs
  * enter_queue_edit 同语义）：解析待编辑队列条目的全文并回推
@@ -83,11 +83,7 @@ export type QueueDispatchResult = {
      */
     outcome: 'restored' | 'discarded' | 'uncertain' | 'lost';
     cause: string;
-    /**
-     * The row is back in the queue while the agent is idle. The pinned host
-     * exposes no wake-only seam, so a restored row waits for the next
-     * submitted input instead of resuming by itself; receipts must say so.
-     */
+    /** A restored row does not itself wake an idle Agent. */
     idleRestored?: boolean;
 };
 /**
@@ -113,30 +109,12 @@ export type QueueDispatchResult = {
  * 未触发时才用 `splice` 按原邻居位置写回。订阅不可用（受控 seam / 作用域
  * 已关）时“未观察到”不等于“未投递”，因此不写回，回执明确报「无法确认」。
  * `inbox.remove` 抛错时尚未建立证据订阅，只按 pending 收口：仍在就是恢复，
- * 不在就同样报「无法确认」，不盲目重插。空闲恢复没有公开 wake seam，恢复行
+ * 不在就同样报「无法确认」，不盲目重插。空闲时恢复行
  * 不会自行开始，回执明确说明；写回本身失败才报「未能恢复」。真正的原子保证
  * 仍需宿主 move/rollback seam；上述 claim/discard 与 remove 抛错分支均为受控
  * 注入可复现，不是 pinned host 的自然故障路径。
  */
 export declare function sendNowQueueItem(state: RuntimeState, itemId: string): QueueDispatchResult;
-/**
- * keepInbox 续队的 settle 臂。
- * `cancel{keepInbox:true}` 之后宿主不会自行 re-kick driver，这里等回合真正
- * settle（`agent.whenIdle()`）后按官方 seam 组合重派队首：全部摘下 →
- * `followup(head)` 唤醒 driver → 余量按原序 `inbox.append` 回装（followup 是
- * 尾追加，只摘队首会把 [B,C] 倒成 [C,B]）。
- *
- * 教训（final-e2e GE-~07）：此前的守卫出口全部是裸
- * `return` —— 里「队列条目在取消前已被宿主自然续队领用进新回合、Esc
- * 取消的正是那个新回合」，settle 时队列为空走 `pending.length === 0` 早退，
- * diag 零痕迹，无法区分「队列空（合法零动作）」与「守卫哑火/断链」。
- * 现在每个出口都有稳定 diag 令牌；队列空是 **info** 级显式解释（这是
- * keepInbox 的预期结局之一：队首已被取消回合领用，或队列本就为空 —— 被取消
- * 回合自身的 prompt 按 grok 取消语义保持弃置，不复活、不重排，见）。
- * 守卫集合本身不变（disposed/inputStopped/transition/restartBusy/身份漂移/
- * 非 idle/队列空 → 零动作），派发动作与 seam 组合逐字保持 Q 波原样。
- */
-export declare function settleCancelQueueContinuation(state: RuntimeState, agent: Agent, logger: Logger): Promise<void>;
 /** Per-action accounting for the stage-4 paused-queue actions. */
 export interface UnclaimedQueueTally {
     /** Locally staged rows this call really removed from the admission lane. */
@@ -154,60 +132,6 @@ export interface UnclaimedQueueTally {
      */
     injected: number;
 }
-/**
- * 「继续发送」：wake the paused queue by dispatching exactly ONE row the host
- * has not claimed — the TAIL of `Inbox.next-turn`.
- *
- * Why the tail and not the head: `followup` appends at the tail and wakes the
- * driver, which then drains `next-turn` in FIFO order. Dispatching the tail
- * therefore resumes the whole queue in order while touching a single identity:
- * no bulk remove, no re-insert dance, no chance to re-send a claimed row, and
- * the remaining rows keep their positions (and attachments) untouched.
- *
- * This is deliberately NOT `settleCancelQueueContinuation`: that helper belongs
- * to the existing cancel chain and unconditionally pulls the entire queue. Here
- * every identity is re-checked against the live Inbox before it is touched,
- * `next-step` (claimed/steering) rows are never read, and the dispatch itself
- * uses the SAME evidence + write-back routine as `[Send now]`
- * (`dispatchQueueIdentity`) instead of a second, blind rollback.
- *
- * A repeated press is safe: the dispatched identity leaves `next-turn` (or is
- * claimed), and the next press picks the then-current tail. If the row could
- * not be removed, nothing is dispatched and the honest status is reported; if
- * the dispatch throws after the host claimed it, nothing is re-inserted.
- */
-export type ResumeUnclaimedResult = {
-    status: 'resent';
-    itemId: string;
-    remaining: number;
-}
-/** Nothing unclaimed is left; `claimed` counts next-step rows still attached. */
- | {
-    status: 'empty';
-    claimed: number;
-}
-/**
- * The queue tail is a host context injection: the pinned host has no
- * wake-only seam, so dispatching an earlier user row through `followup`
- * would append it past that row and reorder delivery. Report it, touch
- * nothing.
- */
- | {
-    status: 'blocked';
-    remaining: number;
-} | {
-    status: 'unavailable';
-} | {
-    status: 'running';
-} | {
-    status: 'failed';
-    outcome: 'restored' | 'discarded' | 'uncertain' | 'lost';
-    cause?: string;
-    remaining: number;
-};
-export declare function resumeUnclaimedQueue(state: RuntimeState, logger?: Logger, target?: {
-    agent: Agent;
-}): ResumeUnclaimedResult;
 /**
  * 「清空未发项」：remove staged rows and unclaimed Inbox `next-turn` rows.
  * Claimed rows (Inbox `next-step`) and rows that leave `next-turn` during the

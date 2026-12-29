@@ -17,9 +17,9 @@ export function registerTuiCommands(
   // `/quit` 是 `/exit` 的第二个名字。注册表没有 alias，按
   // `/fullscreen`+`/full` 的双注册模式让两个 token 各自进入 registry、共享
   // 同一 handler —— 菜单发现与执行同源，Rust 不持命令名子集。
-  const exitHandler = (): { kind: 'success'; text: string } => {
+  const exitHandler = (): { kind: 'success' } => {
     onExit();
-    return { kind: 'success', text: t('cmd.exit.done') };
+    return { kind: 'success' };
   };
   for (const name of ['exit', 'quit'] as const) {
     registerCommand({
@@ -341,7 +341,7 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
-    if (options.steerText !== undefined) registerCommand({
+    if (options.canSteer) registerCommand({
         name: 'steer',
         sideScope: 'steer',
         description: t('cmd.steer.desc'),

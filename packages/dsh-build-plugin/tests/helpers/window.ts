@@ -113,7 +113,7 @@ export function bindTestWindow(state: RuntimeState, fields: TestWindowFields = {
   let entry = table.get(sessionId);
   if (entry === undefined) {
     const effectiveSession = ensureSessionShape(session ?? stubSession(sessionId), sessionId);
-    const effectiveHandle = legacyHandle ?? ({ agent: { session: effectiveSession, cancel() {}, whenIdle: async () => {} } } as unknown as AgentHandle);
+    const effectiveHandle = legacyHandle ?? ({ async dispose() {}, agent: { session: effectiveSession, cancel() {}, whenIdle: async () => {} } } as unknown as AgentHandle);
     entry = {
       sessionId,
       session: effectiveSession,

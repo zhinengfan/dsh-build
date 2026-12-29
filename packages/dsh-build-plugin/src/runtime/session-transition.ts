@@ -90,11 +90,6 @@ import {
   readViewportPreview,
 } from '../runtime/resume-viewport-runtime.js';
 import type { ViewportPreview } from '../runtime/resume-viewport-runtime.js';
-import {
-  isCurrentResumeSearch,
-  toResumeSearchItems,
-} from '../runtime/resume-search.js';
-import type { ResumeSearchItem } from '../runtime/resume-search.js';
 import { WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { JobsSurface, SessionQuerySurface, SubagentSurface } from '../runtime/work-surfaces.js';
 import type { RuntimeState } from '../runtime/state.js';
@@ -290,7 +285,7 @@ export async function transitionToFork(
     },
     resumeParent: () => {
       if (state.disposed) throw new Error(t('submit.expired'));
-      return createOrResumeAgent(ctx, config, logger, parentId, true);
+      return createOrResumeAgent(ctx, config, logger, parentId);
     },
     rebindParent: async (parent: AgentHandle) => {
       if (!await enterChat(ctx, config, state, logger, parent, true, { restoreSettings: sourceSettings ?? undefined })) {
@@ -623,7 +618,7 @@ export async function switchIntoSession(
           liveTargetEntry = existing;
         } else {
           try {
-            coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId, true);
+            coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId);
           } catch (error) {
             // The host refused the open (`agents.resume`/migration/write
             // lease): the checkpoint's identity is now suspect, so drop both

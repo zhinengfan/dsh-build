@@ -88,7 +88,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   const ctx = {
     get(name: string) {
       if (name === 'sessionQuery') return { listSessions: async () => [] };
-      if (name === 'workspaceRegistry') return { list: () => [workspace] };
+      if (name === 'workspaceRegistry') return { resolveBySession: () => workspace };
       if (name === 'agents') return agents;
     },
     sessions: { flush: async () => true },
@@ -178,7 +178,7 @@ test('a side handle returned to an expired window is reused without sending the 
   const ctx = {
     get(name: string) {
       if (name === 'sessionQuery') return { listSessions: async () => [] };
-      if (name === 'workspaceRegistry') return { list: () => [] };
+      if (name === 'workspaceRegistry') return { resolveBySession: () => undefined };
       if (name === 'agents') return { createFromData: async (session: { id: string }) => {
         calls.push('create');
         state.deliveredWindow = { sessionId: id, generation: 2 };

@@ -4,14 +4,13 @@ import {
   cancelQueueItem,
   clearUnclaimedQueue,
   editQueueItem,
-  resumeUnclaimedQueue,
   sendNowQueueItem,
-  settleCancelQueueContinuation,
   steerQueueItem,
   syncQueueItemEdit,
   viewQueueItem,
 } from '../runtime/queue-actions.js';
 import { pushControlNew } from '../runtime/window-control.js';
+import { isUserQueueRow } from '../runtime/submission-queue.js';
 import { abortInlineShellForSession } from '../runtime/inline-shell.js';
 import type { Logger } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -19,14 +18,7 @@ import { RESYNC_CONTROL_SEQ, type JsonValue, type TuiAction } from '../types.js'
 import { t } from '../i18n.js';
 import type { RuntimeState } from '../runtime/state.js';
 
-/**
- * Validate the window stamp the Rust TUI put on a whole-queue action
- * (`queue-resume-unclaimed` / `queue-clear-unclaimed`). These operations walk
- * the ENTIRE remaining queue, so a panel from an old window must never run them
- * against whatever session is live now. Fail closed on: missing/partial stamp,
- * a stamp that is not the delivered window, a different live window, a newer
- * coordinator generation, a frozen transition, or stopped input.
- */
+/** Whole-queue actions must still address the delivered window and Agent. */
 type StampedQueueAction = Extract<
   TuiAction,
   { type: 'queue-resume-unclaimed' | 'queue-clear-unclaimed' }
@@ -151,66 +143,41 @@ export function handleQueueRowAction(state: RuntimeState, action: TuiAction): bo
   return true;
 }
 
+async function requestQueueWake(state: RuntimeState, logger: Logger, action: StampedQueueAction): Promise<void> {
+  const target = queueActionTarget(state, action);
+  if (!target.ok) return rejectStaleQueueAction(state, logger, action);
+  const { agent } = target;
+  if (state.pendingQueueWake === agent) return;
+  const stopEpoch = state.submitLane.stopEpoch(agent);
+  state.pendingQueueWake = agent;
+  try {
+    if (state.submitLane.snapshot().length) await state.submitLane.whenIdle();
+    const current = queueActionTarget(state, action);
+    if (!current.ok || current.agent !== agent) {
+      return rejectStaleQueueAction(state, logger, action);
+    }
+    if (state.submitLane.stopEpoch(agent) !== stopEpoch) {
+      pushCommandResult(state, t('queue.resume_stopped'), 'warning');
+    } else if (agent.status !== 'idle') {
+      pushCommandResult(state, t('queue.resume_running'), 'warning');
+    } else if (!agent.inbox.nextStep.some(isUserQueueRow) && !agent.inbox.nextTurn.some(isUserQueueRow)) {
+      pushCommandResult(state, t('queue.resume_none'), 'warning');
+    } else {
+      agent.wake();
+      pushCommandResult(state, t('queue.resume_requested'), 'success');
+    }
+  } catch {
+    pushCommandResult(state, t('queue.resume_failed'), 'error');
+  } finally {
+    if (state.pendingQueueWake === agent) delete state.pendingQueueWake;
+  }
+}
+
 export function handleQueueBulkAction(state: RuntimeState, logger: Logger, action: TuiAction): boolean {
   switch (action.type) {
-    case 'queue-resume-unclaimed': {
-      // the failed turn left unclaimed rows behind. Exactly one still
-      // unclaimed USER-queued Inbox `next-turn` identity is dispatched (the
-      // tail, so the driver wakes and drains in order); a claimed/started or
-      // host-injected identity is never re-sent. The action carries the
-      // producing window's session+generation; a stale window mutates nothing.
-      const target = queueActionTarget(state, action);
-      if (!target.ok) {
-        rejectStaleQueueAction(state, logger, action);
-        break;
-      }
-      const resumed = resumeUnclaimedQueue(state, logger, { agent: target.agent });
-      if (resumed.status === 'resent') {
-        pushCommandResult(
-          state,
-          t('queue.resume_sent').replace('{n}', '1')
-            + (resumed.remaining > 0
-              ? ` · ${t('queue.resume_remaining').replace('{n}', String(resumed.remaining))}`
-              : ''),
-          'success',
-        );
-      } else if (resumed.status === 'blocked') {
-        pushCommandResult(
-          state,
-          t('queue.resume_blocked_injection')
-            + (resumed.remaining > 0
-              ? ` · ${t('queue.resume_remaining').replace('{n}', String(resumed.remaining))}`
-              : ''),
-          'warning',
-        );
-      } else if (resumed.status === 'empty') {
-        pushCommandResult(
-          state,
-          t('queue.resume_none')
-            + (resumed.claimed > 0
-              ? ` · ${t('queue.claimed_skipped').replace('{n}', String(resumed.claimed))}`
-              : ''),
-          'warning',
-        );
-      } else if (resumed.status === 'running') {
-        pushCommandResult(state, t('queue.resume_running'), 'warning');
-      } else if (resumed.status === 'unavailable') {
-        pushCommandResult(state, t('queue.resume_unavailable'), 'warning');
-      } else {
-        const key = resumed.outcome === 'restored'
-          ? 'queue.send_failed_restored_idle'
-          : resumed.outcome === 'discarded'
-            ? 'queue.send_failed_discarded'
-            : resumed.outcome === 'uncertain'
-              ? 'queue.send_failed_uncertain'
-              : 'queue.send_failed_lost';
-        pushCommandResult(state, t(key), resumed.outcome === 'restored' ? 'warning' : 'error');
-        if (resumed.cause !== undefined) {
-          logger.warn(`[dsh-build-tui] queue resume failed (${resumed.outcome}): ${resumed.cause}`);
-        }
-      }
+    case 'queue-resume-unclaimed':
+      void requestQueueWake(state, logger, action);
       break;
-    }
     case 'queue-clear-unclaimed': {
       // clear only what has not started (staged lane drafts + unclaimed
       // USER `next-turn` rows). Claimed/started rows and host context
@@ -304,25 +271,10 @@ export function handleCancelAction(state: RuntimeState, logger: Logger, action: 
     case 'cancel': {
       if (agent === null) return true;
       if (action.sessionId !== undefined && action.sessionId !== String(agent.id)) return true;
+      state.submitLane.markStopped(agent);
       abortInlineShellForSession(state, String(agent.id));
-      // （`keepInbox:true`，Grok 语义）：裸 Esc /
-      // Ctrl+C 取消只结束**当前回合** —— Inbox 里已排队的 followup 存活，
-      // 回合关闭后队首自动继续派发；单条删除是队列面板的 `x`
-      // （queue-cancel），steer（Ctrl+Enter）语义不变形。不带 keepInbox 的
-      // cancel 会把用户排好的整条队列静默清空（DSH runtime-types.d.ts：
-      // "Clear queued and steering work — unless keepInbox"）。
       agent.cancel({ kind: 'user' }, { keepInbox: true });
       logger.info('[dsh-build-tui] cancel requested (inbox preserved)');
-      // 队首继续：宿主 cancel 只是 abort 当前 driver —— 保留的 Inbox 不会
-      // 自行重新 kick（wakeRequested 仅 maintenance/abort-wake 路径置位）。
-      // 等回合真正 settle（idle）后按官方 seam 组合
-      // `inbox.remove` + `agent.followup`（同 sendNowQueueItem 空闲臂；
-      // Inbox 无独立 wake seam）重新派发队首，余量保持原序跟随。
-      // settle 臂抽出为 `settleCancelQueueContinuation` —— 每个守卫
-      // 出口落稳定 diag 令牌（队列空 = info 显式解释），零动作不再无痕。
-      void settleCancelQueueContinuation(state, agent, logger).catch((error) => {
-        logger.error(`[dsh-build-tui] cancel queue continuation failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
       break;
     }
     default:

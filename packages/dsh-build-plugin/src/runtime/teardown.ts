@@ -1,17 +1,19 @@
-import { stopInlineShells } from './inline-shell.js';
 //! 单一有序退出链与 fatal 入口关闭。
 //!
 //! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
 
+import { createHash } from 'node:crypto';
 import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
-import { savePendingShellResults } from './shell-exit.js';
 import { name } from '../identity.js';
-import type { TuiAction } from '../types.js';
+import { t } from '../i18n.js';
+import { RESYNC_CONTROL_SEQ, type ExitDrafts, type TuiAction } from '../types.js';
+import { stopInlineShells } from './inline-shell.js';
+import { pushControlNew } from './window-control.js';
 import { releaseConsoleCapture } from './diagnostics.js';
 import { disposeEntrySurfaces, dropLiveEntry } from './live-entry.js';
-import { stopResumePickerWatch } from './session-startup.js';
+import { releaseResumeSnapshot, stopResumePickerWatch } from './resume-picker-runtime.js';
 import {
   clearSessionWatermark,
   currentLiveEntryOf,
@@ -56,7 +58,10 @@ export async function handleTuiFatal(
   process.stderr.write(`${line}\n`);
   await teardown(state, { kind: 'disposed' }, logger);
   const exit = ctx.get('appExit') as ((code?: number) => void) | undefined;
-  if (typeof exit === 'function') exit(1);
+  if (typeof exit === 'function' && !state.exitRequested) {
+    state.exitRequested = true;
+    exit(1);
+  }
 }
 
 /**
@@ -91,10 +96,53 @@ function teardownSessions(state: RuntimeState): { sessions: Session[]; proven: b
   return { sessions: [...byId.values()], proven, reason };
 }
 
+// Edits preserve the row ID. Bind confirmation to the current text and
+// attachment references without retaining their contents in the key.
+function queueSignature(items: readonly { id: string; content?: unknown; text?: string }[]): string {
+  const hash = createHash('sha256');
+  for (const item of items) hash.update(JSON.stringify([item.id, item.content, item.text]));
+  return hash.digest('hex');
+}
+
+export function confirmQuit(ctx: Context, state: RuntimeState, drafts: ExitDrafts = {}): boolean {
+  const losses: string[] = [];
+  const keys: [string, string, string[]][] = [];
+  const add = (id: string, kind: string, items: string[] = []) => {
+    losses.push(`${id} · ${t('cmd.exit.' + kind)}`);
+    keys.push([id, kind, items]);
+  };
+  const agents = new Set(ctx.get('agents')?.list() ?? []);
+  for (const entry of liveTableOf(state).values()) agents.add(entry.handle.agent);
+  for (const agent of agents) {
+    if (agent.status === 'running') add(agent.id, 'turn');
+    const inbox = agent.inbox;
+    if (!inbox) continue;
+    if (inbox.nextStep.length || inbox.nextTurn.length) {
+      add(agent.id, 'queue', [queueSignature(inbox.nextStep), queueSignature(inbox.nextTurn)]);
+    }
+  }
+  const staged = state.submitLane.snapshot();
+  if (staged.length) add(state.activeSessionId ?? '', 'queue', [queueSignature(staged)]);
+  for (const id of drafts.draftSessions ?? []) add(id, 'draft');
+  for (const [key, run] of state.inlineShells ?? []) add(run.sessionId, 'shell', [key]);
+  for (const id of state.userTerminal?.activeSessionIds() ?? []) add(id, 'terminal');
+  const key = JSON.stringify([drafts.draftRevision, drafts.draftSignature, keys]);
+  const now = Date.now();
+  if (!losses.length || (state.quitConfirmation?.key === key && state.quitConfirmation.expires > now)) return true;
+  state.quitConfirmation = { key, expires: now + 10_000 };
+  pushControlNew(state, {
+    seq: RESYNC_CONTROL_SEQ, kind: 'command_result', control: true,
+    payload: { outcome: 'warning', text: t('cmd.exit.cancelled', { items: losses.join(' · ') }), quitCancelled: true },
+  });
+  return false;
+}
+
 // The launcher handles SIGINT and SIGTERM. Its first exit code wins, so a
 // hangup during /quit must wait for the same durability verdict.
 export function requestHangup(state: RuntimeState, exit: ((code: number) => void) | undefined): boolean {
   if (!exit) return false;
+  if (state.exitRequested) return true;
+  state.exitRequested = true;
   if (state.teardownRun) {
     void state.teardownRun.then(result => exit(result.ok ? 0 : 1), () => exit(1));
   } else {
@@ -153,31 +201,50 @@ export function bindHostShutdown(
  * cannot report a clean exit while the first teardown is still flushing.
  */
 export function teardown(state: RuntimeState, cause: AgentCancelCause, logger: Logger): Promise<TeardownResult> {
-  return state.teardownRun ??= runTeardown(state, cause, logger);
+  state.disposed = true;
+  state.inputStopped = true;
+  return state.teardownRun ??= Promise.resolve().then(() => runTeardown(state, cause, logger)).finally(() => {
+    const native = state.native;
+    state.native = null;
+    try {
+      native?.dispose();
+    } finally {
+      releaseConsoleCapture(state);
+    }
+  });
 }
 
 async function stopAgentForExit(agent: Agent, cause: AgentCancelCause): Promise<void> {
   try {
-    if (cause.kind === 'user') savePendingShellResults(agent);
+    agent.cancel(cause);
   } finally {
-    try {
-      agent.cancel(cause);
-    } finally {
-      await agent.whenIdle();
-    }
+    await agent.whenIdle();
   }
 }
 
 async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger: Logger): Promise<TeardownResult> {
-  state.mcpDiagnostics?.close();
-  state.thinkingSetting?.dispose();
-  state.disposed = true;
-  state.claimController?.abort();
-  state.inputStopped = true;
   const failures: string[] = [];
   const fail = (detail: string): void => {
     failures.push(detail);
   };
+  // A throwing surface disposer must not skip the later cancel/drain/flush
+  // barrier: record it as a failure and continue with the remaining surfaces.
+  const safeSurface = (label: string, action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      fail(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  safeSurface('stop resume', () => {
+    state.resumeSearch?.controller.abort();
+    releaseResumeSnapshot(state);
+    stopResumePickerWatch(state);
+  });
+  safeSurface('stop claim', () => state.claimController?.abort());
+  safeSurface('mcp diagnostics', () => state.mcpDiagnostics?.close());
+  state.mcpDiagnostics = undefined;
+  safeSurface('thinking setting', () => state.thinkingSetting?.dispose());
   try {
     await stopInlineShells(state);
   } catch (error) {
@@ -200,15 +267,6 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
   // Sessions detached from the store/table by this teardown itself still need
   // their final flush; keep the exact objects until the coverage pass.
   const detachedSessions = new Map<string, Session>();
-  // A throwing surface disposer must not skip the later cancel/drain/flush
-  // barrier: record it as a failure and continue with the remaining surfaces.
-  const safeSurface = (label: string, action: () => void): void => {
-    try {
-      action();
-    } catch (error) {
-      fail(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  };
   // 1) 活会话表是唯一 enumerator：逐条目全量拆（带 clear，既有 teardown 语义）。
   // 先保存 Session 对象再摘表，保证后面的 cancel/flush/readback 仍有确定目标。
   // 当前窗口的选择器只用来排序（先停它，再停后台条目），不再是资源来源。
@@ -218,11 +276,8 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
   const orderedEntries = windowEntry === null
     ? entries
     : [windowEntry, ...entries.filter((entry) => entry !== windowEntry)];
-  let handle = windowEntry?.handle ?? null;
-  // `/resume` 打开期的 1s watch 与会话/模态寿命无关的
-  // 退出路径也必须确定性停止；不能只靠 interval 里的 `disposed` 自查。
-  safeSurface('stopResumePickerWatch', () => stopResumePickerWatch(state));
-  state.resumePickerWatch = null;
+  const handle = windowEntry?.handle ?? null;
+  const handles = new Set(orderedEntries.map(entry => entry.handle));
   for (const entry of orderedEntries) {
     detachedSessions.set(entry.sessionId, entry.session);
     safeSurface(`surface dispose (${entry.sessionId})`, () => {
@@ -240,7 +295,7 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
         fail(`background surface dispose (${entry.sessionId}) failed: ${details.join('; ')}`);
       }
     });
-    dropLiveEntry(state, entry);
+    safeSurface(`detach (${entry.sessionId})`, () => dropLiveEntry(state, entry));
     safeSurface(`clear watermark (${entry.sessionId})`, () => clearSessionWatermark(state, entry.sessionId));
     if (entry === windowEntry) continue;
     try {
@@ -251,7 +306,7 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
   }
   // 2) Close the user terminals and cancel / wait the live agent.
   try {
-    await state.sideChats?.stopForExit(cause);
+    await state.sideChats?.stopForExit(cause, handles);
   } catch (error) {
     fail(`side conversation cleanup failed: ${String(error)}`);
   }
@@ -379,16 +434,12 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
       }
     }
   }
-  // 4) restore the terminal via native.dispose (Rust owns terminal mode)
-  if (state.native !== null) {
+  for (const owned of handles) {
     try {
-      state.native.dispose();
+      await owned.dispose();
     } catch (error) {
-      logger.error(`teardown: native.dispose failed: ${error instanceof Error ? error.message : String(error)}`);
+      fail(`agent release failed (${owned.agent.id}): ${String(error)}`);
     }
-    state.native = null;
   }
-  // 终端已归还：放回进程 console（此后 stderr 诊断才允许可见）。
-  releaseConsoleCapture(state);
   return { ok: failures.length === 0, failures };
 }

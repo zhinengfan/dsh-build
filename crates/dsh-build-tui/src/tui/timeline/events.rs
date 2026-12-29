@@ -631,25 +631,19 @@ impl TimelineModel {
                     self.clear_turn_wait_clock();
                     self.streaming_thinking = false;
                     self.streaming_assistant = false;
-                    // a failed turn leaves the host Inbox unclaimed rows
-                    // behind and the host does not wake an idle Inbox by
-                    // itself. Name the pause (visible strip, no focus steal)
-                    // so the rows do not sit unexplained.
-                    if reason
-                        .as_ref()
-                        .is_some_and(|reason| turn_outcome(reason) == TurnOutcome::Failed)
-                    {
-                        let has_unclaimed = self.submission_queue.unclaimed_host_count() > 0;
-                        if has_unclaimed {
-                            self.submission_queue
-                                .set_pause(tr(k::QUEUE_PAUSE_REASON_MODEL).to_string());
-                            // Keep the strip on screen in both modes without
-                            // taking the keyboard: the user does not lose
-                            // typing, and `/queue` gives the actions.
-                            if !self.submission_queue.is_open() {
-                                self.submission_queue.auto_open_edge(0);
-                            }
+                    let pause = reason.as_ref().and_then(|reason| {
+                        if turn_outcome(reason) == TurnOutcome::Failed {
+                            Some(k::QUEUE_PAUSE_REASON_MODEL)
+                        } else if reason["kind"] == "aborted" && reason["reason"]["kind"] == "user"
+                        {
+                            Some(k::TOOL_STATUS_STOPPED)
+                        } else {
+                            None
                         }
+                    });
+                    if let Some(reason) = pause {
+                        self.submission_queue.set_pause(tr(reason).to_string());
+                        self.submission_queue.auto_open_edge(0);
                     }
                     // （回合完成标记）：completed 的 turn/end 落一条
                     // dim 行「● 回合完成 · Xs」（Grok `Worked for Xs` 锚点）。

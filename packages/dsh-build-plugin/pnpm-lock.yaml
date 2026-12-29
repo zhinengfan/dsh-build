@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      '@deepseek-ai/dsh-file-reference-local':
-        specifier: 0.3.0-rc.5
-        version: 0.3.0-rc.5
       yaml:
         specifier: ^2.9.0
         version: 2.9.0
@@ -23,24 +20,6 @@ importers:
         version: 5.9.3
 
 packages:
-
-  '@deepseek-ai/cosmokit@1.10.1':
-    resolution: {integrity: sha512-Bt+qKeTm3T+07KAgycJ4CovtSOBeb3XVxqDGa6tKj/UR7qaw2qFeXvGEzdfziQ2pBNSEO21myoREMI6Yy4XyxA==}
-
-  '@deepseek-ai/dsh-file-reference-local@0.3.0-rc.5':
-    resolution: {integrity: sha512-2AUJo2XYLCVmY2UC5pfFX8Nae0RXeWQIfxUiMPicCd6MYCjSItogfvAhUCtd9DhkK/sDXi++WJSe3olLRqttww==}
-    peerDependencies:
-      '@deepseek-ai/cordis': ~4.2.1
-      '@deepseek-ai/dsh-agent': 0.3.0-rc.5
-      '@deepseek-ai/dsh-file-reference': 0.3.0-rc.5
-      '@deepseek-ai/dsh-system-prompt': 0.3.0-rc.5
-      '@deepseek-ai/dsh-working-directory': 0.3.0-rc.5
-
-  '@deepseek-ai/schemastery@3.20.1':
-    resolution: {integrity: sha512-VO/7ZNkNYFUgyZu/ncJBvBmSI6K9WIdUbPByaFxHHANPS+89XTOYBNffU3MWJv6V9ZT0LfmaQDHzW8G8zrxZOQ==}
-
-  '@standard-schema/spec@1.1.0':
-    resolution: {integrity: sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w==}
 
   '@types/node@24.13.3':
     resolution: {integrity: sha512-Dh8vAsV36ig5wa9OX4pXvMc9D3Veibfw2wix0CUwYODLD8nkj9UsLjASr49nPg+2eKzxhBV+v7L8pXvT4e639Q==}
@@ -59,19 +38,6 @@ packages:
     hasBin: true
 
 snapshots:
-
-  '@deepseek-ai/cosmokit@1.10.1': {}
-
-  '@deepseek-ai/dsh-file-reference-local@0.3.0-rc.5':
-    dependencies:
-      '@deepseek-ai/schemastery': 3.20.1
-
-  '@deepseek-ai/schemastery@3.20.1':
-    dependencies:
-      '@deepseek-ai/cosmokit': 1.10.1
-      '@standard-schema/spec': 1.1.0
-
-  '@standard-schema/spec@1.1.0': {}
 
   '@types/node@24.13.3':
     dependencies:

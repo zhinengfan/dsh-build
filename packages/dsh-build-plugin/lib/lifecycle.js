@@ -3,7 +3,7 @@ import { explicitResume, verifyExplicitResume } from './runtime/team-session.js'
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
-import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, registerQueuedMessage, startWorkSurfaces } from './runtime/queue-actions.js';
+import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, startWorkSurfaces } from './runtime/queue-actions.js';
 //! Moved out of `index.ts` (lifecycle.ts).
 import { buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, liveSessionsStatusOf, newSessionFromCommand, noteResumePickerActivity, planStartupSession, pushControlNew, recordSessionSeen, releaseResumeSnapshot, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
 import { recordSessionOpened } from './runtime/session-startup.js';
@@ -12,11 +12,10 @@ import { McpDiagnostics } from './runtime/mcp-diagnostics.js';
 import { readOrcaHooks } from './runtime/orca-hooks.js';
 import { readDoctorReport } from './runtime/doctor.js';
 import { AccountBalance } from './runtime/account-balance.js';
-import { installDeliverables } from './runtime/deliverables.js';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { UserSettingsLayer, watchUserSettings } from './config/user-settings.js';
 import { EventBatcher } from './batcher.js';
-import { restorePendingShellResults } from './runtime/shell-exit.js';
+import { commandExitDrafts } from './runtime/command-attachments.js';
+import { pendingShellCheckpoint } from './runtime/shell-exit.js';
 import { repushInlineShells } from './runtime/inline-shell.js';
 import { foldTurnCopyText, PresentationProjector } from './projection.js';
 import { attachmentImageLimits } from './attachments.js';
@@ -211,7 +210,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         state.jobOutputThrottleEffective = applied.jobOutputThrottle;
         if (state.presentEnabled !== undefined) {
             state.presentEnabled = applied.presentEnabled;
-            state.refreshDeliverables?.(agent);
         }
         state.thinkingDefault = state.thinkingSetting?.project() ?? state.thinkingDefault;
         state.thinkingRevision = state.thinkingSetting?.currentRevision ?? state.thinkingRevision;
@@ -292,7 +290,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             if (state.native !== null && state.tuiReady && isWindowEntry(state, entry)) {
                 state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
             }
-        }, () => requestQuit(ctx, state, logger), {
+        }, () => requestQuit(ctx, state, logger, commandExitDrafts(agent.session)), {
             sidePane: state.sideParent !== undefined,
             displayPickerEvent: () => buildDisplayPickerControlEvent(state),
             statusPickerEvent: () => buildStatusPickerControlEvent(state),
@@ -475,21 +473,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 }
                 copyTextAndReport(state, { type: 'copy', text, scope: t('copy.scope.turn', { n: turn }) });
             },
-            steerText: (text) => {
-                const current = entry.handle.agent;
-                if (current === undefined || state.inputStopped || state.disposed)
-                    return;
-                const message = createUserMessage({
-                    content: [{ type: 'text', text }],
-                    source: { kind: 'user' },
-                });
-                registerQueuedMessage(state, message, current.status === 'running' ? 'steer' : 'prompt', text);
-                if (current.status === 'running')
-                    current.steer(message);
-                else
-                    current.followup(message);
-                pushQueueSnapshot(state);
-            },
+            canSteer: true,
             // resume 守卫（live 折算）+ 会话选择器数据面。
             resumeGuardHint: () => resumeGuardHint(ctx, state),
             resumePickerEvent: () => buildResumePickerControlEvent(ctx, state, undefined, logger),
@@ -1122,8 +1106,9 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         // 待答表里仍挂起的提问在此以**同一 requestId 原样重推**供 Rust 重建卡
         // 片。重推走条目 sink（窗口门 + 会话址盖章）；首绑（表必空）no-op。
         entry.questionBridge?.repushPending();
-        if (firstBind)
-            restorePendingShellResults(agent, replaySourceEvents);
+        if (firstBind && pendingShellCheckpoint(replaySourceEvents, agent.session.inheritedEventCount)) {
+            pushCommandResult(state, t('shell.delivery_unknown'), 'warning');
+        }
         repushInlineShells(state, chatSessionId);
         // Initial Phase 2 config control events (display_config + status_config).
         recomputeSettings();
@@ -1428,9 +1413,7 @@ async function disposeLateBootstrapHandle(handle, state, logger) {
 /** Async bootstrap: services → native → direct agent → fold → TUI → live. */
 export async function bootstrap(ctx, config, state, logger) {
     if (state.presentEnabled === undefined && ctx.get('workingDirectory') !== undefined && ctx.get('fs') !== undefined) {
-        const initial = config.presentEnabled?.get() ?? true;
-        state.refreshDeliverables = installDeliverables(ctx, (sessionId) => liveTableOf(state).get(sessionId)?.configStore?.current?.presentEnabled ?? initial);
-        state.presentEnabled = initial;
+        state.presentEnabled = config.presentEnabled?.get() ?? true;
     }
     installTurnChanges(ctx);
     const account = ctx.get('deepseekAccount');
@@ -1475,11 +1458,10 @@ export async function bootstrap(ctx, config, state, logger) {
         return;
     if (plan.kind === 'resume') {
         const handle = await (async () => {
-            if (requestedSession !== undefined)
-                await verifyExplicitResume(ctx, requestedSession);
-            return createOrResumeAgent(ctx, config, logger, plan.sessionId, requestedSession !== undefined);
+            await verifyExplicitResume(ctx, plan.sessionId);
+            return createOrResumeAgent(ctx, config, logger, plan.sessionId);
         })().catch((error) => {
-            throw new Error(`Cannot resume session ${JSON.stringify(plan.sessionId)}: ${error instanceof Error ? error.message : String(error)}`);
+            throw new Error(`Cannot resume session ${JSON.stringify(plan.sessionId)}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         });
         if (state.disposed) {
             await disposeLateBootstrapHandle(handle, state, logger);

@@ -65,6 +65,7 @@ function loggerStub(): Logger {
 }
 
 interface PickerPayload {
+  frameRevision?: number;
   revision?: number;
   snapshotId?: number;
   notice?: string;
@@ -187,16 +188,14 @@ function makeHarness(options: {
     getListMetadata: () => ({ blank: false }),
     async observeSession(id: string) { return pickerObservation((await this.readSession(id)).events, id === 'session-draft'); },
     readSession: async (id: string) => ({ events: sessionLogs[String(id)] ?? [{ type: 'user/message' }] }),
-    searchSessions: async (
-      _request: { query: string },
-      exec?: { signal?: AbortSignal },
-    ) => {
-      searchSignals.push(exec?.signal);
-      // 挂起直到 abort（close 的 abort 语义由这个信号观测）。
-      await new Promise<void>((resolve) => {
-        exec?.signal?.addEventListener('abort', () => resolve());
-      });
-      return { items: [] };
+    searchSessions(): never { throw new Error('metadata service cannot search'); },
+  };
+  const sessionSearch = {
+    capabilities: () => ({ enabled: true, indexedFields: ['prompt'], maxLimit: 20 }),
+    async *stream(_request: unknown, { signal }: { signal: AbortSignal }) {
+      searchSignals.push(signal);
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
+      yield { type: 'done', hasMore: false, complete: true };
     },
   };
   const ctx = {
@@ -220,6 +219,7 @@ function makeHarness(options: {
       }
       if (name === 'sessionProjections') return pickerProjections;
       if (name === 'sessionQuery') return sessionQuery;
+      if (name === 'sessionSearch') return sessionSearch;
       return undefined;
     },
     on: () => () => false,
@@ -306,6 +306,16 @@ const openPicker = async (harness: Harness): Promise<PickerPayload> => {
   pushControlNew(harness.state, event);
   return event.payload as unknown as PickerPayload;
 };
+
+function searchAction(frame: PickerPayload, queryRevision = 1, scopeRevision = 0): Extract<TuiAction, { type: 'resume-search' }> {
+  return {
+    type: 'resume-search', query: 'flaky', revision: frame.revision!, snapshotId: frame.snapshotId!,
+    searchScope: {
+      queryRevision, scopeRevision, sourceFrameRevision: frame.frameRevision!, waitingForScope: false,
+      includeSessionIds: frame.sessions!.map(row => String(row.sessionId)),
+    },
+  };
+}
 
 const pickerCount = (harness: Harness): number =>
   harness.pushed.filter((e) => e.kind === 'resume_picker').length;
@@ -505,11 +515,7 @@ test('resume-close 释放寿命：迟到的动作与回推不得重开面板', a
 test('resume-close abort 在飞搜索：结果与 building 之后不再有帧', async () => {
   const harness = makeHarness();
   const frame = await openPicker(harness);
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: frame.revision ?? 0,
-  });
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(frame));
   await settle();
   assert.equal(harness.searchSignals.length, 1, '搜索已发出');
   const signal = harness.searchSignals[0];
@@ -985,8 +991,7 @@ test('resume-search 过期 revision：照旧丢弃（既有合同）', async () 
   const harness = makeHarness();
   const frame = await openPicker(harness);
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
+    ...searchAction(frame),
     revision: (frame.revision ?? 1) - 1,
   });
   await settle();
@@ -1545,11 +1550,7 @@ test('动作重推在飞时 resume-search 仍按已落地 revision 发起（不�
   );
   // Rust 此刻也只持有旧 revision；搜索必须能用，而不是被预留号判 stale。
   const before = harness.searchSignals.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before + 1, '搜索没有被误丢');
   const building = harness.pushed
@@ -1595,11 +1596,7 @@ test('动作重推构建异常失败后，搜索仍用已落地 revision 工作�
     '失败构建没有推帧',
   );
   const before = harness.searchSignals.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before + 1, '失败后搜索仍能发起（不会永久失效）');
   releaseResumeSnapshot(harness.state);
@@ -1617,11 +1614,7 @@ test('面板关闭后迟到的 resume-search 被拒绝（不再无面板起搜�
   assert.equal(liveResumeSnapshot(harness.state), undefined, '寿命已结束');
   const before = harness.searchSignals.length;
   const pushedBefore = harness.pushed.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before, '关闭后没有发起搜索');
   assert.equal(harness.pushed.length, pushedBefore, '关闭后没有回推搜索帧');
@@ -1838,4 +1831,29 @@ test('打开后新增的会话在本次寿命内取得稳定位置：后到的�
     [[0], [1], [2], [3]],
     '寿命缓存记住每个会话的兄弟位置（视图缓存，非持久权威）',
   );
+});
+
+test('同词切筛选与清空取消上一请求，迟到的查询、范围和面板不能中断当前搜索', async () => {
+  const harness = makeHarness();
+  const frame = await openPicker(harness);
+  const send = (action: TuiAction) => handleAction(harness.ctx, harness.config, harness.state, harness.logger, action);
+  send(searchAction(frame));
+  send(searchAction(frame, 1, 1));
+  assert.equal(harness.searchSignals[0]?.aborted, true);
+  send(searchAction(frame, 1, 0));
+  send(searchAction(frame, 0, 2));
+  send({ ...searchAction(frame, 2, 2), snapshotId: 99 });
+  assert.equal(harness.searchSignals.length, 2);
+  assert.equal(harness.searchSignals[1]?.aborted, false);
+  send({ ...searchAction(frame, 2, 1), query: '' });
+  assert.equal(harness.searchSignals[1]?.aborted, true);
+  send(searchAction(frame, 1, 1));
+  await settle();
+  const results = harness.pushed.filter(e => e.kind === 'resume_search_results');
+  assert.equal(results.length, 3);
+  assert.deepEqual(results.at(-1)?.payload, {
+    query: '', revision: frame.revision, snapshotId: frame.snapshotId, queryRevision: 2, scopeRevision: 1,
+    sourceFrameRevision: frame.frameRevision, resultFrameRevision: 1, items: [],
+  });
+  releaseResumeSnapshot(harness.state);
 });

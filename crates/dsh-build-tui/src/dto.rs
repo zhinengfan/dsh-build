@@ -629,6 +629,18 @@ pub struct SideWindow {
     pub child: Option<String>,
 }
 
+/// Filtered session IDs before title/content matching or viewport clipping.
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSearchScope {
+    pub query_revision: u32,
+    pub scope_revision: u32,
+    pub source_frame_revision: u32,
+    pub include_session_ids: Vec<String>,
+    pub waiting_for_scope: bool,
+}
+
 /// Action flowing Rust → JS (`onAction` callback). Type strings are stable:
 /// `submit`, `cancel`, `quit`, `resize`, `pick`.
 #[napi(object)]
@@ -719,6 +731,8 @@ pub struct TuiAction {
     /// **every** query change; the host aborts the previous call and drops
     /// stale results, so live search is safe.
     pub query: Option<String>,
+    #[serde(rename = "searchScope", skip_serializing_if = "Option::is_none")]
+    pub search_scope: Option<ResumeSearchScope>,
     /// `model-apply` — echoes the `model_picker` `revision` the user was
     /// looking at; the host drops the apply if the current picker revision
     /// differs. `resume-search` — echoes the `resume_picker` payload
@@ -869,6 +883,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -907,8 +922,7 @@ impl TuiAction {
         action
     }
 
-    /// Stage 4：a failed turn left unclaimed queue rows. Re-dispatch only
-    /// rows the host has not claimed (never a claimed/started identity).
+    /// Request one wake of the stamped Agent without mutating its Inbox.
     pub fn queue_resume_unclaimed() -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-resume-unclaimed".into();
@@ -1086,6 +1100,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1137,6 +1152,7 @@ impl TuiAction {
             model: Some(model.into()),
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
@@ -1190,6 +1206,7 @@ impl TuiAction {
             model: Some(model.into()),
             reasoning_effort,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
@@ -1235,6 +1252,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1280,6 +1298,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1325,6 +1344,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1375,6 +1395,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1426,6 +1447,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: Some(query.into()),
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -1476,6 +1498,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1523,6 +1546,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1574,6 +1598,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1627,6 +1652,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -1678,6 +1704,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1723,6 +1750,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1768,6 +1796,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -1818,6 +1847,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -1867,6 +1897,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -1916,6 +1947,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -1963,6 +1995,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
@@ -2008,6 +2041,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2058,6 +2092,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2103,6 +2138,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2151,6 +2187,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2216,6 +2253,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2272,6 +2310,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
@@ -2317,6 +2356,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: Some(window.generation),
             projection_revision: None,
@@ -2375,6 +2415,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2424,6 +2465,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2472,6 +2514,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2520,6 +2563,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2568,6 +2612,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
@@ -2615,6 +2660,7 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,

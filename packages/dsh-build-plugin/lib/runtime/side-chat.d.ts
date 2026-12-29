@@ -38,5 +38,5 @@ export declare class SideChats {
     quotePane(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): RuntimeState | undefined;
     interact(parent: Agent | null, action: TuiAction, address: NonNullable<TuiAction['sideWindow']>): void;
     refreshSharedSettings(source: RuntimeState): void;
-    stopForExit(cause: Parameters<Agent['cancel']>[0]): Promise<void>;
+    stopForExit(cause: Parameters<Agent['cancel']>[0], handles: Set<AgentHandle>): Promise<void>;
 }

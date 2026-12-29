@@ -1,35 +1,5 @@
-/**
- * dsh-build — `/resume` guard (behavior contract
- * guard set; the执行 path moved to the in-process resume-existing
- * switch in; the busy arms retired in).
- *
- * dsh is a single-active-observation process（单活动_观察_，
- * 多活动_句柄_）: a switch only changes WHAT is projected, it does not stop
- * the source session. Per busy-session-switch-supersede §3, the four busy
- * arms are retired（回合在跑 / durable 回合边界 / 后台 job / 待审批 / 待提问
- * —— 切走不再取消或搁置它们：保活切换 + 按会话寻址 + 按会话待确认表保证
- * 工作跨切换存续）。The refusal arms that remain:
- *
- *   transition in flight: an fork/rewind/switch transition is mid-flight
- *     (single-active-agent reentry — the rollback semantics' gatekeeper);
- *   - queue non-empty: no local staging lane item and no authoritative DSH
- *     Inbox followup (queue items belong to the current session — switching
- *     would strand them; 命令/队列按会话隔离落地前保留).
- *
- * Retired arms' input fields STAY on `ResumeGuardInput`: other read faces
- * (transition re-checks, queue actions, pickers) still consume the pure
- * helpers, and the fields keep the guard's input description complete. The
- * guard simply no longer refuses on them.
- *
- * The draft arm is NO LONGER a blocker: the Rust side auto-stashes
- * the composer draft per session at resume-apply and restores it on
- * switch-back, so a non-empty draft no longer prevents switching.
- *
- * Violations return a NEUTRAL required-action hint (no error wording): the
- * Rust side owns the hint-line prefix rendering (semantics); TS only ever
- * sends `command_result` + text.
- */
-/** Everything the guard consults, as plain data (unit-testable seam). */
+/** Switching keeps the source Agent alive. Only another transition or pending
+ * user submissions prevent it. A transient claim receipt is no longer pending. */
 import { t } from '../i18n.js';
 /**
  * Fold the durable turn-boundary state of a Session Log: `true` = the LAST

@@ -17,8 +17,8 @@ export type QueueItemState = 'preparing' | 'queued' | 'running';
  * - `host-claimed`: the host's PUBLIC `agent/inbox/claimed` notification for
  *   this identity just arrived. The row is a short-lived receipt of a real
  *   delivery (the identity already left the Inbox), never actionable.
- * Bulk resume/clear act on `staged` + `host-queued` only; stepped/claimed rows
- * are never re-dispatched from a presentation snapshot.
+ * Clear can remove only staged and unclaimed next-turn rows. Continue wakes
+ * the Agent with its Inbox intact, including pending next-step input.
  */
 export type QueueItemPhase = 'staged' | 'host-queued' | 'host-stepped' | 'host-claimed';
 /**
@@ -107,6 +107,7 @@ export declare class SubmissionQueueProjection {
         kind: QueueItemKind;
         summary: string;
     }[];
+    pendingCount(agent: Agent | null, lane: SubmitLane): number;
     snapshot(agent: Agent | null, lane?: SubmitLane): QueueProjectionItem[];
 }
 export declare function messageId(message: unknown): string | undefined;

@@ -3,7 +3,7 @@ import { DEFAULT_THEME } from "./config/theme.js";
 import { settingsViewRevision } from './config/settings-commit.js';
 import { normalizeWorkspaceSection } from './config/workspace.js';
 import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials';
-import { teardown } from './runtime/teardown.js';
+import { confirmQuit, teardown } from './runtime/teardown.js';
 import { activeModelSelectionOf, activeSessionOf, currentLiveEntryOf } from './runtime/state.js';
 import { pushControlNew } from './runtime/session-startup.js';
 import { resolve } from 'node:path';
@@ -561,7 +561,10 @@ export function buildResyncEvent(session, tools, { window, fromSeq, origin }) {
  * was unproven. A second quit while the first is still running joins the same
  * teardown promise, so it can never exit 0 ahead of the flush.
  */
-export function requestQuit(ctx, state, logger) {
+export function requestQuit(ctx, state, logger, drafts) {
+    if (state.exitRequested || (!state.teardownRun && !confirmQuit(ctx, state, drafts)))
+        return;
+    state.exitRequested = true;
     void teardown(state, { kind: 'user' }, logger)
         .then((result) => {
         const exit = ctx.get('appExit');

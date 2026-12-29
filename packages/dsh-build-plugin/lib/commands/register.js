@@ -8,7 +8,7 @@ export function registerTuiCommands(registerCommand, agent, options, cwd, onExit
     // 同一 handler —— 菜单发现与执行同源，Rust 不持命令名子集。
     const exitHandler = () => {
         onExit();
-        return { kind: 'success', text: t('cmd.exit.done') };
+        return { kind: 'success' };
     };
     for (const name of ['exit', 'quit']) {
         registerCommand({
@@ -333,7 +333,7 @@ export function registerTuiCommands(registerCommand, agent, options, cwd, onExit
                     return { kind: 'success' };
                 },
             });
-        if (options.steerText !== undefined)
+        if (options.canSteer)
             registerCommand({
                 name: 'steer',
                 sideScope: 'steer',

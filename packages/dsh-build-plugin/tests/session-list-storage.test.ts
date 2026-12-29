@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { format } from 'node:util';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import type { AgentHandle } from '@deepseek-ai/dsh-agent';
+import type { AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent';
 import { SessionSeq } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-session-title';
 import type { SettingsPathOp } from '@deepseek-ai/dsh-settings';
@@ -256,7 +256,7 @@ function runtimeHarness() {
   const controls: {
     duringFork?: () => void;
     duringDispose?: () => void;
-    workspace?: { list(): unknown[] };
+    workspace?: { resolveBySession(id: string): unknown };
     noQuery?: boolean;
     blank?: boolean;
   } = {};
@@ -265,7 +265,9 @@ function runtimeHarness() {
       id, header: { id, version: 4, createdAt: 1, isSeeded: false, cwd: process.cwd() },
       seq: events.length, inheritedEventCount: 0, surface: { nodes: [] },
       snapshotEvents: () => events,
+      readEvents: async () => events,
       readonlyView: () => ({
+        inheritedEventCount: 0,
         fork: async (childId: string, options: { at: number; meta: object }) => {
           lifecycle.push('fork');
           assert.equal(options.at, 2);
@@ -308,7 +310,7 @@ function runtimeHarness() {
     }, dispose: () => {},
   } as NativeBinding;
   const sessions = {
-    list: () => [], get: () => undefined,
+    list: () => [], get: (id: string) => sessionsById.get(id),
     flush: async () => { if (failures.flush) throw new Error('source flush failed'); },
   };
   const ctx = {
@@ -320,22 +322,18 @@ function runtimeHarness() {
         const rows = [{ header: session('target').header, revision: 'r' }, { header: session('draft', []).header, revision: 'r' }];
         return { list: async () => rows, stat: async (id: string) => rows.find(row => row.header.id === id) };
       }
-      if (name === 'workspaceRegistry') return controls.workspace ?? { archivedSessionIds: [], list: () => [] };
+      if (name === 'workspaceRegistry') return controls.workspace ?? { archivedSessionIds: [], resolveBySession: () => undefined };
       if (name === 'sessionProjections') return pickerProjections;
       if (name === 'sessionQuery') return controls.noQuery ? undefined : {
-        getListMetadata: () => ({ blank: controls.blank ?? false }),
+        getListMetadata: (s: { id: string }) => ({ blank: controls.blank ?? s.id === 'draft' }),
         observeSession: async (id: string) => pickerObservation([], id === 'draft'),
       };
-      if (name === 'sessionData') return {
-        open: async (id: string) => ({
-          header: session(id).header, blank: id === 'draft', inheritedEventCount: 0,
-          readEvents: async () => [], close: async () => {},
-        }),
-      };
+      if (name === 'sessionData') return { open: () => assert.fail('no second write lease') };
       if (name === 'agents') return {
-        createFromData: async (data: { header: { id: string }; close(): Promise<void> }, options: { mode: string }) => {
+        turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0, lastStepBoundary: null }),
+        createFromData: async (data: { header: { id: string }; close(): Promise<void> }, options: object) => {
           lifecycle.push('handoff');
-          assert.equal(options.mode, data.header.id === 'draft' ? 'restore' : 'create');
+          assert.ok(!('mode' in options));
           if (failures.handoff) {
             await data.close();
             throw new Error('child setup failed');
@@ -345,9 +343,17 @@ function runtimeHarness() {
           agent.dispose = async () => { await dispose(); await data.close(); };
           return agent;
         },
-        resume: async ({ resumeSessionId }: { resumeSessionId: string }) => {
+        resume: async ({ resumeSessionId, setup }: Parameters<AgentRegistry['resume']>[0]) => {
           lifecycle.push('resume-' + resumeSessionId);
           if (failures.resume && String(resumeSessionId) !== 'source') throw new Error('target resume failed');
+          if (resumeSessionId === 'draft') {
+            sessionsById.set(resumeSessionId, session(resumeSessionId, []));
+            const draft = handle(resumeSessionId);
+            Object.assign(draft.agent, { id: resumeSessionId });
+            const prepared = await setup!(draft.agent.ctx, draft.agent);
+            prepared?.commit();
+            return draft;
+          }
           return handle(String(resumeSessionId));
         },
         create: async () => {
@@ -742,7 +748,7 @@ test('a legacy child can fork without an optional ancestor query', async () => {
     const parent = h.handle('source').agent.session;
     Object.assign(parent.header, { origin: 'rewind', parentSession: 'ancestor' });
     h.controls.noQuery = true;
-    h.controls.workspace = { list: () => [] };
+    h.controls.workspace = { resolveBySession: () => undefined };
     const result = await transitionToFork(h.ctx, h.prefs.config, h.state, h.prefs.logger, 2);
     assert.equal(result?.status, 'committed');
     assert.deepEqual(h.lifecycle, ['fork', 'release-source', 'handoff']);
@@ -756,10 +762,10 @@ for (const phase of ['duringFork', 'duringDispose', 'handoff', 'attach', 'replay
       if (phase === 'duringFork' || phase === 'duringDispose') {
         h.controls[phase] = () => { h.state.deliveredWindow = { sessionId: 'source', generation: 12 }; };
       } else if (phase === 'attach') {
-        h.controls.workspace = { list: () => [{ sessionIds: ['source'], attachSession: async () => {
+        h.controls.workspace = { resolveBySession: () => ({ sessionIds: ['source'], attachSession: async () => {
           h.lifecycle.push('attach');
           throw new Error('workspace refused');
-        } }] };
+        } }) };
       } else h.failures[phase] = true;
       const result = await transitionToFork(h.ctx, h.prefs.config, h.state, h.prefs.logger, 2, { entry: 'rewind' });
       assert.equal(result, undefined);

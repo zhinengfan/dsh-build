@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::dto::{TuiAction, payload_str};
+use crate::dto::{ResumeSearchScope, TuiAction, payload_str};
 use crate::i18n::{k, tr, tw};
 use crate::list_input::{ListEdge, QUERY_CURSOR, QueryEditor, edge_selection, step_selection};
 use crate::tui::sheet_controller::{
@@ -326,7 +326,11 @@ pub struct ResumePicker {
     remaining_requested: bool,
     waiting_selection: Option<String>,
     search_selection: SearchSelection,
-    /// A search started before this list update may still provide provisional hits.
+    search_anchor: Option<String>,
+    search_incomplete: bool,
+    query_revision: u32,
+    scope_revision: u32,
+    result_frame_revision: u32,
     search_from_frame: u32,
     settled_search_frame: Option<u32>,
     /// 光标（可见行索引）。
@@ -423,6 +427,11 @@ impl ResumePicker {
             remaining_requested: false,
             waiting_selection: None,
             search_selection: SearchSelection::Automatic,
+            search_anchor: None,
+            search_incomplete: payload["searchIncomplete"] == true,
+            query_revision: 0,
+            scope_revision: 0,
+            result_frame_revision: 0,
             search_from_frame: 0,
             settled_search_frame: None,
             cursor: 0,
@@ -525,18 +534,20 @@ impl ResumePicker {
         // 视口锚点按 id 带走；上一帧的行也要留着 —— 重推后要按 id 找回窗口位置，
         // 同时认出哪些行被**搬动**过（见 `keep_view`），不能只记下标。
         let previous_anchor = self.viewport_anchor;
-        let anchor_id = self
-            .visible_rows()
-            .nth(previous_anchor)
-            .map(|row| row.session_id.clone());
+        let anchor_id = self.anchor_session_id();
         // 排序的唯一职责在 TS（`assembleSessionListRows`）：载荷序 = 展示序，
         // 这里原样采用。重推保持顺序由 TS 侧的打开冻结序负责，Rust 不再重排。
+        let searching = !self.query.text().trim().is_empty();
+        let previous_scope = searching.then(|| self.search_ids());
         let previous_rows = std::mem::replace(&mut self.sessions, parse_sessions(obj));
         if obj.contains_key("notice") {
             self.notice = payload_str(payload, "notice").filter(|text| !text.is_empty());
         }
         let remaining = remaining_sessions(payload);
         let loaded = self.remaining.is_some() && remaining.is_none();
+        let scope_changed = self.search_incomplete != (payload["searchIncomplete"] == true)
+            || (self.location == ResumeLocation::All && self.remaining != remaining);
+        self.search_incomplete = payload["searchIncomplete"] == true;
         self.remaining = remaining;
         // A completed or failed remaining state releases the one-shot request:
         // completion needs no repeat, a failure may be retried on re-entry.
@@ -610,9 +621,15 @@ impl ResumePicker {
         self.clamp_cursor();
         let selected_id =
             selected_id.or_else(|| loaded.then(|| self.waiting_selection.take()).flatten());
-        let repeat_search = (revision_advanced || loaded) && !self.query.text().trim().is_empty();
+        let repeat_search = previous_scope.is_some_and(|ids| {
+            revision_advanced || loaded || scope_changed || ids != self.search_ids()
+        });
         if repeat_search {
-            self.search_from_frame = self.frame_revision.unwrap_or_default();
+            if self.search_anchor.is_none() {
+                self.search_anchor = anchor_id.clone();
+            }
+            self.scope_revision += 1;
+            self.start_search();
         }
         if self.restore_search_choice().is_none()
             && let Some(id) = selected_id
@@ -668,15 +685,7 @@ impl ResumePicker {
         }
     }
 
-    /// 应用一帧 `resume_search_results`。返回是否应用（false = 过期/畸形
-    /// 帧，整帧忽略）。过期判据 = `(query, revision)` 与面板当前持有的一对
-    /// 对不上（宿主也丢过期帧，这里是第二道闸）。查询比较按 trim 归一：宿主
-    /// 检索前会 trim，回推的 `query` 是 trim 后的原文，尾随空格不该让面板
-    /// 静默变空。
-    ///
-    /// `items` 只**注解**已有行：未知 id 丢弃（行表仍是唯一权威，搜索绝不
-    /// 引入新行）；`snippet` 只在该行命中当前查询时才有意义。`building` /
-    /// `error` 是互斥的状态位（同一帧里 `building` 优先），覆盖上一条状态行。
+    /// Each response replaces the hits for exactly one request, in stream order.
     pub fn apply_search_results(&mut self, payload: &Value) -> bool {
         let Some(obj) = payload.as_object() else {
             return false;
@@ -687,24 +696,30 @@ impl ResumePicker {
         if query.trim() != self.query.text().trim() {
             return false;
         }
-        if parse_revision(obj) != self.revision {
+        let Some(frame) = parse_revision_of(obj, "resultFrameRevision") else {
             return false;
-        }
-        let source_frame = parse_revision_of(obj, "sourceFrameRevision");
-        if source_frame
-            .zip(self.settled_search_frame)
-            .is_some_and(|(source, settled)| source < settled)
+        };
+        let token = |key: &str| obj.get(key).and_then(Value::as_u64);
+        if parse_revision(obj) != self.revision
+            || parse_revision_of(obj, "snapshotId") != self.snapshot_id
+            || token("queryRevision") != Some(u64::from(self.query_revision))
+            || token("scopeRevision") != Some(u64::from(self.scope_revision))
+            || token("sourceFrameRevision") != Some(u64::from(self.search_from_frame))
+            || frame <= self.result_frame_revision
         {
             return false;
         }
+        self.result_frame_revision = frame;
         let selected = self.selected_session_id();
+        // A body-only anchor can disappear between batches of a repeated query.
         let anchor_id = self
-            .visible_rows()
-            .nth(self.viewport_anchor)
-            .map(|row| row.session_id.clone());
+            .search_anchor
+            .take()
+            .or_else(|| self.anchor_session_id());
         self.remote_hits.clear();
         self.remote_query = Some(self.query.text().to_string());
         if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
+            let allowed: HashSet<String> = self.search_ids().into_iter().collect();
             for item in items {
                 let Some(item) = item.as_object() else {
                     continue;
@@ -712,7 +727,7 @@ impl ResumePicker {
                 let Some(id) = item.get("sessionId").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                if id.is_empty() || !self.sessions.iter().any(|row| row.session_id == id) {
+                if !allowed.contains(id) {
                     continue;
                 }
                 self.remote_hits.insert(
@@ -740,31 +755,60 @@ impl ResumePicker {
         self.settled_search_frame = self
             .search_status
             .is_none()
-            .then(|| source_frame.or(self.frame_revision).unwrap_or_default());
+            .then_some(self.search_from_frame);
         let kept = self
             .restore_search_choice()
             .unwrap_or_else(|| selected.is_some_and(|id| self.restore_cursor_by_id(&id)));
-        if kept {
-            if let Some(id) = anchor_id {
-                let index = self.visible_rows().position(|row| row.session_id == id);
-                if let Some(index) = index {
-                    self.viewport_anchor = index;
-                }
-            }
-        } else {
+        if !kept {
             self.cursor = 0;
             self.viewport_anchor = 0;
-            self.view_following = true;
+        }
+        if let Some(id) = anchor_id {
+            let index = self.visible_rows().position(|row| row.session_id == id);
+            if let Some(index) = index {
+                self.viewport_anchor = index;
+            } else if self.search_status.is_some() {
+                self.search_anchor = Some(id);
+            }
         }
         true
     }
 
-    /// 面板当前查询对应的搜索请求（宿主按 revision 丢弃过期请求）。
+    fn anchor_session_id(&self) -> Option<String> {
+        self.visible_rows()
+            .nth(self.viewport_anchor)
+            .map(|row| row.session_id.clone())
+    }
+
+    fn search_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|row| self.filters_pass(row))
+            .map(|row| row.session_id.clone())
+            .collect()
+    }
+
+    fn start_search(&mut self) {
+        self.search_from_frame = self.frame_revision.unwrap_or_default();
+        self.result_frame_revision = 0;
+        self.settled_search_frame = None;
+        self.search_status =
+            (!self.query.text().trim().is_empty()).then_some(ResumeSearchStatus::Building);
+    }
+
     pub fn search_request(&self) -> TuiAction {
-        self.with_tokens(TuiAction::resume_search(
+        let mut action = self.with_tokens(TuiAction::resume_search(
             self.query.text().to_string(),
             self.revision,
-        ))
+        ));
+        action.search_scope = Some(ResumeSearchScope {
+            query_revision: self.query_revision,
+            scope_revision: self.scope_revision,
+            source_frame_revision: self.search_from_frame,
+            include_session_ids: self.search_ids(),
+            waiting_for_scope: self.location == ResumeLocation::All && self.remaining.is_some(),
+        });
+        action
     }
 
     fn with_tokens(&self, mut action: TuiAction) -> TuiAction {
@@ -845,11 +889,23 @@ impl ResumePicker {
     fn refilter(&mut self, change: impl FnOnce(&mut Self)) {
         let selected = self.selected_session_id();
         self.archive_confirm = None;
+        if self.search_flat() && self.search_anchor.is_none() {
+            self.search_anchor = self.anchor_session_id();
+        }
         change(self);
+        self.scope_revision += 1;
+        self.clear_remote();
+        self.start_search();
         self.clamp_cursor();
         let kept = if let Some(id) = selected {
             let kept = self.restore_cursor_by_id(&id);
-            if !kept && !(self.location == ResumeLocation::All && self.remaining.is_some()) {
+            if !kept
+                && !(self.location == ResumeLocation::All && self.remaining.is_some())
+                && !self
+                    .sessions
+                    .iter()
+                    .any(|row| row.session_id == id && self.filters_pass(row))
+            {
                 self.search_selection = SearchSelection::Automatic;
             }
             kept
@@ -1014,6 +1070,7 @@ impl ResumePicker {
     }
 
     fn choose_row(&mut self, index: usize) {
+        self.search_anchor = None;
         self.cursor = index;
         if self.search_flat() {
             let chosen = self
@@ -1307,7 +1364,10 @@ impl ResumePicker {
         self.search_selection = SearchSelection::Automatic;
         self.waiting_selection = None;
         self.last_click = None;
+        self.query_revision += 1;
+        self.search_anchor = None;
         self.clear_remote();
+        self.start_search();
         self.clamp_cursor();
         let kept = selected_id
             .as_deref()
@@ -1435,6 +1495,7 @@ impl ResumePicker {
         // Landing on `全部`/`已归档` with rows still loading starts the
         // deferred full-corpus load — exactly once per open life.
         self.maybe_request_remaining()
+            .or_else(|| (!self.query.text().trim().is_empty()).then(|| self.search_request()))
     }
 
     pub(crate) fn can_open_help(&self) -> bool {
@@ -1500,6 +1561,7 @@ impl ResumePicker {
                             condition
                         }
                     });
+                    return (!self.query.text().trim().is_empty()).then(|| self.search_request());
                 }
                 KeyCode::Char('r') if self.archive_view == ResumeArchiveView::Archived => {
                     let row = self.selected_row().filter(|row| row.archived)?;
@@ -1683,6 +1745,7 @@ impl ResumePicker {
             return;
         }
         let last = rows as isize - 1;
+        self.search_anchor = None;
         self.viewport_anchor = (self.viewport_anchor as isize + delta).clamp(0, last) as usize;
         self.view_following = false;
     }
@@ -1876,6 +1939,9 @@ impl ResumePicker {
             }
         }
         if !self.query.text().trim().is_empty() {
+            if self.search_status.is_some() {
+                return String::new();
+            }
             return tw!(k::RESUME_EMPTY_SEARCH, "query" => self.query.text().trim());
         }
         if self.filters_active() {
@@ -2805,6 +2871,18 @@ mod tests {
 
     fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn push_search(picker: &mut ResumePicker, payload: &Value) -> bool {
+        let mut frame = payload.clone();
+        frame["snapshotId"] = json!(picker.snapshot_id);
+        frame["queryRevision"] = json!(picker.query_revision);
+        frame["scopeRevision"] = json!(picker.scope_revision);
+        if frame.get("sourceFrameRevision").is_none() {
+            frame["sourceFrameRevision"] = json!(picker.search_from_frame);
+        }
+        frame["resultFrameRevision"] = json!(picker.result_frame_revision + 1);
+        picker.apply_search_results(&frame)
     }
 
     fn open(mut payload: serde_json::Value) -> ResumePicker {
@@ -3882,13 +3960,27 @@ mod tests {
         for c in "needle".chars() {
             picker.handle_key(&key(KeyCode::Char(c)));
         }
-        assert!(picker.apply_search_results(&json!({
-            "query":"needle", "snapshotId":7, "revision":4,
-            "items":[{"sessionId":"remote","snippet":"needle"}]
-        })));
+        assert!(push_search(
+            &mut picker,
+            &json!({
+                "query":"needle", "snapshotId":7, "revision":4,
+                "items":[{"sessionId":"remote","snippet":"needle"}]
+            })
+        ));
         assert!(ids(&picker).is_empty());
         assert!(picker.handle_key(&key(KeyCode::Enter)).is_none());
-        picker.handle_key(&ctrl('d'));
+        let action = picker.handle_key(&ctrl('d')).unwrap();
+        assert_eq!(
+            action.search_scope.unwrap().include_session_ids,
+            ["old", "remote"]
+        );
+        assert_eq!(ids(&picker), ["old"]);
+        assert!(push_search(
+            &mut picker,
+            &json!({
+                "query":"needle", "revision":4, "items":[{"sessionId":"remote"}]
+            })
+        ));
         assert_eq!(ids(&picker), ["old", "remote"]);
         let action = picker.handle_key(&key(KeyCode::Enter)).unwrap();
         assert_eq!(action.r#type, "resume-apply");
@@ -4072,11 +4164,14 @@ mod tests {
         picker.handle_key(&key(KeyCode::Char('a')));
         picker.handle_key(&key(KeyCode::Char('b')));
         assert_eq!(picker.query.text(), "ab");
-        assert!(picker.apply_search_results(&json!({
-            "query": "ab",
-            "revision": 1,
-            "items": [{"sessionId": "s1", "snippet": "命中片段"}]
-        })));
+        assert!(push_search(
+            &mut picker,
+            &json!({
+                "query": "ab",
+                "revision": 1,
+                "items": [{"sessionId": "s1", "snippet": "命中片段"}]
+            })
+        ));
         assert!(picker.remote_hits.contains_key("s1"));
         // 后台刷新（动作 revision 不变、帧 revision 推进）：远端结果属于同一
         // 查询/令牌，保留而不是清空；也不需要重发搜索。
@@ -4380,6 +4475,93 @@ mod tests {
     }
 
     #[test]
+    fn rejects_old_panel_query_scope_and_duplicate_search_frames() {
+        let mut picker = open(json!({
+            "snapshotId": 7, "revision": 9, "frameRevision": 12,
+            "projectScopeAvailable": true,
+            "sessions":[{"sessionId":"local","inCurrentProject":true}, {"sessionId":"other"}]
+        }));
+        let first = picker.handle_paste("needle").unwrap().search_scope.unwrap();
+        assert_eq!(first.include_session_ids, ["local"]);
+        picker.handle_key(&key(KeyCode::Char('x')));
+        picker.handle_key(&key(KeyCode::Backspace));
+        let all = picker.select_scope(2).unwrap().search_scope.unwrap();
+        assert_eq!(all.include_session_ids, ["local", "other"]);
+        let current = picker.select_scope(0).unwrap().search_scope.unwrap();
+        assert_eq!(current.include_session_ids, ["local"]);
+        let mut result = json!({
+            "snapshotId":7, "revision":9, "query":"needle",
+            "queryRevision":current.query_revision, "scopeRevision":current.scope_revision,
+            "sourceFrameRevision":current.source_frame_revision, "resultFrameRevision":2,
+            "items":[{"sessionId":"local"},{"sessionId":"other"}]
+        });
+        for (key, value) in [
+            ("snapshotId", 6),
+            ("revision", 8),
+            ("queryRevision", first.query_revision),
+            ("scopeRevision", all.scope_revision),
+            ("sourceFrameRevision", 11),
+        ] {
+            let mut stale = result.clone();
+            stale[key] = json!(value);
+            assert!(!picker.apply_search_results(&stale));
+            assert!(ids(&picker).is_empty());
+        }
+        assert!(picker.apply_search_results(&result));
+        result["items"] = json!([]);
+        assert!(!picker.apply_search_results(&result));
+        result["resultFrameRevision"] = json!(1);
+        assert!(!picker.apply_search_results(&result));
+        assert_eq!(ids(&picker), ["local"]);
+    }
+
+    #[test]
+    fn body_hit_selection_and_scroll_survive_scope_change_and_partial_batches() {
+        let mut frame = json!({"revision":1, "frameRevision":1, "projectScopeAvailable":true,
+        "sessions":[
+            {"sessionId":"a","inCurrentProject":true},
+            {"sessionId":"b","inCurrentProject":true},
+            {"sessionId":"c","inCurrentProject":true},
+            {"sessionId":"outside"}
+        ]});
+        let mut picker = open(frame.clone());
+        picker.handle_paste("needle");
+        let hits = json!({"revision":1, "query":"needle", "items":[
+            {"sessionId":"a"},{"sessionId":"b"},{"sessionId":"c"}
+        ]});
+        assert!(push_search(&mut picker, &hits));
+        picker.choose_row(2);
+        picker.viewport_anchor = 1;
+        picker.select_scope(2);
+        for partial in [json!([]), json!([{"sessionId":"a"}])] {
+            let mut reply = hits.clone();
+            reply["building"] = json!(true);
+            reply["items"] = partial;
+            assert!(push_search(&mut picker, &reply));
+            assert!(picker.selected_session_id().is_none());
+        }
+        assert!(push_search(&mut picker, &hits));
+        assert_eq!(picker.selected_session_id().as_deref(), Some("c"));
+        assert_eq!(picker.viewport_anchor, 1);
+        frame["frameRevision"] = json!(2);
+        frame["searchIncomplete"] = json!(true);
+        assert_eq!(picker.apply_payload(&frame), Some(true));
+        assert!(push_search(
+            &mut picker,
+            &json!({
+                "revision":1, "query":"needle", "error":"incomplete", "items":[]
+            })
+        ));
+        assert!(picker.empty_state_text().is_empty());
+        frame["frameRevision"] = json!(3);
+        frame["searchIncomplete"] = json!(false);
+        assert_eq!(picker.apply_payload(&frame), Some(true));
+        assert!(push_search(&mut picker, &hits));
+        assert_eq!(picker.selected_session_id().as_deref(), Some("c"));
+        assert_eq!(picker.viewport_anchor, 1);
+    }
+
+    #[test]
     fn rebuilding_the_same_body_search_keeps_its_target_or_waits_for_a_new_choice() {
         for target_survives in [true, false] {
             let mut frame = json!({"revision":1, "frameRevision":1, "remainingState":"loading",
@@ -4390,19 +4572,20 @@ mod tests {
             let mut picker = open(frame.clone());
             picker.handle_paste("needle");
             let mut hits = json!({"revision":1,"query":"needle","items":[{"sessionId":"a"},{"sessionId":"b"}]});
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             picker.handle_key(&key(KeyCode::Down));
             assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
             frame["frameRevision"] = json!(2);
             frame.as_object_mut().unwrap().remove("remainingState");
             assert_eq!(picker.apply_payload(&frame), Some(true));
-            assert!(picker.apply_search_results(
+            assert!(push_search(
+                &mut picker,
                 &json!({"revision":1,"query":"needle","building":true,"items":[]})
             ));
             if !target_survives {
                 hits["items"] = json!([{"sessionId":"a"}]);
             }
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             if target_survives {
                 let apply = picker.handle_key(&key(KeyCode::Enter)).unwrap();
                 assert_eq!(apply.session_id.as_deref(), Some("b"));
@@ -4438,7 +4621,7 @@ mod tests {
         for mouse in [false, true] {
             let mut picker = open(loading.clone());
             picker.handle_paste("needle");
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             picker.handle_key(&KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
             assert_eq!(picker.apply_payload(&complete), Some(true));
             if mouse {
@@ -4447,7 +4630,7 @@ mod tests {
                 picker.handle_key(&key(KeyCode::Down));
             }
             assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
-            assert!(picker.apply_search_results(&building));
+            assert!(push_search(&mut picker, &building));
             assert!(picker.handle_key(&key(KeyCode::Enter)).is_none());
             assert!(!picker.closed);
 
@@ -4460,23 +4643,24 @@ mod tests {
                 changed.handle_key(&key(KeyCode::Down));
             }
             assert_eq!(changed.selected_session_id().as_deref(), Some("d"));
-            assert!(changed.apply_search_results(&hits));
+            assert!(push_search(&mut changed, &hits));
             assert_eq!(enter(&mut changed).as_deref(), Some("d"));
 
             let mut edited = picker.clone();
             edited.handle_key(&key(KeyCode::Esc));
             edited.handle_paste("different");
-            assert!(!edited.apply_search_results(&hits));
+            assert!(!push_search(&mut edited, &hits));
             assert_eq!(enter(&mut edited).as_deref(), Some("e"));
 
             let mut missing = picker.clone();
-            assert!(missing.apply_search_results(
+            assert!(push_search(
+                &mut missing,
                 &json!({"query":"needle","revision":1,"items":[{"sessionId":"a"}]})
             ));
             assert!(missing.handle_key(&key(KeyCode::Enter)).is_none());
             assert!(!missing.closed);
 
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             assert_eq!(enter(&mut picker).as_deref(), Some("b"));
         }
     }
@@ -4493,7 +4677,7 @@ mod tests {
         for mouse in [false, true] {
             let mut picker = open(frame(1, "needle beta"));
             picker.handle_paste("needle");
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             if mouse {
                 picker.click_session("b");
             } else {
@@ -4502,7 +4686,7 @@ mod tests {
             assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
             for (revision, title) in [(2, "renamed"), (3, "renamed again"), (4, "needle beta")] {
                 assert_eq!(picker.apply_payload(&frame(revision, title)), Some(false));
-                assert!(picker.apply_search_results(&hits));
+                assert!(push_search(&mut picker, &hits));
                 assert_eq!(picker.selected_session_id(), None);
                 assert!(picker.handle_key(&key(KeyCode::Enter)).is_none());
                 assert!(!picker.closed);
@@ -4512,7 +4696,7 @@ mod tests {
             } else {
                 picker.handle_key(&key(KeyCode::Down));
             }
-            assert!(picker.apply_search_results(&hits));
+            assert!(push_search(&mut picker, &hits));
             let action = picker.handle_key(&key(KeyCode::Enter)).unwrap();
             assert_eq!(action.session_id.as_deref(), Some("a"));
         }
@@ -4539,12 +4723,12 @@ mod tests {
             "items":[{"sessionId":id}]})
         };
         for reply in [&building, &results(1, "a"), &building] {
-            assert!(picker.apply_search_results(reply));
+            assert_eq!(push_search(&mut picker, reply), reply == &building);
             assert!(picker.handle_key(&key(KeyCode::Enter)).is_none());
             assert!(!picker.closed);
         }
-        assert!(picker.apply_search_results(&results(2, "b")));
-        assert!(!picker.apply_search_results(&results(1, "a")));
+        assert!(push_search(&mut picker, &results(2, "b")));
+        assert!(!push_search(&mut picker, &results(1, "a")));
         let action = picker.handle_key(&key(KeyCode::Enter)).unwrap();
         assert_eq!(action.session_id.as_deref(), Some("b"));
     }
@@ -5117,7 +5301,7 @@ mod tests {
                 {"sessionId": "x", "snippet": "needle in x"},
             ],
         });
-        assert!(picker.apply_search_results(&results));
+        assert!(push_search(&mut picker, &results));
         assert_eq!(
             picker.selected_session_id().as_deref(),
             Some("b"),

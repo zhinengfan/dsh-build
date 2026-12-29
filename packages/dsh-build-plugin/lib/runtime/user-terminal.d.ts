@@ -28,6 +28,7 @@ export declare class UserTerminalBridge {
     close(agent: Agent): Promise<boolean>;
     owns(info: WebTerminalInfo, session: Agent['session']): boolean;
     dispose(): Promise<void>;
+    activeSessionIds(): string[];
     private observeOwner;
     private release;
     private observeExit;

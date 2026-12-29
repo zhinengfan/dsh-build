@@ -6,7 +6,7 @@ import { deliveryAllowed, deliveryToken, retainInputDuringSwitch } from '../runt
 import { buildPermissionPresetsEvent, requestFileReferences, resolveCapability } from '../pickers.js';
 import { copyTextAndReport, pushCommandResult } from '../lifecycle.js';
 import { projectionFor, pushQueueSnapshot, registerQueuedMessage, submitTextViaLane } from '../runtime/queue-actions.js';
-import { observeSubmissionAcceptance, type SubmissionAcceptance, type SubmissionSource } from '../runtime/submission-receipt.js';
+import { deliverSubmission, observeSubmissionAcceptance, type SubmissionAcceptance, type SubmissionSource } from '../runtime/submission-receipt.js';
 import { SIDE_OPERATIONS } from '../commands/catalog.js';
 import { pushControlNew } from '../runtime/window-control.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
@@ -50,6 +50,7 @@ export function submitOrdinaryUserMessage(
   scope: 'queue' | 'steer' | undefined,
   files: readonly SelectedFile[] = [],
   source?: SubmissionSource,
+  admitted = agent ? state.submitLane.stopEpoch(agent) : 0,
 ): void {
   // `inputStopped` is NO LONGER a silent
   // drop — the 's blocker was exactly this return paired with
@@ -183,6 +184,7 @@ export function submitOrdinaryUserMessage(
             return;
           }
         }
+        let refusal = t('submit.expired');
         const submit = (content: unknown[], meta?: Record<string, unknown>) => {
             // (teardown/admission race): admission is the one async
             // window between enqueue and followup — teardown may have run
@@ -209,8 +211,11 @@ export function submitOrdinaryUserMessage(
             registerQueuedMessage(state, message, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
             const probe = observeSubmissionAcceptance(agent, message.id);
             try {
-              if (deliveryMode === 'steer') agent.steer(message);
-              else agent.followup(message);
+              if (!deliverSubmission(state, agent, admitted, deliveryMode, message)) {
+                projectionFor(state).forget(message.id);
+                refusal = t('submit.steer_expired');
+                return false;
+              }
               probe.accepted();
             } finally {
               acceptance = probe.acceptance();
@@ -222,7 +227,7 @@ export function submitOrdinaryUserMessage(
         if (images.length === 0) {
           const delivered = submit(text.trim() === '' ? [] : [{ type: 'text', text }]);
           emitComposerReceipt(receiptState, submissionId, true, delivered ? 'accepted' : 'not-accepted',
-            delivered ? undefined : t('submit.expired'), { submitted: delivered });
+            delivered ? undefined : refusal, { submitted: delivered });
           return;
         }
         if ((fileBlocks.length > 0 || source || state.sideParent) && typeof attachments?.saveImages !== 'function') {
@@ -267,7 +272,7 @@ export function submitOrdinaryUserMessage(
               notice: false,
             });
           } else {
-            rejectImage(outcome.reason);
+            rejectImage(outcome.kind === 'dropped' ? refusal : outcome.reason);
           }
         });
       },
@@ -302,7 +307,7 @@ export function submitOrdinaryUserMessage(
     return;
   }
   if (text.trim().length === 0) return;
-  submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source);
+  submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source, admitted);
 }
 
 /**
@@ -515,6 +520,10 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
         return true;
       }
       const token = deliveryToken(state);
+      const admitted = state.submitLane.stopEpoch(agent);
+      const mode = agent.status === 'running' ? 'steer' : 'queue';
+      const submitSteer = (text: string) =>
+        submitTextViaLane(state, agent, logger, text, mode, action.submissionId, undefined, admitted);
       const session = agent.session;
       const live = () => deliveryAllowed(state, token) && entry.handle.agent === agent && agent.session === session;
       // Strip only owned image anchors before command parsing so a command
@@ -537,7 +546,7 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
         const admission = carriesAttachments ? trackCommandAdmission(entry) : undefined;
         try {
           const outcome = await withCommandSubmission(session, action.submissionId, () =>
-            bridge.execute({ commands }, agent, line, carriesAttachments && !keepPresetImages ? async (signal) => {
+            bridge.execute({ commands, submitSteer }, agent, line, carriesAttachments && !keepPresetImages ? async (signal) => {
               if (!live()) throw new Error(t('submit.expired'));
               if (images.length > 0) {
                 const model = agent.model.current();
@@ -558,7 +567,9 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
               }
               if (!live()) throw new Error(t('submit.expired'));
               return items.sort((a, b) => a.order - b.order).map(item => item.attachment);
-            } : undefined, admission?.signal));
+            } : undefined, admission?.signal), action.values);
+          // The FIFO owns the receipt, including draft recovery on a late stop.
+          if (outcome.kind === 'submitted') return;
           if (outcome.kind === 'executed') {
             const rejected = outcome.outcome === 'error';
             if (keepPresetImages && !rejected && action.submissionId !== undefined) {
@@ -602,7 +613,7 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
           }
           if (outcome.kind === 'skill' || outcome.kind === 'not-a-command') {
             submitOrdinaryUserMessage(ctx, state, logger, agent, action.line, images, action.submissionId,
-              undefined, files);
+              undefined, files, undefined, admitted);
             return;
           }
           if (outcome.kind === 'skill-unavailable') {

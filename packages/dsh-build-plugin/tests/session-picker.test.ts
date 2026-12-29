@@ -10,7 +10,7 @@ import {
   persistedHeaderOf,
 } from '../src/session-picker.js';
 import { gatherRows, pickerObservation, pickerProjections } from './helpers/resume-picker.js';
-import { shellSearchFactsOf } from '../src/runtime/resume-search.js';
+import { hasShellRecord } from '../src/runtime/shell-exit.js';
 import { gatherClaimCandidates } from '../src/runtime/session-startup.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { RuntimeState } from '../src/runtime/state.js';
@@ -359,18 +359,18 @@ test('Shell 搜索只接受已结束的载体，不影响草稿结论', () => {
       },
     },
   };
-  assert.equal(shellSearchFactsOf([
+  assert.equal(hasShellRecord([
     { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [shell] } },
-  ]).length, 1, 'settled shell result remains searchable');
-  assert.equal(shellSearchFactsOf([
+  ]), true, 'settled shell protects a draft');
+  assert.equal(hasShellRecord([
     { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [{ id: 'p1', role: 'user', source: { kind: 'user' } }] } },
-  ]).length, 0, 'ordinary prompt is not a shell result');
-  assert.equal(shellSearchFactsOf([
+  ]), false, 'ordinary prompt is not a shell result');
+  assert.equal(hasShellRecord([
     { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [{ ...shell, id: 'shell-running', meta: { 'dsh-build/shell': { ...shell.meta['dsh-build/shell'], state: 'running' } } }] } },
-  ]).length, 0, 'running shell has no search result');
-  assert.equal(shellSearchFactsOf([
+  ]), false, 'running shell is not settled');
+  assert.equal(hasShellRecord([
     { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [{ ...shell, meta: {} }] } },
-  ]).length, 0, 'malformed metadata is not a shell result');
+  ]), false, 'malformed metadata is not a shell result');
 });
 
 test('仅含 Shell 的会话可显式恢复，自动接手排除它', async () => {

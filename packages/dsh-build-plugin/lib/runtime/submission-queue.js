@@ -137,6 +137,9 @@ export class SubmissionQueueProjection {
             summary: receipt.summary,
         }));
     }
+    pendingCount(agent, lane) {
+        return this.snapshot(agent, lane).filter(item => item.phase !== 'host-claimed').length;
+    }
     snapshot(agent, lane) {
         const items = [];
         const seen = new Set();

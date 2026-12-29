@@ -296,7 +296,7 @@ fn queue_panel_auto_opens_on_zero_to_n_edge_and_auto_closes_when_drained() {
     model.apply(&queue_snapshot(json!({ "items": [] })));
     assert!(!model.queue_open(), "auto-opened 面板随队列清空收起");
 
-    // 手动开过的面板（`Ctrl+;` 语义）在有条目时接管键盘。
+    // 打开空队列不预留下一条消息的键盘焦点。
     model.open_queue();
     assert!(
         !model.queue_has_keyboard(),
@@ -306,10 +306,9 @@ fn queue_panel_auto_opens_on_zero_to_n_edge_and_auto_closes_when_drained() {
         {"id": "b", "kind": "prompt", "state": "queued", "summary": "m2",
          "cancellable": true, "steerable": false}
     ]})));
-    assert!(
-        model.queue_has_keyboard(),
-        "Ctrl+; 主动接管后键盘归队列面板"
-    );
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    model.open_queue();
+    assert!(model.queue_has_keyboard(), "有待发项时显式聚焦才接管键盘");
 
     // 队列排空 → 面板收起 + 键盘释放，
     // 空壳面板与「↑↓ 选择 · e 编辑 · Ctrl+Enter 发送」提示条不再残留

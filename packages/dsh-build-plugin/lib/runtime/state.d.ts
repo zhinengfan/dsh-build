@@ -1,7 +1,7 @@
 import type { ThemeSetting } from "../config/theme.js";
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
-import type { AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
+import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { EventBatcher } from '../batcher.js';
 import type { SubmitLane } from '../runtime/submit-lane.js';
 import type { AgentTransitionCoordinator } from '../runtime/agent-transition.js';
@@ -162,7 +162,6 @@ export interface TeardownResult {
 }
 export interface RuntimeState {
     mcpDiagnostics?: import('./mcp-diagnostics.js').McpDiagnostics;
-    refreshDeliverables?: (agent: import('@deepseek-ai/dsh-agent').Agent) => void;
     presentEnabled?: boolean;
     /** Unset only before composition; retained through agent/session rebinds. */
     callbacks?: RuntimeCallbacks;
@@ -173,6 +172,11 @@ export interface RuntimeState {
      * exit with a different code while the first flush is still in flight.
      */
     teardownRun?: Promise<TeardownResult> | null;
+    quitConfirmation?: {
+        key: string;
+        expires: number;
+    };
+    exitRequested?: boolean;
     /** The one async bootstrap; teardown waits for it before coverage. */
     bootstrapRun?: Promise<void> | null;
     claimController?: AbortController;
@@ -284,13 +288,10 @@ export interface RuntimeState {
     resumePickerFrameRevision: number;
     /** `/resume` 打开寿命的后台刷新定时器（关闭/提交/重置时停止）。 */
     resumePickerWatch: ResumePickerWatch | null;
-    /**
-     * 正在进行的 `/resume` 全文搜索：query + revision + 取消句柄。新查询会
-     * abort 旧查询，旧结果因 (query, revision) 不匹配而被丢弃（stale drop）。
-     */
     resumeSearch: {
-        query: string;
-        revision: number;
+        queryRevision: number;
+        scopeRevision: number;
+        sourceFrameRevision: number;
         controller: AbortController;
     } | null;
     /**
@@ -337,6 +338,7 @@ export interface RuntimeState {
      * (DSH queues followups in call order).
      */
     submitLane: SubmitLane;
+    pendingQueueWake?: Agent;
     /** presentation metadata + Inbox/local-staging merge (never durable authority). */
     queueProjection: SubmissionQueueProjection;
     accountBalance?: import('./account-balance.js').AccountBalance;

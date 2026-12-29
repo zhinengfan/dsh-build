@@ -1,5 +1,6 @@
-import { inputIsClear, liveBlank, pickerReaders, storedBlank } from './resume-summary.js';
-import { shellSearchFactsOf } from './resume-search.js';
+import { inputIsClear, liveBlank, pickerReaders } from './resume-summary.js';
+import { hasShellRecord } from './shell-exit.js';
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence';
 import { catalogOf } from './session-catalog.js';
 import { composePreset } from './agent-preset.js';
 import { pushCommandResult } from '../lifecycle.js';
@@ -14,7 +15,7 @@ import { resolveSessionStartupEffective } from '../config/scopes.js';
 import { t } from '../i18n.js';
 import { loadWorkspaceSettings } from '../config/workspace.js';
 import { normalizeSessionStartupSection } from '../config/schema.js';
-import { claimCandidates, gatherPickerSnapshot, latestSessionTitle } from '../session-picker.js';
+import { claimCandidates, gatherPickerSnapshot, latestSessionTitle, persistedHeaderOf } from '../session-picker.js';
 import { GitInfoCache } from './git-info.js';
 import { claimDraft } from './draft-claim.js';
 import { activeHandleOf } from './state.js';
@@ -59,42 +60,57 @@ export function planStartupSession(options) {
     }
     return options.sessionStartup === 'claim' ? { kind: 'claim' } : { kind: 'create' };
 }
-// A blank session can still deliver input. Inspect the exact data we will
-// hand over, under its write lease, before creating or announcing an Agent.
+class DraftChanged extends Error {
+}
+/** The registry owns the write lease and unwinds an unpublished Agent on failure. */
 async function restoreCleanDraft(ctx, config, cwd, id, signal) {
     const sessionId = SessionId(id);
     const agents = ctx.get('agents');
-    const service = ctx.get('sessionData');
     const sessions = ctx.get('sessions');
-    if (!agents || !service || !sessions || sessions.get(sessionId) || archivedSessionIdsOf(ctx)?.has(id) !== false)
+    const registry = ctx.get('workspaceRegistry');
+    if (!agents || !sessions || !registry || sessions.get(sessionId)
+        || archivedSessionIdsOf(ctx)?.has(id) !== false)
         return;
-    const data = await service.open(sessionId, { mode: 'write', signal });
-    let handedOff = false;
+    const workspace = registry.resolveBySession(sessionId)?.id;
+    const preset = agentSetup(ctx, 'resume');
     try {
-        const { header } = data;
-        if (header.id !== sessionId || header.cwd !== cwd || header.origin === 'side' || header.origin === 'subagent')
-            return;
-        const events = await data.readEvents();
-        signal.throwIfAborted();
-        if (storedBlank(ctx, data) !== true || shellSearchFactsOf(events).length
-            || !inputIsClear(ctx, data, events))
-            return;
-        // Never inherit a concurrent owner's state or claim through a failed registry read.
-        if (sessions.get(sessionId) || archivedSessionIdsOf(ctx)?.has(id) !== false)
-            return;
-        const options = {
-            mode: 'restore', signal,
+        return await agents.resume({
+            resumeSessionId: sessionId,
             agentOptions: bootstrapSeedSelection(ctx.get('agentDefaultModel'), config),
-            setup: agentSetup(ctx, 'resume').setup,
-        };
-        signal.throwIfAborted();
-        handedOff = true;
-        return agents.createFromData(data, options);
+            signal,
+            async setup(agentCtx, agent) {
+                const prepared = await preset.setup(agentCtx, agent);
+                const { session } = agent;
+                const events = await session.readEvents();
+                signal.throwIfAborted();
+                if (events.some((event, index) => event.seq !== index)
+                    || hasShellRecord(events) || !inputIsClear(ctx, session.readonlyView(), events))
+                    throw new DraftChanged();
+                return {
+                    commit() {
+                        signal.throwIfAborted();
+                        const { header } = session;
+                        const boundary = agents.turnBoundaryOf(session);
+                        if (agent.id !== sessionId || session.id !== sessionId || header.id !== sessionId
+                            || sessions.get(sessionId) !== session || session.seq !== events.length
+                            || header.cwd !== cwd || header.origin !== undefined
+                            || archivedSessionIdsOf(ctx)?.has(id) !== false
+                            || registry.resolveBySession(sessionId)?.id !== workspace
+                            || liveBlank(ctx, session) !== true || boundary.openTurnStartSeq !== null
+                            || boundary.lastTurn !== 0 || boundary.lastStepBoundary !== null
+                            || agent.inbox.nextStep.length || agent.inbox.nextTurn.length)
+                            throw new DraftChanged();
+                        prepared?.commit();
+                    },
+                };
+            },
+        });
     }
-    finally {
-        // The registry owns the lease from createFromData on, including failure.
-        if (!handedOff)
-            await data.close();
+    catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof DraftChanged || error instanceof SessionAlreadyOwnedError)
+            return;
+        throw error;
     }
 }
 /** Explicit resume bypasses this path. Automatic startup tries each eligible
@@ -135,12 +151,13 @@ export async function gatherClaimCandidates(ctx, state, cwd, signal) {
         signal?.throwIfAborted();
         const gathered = await gatherPickerSnapshot({
             signal,
-            ...pickerReaders(ctx, catalog, opened, (id, summary, _facts, record) => {
+            ...pickerReaders(ctx, catalog, opened, (id, summary, record) => {
                 if (record && summary.inputClear && !summary.hasShell)
                     eligible.set(id, record);
             }),
             ...(archivedSessionIds === undefined ? {} : { archivedSessionIds }),
-            shouldRead: (row, record) => row.cwd === cwd && !row.archived && record?.formatStatus !== 'migration-required',
+            shouldRead: (row, record) => row.cwd === cwd && !row.archived && record !== undefined
+                && persistedHeaderOf(record)?.origin === undefined && record.formatStatus !== 'migration-required',
         });
         await catalog.flush();
         return claimCandidates(gathered.sessions, cwd).flatMap(row => {
@@ -271,7 +288,7 @@ function agentSetup(ctx, mode) {
         id: preset.id,
         setup: async (...args) => {
             installModelSelection(args[0]);
-            await preset.setup(...args);
+            return preset.setup(...args);
         },
     };
 }
@@ -283,7 +300,6 @@ export async function prepareAgentFork(ctx, config, source, at, origin) {
         throw new Error('agents service unavailable');
     const agentPreset = ctx.get('agentPresets')?.presetForSession(source) ?? source.header.agentPreset;
     const options = {
-        mode: 'create',
         agentOptions: bootstrapSeedSelection(ctx.get('agentDefaultModel'), config),
         setup: agentSetup(ctx, 'resume').setup,
     };
@@ -304,8 +320,7 @@ export async function attachForkWorkspace(ctx, source, child) {
             throw new Error(t('side.unavailable'));
         return;
     }
-    const workspaces = registry.list();
-    let workspace = workspaces.find(w => w.sessionIds.includes(source.id));
+    let workspace = registry.resolveBySession(source.id);
     if (!workspace && source.header.parentSession) {
         const query = ctx.get('sessionQuery');
         if (!query) {
@@ -315,7 +330,7 @@ export async function attachForkWorkspace(ctx, source, child) {
         }
         const lineage = await query.traceSession(source.id);
         for (const ancestor of lineage.ancestors) {
-            workspace = workspaces.find(w => w.sessionIds.includes(ancestor.header.id));
+            workspace = registry.resolveBySession(ancestor.header.id);
             if (workspace)
                 break;
         }
@@ -323,30 +338,20 @@ export async function attachForkWorkspace(ctx, source, child) {
     if (workspace && !workspace.sessionIds.includes(child.id))
         await workspace.attachSession(child.id);
 }
-export async function createOrResumeAgent(ctx, config, logger, resumeSessionId, strictResume = false) {
+export async function createOrResumeAgent(ctx, config, logger, resumeSessionId) {
     const agents = ctx.get('agents');
     if (agents === undefined) {
         throw new Error('agents service unavailable');
     }
-    // On resume, the host folds the Session Log's pending selection and last
-    // request. The profile default only supplies options for a session with
-    // neither, including a fresh session after a failed resume.
     const agentOptions = bootstrapSeedSelection(ctx.get('agentDefaultModel'), config);
     if (resumeSessionId !== undefined) {
-        try {
-            const handle = await agents.resume({
-                resumeSessionId: SessionId(resumeSessionId),
-                agentOptions,
-                setup: agentSetup(ctx, 'resume').setup,
-            });
-            logger.info(`[dsh-build-tui] resumed session ${resumeSessionId}`);
-            return handle;
-        }
-        catch (error) {
-            if (strictResume)
-                throw error;
-            logger.warn(`[dsh-build-tui] resume ${resumeSessionId} failed (${error instanceof Error ? error.message : String(error)}) — creating a fresh session`);
-        }
+        const handle = await agents.resume({
+            resumeSessionId: SessionId(resumeSessionId),
+            agentOptions,
+            setup: agentSetup(ctx, 'resume').setup,
+        });
+        logger.info(`[dsh-build-tui] resumed session ${resumeSessionId}`);
+        return handle;
     }
     const preset = agentSetup(ctx, 'new');
     return agents.create({
@@ -451,7 +456,7 @@ export function sessionResetEvent(sessionId, generation, options) {
     };
 }
 export { archivedSessionIdsOf, pinnedSessionIdsOf, pinnedSessionIdOrderOf, recordSessionOpened, recordSessionSeen, applySessionListBadges, perSessionLiveStatus, liveSessionsStatusOf, } from './session-badges.js';
-export { liveResumeSnapshot, resumePickerLifeRegistered, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, pushResumeSearchResults, runResumeSearch, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';
+export { liveResumeSnapshot, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';
 export { currentSessionCwdOf } from './state.js';
 export { pushControlNew, inputLockSeq } from './window-control.js';
 //# sourceMappingURL=session-startup.js.map
