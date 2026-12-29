@@ -2,6 +2,7 @@
 //!
 //! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
 
+import { createHash } from 'node:crypto';
 import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
@@ -95,8 +96,14 @@ function teardownSessions(state: RuntimeState): { sessions: Session[]; proven: b
   return { sessions: [...byId.values()], proven, reason };
 }
 
-// Include background and child agents. Never copy draft text, prompts or
-// shell output into a warning or the confirmation key.
+// Edits preserve the row ID. Bind confirmation to the current text and
+// attachment references without retaining their contents in the key.
+function queueSignature(items: readonly { id: string; content?: unknown; text?: string }[]): string {
+  const hash = createHash('sha256');
+  for (const item of items) hash.update(JSON.stringify([item.id, item.content, item.text]));
+  return hash.digest('hex');
+}
+
 export function confirmQuit(ctx: Context, state: RuntimeState, drafts: ExitDrafts = {}): boolean {
   const losses: string[] = [];
   const keys: [string, string, string[]][] = [];
@@ -110,15 +117,16 @@ export function confirmQuit(ctx: Context, state: RuntimeState, drafts: ExitDraft
     if (agent.status === 'running') add(agent.id, 'turn');
     const inbox = agent.inbox;
     if (!inbox) continue;
-    const pending = [...inbox.nextStep, ...inbox.nextTurn];
-    if (pending.length) add(agent.id, 'queue', pending.map(item => item.id));
+    if (inbox.nextStep.length || inbox.nextTurn.length) {
+      add(agent.id, 'queue', [queueSignature(inbox.nextStep), queueSignature(inbox.nextTurn)]);
+    }
   }
   const staged = state.submitLane.snapshot();
-  if (staged.length) add(state.activeSessionId ?? '', 'queue', staged.map(item => item.id));
+  if (staged.length) add(state.activeSessionId ?? '', 'queue', [queueSignature(staged)]);
   for (const id of drafts.draftSessions ?? []) add(id, 'draft');
   for (const [key, run] of state.inlineShells ?? []) add(run.sessionId, 'shell', [key]);
   for (const id of state.userTerminal?.activeSessionIds() ?? []) add(id, 'terminal');
-  const key = JSON.stringify([drafts.draftRevision, keys]);
+  const key = JSON.stringify([drafts.draftRevision, drafts.draftSignature, keys]);
   const now = Date.now();
   if (!losses.length || (state.quitConfirmation?.key === key && state.quitConfirmation.expires > now)) return true;
   state.quitConfirmation = { key, expires: now + 10_000 };

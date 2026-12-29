@@ -153,10 +153,12 @@ async function requestQueueWake(state: RuntimeState, logger: Logger, action: Sta
   try {
     if (state.submitLane.snapshot().length) await state.submitLane.whenIdle();
     const current = queueActionTarget(state, action);
-    if (!current.ok || current.agent !== agent || state.submitLane.stopEpoch(agent) !== stopEpoch) {
+    if (!current.ok || current.agent !== agent) {
       return rejectStaleQueueAction(state, logger, action);
     }
-    if (agent.status !== 'idle') {
+    if (state.submitLane.stopEpoch(agent) !== stopEpoch) {
+      pushCommandResult(state, t('queue.resume_stopped'), 'warning');
+    } else if (agent.status !== 'idle') {
       pushCommandResult(state, t('queue.resume_running'), 'warning');
     } else if (!agent.inbox.nextStep.some(isUserQueueRow) && !agent.inbox.nextTurn.some(isUserQueueRow)) {
       pushCommandResult(state, t('queue.resume_none'), 'warning');

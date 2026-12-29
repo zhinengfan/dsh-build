@@ -10,6 +10,9 @@
 //! 这里持有的是 composer 的瞬时副本与恢复队列，不是 Session Log 消息状态。
 
 use super::*;
+use std::collections::BTreeSet;
+use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::LazyLock;
 
 mod payload;
 mod restore;
@@ -186,36 +189,87 @@ pub(crate) enum SwitchDraft {
     Restore,
 }
 
-impl SubmissionRecovery {
-    /// Only pass owners to the quit check. The editor and its contents stay in Rust.
-    pub(crate) fn draft_sessions(&self, command: Option<&str>) -> Vec<String> {
-        let mut ids = self.session_drafts.keys().cloned().collect::<Vec<_>>();
-        ids.extend(self.stashed_drafts.keys().flatten().cloned());
-        ids.extend(
-            self.draft_restore
-                .iter()
-                .filter_map(|draft| draft.session_id.clone()),
-        );
-        for draft in self
-            .pending_text_submits
-            .iter()
-            .chain(&self.text_submit_restore)
-        {
-            if Some(draft.submission_id.as_str()) != command {
-                ids.extend(draft.session_id.clone());
-            }
-        }
-        for draft in &self.pending_image_submits {
-            if Some(draft.submission_id.as_str()) != command {
-                ids.extend(draft.session_id.clone());
-            }
-        }
-        for draft in &self.pending_shell_submits {
-            ids.extend(draft.session_id.clone());
-        }
-        ids
+// Only the owner list and a process-local change token cross the native boundary.
+static DRAFT_HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+#[derive(Default)]
+pub(super) struct QuitDrafts {
+    sessions: BTreeSet<String>,
+    changes: Vec<u64>,
+}
+
+impl QuitDrafts {
+    pub(super) fn add(&mut self, owner: &str, revision: impl Hash) {
+        self.sessions.insert(owner.to_owned());
+        self.changes.push(DRAFT_HASH.hash_one((owner, revision)));
     }
 
+    pub(super) fn collect(
+        &mut self,
+        model: &TimelineModel,
+        editor: &TextArea,
+        owner: Option<&str>,
+        command: Option<&str>,
+    ) {
+        let recovery = &model.recovery;
+        if let Some(id) = owner
+            && (!editor.text().is_empty() || !model.image_chips().is_empty())
+        {
+            let images = model
+                .image_chips()
+                .iter()
+                .map(|chip| (&chip.media_type, &chip.name, &chip.data_b64))
+                .collect::<Vec<_>>();
+            self.add(
+                id,
+                (
+                    model.is_side_pane,
+                    recovery.edit_revision(),
+                    editor.text(),
+                    images,
+                ),
+            );
+        }
+        for (id, draft) in &recovery.session_drafts {
+            self.add(id, ("session", &draft.text));
+        }
+        for (id, (revision, _)) in &recovery.stashed_drafts {
+            if let Some(id) = id.as_deref().or(owner) {
+                self.add(id, ("stash", revision));
+            }
+        }
+        for draft in &recovery.draft_restore {
+            if let Some(id) = draft.session_id.as_deref() {
+                self.add(id, ("restore", &draft.text));
+            }
+        }
+        // A side submission can precede its session binding. Its parent owns
+        // the warning until the receipt settles that particular submission.
+        let mut pending = |session: Option<&str>, submission: &str| {
+            if Some(submission) != command {
+                self.add(
+                    session.or(owner).unwrap_or(submission),
+                    ("pending", submission),
+                );
+            }
+        };
+        for draft in recovery
+            .pending_text_submits
+            .iter()
+            .chain(&recovery.text_submit_restore)
+        {
+            pending(draft.session_id.as_deref(), &draft.submission_id);
+        }
+        for draft in &recovery.pending_image_submits {
+            pending(draft.session_id.as_deref(), &draft.submission_id);
+        }
+        for draft in &recovery.pending_shell_submits {
+            pending(draft.session_id.as_deref(), &draft.submission_id);
+        }
+    }
+}
+
+impl SubmissionRecovery {
     fn record_text(&mut self, submission_id: String, text: String, session_id: Option<String>) {
         self.pending_text_submits.push(PendingTextSubmit {
             stash_revision: self
@@ -375,6 +429,36 @@ impl SubmissionRecovery {
 }
 
 impl TimelineModel {
+    pub(super) fn attach_exit_drafts(
+        &self,
+        textarea: &TextArea,
+        team: &team::TeamWorkspace,
+        action: &mut TuiAction,
+    ) {
+        let mut drafts = QuitDrafts::default();
+        drafts.collect(
+            self,
+            textarea,
+            self.session_id(),
+            action.submission_id.as_deref(),
+        );
+        self.side_chat.collect_quit_drafts(&mut drafts);
+        team.collect_quit_drafts(&mut drafts);
+        if drafts.sessions.is_empty() {
+            return;
+        }
+        let values = action.values.get_or_insert_with(Default::default);
+        if (!textarea.text().is_empty() || !self.image_chips().is_empty())
+            && let Some(revision) = self.recovery.edit_revision()
+        {
+            values.insert("draftRevision".into(), serde_json::json!(revision));
+        }
+        drafts.changes.sort_unstable();
+        let signature = format!("{:016x}", DRAFT_HASH.hash_one(&drafts.changes));
+        values.insert("draftSessions".into(), serde_json::json!(drafts.sessions));
+        values.insert("draftSignature".into(), signature.into());
+    }
+
     /// Snapshot the current editor context for a normal text submission.
     pub(crate) fn note_text_submit(&mut self, submission_id: String, text: String) {
         self.recovery

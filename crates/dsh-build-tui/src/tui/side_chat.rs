@@ -169,13 +169,11 @@ pub(crate) struct SideDrawer {
 }
 
 impl SideDrawer {
-    pub(crate) fn draft_sessions(&self, ids: &mut Vec<String>) {
+    pub(super) fn collect_quit_drafts(&self, drafts: &mut submission_recovery::QuitDrafts) {
         for (parent, view) in &self.views {
-            if !view.editor.text().is_empty() || !view.model.image_chips().is_empty() {
-                ids.push(view.model.session_id().unwrap_or(parent).to_owned());
-            }
-            ids.extend(view.model.recovery.draft_sessions(None));
-            view.team.draft_sessions(ids);
+            let owner = view.model.session_id().unwrap_or(parent);
+            drafts.collect(&view.model, &view.editor, Some(owner), None);
+            view.team.collect_quit_drafts(drafts);
         }
     }
 
@@ -586,6 +584,73 @@ impl SideDrawer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quit_values(root: &TimelineModel) -> serde_json::Value {
+        let mut action = TuiAction::quit();
+        root.attach_exit_drafts(
+            &TextArea::new(),
+            &team::TeamWorkspace::default(),
+            &mut action,
+        );
+        serde_json::json!(action.values)
+    }
+
+    #[test]
+    fn hidden_side_draft_edits_change_quit_confirmation_without_exposing_text() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.model.session_id = Some("child".into());
+        view.editor.set_text("private draft");
+        root.side_chat.views.insert("parent".into(), view);
+        assert!(!root.side_chat.is_open());
+        let before = quit_values(&root);
+        assert_eq!(before["draftSessions"], serde_json::json!(["child"]));
+        let open = PresentationEvent::new(
+            u32::MAX,
+            "side_open",
+            serde_json::json!({"parent":"parent","generation":1}),
+        );
+        root.side_chat.apply(&open, Some("parent"), Some(1), &[]);
+        root.side_chat.hide();
+        assert_eq!(before, quit_values(&root));
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.editor.set_text("private draft edited");
+        view.model.sync_composer_after_edit(&view.editor);
+        let after = quit_values(&root);
+        assert_ne!(after, before);
+        assert_eq!(after["draftSessions"], before["draftSessions"]);
+        assert!(!after.to_string().contains("private"));
+    }
+
+    #[test]
+    fn unbound_side_submissions_stay_with_the_parent_until_their_receipt() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.model
+            .note_text_submit("p1".into(), "private draft".into());
+        root.side_chat.views.insert("parent".into(), view);
+        let text = quit_values(&root);
+        assert_eq!(text["draftSessions"], serde_json::json!(["parent"]));
+        assert_eq!(text, quit_values(&root));
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.receipt(&serde_json::json!({
+            "submissionId":"p1", "receiptKind":"submission-receipt", "accepted":true
+        }));
+        assert!(quit_values(&root).is_null());
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.model.note_shell_submit(
+            "p2".into(),
+            "!private".into(),
+            "private".into(),
+            Vec::new(),
+            false,
+        );
+        let shell = quit_values(&root);
+        assert_eq!(shell["draftSessions"], text["draftSessions"]);
+        assert_ne!(shell, text);
+        assert_eq!(shell, quit_values(&root));
+        assert!(!shell.to_string().contains("private"));
+    }
 
     #[test]
     fn queue_refresh_updates_side_commands_with_the_receipt() {

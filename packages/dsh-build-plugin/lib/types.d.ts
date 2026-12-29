@@ -623,6 +623,7 @@ export type ConfigSaveScope = {
 export type ExitDrafts = {
     draftSessions?: string[];
     draftRevision?: number;
+    draftSignature?: string;
 };
 export type TuiAction = PaneAction & {
     sideWindow?: {

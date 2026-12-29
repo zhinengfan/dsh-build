@@ -113,6 +113,7 @@ const STRINGS = {
     'queue.stale_window': ["队列操作来自旧窗口，已忽略", "Queue action came from a stale window; ignored"],
     'queue.resume_none': ['没有等待继续的消息', 'No messages are waiting to resume.'],
     'queue.resume_running': ['当前回合还未结束', 'The current turn has not ended.'],
+    'queue.resume_stopped': ['已再次停止，按 r 可继续', 'Stopped again. Press r to resume.'],
     'queue.resume_failed': ['继续请求失败，请核对队列', 'Resume request failed. Check the queue.'],
     'submit.steer_expired': ['本轮已停止，请重新确认插话', 'This turn stopped. Confirm the steer again.'],
     'queue.clear_done': ["已清空 {n} 项未发送消息", "Cleared {n} unclaimed queued message(s)"],

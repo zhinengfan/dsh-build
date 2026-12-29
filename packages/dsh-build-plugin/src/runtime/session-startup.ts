@@ -19,7 +19,7 @@ import { resolveSessionStartupEffective } from '../config/scopes.js';
 import { t } from '../i18n.js';
 import { loadWorkspaceSettings } from '../config/workspace.js';
 import { normalizeSessionStartupSection, type SessionStartupLayer, type SessionStartupSetting } from '../config/schema.js';
-import { claimCandidates, gatherPickerSnapshot, latestSessionTitle, type PersistedSessionRecord } from '../session-picker.js';
+import { claimCandidates, gatherPickerSnapshot, latestSessionTitle, persistedHeaderOf, type PersistedSessionRecord } from '../session-picker.js';
 import { GitInfoCache } from './git-info.js';
 import { claimDraft } from './draft-claim.js';
 import type { SessionQuerySurface } from './work-surfaces.js';
@@ -190,7 +190,8 @@ export async function gatherClaimCandidates(
       }),
       ...(archivedSessionIds === undefined ? {} : { archivedSessionIds }),
       shouldRead: (row, record) =>
-        row.cwd === cwd && !row.archived && record?.header?.origin === undefined && record?.formatStatus !== 'migration-required',
+        row.cwd === cwd && !row.archived && record !== undefined
+        && persistedHeaderOf(record)?.origin === undefined && record.formatStatus !== 'migration-required',
     });
     await catalog.flush();
     return claimCandidates(gathered.sessions, cwd).flatMap(row => {

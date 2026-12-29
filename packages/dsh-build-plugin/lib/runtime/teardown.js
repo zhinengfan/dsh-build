@@ -1,6 +1,7 @@
 //! 单一有序退出链与 fatal 入口关闭。
 //!
 //! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
+import { createHash } from 'node:crypto';
 import { Context } from '@deepseek-ai/cordis';
 import { name } from '../identity.js';
 import { t } from '../i18n.js';
@@ -87,8 +88,14 @@ function teardownSessions(state) {
         proven = true;
     return { sessions: [...byId.values()], proven, reason };
 }
-// Include background and child agents. Never copy draft text, prompts or
-// shell output into a warning or the confirmation key.
+// Edits preserve the row ID. Bind confirmation to the current text and
+// attachment references without retaining their contents in the key.
+function queueSignature(items) {
+    const hash = createHash('sha256');
+    for (const item of items)
+        hash.update(JSON.stringify([item.id, item.content, item.text]));
+    return hash.digest('hex');
+}
 export function confirmQuit(ctx, state, drafts = {}) {
     const losses = [];
     const keys = [];
@@ -105,20 +112,20 @@ export function confirmQuit(ctx, state, drafts = {}) {
         const inbox = agent.inbox;
         if (!inbox)
             continue;
-        const pending = [...inbox.nextStep, ...inbox.nextTurn];
-        if (pending.length)
-            add(agent.id, 'queue', pending.map(item => item.id));
+        if (inbox.nextStep.length || inbox.nextTurn.length) {
+            add(agent.id, 'queue', [queueSignature(inbox.nextStep), queueSignature(inbox.nextTurn)]);
+        }
     }
     const staged = state.submitLane.snapshot();
     if (staged.length)
-        add(state.activeSessionId ?? '', 'queue', staged.map(item => item.id));
+        add(state.activeSessionId ?? '', 'queue', [queueSignature(staged)]);
     for (const id of drafts.draftSessions ?? [])
         add(id, 'draft');
     for (const [key, run] of state.inlineShells ?? [])
         add(run.sessionId, 'shell', [key]);
     for (const id of state.userTerminal?.activeSessionIds() ?? [])
         add(id, 'terminal');
-    const key = JSON.stringify([drafts.draftRevision, keys]);
+    const key = JSON.stringify([drafts.draftRevision, drafts.draftSignature, keys]);
     const now = Date.now();
     if (!losses.length || (state.quitConfirmation?.key === key && state.quitConfirmation.expires > now))
         return true;

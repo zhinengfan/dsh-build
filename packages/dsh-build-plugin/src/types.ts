@@ -696,7 +696,7 @@ export type ConfigSaveScope = {
   pendingFrom?: number;
 };
 
-export type ExitDrafts = { draftSessions?: string[]; draftRevision?: number };
+export type ExitDrafts = { draftSessions?: string[]; draftRevision?: number; draftSignature?: string };
 
 export type TuiAction = PaneAction & { sideWindow?: { parent: string; generation: number; child?: string } };
 

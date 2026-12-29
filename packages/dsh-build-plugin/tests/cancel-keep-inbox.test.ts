@@ -71,7 +71,7 @@ test('仅有下一步输入仍可继续，空队、只有上下文或未结束�
 
 test('准备慢项时合并继续请求，交接前重查实例、停止代次、窗口、真实队列', async () => {
   for (const change of ['none', 'agent', 'generation', 'empty', 'stop', 'disposed'] as const) {
-    const { agent, state, act, calls } = harness();
+    const { agent, state, act, calls, events } = harness();
     agent.status = 'idle';
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -87,5 +87,10 @@ test('准备慢项时合并继续请求，交接前重查实例、停止代次�
     release();
     await state.submitLane.whenIdle();
     assert.equal(calls.filter(call => call === 'wake').length, change === 'none' ? 1 : 0, change);
+    if (change === 'stop' || change === 'generation') {
+      const expected = change === 'stop' ? '已再次停止，按 r 可继续' : '队列操作来自旧窗口，已忽略';
+      assert.ok(events.some(event => event.kind === 'command_result'
+        && (event.payload as { text: string }).text === expected), change);
+    }
   }
 });

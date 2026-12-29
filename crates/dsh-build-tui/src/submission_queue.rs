@@ -92,15 +92,22 @@ impl SubmissionQueueItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum QueuePanel {
+    #[default]
+    Closed,
+    /// Auto-opened or blurred. Close when the last active row leaves.
+    Auto,
+    /// An explicitly opened panel can keep receipts without keeping focus.
+    Visible,
+    Focused,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubmissionQueue {
     items: Vec<SubmissionQueueItem>,
-    open: bool,
+    panel: QueuePanel,
     selected: usize,
-    /// the pane was auto-opened by the 0→N edge and never touched
-    /// by the user — the auto-close rule may reclaim it. Any key routed to the
-    /// pane clears the flag (Tasks auto-open pattern, work_surfaces).
-    auto_opened: bool,
     hover: Option<QueueHover>,
     menu: Option<QueueActionMenu>,
     /// A slow submission can reach the Inbox after turn/end. Keep this reason
@@ -139,12 +146,21 @@ impl SubmissionQueue {
             .filter_map(parse_item)
             .collect();
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
-        self.open |= open;
-        // 显式打开（`/queue`）是用户动作：清掉 0→N 自动弹出留下的 visible-only
-        // 标记，让 `has_keyboard` 成立（修复：自动弹出后 `/queue`
-        // 曾只打印「已打开」而无键盘所有权）。普通快照（open=false）不清。
-        if open && !self.items.is_empty() {
-            self.auto_opened = false;
+        if self.items.is_empty() {
+            self.close();
+            return;
+        }
+        if open {
+            self.open();
+        } else if self.active_len() == 0 {
+            match self.panel {
+                QueuePanel::Auto => self.close(),
+                QueuePanel::Focused => {
+                    self.panel = QueuePanel::Visible;
+                    self.menu = None;
+                }
+                QueuePanel::Closed | QueuePanel::Visible => {}
+            }
         }
         // A vanished row invalidates its hover/menu target immediately; acting
         // on the painted rect afterwards must not fall through to another row.
@@ -157,20 +173,6 @@ impl SubmissionQueue {
             && !self.items.iter().any(|item| item.id == menu.id)
         {
             self.menu = None;
-        }
-        // A pane the 0→N edge opened only ever accompanied real work. Once the
-        // last real row is gone (delivered/handed off) it closes again, so a
-        // claim receipt never leaves an auto-opened overlay on screen. A pane
-        // the user opened explicitly keeps showing the receipt.
-        if self.auto_opened && self.active_len() == 0 {
-            self.close();
-        }
-        // 队列清空 → 面板一律收起（R-fix， #4a-4：排空后
-        // 空壳面板与「↑↓ 选择 · e 编辑」提示条残留——面板的选中/编辑/直发
-        // 键位全部失去作用对象，空队列即无键盘可言；旧逻辑只收 auto-opened
-        // 面板，用户开过/触碰过的面板排空后留下死壳 + 过期提示）。
-        if self.items.is_empty() && self.open {
-            self.close();
         }
     }
 
@@ -190,42 +192,39 @@ impl SubmissionQueue {
     }
 
     pub fn auto_open_edge(&mut self, before_active: usize) {
-        if before_active == 0 && self.active_len() > 0 && !self.open {
-            self.open = true;
-            self.auto_opened = true;
+        if before_active == 0 && !self.is_open() && self.active_len() > 0 {
+            self.panel = QueuePanel::Auto;
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.panel != QueuePanel::Closed
     }
 
-    /// A receipt can remain visible after the last claim. It has no actions
-    /// and must let the composer handle the next key immediately.
     pub fn has_keyboard(&self) -> bool {
-        self.open && !self.auto_opened && self.active_len() > 0
+        self.panel == QueuePanel::Focused
     }
 
     pub fn open(&mut self) {
-        self.open = true;
-        self.auto_opened = false;
+        self.panel = if self.active_len() > 0 {
+            QueuePanel::Focused
+        } else {
+            QueuePanel::Visible
+        };
         self.menu = None;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
     }
 
-    /// 队列编辑回装期间把已开面板降为 visible-only
-    /// （键盘归还 composer；Grok enter_queue_edit 的 set_active_pane(Prompt)
-    /// 同义）。auto_opened=true 同时恢复「未触碰即可自动收起」资格。
+    /// Return the keyboard to the composer and restore auto-close on drain.
     pub fn make_visible_only(&mut self) {
-        if self.open {
-            self.auto_opened = true;
+        if self.is_open() {
+            self.panel = QueuePanel::Auto;
         }
         self.menu = None;
     }
 
     pub fn close(&mut self) {
-        self.open = false;
-        self.auto_opened = false;
+        self.panel = QueuePanel::Closed;
         self.menu = None;
         self.hover = None;
     }
@@ -451,9 +450,13 @@ impl SubmissionQueue {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Option<TuiAction> {
-        // Any key reaching the pane is a user action: it is no longer a
-        // system-opened-and-never-touched pane (auto-close no longer applies).
-        self.auto_opened = false;
+        if self.items.is_empty() {
+            self.close();
+            return None;
+        }
+        if !self.has_keyboard() {
+            return None;
+        }
         if self.menu.is_some() {
             match (key.code, key.modifiers) {
                 // Esc/Tab both return the keyboard in one press; the queue
@@ -486,16 +489,7 @@ impl SubmissionQueue {
             }
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE) => {
-                if self.items.is_empty() {
-                    self.close();
-                } else {
-                    self.make_visible_only();
-                }
-            }
-            // Esc/Tab both hand the keyboard back to the composer. Tab keeps
-            // the pane visible (Grok dock affordance); Esc hides it.
-            (KeyCode::Tab, KeyModifiers::NONE) => self.make_visible_only(),
+            (KeyCode::Esc | KeyCode::Tab, KeyModifiers::NONE) => self.make_visible_only(),
             (KeyCode::Char('r'), KeyModifiers::NONE) if self.pause().is_some() => {
                 return Some(TuiAction::queue_resume_unclaimed());
             }
@@ -608,7 +602,7 @@ impl SubmissionQueue {
     /// 滚动；宽度感知（右对齐按钮链沿用 `render_lines_with` 同一路径）。
     pub fn dock_lines(&mut self, height: usize, width: usize) -> Vec<Line<'static>> {
         self.painted.clear();
-        if !self.open || self.items.is_empty() {
+        if !self.is_open() || self.items.is_empty() {
             return Vec::new();
         }
         // the pause strip owns one row of the budget; the row window
@@ -1141,8 +1135,7 @@ impl SubmissionQueue {
 
     fn focus_row(&mut self, id: &str) {
         if let Some(index) = self.items.iter().position(|item| item.id == id) {
-            self.open = true;
-            self.auto_opened = false;
+            self.open();
             self.selected = index;
         }
     }
@@ -1170,7 +1163,7 @@ impl SubmissionQueue {
         kind: MouseEventKind,
         target: Option<QueueHover>,
     ) -> QueueMouse {
-        if !self.open || self.items.is_empty() {
+        if !self.is_open() || self.items.is_empty() {
             return QueueMouse::default();
         }
         match kind {
@@ -1275,7 +1268,7 @@ impl SubmissionQueue {
                             .find(|row| row.item_id.as_deref() == Some(id.as_str()))
                             .and_then(|row| row.rect.map(|rect| rect.width as usize))
                             .is_some_and(Self::compact_at);
-                        if compact || was_selected {
+                        if self.has_keyboard() && (compact || was_selected) {
                             self.open_menu(&id);
                         }
                         QueueMouse {

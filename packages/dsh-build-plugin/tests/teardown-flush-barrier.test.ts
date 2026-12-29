@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { PresentationEvent } from '../src/types.js';
 import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
-import { bindHostShutdown, teardown } from '../src/runtime/teardown.js';
+import { bindHostShutdown, confirmQuit, teardown } from '../src/runtime/teardown.js';
 import { requestQuit } from '../src/pickers.js';
 import { handleTerminalAction } from '../src/actions/surfaces.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
@@ -635,6 +635,57 @@ test('normal quit keeps the window until losses in every session are confirmed u
   requestQuit(root, state, logger);
   await state.teardownRun;
   assert.deepEqual(order, ['shell', 'cancel', 'flush', 'release', 'terminal', 'exit-0']);
+});
+
+test('editing queued text or replacing an attachment under the same id invalidates quit', (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const text = { type: 'text', text: 'private content' };
+  const file = { type: 'file', attachment: { attachmentId: 'private attachment' } };
+  const inbox = { nextTurn: [{ id: 'q1', content: [text, file] }], nextStep: [] };
+  root.provide('agents', { list: () => [{ id: 'child', status: 'idle', inbox }] });
+  const state = stateOf({});
+  assert.equal(confirmQuit(root, state), false);
+  t.mock.timers.tick(9_999);
+  text.text = 'private revision';
+  assert.equal(confirmQuit(root, state), false);
+  file.attachment.attachmentId = 'private replacement';
+  assert.equal(confirmQuit(root, state), false);
+  assert.doesNotMatch(JSON.stringify(state.quitConfirmation), /private/);
+  assert.equal(confirmQuit(root, state), true);
+  t.mock.timers.tick(10_000);
+  assert.equal(confirmQuit(root, state), false);
+});
+
+test('editing an admitted prompt in its original lane slot requires a fresh quit warning', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const state = stateOf({});
+  state.submitLane.enqueue(() => true, () => {}, error => assert.fail(String(error)), undefined,
+    { id: 'q1', text: 'private draft' });
+  assert.equal(confirmQuit(root, state), false);
+  assert.equal(state.submitLane.editText('q1', 'private change'), true);
+  assert.equal(confirmQuit(root, state), false);
+  assert.doesNotMatch(JSON.stringify(state.quitConfirmation), /private/);
+  assert.equal(confirmQuit(root, state), true);
+  await state.submitLane.whenIdle();
+});
+
+test('draft changes under one owner invalidate confirmation inside and outside the quit window', (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const state = stateOf({});
+  const drafts = { draftSessions: ['parent'], draftSignature: 'first' };
+  assert.equal(confirmQuit(root, state, drafts), false);
+  t.mock.timers.tick(9_999);
+  drafts.draftSignature = 'edited';
+  assert.equal(confirmQuit(root, state, drafts), false);
+  t.mock.timers.tick(1);
+  assert.equal(confirmQuit(root, state, drafts), true);
+  t.mock.timers.tick(9_999);
+  assert.equal(confirmQuit(root, state, drafts), false);
 });
 
 test('a failed peripheral cleanup cannot strand the terminal or a running search', async () => {

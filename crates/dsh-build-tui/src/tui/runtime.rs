@@ -892,28 +892,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 && matches!(action.r#type.as_str(), "quit" | "command-submit")
                 && let TuiMode::Chat(model) = &mode
             {
-                let mut ids = model
-                    .recovery
-                    .draft_sessions(action.submission_id.as_deref());
-                if !textarea.text().is_empty() || !model.image_chips().is_empty() {
-                    ids.extend(model.session_id().map(str::to_owned));
-                    if let Some(revision) = model.recovery.edit_revision() {
-                        action
-                            .values
-                            .get_or_insert_with(Default::default)
-                            .insert("draftRevision".into(), serde_json::json!(revision));
-                    }
-                }
-                model.side_chat.draft_sessions(&mut ids);
-                team.draft_sessions(&mut ids);
-                if !ids.is_empty() {
-                    ids.sort_unstable();
-                    ids.dedup();
-                    action
-                        .values
-                        .get_or_insert_with(Default::default)
-                        .insert("draftSessions".into(), serde_json::json!(ids));
-                }
+                model.attach_exit_drafts(&textarea, &team, &mut action);
             }
             if !forwarder.forward(action.clone()) {
                 // TSFN queue-full: retain the failed action AND every action

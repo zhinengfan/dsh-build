@@ -227,13 +227,14 @@ test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.updat
 
 function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn' | 'unknown'
     | 'next-step' | 'next-turn' | 'checkpoint' | 'restore-failed' | 'binding' | 'unavailable' | 'late'
-    | 'claimed' | 'incomplete' | 'open' | 'busy' | 'preset' | 'archive-after-setup' | (() => void)) {
+    | 'claimed' | 'incomplete' | 'open' | 'busy' | 'preset' | 'archive-after-setup' | 'flat-rewind' | (() => void)) {
   const calls: string[] = [];
   const leases: string[] = [];
   const cwd = '/repo';
   const draftHeader = {
     version: 3,
     id: 'session-draft',
+    ...(change === 'flat-rewind' ? { origin: 'rewind' } : {}),
     createdAt: 1000,
     isSeeded: false,
     cwd,
@@ -300,7 +301,8 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
       }
       if (name === 'sessionPersistence') {
         const record = { header: draftHeader, revision: 'r', sizeBytes: 3 };
-        return { list: async () => [record], stat: async () => change === 'revision' ? { ...record, revision: 'new' } : record };
+        const listed = change === 'flat-rewind' ? { ...draftHeader, revision: 'r', sizeBytes: 3 } : record;
+        return { list: async () => [listed], stat: async () => change === 'revision' ? { ...record, revision: 'new' } : record };
       }
       if (name === 'workspaceRegistry') {
         return {
@@ -327,6 +329,14 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
   } as unknown as Context;
   return { ctx, calls, handle, cwd, leases };
 }
+
+test('claimOrCreateAgent：扁平记录中带 origin 的草稿不会取得写租约', async () => {
+  const { ctx, calls, cwd, leases } = claimHarness('flat-rewind');
+  await claimOrCreateAgent(ctx, config, stateStub(), loggerStub().logger, cwd, 'claim');
+  assert.deepEqual(leases, []);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /^create:/);
+});
 
 test('claimOrCreateAgent：claim 认领最久未用的空草稿（不新建）', async () => {
   const { ctx, calls, handle, cwd } = claimHarness();
