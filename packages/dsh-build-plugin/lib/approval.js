@@ -1,49 +1,68 @@
-/** One answerer per agent; keyed by callId (fallback: toolName). */
+import { bindRequest, matchesRequest, requestControl } from './runtime/window-control.js';
+/** The host never hands the approval/asked audit ID to this waterfall.
+ * Even repeated calls without a callId have distinct callbacks and signals. */
 export class ApprovalAnswerer {
+    owner;
+    push;
     pending = new Map();
-    /** Key shared with the TUI approval node (callId ?? toolName). */
-    static keyOf(callId, toolName) {
-        return callId !== undefined && callId.length > 0 ? callId : toolName;
+    constructor(owner, push) {
+        this.owner = owner;
+        this.push = push;
     }
-    /**
-     * Register the agent-scoped answerer. Returns the disposer (removed on
-     * teardown / fiber unload via the agent-scoped ctx).
-     */
     install(agent) {
-        return agent.ctx.on('approval/request', (req, _next) => new Promise((resolve) => {
-            const key = ApprovalAnswerer.keyOf(req.callId, req.toolName);
-            this.pending.set(key, { resolve });
-            req.signal?.addEventListener('abort', () => {
-                if (this.pending.delete(key))
-                    resolve('cancelled');
-            }, { once: true });
-        }));
+        return agent.ctx.on('approval/request', (request, next) => {
+            if (request.agent !== agent || agent.session.id !== this.owner.sessionId)
+                return next();
+            const { toolName, callId, reason, displayReason, signal } = request;
+            if (signal?.aborted)
+                return Promise.resolve('cancelled');
+            const binding = bindRequest(this.owner, 'approval', callId);
+            const event = requestControl('approval_request', binding, {
+                toolName, ...(reason === undefined ? {} : { reason }),
+                ...(displayReason && { displayReason: {
+                        en: displayReason.en, ...(displayReason.zh === undefined ? {} : { zh: displayReason.zh }),
+                    } }),
+            });
+            return new Promise((resolve) => {
+                const withdraw = () => finish('cancelled');
+                const finish = (outcome) => {
+                    if (!this.pending.delete(binding.requestId))
+                        return;
+                    signal?.removeEventListener('abort', withdraw);
+                    resolve(outcome);
+                    this.push(requestControl('approval_decided', binding, { outcome }));
+                };
+                this.pending.set(binding.requestId, { binding, event, finish });
+                signal?.addEventListener('abort', withdraw, { once: true });
+                try {
+                    this.push(event);
+                }
+                catch {
+                    finish('unavailable');
+                }
+            });
+        });
     }
-    /** The user answered: resolve the pending runtime request (if any). */
-    decide(key, outcome) {
-        const pending = this.pending.get(key);
-        if (pending === undefined)
+    decide(action) {
+        const pending = this.pending.get(action.requestId);
+        if (!pending || !matchesRequest(pending.binding, action))
             return false;
-        this.pending.delete(key);
-        pending.resolve(outcome);
+        pending.finish(action.type === 'approve' ? 'allowed-once' : 'rejected');
         return true;
     }
-    /** Unresolved request count (resume guard data source). */
+    repushPending() {
+        for (const { event } of this.pending.values())
+            this.push(event);
+    }
     pendingCount() {
         return this.pending.size;
     }
-    /**
-     * 未决审批 key 全量枚举 —— 「零永久搁置」的可核查面（
-     * 审批半：切走后表项必须仍可枚举、可被 decide 命中）。只读；顺序 = 登记
-     * 序（Map 插入序），不作合同。 */
     pendingKeys() {
         return [...this.pending.keys()];
     }
-    /** Abort every pending request (teardown): resolves `'cancelled'`. */
     clear() {
-        for (const { resolve } of this.pending.values())
-            resolve('cancelled');
-        this.pending.clear();
+        for (const pending of this.pending.values())
+            pending.finish('cancelled');
     }
 }
 //# sourceMappingURL=approval.js.map

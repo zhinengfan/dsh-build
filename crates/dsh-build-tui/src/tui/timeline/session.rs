@@ -259,49 +259,12 @@ impl TimelineModel {
         &mut self,
         ev: &PresentationEvent,
         mutation: Option<&PresentationMutation>,
-        render_minimal: bool,
-        _durable: bool,
     ) -> bool {
-        let _ = ev;
         match mutation {
-            None if ev.kind == kind::QUESTION => {
-                // Control event from the ctx.userQuestions bridge.
-                if let Some(mut question) = PendingQuestion::from_payload(&ev.payload) {
-                    let is_plan_review = question.review.is_some();
-                    if is_plan_review
-                        && self
-                            .questions
-                            .iter()
-                            .any(|pending| pending.request_id == question.request_id)
-                    {
-                        return true;
-                    }
-                    self.restore_plan_review(&mut question);
-                    // One active question request at a time in practice.
-                    self.questions.retain(|q| !q.is_answered());
-                    if let Some(previous) = self.questions.last_mut() {
-                        previous.paste_target = None;
-                    }
-                    self.questions.push(question);
-                    // 同 ApprovalRequest——新问题即新键盘所有权。
-                    self.reset_blocking_park();
-                    // The host tool already holds the live frontier for a
-                    // Its re-push can precede the historical log.
-                    if render_minimal && !is_plan_review {
-                        self.block_frontier();
-                    }
-                }
-                true
-            }
-            None if ev.kind == kind::PLAN_REVIEW_SETTLED => {
-                if let Some(request_id) = ev.payload.get("requestId").and_then(|id| id.as_str()) {
-                    self.settle_plan_review(request_id);
-                }
-                true
-            }
             None if ev.kind == kind::SESSION_RESET => {
                 let previous_session = self.session_id.clone();
                 let previous_generation = self.generation;
+                let leaving_review = self.has_plan_review();
                 // Unit 5B: the real hydration for the previewed window has
                 // arrived. The reset replaces the optimistic rows wholesale;
                 // do not treat the frame as a rollback of the preview.
@@ -315,6 +278,14 @@ impl TimelineModel {
                 self.reset_session_projection();
                 self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 self.generation = ev.payload.get("generation").and_then(|v| v.as_u64());
+                if leaving_review
+                    && previous_session != self.session_id
+                    && let Some(id) = &previous_session
+                {
+                    self.set_transient_notice(
+                        tw!(k::PLAN_REVIEW_AWAY, "id" => crate::selection::truncate(id, 16)),
+                    );
+                }
                 if previous_session != self.session_id || previous_generation != self.generation {
                     self.config_saves = Default::default();
                 }
@@ -687,10 +658,6 @@ impl TimelineModel {
     /// The already-settled prefix remains in native scrollback; only events
     /// from the reported gap onward are projected again.
     pub fn apply_resync_snapshot(&mut self, events: &[PresentationEvent]) {
-        // resync 是一次重建——replay 之前的
-        // park 标志描述的卡片可能根本不在快照路径上；先摘掉，replay 内的
-        // ApprovalRequest/question 自会重新建立键盘所有权（新卡即新所有权）。
-        //
         // resync suffix semantics (NOT a clear-and-rebuild): the snapshot
         // the host sends back is the authoritative missing suffix (events at
         // and after `replay_from_seq`), not the full session. The model has
@@ -706,7 +673,6 @@ impl TimelineModel {
         //       gap (the dedup set is gone, the pending would re-push).
         // So we ONLY replay the missing suffix — the existing state already
         // encodes every event the snapshot doesn't carry.
-        self.reset_blocking_park();
         for event in events {
             self.apply(event);
         }
@@ -742,11 +708,13 @@ impl TimelineModel {
             .is_some_and(|(old, new)| old != new);
         if same_id && !reopened {
             // First authoritative bind following a preview or a new side drawer.
-            if self.instance.is_none() {
+            if self.instance.is_none() && instance.is_some() {
+                self.clear_interactions();
                 self.instance = instance.map(str::to_owned);
             }
             return;
         }
+        self.clear_interactions();
         self.instance = instance.map(str::to_owned);
         self.side_chat.hide();
         self.user_terminal.reset();
@@ -847,9 +815,7 @@ impl TimelineModel {
         self.minimal_unfinished_card_ids.clear();
 
         // Approval / questions / retry.
-        self.approvals.clear();
-        self.stash_plan_reviews();
-        self.questions.clear();
+        self.clear_interactions();
         self.retry = RetryState::default();
 
         // Turn/step tracking and watermark.
@@ -994,7 +960,6 @@ impl TimelineModel {
 
         // Esc arms and blocking state.
         self.quit_confirm_armed = None;
-        self.blocking_parked = false;
 
         // state belongs to the OLD session.
         self.cancelling = false;

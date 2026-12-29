@@ -1,78 +1,75 @@
-/**
- * dsh-build — approval answerer (Reference/02 / dsh-api-surface).
- *
- * Registers a waterfall answerer for the EXACT agent's `approval/request`
- * events (agent-scoped listener; other agents' requests never reach it). The
- * durable `approval/asked` session event already drives the TUI's pending
- * approval node — this bridge only resolves the runtime waterfall promise
- * when the user answers (y/n keys → `approve`/`deny` actions) or the request
- * signal aborts (`'cancelled'`, e.g. user Ctrl+C). Never calls `next()` for
- * our own agent's requests (we own the answer); fail-closed semantics remain
- * DSH's (`'unavailable'` when nobody answers).
- */
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval';
+import { bindRequest, matchesRequest, requestControl } from './runtime/window-control.js';
+import type { EntryAddress, PresentationEvent, RequestBinding, TuiAction } from './types.js';
 
-interface PendingAnswer {
-  resolve: (outcome: ApprovalOutcome) => void;
+interface PendingApproval {
+  binding: RequestBinding;
+  event: PresentationEvent;
+  finish(outcome: ApprovalOutcome): void;
 }
 
-/** One answerer per agent; keyed by callId (fallback: toolName). */
+/** The host never hands the approval/asked audit ID to this waterfall.
+ * Even repeated calls without a callId have distinct callbacks and signals. */
 export class ApprovalAnswerer {
-  private readonly pending = new Map<string, PendingAnswer>();
+  private readonly pending = new Map<string, PendingApproval>();
 
-  /** Key shared with the TUI approval node (callId ?? toolName). */
-  static keyOf(callId: string | undefined, toolName: string): string {
-    return callId !== undefined && callId.length > 0 ? callId : toolName;
-  }
+  constructor(
+    private readonly owner: EntryAddress,
+    private readonly push: (event: PresentationEvent) => void,
+  ) {}
 
-  /**
-   * Register the agent-scoped answerer. Returns the disposer (removed on
-   * teardown / fiber unload via the agent-scoped ctx).
-   */
   install(agent: Agent): () => void {
-    return agent.ctx.on(
-      'approval/request',
-      (req, _next) =>
-        new Promise<ApprovalOutcome>((resolve) => {
-          const key = ApprovalAnswerer.keyOf(req.callId, req.toolName);
-          this.pending.set(key, { resolve });
-          req.signal?.addEventListener(
-            'abort',
-            () => {
-              if (this.pending.delete(key)) resolve('cancelled');
-            },
-            { once: true },
-          );
-        }),
-    );
+    return agent.ctx.on('approval/request', (request, next) => {
+      if (request.agent !== agent || agent.session.id !== this.owner.sessionId) return next();
+      const { toolName, callId, reason, displayReason, signal } = request;
+      if (signal?.aborted) return Promise.resolve<ApprovalOutcome>('cancelled');
+      const binding = bindRequest(this.owner, 'approval', callId);
+      const event = requestControl('approval_request', binding, {
+        toolName, ...(reason === undefined ? {} : { reason }),
+        ...(displayReason && { displayReason: {
+          en: displayReason.en, ...(displayReason.zh === undefined ? {} : { zh: displayReason.zh }),
+        } }),
+      });
+      return new Promise<ApprovalOutcome>((resolve) => {
+        const withdraw = () => finish('cancelled');
+        const finish = (outcome: ApprovalOutcome) => {
+          if (!this.pending.delete(binding.requestId)) return;
+          signal?.removeEventListener('abort', withdraw);
+          resolve(outcome);
+          this.push(requestControl('approval_decided', binding, { outcome }));
+        };
+        this.pending.set(binding.requestId, { binding, event, finish });
+        signal?.addEventListener('abort', withdraw, { once: true });
+        try {
+          this.push(event);
+        } catch {
+          finish('unavailable');
+        }
+      });
+    });
   }
 
-  /** The user answered: resolve the pending runtime request (if any). */
-  decide(key: string, outcome: 'allowed-once' | 'rejected' | 'cancelled'): boolean {
-    const pending = this.pending.get(key);
-    if (pending === undefined) return false;
-    this.pending.delete(key);
-    pending.resolve(outcome);
+  decide(action: Extract<TuiAction, { type: 'approve' | 'deny' }>): boolean {
+    const pending = this.pending.get(action.requestId);
+    if (!pending || !matchesRequest(pending.binding, action)) return false;
+    pending.finish(action.type === 'approve' ? 'allowed-once' : 'rejected');
     return true;
   }
 
-  /** Unresolved request count (resume guard data source). */
+  repushPending(): void {
+    for (const { event } of this.pending.values()) this.push(event);
+  }
+
   pendingCount(): number {
     return this.pending.size;
   }
 
-  /**
-   * 未决审批 key 全量枚举 —— 「零永久搁置」的可核查面（
-   * 审批半：切走后表项必须仍可枚举、可被 decide 命中）。只读；顺序 = 登记
-   * 序（Map 插入序），不作合同。 */
   pendingKeys(): string[] {
     return [...this.pending.keys()];
   }
 
-  /** Abort every pending request (teardown): resolves `'cancelled'`. */
   clear(): void {
-    for (const { resolve } of this.pending.values()) resolve('cancelled');
-    this.pending.clear();
+    for (const pending of this.pending.values()) pending.finish('cancelled');
   }
 }

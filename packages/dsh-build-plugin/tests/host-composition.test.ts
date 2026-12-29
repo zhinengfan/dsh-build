@@ -1,5 +1,6 @@
 // Use the project-locked host loader to exercise the same base and bundle as an installed profile.
 import { test } from 'node:test';
+import { isTimedAskUserQuestionSchema } from '@deepseek-ai/dsh-user-questions';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -44,7 +45,7 @@ interface Entry {
   id: string;
   name: string;
   disabled?: unknown;
-  config?: { plugins?: Entry[]; excludedSkills?: string[] } | Entry[];
+  config?: { plugins?: Entry[]; excludedSkills?: string[]; mode?: string } | Entry[];
 }
 
 function nestedPlugins(rows: Entry[]): Entry[] {
@@ -55,11 +56,11 @@ function assertComposition(tree: Entry[]): void {
   for (const id of [
     'workspace', 'workspace-changes', 'session-stats', 'terminal-controller', 'session-reference',
     'file-reference-local', 'webserver', 'office-kit', 'skill-office', 'subagent-model-selection-settings',
-    'session-query-sqlite', 'session-search-sqlite', 'tool-agent-team',
+    'session-query-sqlite', 'session-search-sqlite', 'tool-agent-team', 'user-questions', 'approval',
   ]) assert.equal(tree.filter(row => row.id === id && !row.disabled).length, 1, id);
   assert.deepEqual(tree.find(row => row.id === 'webserver')?.config, { host: '127.0.0.1', port: 0 });
 
-  const shared = ['tool-ask-user', 'progress-updates', 'tool-schedule', 'present', 'tool-plugin-manager'];
+  const shared = ['tool-ask-user', 'progress-updates', 'plan-mode', 'tool-schedule', 'present', 'tool-plugin-manager'];
   const tools = [...shared, 'tool-document', 'tool-cordis', 'tool-registry-ptc'];
   const absent = ['workflow-ptc', 'tool-workflow', 'tool-plugin-market', 'schedule'];
   for (const id of [...tools, ...absent]) assert.ok(!tree.some(row => row.id === id && !row.disabled), id);
@@ -77,13 +78,46 @@ function assertComposition(tree: Entry[]): void {
     for (const tool of [...tools, ...absent, 'tool-agent-team']) {
       assert.equal(rows.filter(row => row.id === tool).length, Number(expected[id]!.includes(tool)), id + '/' + tool);
     }
-    if (id !== 'preset-minimal') assert.ok(rows.find(row => row.id === 'tool-plugin-manager')?.disabled);
+    if (id !== 'preset-minimal') {
+      assert.ok(rows.find(row => row.id === 'tool-plugin-manager')?.disabled);
+      for (const plugin of ['tool-ask-user', 'progress-updates', 'plan-mode']) {
+        const active = rows.find(row => row.id === plugin);
+        assert.equal(active?.name, '@deepseek-ai/dsh-' + plugin);
+        assert.ok(!active?.disabled);
+        if (plugin === 'tool-ask-user') {
+          assert.ok(!Array.isArray(active?.config));
+          assert.equal(active?.config?.mode ?? 'legacy', 'legacy');
+        }
+      }
+    }
     if (id === 'preset-cordis') {
       const skill = rows.find(row => row.id === 'tool-skill')?.config;
       assert.ok(skill && !Array.isArray(skill));
       assert.deepEqual(skill.excludedSkills, ['official-plugins', 'personalized-pages']);
     }
   }
+}
+
+/** Run the exact installed registrations against recording sinks, without
+ * starting an agent, sending a model request or altering any preset. */
+async function checkInteractionPlugins(hostRoot: string): Promise<void> {
+  type Plugin = { apply(ctx: object, config?: { mode: 'timed' }): void };
+  type Tool = { name: string; parameters: Record<string, unknown> };
+  const ask = await importHost<Plugin>(hostRoot, '@deepseek-ai/dsh-tool-ask-user');
+  const registered: Tool[] = [];
+  const ctx = { tools: { register: (tool: Tool) => registered.push(tool) } };
+  ask.apply(ctx);
+  ask.apply(ctx, { mode: 'timed' });
+  assert.deepEqual(registered.map(tool => tool.name), ['ask_user_question', 'ask_user_question']);
+  assert.deepEqual(registered.map(isTimedAskUserQuestionSchema), [false, true]);
+
+  const progress = await importHost<Plugin>(hostRoot, '@deepseek-ai/dsh-progress-updates');
+  const sections: { name: string; text: string }[] = [];
+  progress.apply({ systemPrompt: {
+    getSectionOrder: () => 1, section: (item: typeof sections[number]) => sections.push(item),
+  } });
+  assert.deepEqual(sections.map(row => row.name), ['behavior:progress-updates']);
+  assert.ok(sections[0]!.text.trim().length);
 }
 
 interface BootModule {
@@ -141,6 +175,7 @@ test('product composition: base + bundle resolves official sessionStats from the
 
     const tree = boot.composeEntries(profile.layers.map((layer) => layer.patches));
     assertComposition(tree);
+    await checkInteractionPlugins(hostRoot);
     assert.equal(
       tree.find((entry) => entry.id === 'session-stats')?.name,
       '@deepseek-ai/dsh-session-stats',

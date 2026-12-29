@@ -112,8 +112,8 @@ fn a_parked_card_still_wins_tab_over_the_queue() {
     model.apply(&PresentationEvent::new(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c1", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c1", "reason": "rm -rf" }),
+    ).with_control(true));
     model.apply(&queue_event());
     let mut textarea = TextArea::new();
     press(&mut model, &mut textarea, key(KeyCode::Esc));

@@ -111,8 +111,8 @@ fn rstatus_waiting_confirmation_and_thinking_labels() {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c1", "reason": "r" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c1", "reason": "r" }),
+    ).with_control(true));
     let text = line_text(&model.turn_status_line(100).unwrap());
     assert!(text.contains("等待确认"), "{text}");
 

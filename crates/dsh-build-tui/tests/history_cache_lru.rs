@@ -282,12 +282,12 @@ fn live_only_state_stays_on_the_model_and_never_enters_the_cached_history() {
             .chain(events)
             .collect::<Vec<_>>(),
     );
-    // An approval is a durable log event; it folds into the LIVE pending card.
+    // A live approval control stays outside the pure history.
     model.apply(&ev(
         9_001,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "approve-1", "reason": "run tests" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "approve-1", "reason": "run tests" }),
+    ).with_control(true).with_session_address(session));
     assert!(
         model.blocking_card_visible(),
         "the live model holds the card"

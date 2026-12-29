@@ -349,19 +349,28 @@ export async function enterChat(
   // `entry.X` 已非 null 直接跳过）；平面镜像锁步。
   const toolsRegistry = ctx.get('tools') as ToolRegistryLike | undefined;
   if (entry.toolPresenter === null) entry.toolPresenter = new ToolPresenter(toolsRegistry, agent);
+  const pushInteraction = (event: PresentationEvent) => {
+    const window = state.deliveredWindow;
+    if (state.native && state.tuiReady && !state.disposed && isWindowEntry(state, entry)
+        && window?.instance === entry.instance && window.sessionId === entry.sessionId) {
+      try {
+        state.native.pushEvents([event]);
+      } catch (error) {
+        // Fail a new foreground request if it cannot be shown. A later
+        // receipt cannot undo a host decision or throw from an abort listener.
+        const phase = (event.payload as { phase?: string }).phase;
+        if (event.kind === 'approval_request' || phase === 'blocking' || phase === 'timed') throw error;
+        logger.warn(`[dsh-build-tui] could not display interaction update: ${event.kind}`);
+      }
+    }
+  };
   if (entry.approvalAnswerer === null) {
-    entry.approvalAnswerer = new ApprovalAnswerer();
+    entry.approvalAnswerer = new ApprovalAnswerer(entry, pushInteraction);
     entry.disposeApproval = entry.approvalAnswerer.install(agent);
   }
   if (entry.questionBridge === null) {
-    // interaction 桥 sink 盖本绑定会话址。
-    // sink 加窗口门 —— 后台条目的桥输出不得画到当前屏幕。
-    entry.questionBridge = new QuestionBridge((event: PresentationEvent) => {
-      if (state.native !== null && state.tuiReady && isWindowEntry(state, entry) && state.deliveredWindow?.instance === entry.instance) {
-        state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
-      }
-    });
-    entry.disposeQuestions = entry.questionBridge.install(agent);
+    entry.questionBridge = new QuestionBridge(entry, agent, pushInteraction);
+    entry.disposeQuestions = entry.questionBridge.install();
   }
   state.presetAvailable = ctx.get('agentPresets') !== undefined;
   if (entry.commandBridge === null) {
@@ -1014,6 +1023,7 @@ export async function enterChat(
     // 传事件自身会话：后台条目的事件不得用当前窗口身份折 provenance；输入
     // 冻结不是投影停止，durable 事件仍按本条目会话入账。
     entry.snapshotBuilder?.onEvent(event, session);
+    entry.questionBridge?.onEvent(event);
     // Seq bookkeeping: durable events are never dropped. A gap in the live
     // firehose (in-process it should never happen) logs loudly, sets the
     // resync-requested flag, and is surfaced to Rust as a control event.
@@ -1208,11 +1218,8 @@ export async function enterChat(
     if (presets !== null) pushControlNew(state, presets);
     logger.info(logLine);
     recordReplayDelivery();
-    // （提问归属·重建契约）：本会话成为当前窗口 —— durable 重放
-    // 已重建审批卡（approval/asked 折 approval_request，「审批卡片不
-    // 需要重推」）；question 是非 durable 控制事件、重放卷里没有它，按会话
-    // 待答表里仍挂起的提问在此以**同一 requestId 原样重推**供 Rust 重建卡
-    // 片。重推走条目 sink（窗口门 + 会话址盖章）；首绑（表必空）no-op。
+    // Replay has audit records, never live callbacks.
+    entry.approvalAnswerer?.repushPending();
     entry.questionBridge?.repushPending();
     if (firstBind && pendingShellCheckpoint(replaySourceEvents, agent.session.inheritedEventCount)) {
       pushCommandResult(state, t('shell.delivery_unknown'), 'warning');

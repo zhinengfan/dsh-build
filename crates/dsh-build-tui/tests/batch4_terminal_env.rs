@@ -772,7 +772,7 @@ fn diagnosis_u6_question_full_text_is_reachable_in_rendered_windows() {
             };
             model.apply(&control(
                 "question",
-                json!({"requestId": "u6", "questions": [{
+                json!({"revision":1,"phase":"blocking","requestId": "u6", "questions": [{
                     "id": "q", "question": question, "detail": markers[20..].join("\n"),
                     "options": options, "multiSelect": with_options
                 }]}),
@@ -872,6 +872,26 @@ fn diagnosis_u6_question_full_text_is_reachable_in_rendered_windows() {
                 &mut textarea,
                 &mut model,
             );
+            assert!(
+                shared.sink.lock().unwrap().drain().is_empty(),
+                "preview only"
+            );
+            handle_key(
+                &KeyEvent::new_with_kind(
+                    KeyCode::Enter,
+                    KeyModifiers::NONE,
+                    crossterm::event::KeyEventKind::Release,
+                ),
+                &shared,
+                &mut textarea,
+                &mut model,
+            );
+            handle_key(
+                &key(KeyCode::Enter, KeyModifiers::NONE),
+                &shared,
+                &mut textarea,
+                &mut model,
+            );
             let actions = shared.sink.lock().unwrap().drain();
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].r#type, "question-answer");
@@ -881,6 +901,13 @@ fn diagnosis_u6_question_full_text_is_reachable_in_rendered_windows() {
             } else {
                 assert_eq!(answer.custom.as_deref(), Some("好"));
             }
+            assert!(model.has_pending_questions(), "await host settlement");
+            model.apply(&control(
+                "question_settled",
+                json!({
+                    "requestId":"u6","revision":1,"outcome":"answered"
+                }),
+            ));
             assert!(!model.has_pending_questions());
         }
     }
@@ -890,7 +917,7 @@ fn diagnosis_u6_question_full_text_is_reachable_in_rendered_windows() {
 fn diagnosis_u6_wraps_long_question_and_option_before_budgeting() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
-    model.apply(&control("question", json!({"requestId": "wrap", "questions": [{
+    model.apply(&control("question", json!({"revision":1,"phase":"blocking","requestId": "wrap", "questions": [{
         "id": "q", "question": "题".repeat(70) + "题干尾", "detail": "详情尾",
         "options": [{"label": "选".repeat(70) + "选项尾", "description": "说".repeat(70) + "说明尾"}]
     }]})));
@@ -1138,11 +1165,14 @@ fn parked_approval_keeps_quit_commands_from_leaving_chat() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
     let mut textarea = TextArea::new();
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({"callId":"request","toolName":"bash"}),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1,"callId":"request","toolName":"bash"}),
+        )
+        .with_control(true),
+    );
     handle_key(
         &key(KeyCode::Esc, KeyModifiers::NONE),
         &shared,
@@ -1528,8 +1558,8 @@ fn diagnosis_u5_overflow_question_help_names_scroll_and_tab_selection() {
     let mut model = TimelineModel::new();
     let mut textarea = TextArea::new();
     // Two pending requests: help must read the last/active card, like routing.
-    model.apply(&control("question", json!({"requestId":"older-q","questions":[{"id":"older","question":"short question","options":[]}]})));
-    model.apply(&control("question", json!({"requestId":"help-q","questions":[{"id":"q","question":"long question\n".repeat(20),"options":[{"label":"a"},{"label":"b"}]}]})));
+    model.apply(&control("question", json!({"revision":1,"phase":"blocking","requestId":"older-q","questions":[{"id":"older","question":"short question","options":[]}]})));
+    model.apply(&control("question", json!({"revision":1,"phase":"blocking","requestId":"help-q","questions":[{"id":"q","question":"long question\n".repeat(20),"options":[{"label":"a"},{"label":"b"}]}]})));
     let mut terminal = Terminal::new(FrameBackend::new(24, 12)).unwrap();
     let mut state = xai_ratatui_textarea::TextAreaState::default();
     render_frame(&mut terminal, &mut model, &mut textarea, &mut state, true).unwrap();

@@ -3,7 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use crate::dto::TuiAction;
+use crate::dto::{RequestBinding, TuiAction};
 use crate::fullscreen::BlockViewer;
 use crate::i18n::{k, tr, tw};
 use crate::tui::{PendingQuestion, QuestionItem, TextArea, TimelineModel, wrap_line};
@@ -16,6 +16,8 @@ enum Focus {
     Continue,
     Close,
     Feedback,
+    Preview,
+    Previous,
 }
 
 impl Focus {
@@ -26,6 +28,8 @@ impl Focus {
             Self::Continue => k::PLAN_REVIEW_CONTINUE,
             Self::Close => k::PLAN_REVIEW_CLOSE,
             Self::Feedback => k::PLAN_REVIEW_FEEDBACK,
+            Self::Preview => k::PLAN_REVIEW_PREVIEW,
+            Self::Previous => k::PLAN_REVIEW_PREVIOUS,
         })
     }
 }
@@ -38,12 +42,28 @@ pub(crate) struct PlanReview {
     reader: BlockViewer,
     full_view: Option<u64>,
     feedback: TextArea,
+    previous: Option<String>,
+    text_scroll: usize,
+    text_max: usize,
+}
+
+/// Only editable data survives a switch. A freshly published request,
+/// including its owner and revision, supplies all decision authority.
+#[derive(Debug)]
+pub(crate) struct SavedFeedback {
+    session: String,
+    instance: String,
+    binding: Option<RequestBinding>,
+    feedback: TextArea,
+    previous: Option<String>,
+    parked: bool,
 }
 
 pub(crate) enum ReviewKey {
     Stay,
     Park,
     OpenViewer,
+    Copy(String),
     Decide {
         value: &'static str,
         text: Option<String>,
@@ -54,6 +74,7 @@ const MAX_ROWS: usize = 12;
 
 struct ReviewLayout {
     title: bool,
+    title_policy: bool,
     body: usize,
     total: usize,
     footer: Vec<Line<'static>>,
@@ -63,6 +84,29 @@ impl ReviewLayout {
     fn height(&self) -> usize {
         usize::from(self.title) + self.body + self.footer.len()
     }
+}
+
+/// Wrap at key-and-verb boundaries so a narrow footer never strands a key.
+fn key_rows(keys: &str, width: usize) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for segment in keys.split(" · ") {
+        if !row.is_empty()
+            && crate::selection::display_width(&row) + 3 + crate::selection::display_width(segment)
+                > width
+        {
+            rows.push(Line::styled(
+                std::mem::take(&mut row),
+                crate::theme::muted(),
+            ));
+        }
+        if !row.is_empty() {
+            row.push_str(" · ");
+        }
+        row.push_str(&crate::selection::truncate(segment, width));
+    }
+    rows.push(Line::styled(row, crate::theme::muted()));
+    rows
 }
 
 impl PlanReview {
@@ -88,6 +132,9 @@ impl PlanReview {
             full_view: None,
             reader: BlockViewer::markdown(item.detail.as_deref()?),
             feedback: TextArea::new(),
+            previous: None,
+            text_scroll: 0,
+            text_max: 0,
         })
     }
 
@@ -108,6 +155,7 @@ impl PlanReview {
             self.focus,
             self.reader.selected(),
             self.reader.scroll(),
+            self.text_scroll,
             self.feedback.text().to_owned(),
             self.feedback.cursor(),
         )
@@ -134,33 +182,90 @@ impl PlanReview {
         if key.kind == KeyEventKind::Release {
             return ReviewKey::Stay;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+            return ReviewKey::Park;
+        }
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
-            if self.focus == Focus::Feedback {
-                self.focus = Focus::Continue;
-            } else {
-                self.reset_focus();
-                return ReviewKey::Park;
-            }
+            self.focus = match self.focus {
+                Focus::Feedback => Focus::Continue,
+                Focus::Preview => Focus::Feedback,
+                Focus::Previous => Focus::Read,
+                _ => {
+                    self.reset_focus();
+                    return ReviewKey::Park;
+                }
+            };
             return ReviewKey::Stay;
         }
         if self.focus == Focus::Feedback {
-            if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-                self.feedback.set_text("");
-                return ReviewKey::Stay;
-            }
             if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                return if key.kind == KeyEventKind::Press && !self.feedback.text().trim().is_empty()
-                {
-                    ReviewKey::Decide {
-                        value: "continue",
-                        text: Some(self.feedback.text().to_string()),
-                    }
-                } else {
-                    ReviewKey::Stay
-                };
+                if key.kind == KeyEventKind::Press && !self.feedback.text().trim().is_empty() {
+                    self.focus = Focus::Preview;
+                    self.text_scroll = 0;
+                }
+            } else {
+                self.feedback.input(*key);
             }
-            self.feedback.input(*key);
             return ReviewKey::Stay;
+        }
+        if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+            return ReviewKey::Stay;
+        }
+        if matches!(self.focus, Focus::Preview | Focus::Previous) {
+            let press = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+            match key.code {
+                KeyCode::Up => self.text_scroll = self.text_scroll.saturating_sub(1),
+                KeyCode::Down => self.text_scroll = (self.text_scroll + 1).min(self.text_max),
+                KeyCode::Home => self.text_scroll = 0,
+                KeyCode::End => self.text_scroll = self.text_max,
+                KeyCode::Enter if press && self.focus == Focus::Preview => {
+                    return ReviewKey::Decide {
+                        value: "continue",
+                        text: Some(self.feedback.text().to_owned()),
+                    };
+                }
+                KeyCode::Char('y') if press && self.focus == Focus::Previous => {
+                    if let Some(text) = &self.previous {
+                        return ReviewKey::Copy(text.clone());
+                    }
+                }
+                KeyCode::Char('i')
+                    if press && self.focus == Focus::Previous && self.has_decline =>
+                {
+                    if let Some(text) = &self.previous {
+                        self.feedback.insert_str(text);
+                        self.focus = Focus::Feedback;
+                    }
+                }
+                _ => {}
+            }
+            return ReviewKey::Stay;
+        }
+        if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Char('1') => {
+                    return ReviewKey::Decide {
+                        value: "approve",
+                        text: None,
+                    };
+                }
+                KeyCode::Char('2') if self.has_decline => {
+                    self.focus = Focus::Feedback;
+                    return ReviewKey::Stay;
+                }
+                KeyCode::Char('c') => {
+                    return ReviewKey::Decide {
+                        value: "close",
+                        text: None,
+                    };
+                }
+                KeyCode::Char('p') if self.previous.is_some() => {
+                    self.focus = Focus::Previous;
+                    self.text_scroll = 0;
+                    return ReviewKey::Stay;
+                }
+                _ => {}
+            }
         }
         match *key {
             KeyEvent {
@@ -202,7 +307,7 @@ impl PlanReview {
                         text: None,
                     };
                 }
-                Focus::Feedback => {}
+                Focus::Feedback | Focus::Preview | Focus::Previous => {}
             },
             KeyEvent {
                 code: KeyCode::Up, ..
@@ -229,16 +334,54 @@ impl PlanReview {
     fn layout(&mut self, width: usize, height: usize, parked: bool) -> ReviewLayout {
         let height = height.min(MAX_ROWS);
         if parked || width == 0 || height == 0 {
-            let footer = if width > 0 && height > 0 {
-                vec![Line::styled(
-                    tr(k::PLAN_REVIEW_PARKED),
-                    crate::theme::muted(),
-                )]
-            } else {
-                Vec::new()
-            };
+            let mut footer = Vec::new();
+            if width > 0 && height > 0 {
+                footer.extend(wrap_line(
+                    &Line::styled(tr(k::PLAN_REVIEW_PARKED), crate::theme::muted()),
+                    width,
+                ));
+                if self.previous.is_some() {
+                    footer.extend(wrap_line(
+                        &Line::styled(tr(k::PLAN_REVIEW_SAVED), crate::theme::focus()),
+                        width,
+                    ));
+                }
+                footer.truncate(height);
+            }
             return ReviewLayout {
                 title: false,
+                title_policy: false,
+                body: 0,
+                total: 0,
+                footer,
+            };
+        }
+        if matches!(self.focus, Focus::Preview | Focus::Previous) {
+            let text = if self.focus == Focus::Previous {
+                self.previous.as_deref().unwrap_or_default()
+            } else {
+                self.feedback.text()
+            };
+            let key = match self.focus {
+                Focus::Previous if self.has_decline => k::PLAN_REVIEW_RECOVER_KEYS,
+                Focus::Previous => k::PLAN_REVIEW_COPY_KEYS,
+                _ => k::PLAN_REVIEW_PREVIEW_KEYS,
+            };
+            let mut keys = key_rows(tr(key), width);
+            keys.truncate(height.saturating_sub(2));
+            let rows = text
+                .lines()
+                .flat_map(|s| wrap_line(&Line::from(s.to_owned()), width))
+                .collect::<Vec<_>>();
+            let available = height.saturating_sub(1 + keys.len());
+            self.text_max = rows.len().saturating_sub(available);
+            self.text_scroll = self.text_scroll.min(self.text_max);
+            let mut footer = vec![Line::styled(self.focus.label(), crate::theme::focus())];
+            footer.extend(rows.into_iter().skip(self.text_scroll).take(available));
+            footer.extend(keys);
+            return ReviewLayout {
+                title: false,
+                title_policy: false,
                 body: 0,
                 total: 0,
                 footer,
@@ -247,27 +390,19 @@ impl PlanReview {
         let mut footer = if self.focus == Focus::Feedback {
             self.feedback_lines(width, height)
         } else {
-            let actions = Line::from(
-                self.choices()
-                    .iter()
-                    .map(|choice| {
-                        if *choice == self.focus {
-                            Span::styled(
-                                format!(
-                                    " {} {} ",
-                                    crate::theme::glyph(|glyph| &glyph.selection_bar),
-                                    choice.label()
-                                ),
-                                Style::default()
-                                    .fg(crate::theme::palette().accent_info)
-                                    .add_modifier(Modifier::BOLD),
-                            )
-                        } else {
-                            Span::raw(format!("   {} ", choice.label()))
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            let mut actions = Line::default();
+            for choice in self.choices() {
+                let focused = *choice == self.focus;
+                actions.push_span(crate::selection::focus_marker(focused));
+                actions.push_span(Span::styled(
+                    format!("{} ", choice.label()),
+                    if focused {
+                        crate::theme::focus()
+                    } else {
+                        Style::default()
+                    },
+                ));
+            }
             let wrapped = wrap_line(&actions, width);
             if wrapped.len() + 2 <= height {
                 wrapped
@@ -279,32 +414,60 @@ impl PlanReview {
                 ))]
             }
         };
-        let hint = if self.focus == Focus::Feedback {
+        let editing = self.focus == Focus::Feedback;
+        if !editing && self.previous.is_some() {
+            let mut saved = wrap_line(
+                &Line::styled(tr(k::PLAN_REVIEW_SAVED), crate::theme::focus()),
+                width,
+            );
+            saved.push(Line::from(tr(k::PLAN_REVIEW_RECOVER)));
+            if saved.len() + footer.len() + 2 <= height {
+                saved.append(&mut footer);
+                footer = saved;
+            }
+        }
+        let total = self.reader.markdown_row_count(width);
+        let title_policy = !editing
+            && crate::selection::display_width(tr(k::PLAN_REVIEW_TITLE))
+                + 3
+                + crate::selection::display_width(tr(k::PLAN_REVIEW_POLICY))
+                <= width
+            && total + footer.len() + 2 <= height;
+        if !editing && !title_policy {
+            let policy = wrap_line(
+                &Line::styled(tr(k::PLAN_REVIEW_POLICY), crate::theme::muted()),
+                width,
+            );
+            if policy.len() + footer.len() + 3 <= height {
+                footer.extend(policy);
+            }
+        }
+        let hint = if editing {
             k::PLAN_REVIEW_EDIT_KEYS
         } else {
             k::PLAN_REVIEW_KEYS
         };
-        let hint = wrap_line(
-            &Line::from(Span::styled(tr(hint), crate::theme::muted())),
-            width,
-        );
-        if footer.len() + hint.len() + 2 <= height {
-            footer.extend(hint);
+        let keys = key_rows(tr(hint), width);
+        if footer.len() + keys.len() + 2 <= height {
+            footer.extend(keys);
         } else if footer.len() + 2 < height {
-            let keys = if self.focus == Focus::Feedback {
-                "Enter · Esc"
+            let key = if editing {
+                k::PLAN_REVIEW_EDIT_SHORT
             } else {
-                "Tab · Enter · Esc"
+                k::PLAN_REVIEW_SHORT
             };
-            footer.push(Line::from(Span::styled(keys, crate::theme::muted())));
+            footer.push(Line::styled(
+                crate::selection::truncate(tr(key), width),
+                crate::theme::muted(),
+            ));
         }
 
         let available = height.saturating_sub(footer.len());
         let title = available >= 2;
-        let total = self.reader.markdown_row_count(width);
         let body = total.min(available - usize::from(title));
         ReviewLayout {
             title,
+            title_policy,
             body,
             total,
             footer,
@@ -324,7 +487,10 @@ impl PlanReview {
         }
         if layout.title {
             let mut title = tr(k::PLAN_REVIEW_TITLE).to_owned();
-            if layout.total > layout.body {
+            if layout.title_policy && layout.total <= layout.body {
+                title.push_str(" · ");
+                title.push_str(tr(k::PLAN_REVIEW_POLICY));
+            } else if layout.total > layout.body {
                 let start = self.reader.scroll() + 1;
                 let end = start + layout.body - 1;
                 let left = layout.total - end;
@@ -420,18 +586,28 @@ impl TimelineModel {
         if self.reading_plan() {
             return Some(0);
         }
-        let review = self.questions.last_mut()?.review.as_mut()?;
-        Some(
-            review
-                .layout(width, MAX_ROWS, self.blocking_parked)
-                .height(),
-        )
+        let question = self.questions.last_mut()?;
+        let review = question.review.as_mut()?;
+        Some(review.layout(width, MAX_ROWS, question.parked).height())
     }
 
     pub(crate) fn handle_plan_review_key(&mut self, key: &KeyEvent) -> Option<TuiAction> {
         let question = self.questions.last_mut()?;
         let review = question.review.as_mut()?;
-        match review.key(key) {
+        if question.sent {
+            return None;
+        }
+        let before = review.focus;
+        let result = review.key(key);
+        if (before != review.focus
+            && matches!(review.focus, Focus::Preview | Focus::Feedback)
+            && key.code != KeyCode::Esc)
+            || matches!(result, ReviewKey::Decide { .. } | ReviewKey::OpenViewer)
+        {
+            self.sheet.runtime.guard_card_transition(key.code);
+        }
+        match result {
+            ReviewKey::Copy(text) => Some(TuiAction::copy(text)),
             ReviewKey::Stay => None,
             ReviewKey::Park => {
                 self.park_blocking_card();
@@ -449,57 +625,118 @@ impl TimelineModel {
                 );
                 None
             }
-            ReviewKey::Decide { value, text } => Some(TuiAction::plan_review_decision(
-                &question.request_id,
-                review.call_id.as_deref(),
-                self.session_id.as_deref()?,
-                self.generation
-                    .and_then(|generation| i64::try_from(generation).ok())?,
-                value,
-                text,
-            )),
-        }
-    }
-
-    pub(crate) fn stash_plan_reviews(&mut self) {
-        const LIMIT: usize = 32;
-        for question in &mut self.questions {
-            if let Some(mut review) = question.review.take() {
-                review.reset_focus();
-                if self.parked_plan_reviews.len() == LIMIT {
-                    self.parked_plan_reviews.pop_front();
-                }
-                self.parked_plan_reviews
-                    .push_back((question.request_id.clone(), review));
+            ReviewKey::Decide { value, text } => {
+                let action = TuiAction::plan_review_decision(
+                    &question.binding,
+                    self.session_id.as_deref()?,
+                    self.generation
+                        .and_then(|generation| i64::try_from(generation).ok())?,
+                    value,
+                    text,
+                );
+                question.sent = true;
+                Some(action)
             }
         }
     }
 
-    pub(crate) fn restore_plan_review(&mut self, question: &mut PendingQuestion) {
-        if question.review.is_none() {
+    fn save_feedback(&mut self, question: &mut PendingQuestion, withdrawn: bool) {
+        let (Some(session), Some(instance)) = (&self.session_id, &self.instance) else {
+            return;
+        };
+        let Some(review) = question.review.take() else {
+            return;
+        };
+        if withdrawn && review.feedback.text().trim().is_empty() && review.previous.is_none() {
             return;
         }
-        if let Some(index) = self
-            .parked_plan_reviews
-            .iter()
-            .position(|(id, _)| id == &question.request_id)
-            && let Some((_, review)) = self.parked_plan_reviews.remove(index)
-        {
-            question.review = Some(review);
+        self.parked_plan_reviews
+            .retain(|saved| saved.session != *session || saved.instance != *instance);
+        if self.parked_plan_reviews.len() >= 32 {
+            self.parked_plan_reviews.pop_front();
+        }
+        self.parked_plan_reviews.push_back(SavedFeedback {
+            session: session.clone(),
+            instance: instance.clone(),
+            binding: (!withdrawn).then(|| question.binding.clone()),
+            feedback: review.feedback,
+            previous: review.previous,
+            parked: question.parked,
+        });
+    }
+
+    pub(crate) fn stash_plan_reviews(&mut self) {
+        if let Some(index) = self.questions.iter().position(|q| q.review.is_some()) {
+            let mut question = self.questions.remove(index);
+            self.save_feedback(&mut question, false);
         }
     }
 
-    pub(crate) fn settle_plan_review(&mut self, request_id: &str) {
-        self.parked_plan_reviews.retain(|(id, _)| id != request_id);
-        let was_active = self
-            .questions
-            .last()
-            .is_some_and(|question| question.request_id == request_id);
-        self.questions
-            .retain(|question| question.review.is_none() || question.request_id != request_id);
-        if was_active {
-            self.blocking_parked = false;
+    pub(crate) fn restore_plan_review(&mut self, question: &mut PendingQuestion) {
+        let Some(review) = &mut question.review else {
+            return;
+        };
+        // A receipt describes the previous plan. Do not show it next to a
+        // fresh decision, or erase unrelated host notifications.
+        if self.transient_notice_text().is_some_and(|message| {
+            [
+                k::PLAN_REVIEW_APPROVED,
+                k::PLAN_REVIEW_CLOSED,
+                k::PLAN_REVIEW_SENT,
+                k::PLAN_REVIEW_INTERRUPTED,
+                k::PLAN_REVIEW_INTERRUPTED_SAVED,
+            ]
+            .into_iter()
+            .any(|key| tr(key) == message)
+        }) {
+            self.transient_notice = None;
         }
+        let Some(index) = self.parked_plan_reviews.iter().position(|saved| {
+            Some(&saved.session) == self.session_id.as_ref()
+                && Some(&saved.instance) == self.instance.as_ref()
+        }) else {
+            return;
+        };
+        let saved = self.parked_plan_reviews.remove(index).unwrap();
+        question.parked = saved.parked;
+        if saved.binding.as_ref() == Some(&question.binding) {
+            review.feedback = saved.feedback;
+            review.previous = saved.previous;
+        } else if saved.feedback.text().trim().is_empty() {
+            review.previous = saved.previous;
+        } else {
+            review.previous = Some(saved.feedback.text().to_owned());
+        }
+    }
+
+    pub(crate) fn settle_plan_review(&mut self, binding: &RequestBinding, outcome: &str) {
+        let Some(index) = self
+            .questions
+            .iter()
+            .position(|q| q.review.is_some() && q.binding == *binding)
+        else {
+            return;
+        };
+        let mut question = self.questions.remove(index);
+        let review = question.review.as_ref().unwrap();
+        if review.full_view.is_some() && review.full_view == self.presentation.reader_opening() {
+            self.presentation.close_viewer();
+        }
+        let notice = match outcome {
+            "approved" => k::PLAN_REVIEW_APPROVED,
+            "closed" => k::PLAN_REVIEW_CLOSED,
+            "feedback" => k::PLAN_REVIEW_SENT,
+            _ => {
+                let saved = !review.feedback.text().trim().is_empty() || review.previous.is_some();
+                self.save_feedback(&mut question, true);
+                if saved {
+                    k::PLAN_REVIEW_INTERRUPTED_SAVED
+                } else {
+                    k::PLAN_REVIEW_INTERRUPTED
+                }
+            }
+        };
+        self.set_transient_notice(tr(notice));
         self.release_frontier_if_unblocked();
     }
 }

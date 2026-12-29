@@ -590,8 +590,8 @@ fn parked_busy_esc_interrupts_even_with_shell_draft() {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-parked-esc" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-parked-esc" }),
+    ).with_control(true));
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked(), "precondition: card parked");
     model.set_path_env(Some(String::new()));
@@ -644,11 +644,14 @@ fn approval_card_keyboard_outranks_the_shell_surface_until_parked() {
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
     model.set_path_env(Some(bin.display().to_string()));
-    model.apply(&ev(
-        3,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-9" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-9" }),
+        )
+        .with_control(true),
+    );
     textarea.set_text("!gi");
     textarea.set_cursor(4);
     model.update_command_menu(textarea.text());

@@ -139,19 +139,40 @@ pub fn apply_captured_events(
 /// pending-question key handling. Returns the actions to emit.
 pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
     let mut actions = Vec::new();
-    if model.blocking_parked {
+    if model.blocking_parked()
+        || !model.question_focused()
+        || model.has_plan_review()
+        || key.kind == KeyEventKind::Release
+    {
+        return actions;
+    }
+    let question = model.questions.last_mut().unwrap();
+    if !question.editing() && key.code != KeyCode::Esc {
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    actions.extend(question.submit_preview());
+                }
+                KeyCode::Left | KeyCode::Backspace => question.edit_preview(),
+                KeyCode::Up => question.scroll_offset = question.scroll_offset.saturating_sub(1),
+                KeyCode::Down => {
+                    question.scroll_offset = (question.scroll_offset + 1).min(question.scroll_max)
+                }
+                KeyCode::Home => question.scroll_offset = 0,
+                KeyCode::End => question.scroll_offset = question.scroll_max,
+                _ => {}
+            }
+        }
+        model.dirty = true;
         return actions;
     }
     match *key {
-        // (grok Esc ladder): first clears the current item's selection,
-        // with nothing left to clear it parks the keyboard back at the
-        // composer (the card stays pending; Tab hands it back).
         KeyEvent {
             code: KeyCode::Esc,
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            model.park_blocking_card();
+            model.close_or_park_question();
         }
         KeyEvent {
             code: code @ (KeyCode::Left | KeyCode::Right),
@@ -227,8 +248,7 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
                 });
             }
         }
-        // Digits `1`..`9` (grok `option_index_for_key`) are direct answers:
-        // select the numbered option and advance, submitting on the last item.
+        // Digits select the numbered option and advance to the next item or preview.
         KeyEvent {
             code: KeyCode::Char(c),
             modifiers,
@@ -258,10 +278,8 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
                 model.dirty = true;
                 return actions;
             }
-            if let Some(action) = question.select_option(item_index, option_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.select_option(option_index);
             }
         }
         KeyEvent {
@@ -293,6 +311,7 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
         KeyEvent {
             code: KeyCode::Char(' '),
             modifiers,
+            kind: KeyEventKind::Press,
             ..
         } if modifiers.is_empty() => {
             // Space toggles the cursored option for single- and multi-select
@@ -316,19 +335,14 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
             let Some(question) = model.questions.last_mut() else {
                 return actions;
             };
-            let item_index = question.current_index;
-            // Enter selects the cursored option (grok `select_option`) and
-            // advances or submits; for an option-bearing question it never
-            // confirms an empty set. An unseen focus is revealed first.
+            // A focused option must be visible before Enter can select it.
             if !question.cursor_on_custom() && !question.cursor_visible() {
                 question.reveal_cursor();
                 model.dirty = true;
                 return actions;
             }
-            if let Some(action) = question.confirm(item_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.confirm();
             }
         }
         KeyEvent {
@@ -344,11 +358,8 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
             let Some(question) = model.questions.last_mut() else {
                 return actions;
             };
-            let item_index = question.current_index;
-            if let Some(action) = question.skip(item_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.skip();
             }
         }
         _ => {}

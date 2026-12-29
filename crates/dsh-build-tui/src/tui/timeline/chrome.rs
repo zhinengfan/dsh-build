@@ -129,10 +129,7 @@ impl TimelineModel {
         // 回放先入 pending（commit pass 原子 print-once），frontier barrier
         // 在其后落位 —— 回放内容在 barrier 之前，照常可打印。
         self.replay_settled_history();
-        if self.running_tool_count() > 0
-            || self.has_pending_approval()
-            || !self.questions.is_empty()
-        {
+        if self.running_tool_count() > 0 || self.waiting_for_user() {
             self.block_frontier();
         }
     }
@@ -1141,14 +1138,23 @@ impl TimelineModel {
 
     /// Live notices that sit above the composer independently of Statusline.
     pub fn composer_context_line(&self) -> Option<Line<'static>> {
-        let text = if self.queue_editing.is_some() {
+        let text = if self.sheet.runtime.card_quiet_hint() {
+            tr(k::CARD_REPEAT).to_string()
+        } else if self.queue_editing.is_some() {
             tr(k::INFO_QUEUE_EDITING).to_string()
         } else {
-            [self.goal_status_label(), self.other_sessions_status()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ")
+            let behind_card = (self.has_plan_review() || !self.question_focused())
+                .then(|| self.question_context())
+                .filter(|label| !label.is_empty());
+            [
+                behind_card,
+                self.goal_status_label(),
+                self.other_sessions_status(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
         };
         (!text.is_empty())
             .then(|| Line::from(Span::styled(self.fit_bar_text(text), crate::theme::muted())))

@@ -166,7 +166,7 @@ impl PresentationModel {
                 PresentationMutation::ApprovalDecided { outcome, .. } => outcome != "allowed-once",
                 PresentationMutation::AssistantChunk { .. }
                 | PresentationMutation::AssistantMessage { .. }
-                | PresentationMutation::ApprovalRequest { .. }
+                | PresentationMutation::ApprovalRequest
                 | PresentationMutation::WorkspaceChanges { .. }
                 | PresentationMutation::TodoWrite { .. }
                 | PresentationMutation::Retry { .. }
@@ -1133,7 +1133,7 @@ impl PresentationModel {
                     }
                 }
             }
-            PresentationMutation::ApprovalRequest { .. }
+            PresentationMutation::ApprovalRequest
             | PresentationMutation::ApprovalDecided { .. }
             | PresentationMutation::SessionMeta => {}
             PresentationMutation::Retry {

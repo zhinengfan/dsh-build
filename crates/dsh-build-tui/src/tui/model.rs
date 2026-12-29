@@ -489,9 +489,9 @@ pub struct TimelineModel {
     pub(crate) running_tool_ids: HashSet<String>,
     pub(crate) anonymous_running_tools: usize,
     pub(crate) approvals: std::collections::VecDeque<PendingApproval>,
+    pub(crate) approval_focus: usize,
     pub(crate) questions: Vec<PendingQuestion>,
-    pub(crate) parked_plan_reviews:
-        std::collections::VecDeque<(String, super::plan_review::PlanReview)>,
+    pub(crate) parked_plan_reviews: std::collections::VecDeque<super::plan_review::SavedFeedback>,
     pub(super) retry: RetryState,
     pub(super) turn_clock: TurnClock,
     /// 取消中提示。busy 取消手势置位，随 turn/end（或
@@ -636,7 +636,7 @@ pub struct TimelineModel {
     /// grok blocking-card Esc ladder: the keyboard is parked back in the
     /// Timeline/scrollback while the card stays pending on screen; Tab hands
     /// the keyboard back to the card.
-    pub(crate) blocking_parked: bool,
+    pub(crate) approval_parked: bool,
     /// grok Ctrl+M multiline input mode: off (default) = Enter sends /
     /// Shift+Enter newline; on = Enter newline / Shift+Enter sends.
     pub(crate) multiline: bool,

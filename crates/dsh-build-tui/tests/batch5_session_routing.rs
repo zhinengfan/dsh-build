@@ -109,21 +109,31 @@ fn cross_flow_background_stream_never_changes_current_projection() {
         ingress.push(addressed(1, kind::ASSISTANT_MESSAGE, "session-a", "A-答一")),
         PushOutcome::Accepted
     );
-    // approval_request 是 durable 日志事件的折叠（approval/asked），按址携
-    // seq；question 才是 control-only 事件（Rust 有直读臂 :848）。
+    // The durable audit moves the watermark. Only the live controls mount cards.
+    assert_eq!(
+        ingress.push(
+            PresentationEvent::new(
+                2,
+                kind::APPROVAL_REQUEST,
+                json!({"id":"audit-only","toolName":"bash"})
+            )
+            .with_session_address("session-a")
+        ),
+        PushOutcome::Accepted
+    );
     let mut approval = PresentationEvent::new(
         2,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "c-a", "reason": "rm -rf" }),
-    );
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-a", "reason": "rm -rf" }),
+    ).with_control(true);
     approval.session_id = Some("session-a".to_owned());
-    assert_eq!(ingress.push(approval), PushOutcome::Accepted);
+    assert_eq!(ingress.push(approval), PushOutcome::Control);
     ingress.push(
         PresentationEvent::new(
             u32::MAX,
             kind::QUESTION,
             json!({
-                "requestId": "q-a",
+                "revision":1,"phase":"blocking","requestId": "q-a",
                 "questions": [{
                     "id": "dest",
                     "question": "A 的提问",
@@ -131,7 +141,8 @@ fn cross_flow_background_stream_never_changes_current_projection() {
                 }],
             }),
         )
-        .with_control(true),
+        .with_control(true)
+        .with_session_address("session-a"),
     );
     pump(&mut ingress, &mut model);
 

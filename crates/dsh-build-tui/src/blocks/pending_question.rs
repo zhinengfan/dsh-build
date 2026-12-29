@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::dto::{QuestionAnswerItem, TuiAction};
+use crate::dto::{QuestionAnswerItem, RequestBinding, TuiAction};
 use crate::list_input::QueryEditor;
 use crate::tui::plan_review::PlanReview;
 
@@ -21,20 +22,21 @@ pub(crate) fn digit_option_index(c: char) -> Option<usize> {
 }
 
 /// One Ask-User-Question option (from the `question` control DTO).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuestionOption {
     pub(crate) label: String,
     pub(crate) description: Option<String>,
 }
 
 /// One Ask-User-Question item (from the `question` control DTO).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QuestionItem {
     pub(crate) id: String,
     pub(crate) question: String,
     pub(crate) detail: Option<String>,
     pub(crate) header: Option<String>,
     pub(crate) multi_select: bool,
+    pub(crate) approval: bool,
     pub(crate) options: Vec<QuestionOption>,
 }
 
@@ -43,6 +45,8 @@ pub(crate) enum QuestionTarget {
     Option(usize),
     Custom,
     Confirm,
+    Edit,
+    Submit,
     Skip,
     Park,
     Restore,
@@ -58,17 +62,51 @@ pub(crate) struct QuestionLayout {
     pub targets: Vec<(ratatui::layout::Rect, QuestionTarget)>,
 }
 
-/// A pending Ask-User-Question request (live until answered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum QuestionPhase {
+    Blocking,
+    Timed,
+    Open,
+    Continued,
+    Queued,
+    Claimed,
+    Unknown,
+    Expired,
+}
+
+impl QuestionPhase {
+    pub(crate) fn blocking(self) -> bool {
+        matches!(self, Self::Blocking | Self::Timed)
+    }
+
+    pub(crate) fn writable(self) -> bool {
+        self.blocking() || self == Self::Continued
+    }
+}
+
+#[derive(Debug, Default)]
+struct AnswerDraft {
+    selected: Vec<usize>,
+    editor: QueryEditor,
+}
+
+/// A request owns its drafts through preview, parking and host confirmation.
 #[derive(Debug)]
 pub(crate) struct PendingQuestion {
     pub(crate) layout: QuestionLayout,
     pub(crate) press: Option<(u16, u16, QuestionLayout)>,
-    pub(crate) request_id: String,
+    pub(crate) binding: RequestBinding,
+    pub(crate) phase: QuestionPhase,
+    pub(crate) may_wake: bool,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) held: bool,
+    pub(crate) preview: bool,
+    pub(crate) sent: bool,
+    pub(crate) parked: bool,
     pub(crate) items: Vec<QuestionItem>,
     pub(crate) review: Option<PlanReview>,
-    /// Per-item selected option indices (multi-select toggling).
-    pub(crate) selections: Vec<Vec<usize>>,
-    freeform: Vec<QueryEditor>,
+    drafts: HashMap<String, AnswerDraft>,
     pub(crate) paste_target: Option<Arc<()>>,
     /// The item currently accepting keyboard input. Earlier items remain in
     /// the request so the eventual action contains one answer per question.
@@ -94,11 +132,11 @@ pub(crate) struct PendingQuestion {
 
 impl PendingQuestion {
     pub(crate) fn from_payload(payload: &serde_json::Value) -> Option<Self> {
-        let request_id = payload.get("requestId")?.as_str()?.to_string();
+        let binding = RequestBinding::read(payload)?;
+        let phase: QuestionPhase = serde::Deserialize::deserialize(payload.get("phase")?).ok()?;
         let questions = payload.get("questions")?.as_array()?;
         let mut items = Vec::new();
-        let mut selections = Vec::new();
-        let mut freeform = Vec::new();
+        let mut drafts = HashMap::new();
         for q in questions {
             let obj = q.as_object()?;
             let id = obj.get("id")?.as_str()?.to_string();
@@ -124,29 +162,44 @@ impl PendingQuestion {
                     }
                 }
             }
+            if id.is_empty() || drafts.insert(id.clone(), AnswerDraft::default()).is_some() {
+                return None;
+            }
             items.push(QuestionItem {
                 id,
                 question,
                 detail: obj.get("detail").and_then(|v| v.as_str()).map(String::from),
                 header: obj.get("header").and_then(|v| v.as_str()).map(String::from),
+                approval: q["intent"]["kind"] == "approval",
                 multi_select,
                 options,
             });
-            selections.push(Vec::new());
-            freeform.push(QueryEditor::new());
         }
         if items.is_empty() {
             return None;
         }
         let review = PlanReview::from_question(&items, questions);
+        if review
+            .as_ref()
+            .is_some_and(|review| review.call_id != binding.call_id || !phase.blocking())
+        {
+            return None;
+        }
         Some(Self {
             layout: QuestionLayout::default(),
             press: None,
-            request_id,
+            binding,
+            phase,
+            may_wake: payload["mayWake"].as_bool().unwrap_or(false),
+            // Epoch milliseconds arrive as a JS double through N-API.
+            expires_at: crate::status::num_u64(&payload["expiresAt"]),
+            held: payload["held"].as_bool().unwrap_or(false),
+            preview: false,
+            sent: false,
+            parked: !phase.blocking(),
             items,
             review,
-            selections,
-            freeform,
+            drafts,
             paste_target: None,
             current_index: 0,
             option_cursor: 0,
@@ -190,15 +243,21 @@ impl PendingQuestion {
             .is_some_and(|item| !item.options.is_empty())
     }
 
+    pub(crate) fn editing(&self) -> bool {
+        self.phase.writable() && !self.preview && !self.sent && self.review.is_none()
+    }
+
+    pub(crate) fn selected(&self) -> &[usize] {
+        &self.drafts[&self.items[self.current_index].id].selected
+    }
+
     pub(crate) fn freeform_editor(&self) -> Option<&QueryEditor> {
-        if self.review.is_some() {
-            return None;
-        }
-        self.freeform.get(self.current_index)
+        let item = self.current_item()?;
+        (self.editing() && !item.approval).then(|| &self.drafts[&item.id].editor)
     }
 
     pub(crate) fn cursor_on_custom(&self) -> bool {
-        self.review.is_none()
+        self.freeform_editor().is_some()
             && self
                 .current_item()
                 .is_some_and(|item| self.option_cursor >= item.options.len())
@@ -211,7 +270,12 @@ impl PendingQuestion {
     pub(crate) fn edit_freeform(&mut self, edit: impl FnOnce(&mut QueryEditor)) {
         if self.freeform_editor().is_some() {
             self.press = None;
-            edit(&mut self.freeform[self.current_index]);
+            let item = &self.items[self.current_index];
+            let draft = self.drafts.get_mut(&item.id).unwrap();
+            edit(&mut draft.editor);
+            if !item.multi_select && !draft.editor.text().trim().is_empty() {
+                draft.selected.clear();
+            }
             self.scroll_to_cursor = true;
         }
     }
@@ -224,11 +288,6 @@ impl PendingQuestion {
             applied = editor.insert_paste(&text);
         });
         applied
-    }
-
-    pub(crate) fn clear_freeform(&mut self) {
-        self.edit_freeform(QueryEditor::clear);
-        self.paste_target = None;
     }
 
     /// Move the cursor onto an option and ask the next window to scroll it into
@@ -260,7 +319,7 @@ impl PendingQuestion {
         if item.options.is_empty() {
             return;
         }
-        let max = if self.review.is_none() {
+        let max = if self.freeform_editor().is_some() {
             item.options.len()
         } else {
             item.options.len().saturating_sub(1)
@@ -279,7 +338,7 @@ impl PendingQuestion {
         if item.options.is_empty() {
             return;
         }
-        let len = if self.review.is_none() {
+        let len = if self.freeform_editor().is_some() {
             item.options.len() + 1
         } else {
             item.options.len()
@@ -309,143 +368,161 @@ impl PendingQuestion {
         self.scroll_to_cursor = self.freeform_editor().is_some();
     }
 
-    /// Space (grok `toggle_option`): toggle the cursored option without
-    /// answering. Single-select toggles between chosen and unchosen;
-    /// multi-select toggles membership. Space never advances or submits.
-    pub(crate) fn toggle_cursor(&mut self) {
-        let item_index = self.current_index;
-        let option_index = self.option_cursor;
-        let Some(item) = self.items.get(item_index) else {
-            return;
+    /// Update only this question. Option labels are taken from the host DTO,
+    /// including any remember choices the host actually offered.
+    fn choose(&mut self, option: usize, toggle: bool) -> bool {
+        let Some(item) = self.current_item() else {
+            return false;
         };
-        if option_index >= item.options.len() {
-            return;
+        if !self.editing() || option >= item.options.len() {
+            return false;
         }
-        let selections = &mut self.selections[item_index];
-        if item.multi_select {
-            if let Some(pos) = selections.iter().position(|i| *i == option_index) {
-                selections.remove(pos);
-            } else {
-                selections.push(option_index);
-            }
-        } else if selections.as_slice() == [option_index] {
-            selections.clear();
-        } else {
-            selections.clear();
-            selections.push(option_index);
-        }
-    }
-
-    /// Digit/Enter select (grok `select_option`, never a toggle): single-select
-    /// replaces the choice, multi-select adds the option. A selection advances
-    /// to the next item; selecting on the last item submits the whole batch.
-    pub(crate) fn select_option(
-        &mut self,
-        item_index: usize,
-        option_index: usize,
-    ) -> Option<TuiAction> {
-        let item = self.items.get(item_index)?;
-        if option_index >= item.options.len() {
-            return None;
-        }
-        let selections = &mut self.selections[item_index];
-        if item.multi_select {
-            if !selections.contains(&option_index) {
-                selections.push(option_index);
+        let item = &self.items[self.current_index];
+        let draft = self.drafts.get_mut(&item.id).unwrap();
+        if let Some(pos) = draft.selected.iter().position(|&i| i == option) {
+            if toggle {
+                draft.selected.remove(pos);
             }
         } else {
-            selections.clear();
-            selections.push(option_index);
+            if !item.multi_select || item.approval {
+                draft.selected.clear();
+                draft.editor.clear();
+            }
+            draft.selected.push(option);
         }
-        self.advance_from(item_index)
+        true
     }
 
-    fn custom_answer(text: &str) -> Option<&str> {
-        (!text.trim().is_empty()).then_some(text)
+    pub(crate) fn toggle_cursor(&mut self) {
+        self.choose(self.option_cursor, true);
+    }
+
+    pub(crate) fn select_option(&mut self, option: usize) {
+        if self.choose(option, false) {
+            self.advance();
+        }
     }
 
     pub(crate) fn has_answer(&self) -> bool {
-        self.selections
-            .get(self.current_index)
-            .is_some_and(|selected| !selected.is_empty())
-            || Self::custom_answer(self.current_freeform()).is_some()
+        !self.selected().is_empty() || !self.current_freeform().trim().is_empty()
     }
 
     pub(crate) fn show_confirm(&self) -> bool {
         self.current_item().is_some_and(|item| item.multi_select)
-            || Self::custom_answer(self.current_freeform()).is_some()
+            || !self.current_freeform().trim().is_empty()
     }
 
-    pub(crate) fn confirm(&mut self, item_index: usize) -> Option<TuiAction> {
+    pub(crate) fn confirm(&mut self) {
         if self.cursor_on_custom() {
-            self.confirm_selection()
+            self.confirm_selection();
         } else {
-            self.select_option(item_index, self.option_cursor)
+            self.select_option(self.option_cursor);
         }
     }
 
-    pub(crate) fn confirm_selection(&mut self) -> Option<TuiAction> {
-        if !self.has_answer() {
-            return None;
+    pub(crate) fn confirm_selection(&mut self) {
+        if self.editing() && self.has_answer() {
+            self.advance();
         }
-        self.advance_from(self.current_index)
     }
 
-    /// Skip the current item (clearing any tentative selection/draft on this
-    /// item) and advance or submit the batch.
-    pub(crate) fn skip(&mut self, item_index: usize) -> Option<TuiAction> {
-        self.items.get(item_index)?;
-        if let Some(sel) = self.selections.get_mut(item_index) {
-            sel.clear();
+    pub(crate) fn skip(&mut self) {
+        let item = &self.items[self.current_index];
+        if !self.editing() || item.approval {
+            return;
         }
-        if let Some(editor) = self.freeform.get_mut(item_index) {
-            editor.clear();
-        }
-        self.advance_from(item_index)
+        self.drafts.insert(item.id.clone(), AnswerDraft::default());
+        self.advance();
     }
 
-    /// Move past `item_index` after an answer. Earlier answers only advance;
-    /// a last-item answer reaches `items.len()` and resolves the batch.
-    fn advance_from(&mut self, item_index: usize) -> Option<TuiAction> {
-        self.current_index = self.current_index.max(item_index + 1);
+    fn advance(&mut self) {
+        if self.current_index + 1 < self.items.len() {
+            self.nav_question(true);
+        } else {
+            // Navigating over an unanswered approval cannot implicitly skip it.
+            if let Some(index) = self
+                .items
+                .iter()
+                .position(|item| item.approval && self.drafts[&item.id].selected.len() != 1)
+            {
+                self.current_index = index;
+                self.option_cursor = 0;
+            } else {
+                self.preview = true;
+            }
+            self.reset_layout();
+        }
+    }
+
+    pub(crate) fn reset_layout(&mut self) {
+        self.press = None;
         self.paste_target = None;
-        self.option_cursor = 0;
+        self.layout = Default::default();
+        self.scroll_to_cursor = self.editing();
         self.scroll_offset = 0;
-        self.scroll_to_cursor = self.freeform_editor().is_some();
-        self.finish_if_answered()
+        self.scroll_max = 0;
+        self.body_rows = 0;
+        self.option_rows.clear();
     }
 
-    pub(crate) fn is_answered(&self) -> bool {
-        self.current_index >= self.items.len()
-    }
-
-    pub(crate) fn finish_if_answered(&self) -> Option<TuiAction> {
-        if !self.is_answered() {
-            return None;
+    pub(crate) fn edit_preview(&mut self) {
+        if self.preview && !self.sent {
+            self.preview = false;
+            self.reset_layout();
         }
-        let answers = self
-            .items
+    }
+
+    pub(crate) fn answers(&self) -> Vec<QuestionAnswerItem> {
+        self.items
             .iter()
-            .zip(&self.selections)
-            .zip(&self.freeform)
-            .map(|((item, selected), freeform)| {
-                // Grok emits multi-select labels in option order, not in the
-                // order the user toggled them.
-                let mut indices = selected.clone();
-                indices.sort_unstable();
-                indices.dedup();
+            .map(|item| {
+                let draft = &self.drafts[&item.id];
+                let text = draft.editor.text();
                 QuestionAnswerItem {
                     id: item.id.clone(),
-                    selected: indices
+                    selected: item
+                        .options
                         .iter()
-                        .filter_map(|i| item.options.get(*i))
-                        .map(|o| o.label.clone())
+                        .enumerate()
+                        .filter(|(i, _)| draft.selected.contains(i))
+                        .map(|(_, option)| option.label.clone())
                         .collect(),
-                    custom: Self::custom_answer(freeform.text()).map(str::to_owned),
+                    custom: (!text.trim().is_empty()).then(|| text.to_owned()),
                 }
             })
-            .collect();
-        Some(TuiAction::question_answer(self.request_id.clone(), answers))
+            .collect()
+    }
+
+    pub(crate) fn submit_preview(&mut self) -> Option<TuiAction> {
+        if !self.preview || self.sent || !self.phase.writable() {
+            return None;
+        }
+        self.sent = true;
+        self.reset_layout();
+        Some(TuiAction::question_answer(&self.binding, self.answers()))
+    }
+
+    /// A clock update may change only timing. An authority change always
+    /// invalidates a preview and its mouse/clipboard targets.
+    pub(crate) fn update(&mut self, incoming: Self) {
+        if self.items != incoming.items
+            || self.binding.call_id != incoming.binding.call_id
+            || self.binding.revision > incoming.binding.revision
+        {
+            return;
+        }
+        if self.binding.revision < incoming.binding.revision {
+            let was_blocking = self.phase.blocking();
+            self.phase = incoming.phase;
+            self.binding = incoming.binding;
+            self.may_wake = incoming.may_wake;
+            self.sent = false;
+            self.preview = false;
+            self.parked |= !self.phase.writable() || was_blocking;
+            self.reset_layout();
+        }
+        self.expires_at = incoming.expires_at;
+        self.held = incoming.held;
     }
 }
 
@@ -457,7 +534,7 @@ mod tests {
     #[test]
     fn each_answer_retains_its_own_caret_and_clear_resets_only_that_answer() {
         let mut question = PendingQuestion::from_payload(&json!({
-            "requestId": "text-pair",
+            "revision":1,"phase":"blocking","requestId": "text-pair",
             "questions": [
                 {"id": "first", "question": "First"},
                 {"id": "second", "question": "Second"}
@@ -477,7 +554,7 @@ mod tests {
             question.freeform_editor().unwrap().split_at_cursor(),
             ("a", "中🙂b")
         );
-        question.clear_freeform();
+        question.edit_freeform(|editor| editor.clear());
         assert_eq!(question.freeform_editor().unwrap().cursor(), 0);
         assert!(question.current_freeform().is_empty());
 
@@ -491,7 +568,7 @@ mod tests {
     #[test]
     fn skip_clears_current_selection_and_submits_empty_selected() {
         let mut question = PendingQuestion::from_payload(&json!({
-            "requestId": "skip-req",
+            "revision":1,"phase":"blocking","requestId": "skip-req",
             "questions": [
                 {
                     "id": "q1",
@@ -502,7 +579,8 @@ mod tests {
         }))
         .unwrap();
         question.toggle_cursor();
-        let action = question.skip(0).expect("single-item skip submits");
+        question.skip();
+        let action = question.submit_preview().expect("confirm the skipped item");
         assert_eq!(action.r#type, "question-answer");
         let answers = action.answers.unwrap();
         assert_eq!(answers.len(), 1);
@@ -517,7 +595,7 @@ mod tests {
             (json!([{"label":"a"},{"label":"b"}]), true),
         ] {
             let mut q = PendingQuestion::from_payload(&json!({
-                "requestId":"batch",
+                "revision":1,"phase":"blocking","requestId":"batch",
                 "questions":[
                     {"id":"first","question":"First","options":options,"multiSelect":multi},
                     {"id":"last","question":"Last"}
@@ -525,16 +603,21 @@ mod tests {
             }))
             .unwrap();
             q.reveal_option(1);
-            assert!(q.confirm_selection().is_none());
+            q.confirm_selection();
+            assert!(!q.preview);
             assert_eq!(q.current_index, 0);
             q.option_cursor = q.current_item().unwrap().options.len();
             q.paste_freeform(" 　");
-            assert!(q.confirm(0).is_none());
+            q.confirm();
+            assert!(!q.preview);
             assert_eq!(q.current_index, 0);
-            assert!(q.skip(0).is_none());
-            assert!(q.confirm_selection().is_none());
+            q.skip();
+            assert!(!q.preview);
+            q.confirm_selection();
+            assert!(!q.preview);
             q.paste_freeform("ok");
-            let answers = q.confirm_selection().unwrap().answers.unwrap();
+            q.confirm_selection();
+            let answers = q.submit_preview().unwrap().answers.unwrap();
             assert_eq!(answers[1].custom.as_deref(), Some("ok"));
             assert!(answers[0].selected.is_empty() && answers[0].custom.is_none());
         }
@@ -543,16 +626,18 @@ mod tests {
     #[test]
     fn single_confirmation_does_not_pick_the_cursor() {
         let mut q = PendingQuestion::from_payload(&json!({
-            "requestId":"pick",
+            "revision":1,"phase":"blocking","requestId":"pick",
             "questions":[{"id":"pick","question":"File","options":[{"label":"a"},{"label":"b"}]}]
         }))
         .unwrap();
         q.reveal_option(1);
-        assert!(q.confirm_selection().is_none());
+        q.confirm_selection();
+        assert!(!q.preview);
         q.toggle_cursor();
         q.reveal_option(0);
         q.paste_freeform("  ");
-        let answer = q.confirm_selection().unwrap().answers.unwrap().remove(0);
+        q.confirm_selection();
+        let answer = q.submit_preview().unwrap().answers.unwrap().remove(0);
         assert_eq!(answer.selected, ["b"]);
         assert!(answer.custom.is_none());
     }

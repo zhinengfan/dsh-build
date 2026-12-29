@@ -2232,8 +2232,8 @@ fn mutation_failure_approval_and_question_break_an_otherwise_aggregatable_tool_r
                 model.apply(&ev(
                     *seq,
                     "approval_request",
-                    json!({ "toolName": "bash", "callId": "c-approval" }),
-                ));
+                    json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-approval" }),
+                ).with_control(true));
             }),
         ),
         (
@@ -2241,7 +2241,7 @@ fn mutation_failure_approval_and_question_break_an_otherwise_aggregatable_tool_r
             Box::new(|model, _seq| {
                 model.apply(&control(
                     "question",
-                    json!({ "requestId": "q", "questions": [{ "id": "x", "question": "continue" }] }),
+                    json!({ "revision":1,"phase":"blocking","requestId": "q", "questions": [{ "id": "x", "question": "continue" }] }),
                 ));
             }),
         ),

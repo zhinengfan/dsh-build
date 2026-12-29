@@ -18,7 +18,8 @@ pub(crate) use live_thinking::LiveThinking;
 pub(crate) use live_tool::LiveTool;
 pub(crate) use pending_approval::PendingApproval;
 pub(crate) use pending_question::{
-    PendingQuestion, QUESTION_DIGIT_SHORTCUTS, QuestionItem, QuestionTarget, digit_option_index,
+    PendingQuestion, QUESTION_DIGIT_SHORTCUTS, QuestionItem, QuestionPhase, QuestionTarget,
+    digit_option_index,
 };
 pub use shell_block::ShellBlock;
 pub use shell_menu::{SHELL_COMPLETION_CAP, ShellCandidate, ShellCandidateKind, ShellMenu};

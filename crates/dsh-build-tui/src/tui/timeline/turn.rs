@@ -247,7 +247,7 @@ impl TimelineModel {
     /// or any AskUserQuestion, parked or active. Waiting is the user's
     /// time, not the model's.
     pub(crate) fn waiting_for_user(&self) -> bool {
-        self.has_pending_approval() || !self.questions.is_empty()
+        self.has_pending_approval() || self.questions.iter().any(|q| q.phase.blocking())
     }
 
     /// Track waiting time against the current turn. Called from the event
@@ -452,12 +452,18 @@ impl TimelineModel {
             }
             out.push((LiveTailKind::Retrying, lines));
         }
-        if let Some(approval) = self.approvals.front()
-            && !self.blocking_parked
+        if !self.question_focused()
+            && let Some(approval) = self.approvals.get(self.approval_focus)
+            && !self.blocking_parked()
         {
             out.push((
                 LiveTailKind::Approval,
-                approval_card_lines(approval, self.blocking_parked, width),
+                approval_card_lines(
+                    approval,
+                    self.approval_position(),
+                    self.blocking_parked(),
+                    width,
+                ),
             ));
         }
         // shell blocks in live viewport (queued/running — terminal commits once).
@@ -493,8 +499,15 @@ impl TimelineModel {
         // item); measuring the live region by the same lines keeps Minimal's
         // reserved height equal to what is drawn instead of budgeting every
         // pending item the card deliberately hides.
-        if let Some(question) = self.questions.last() {
-            let mut lines = current_question_lines(question, self.blocking_parked, width);
+        if self.question_focused()
+            && let Some(question) = self.questions.last()
+        {
+            let mut lines = current_question_lines(
+                question,
+                self.blocking_parked(),
+                width,
+                self.question_context(),
+            );
             if let Some(cancel) = self.card_cancel_segment(draft_empty)
                 && let Some(footer) = lines.last_mut()
             {

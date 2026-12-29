@@ -171,8 +171,8 @@ fn ctrl_r_never_fires_outside_the_composer_owner() {
     model.apply(&ev(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-1", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-1", "reason": "runs a command" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
     handle_key(&ctrl_r(), &shared, &mut textarea, &mut model);
     assert!(drain(&shared).is_empty(), "blocking card keeps the chord");

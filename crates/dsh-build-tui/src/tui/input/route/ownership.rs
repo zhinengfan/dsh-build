@@ -234,7 +234,7 @@ pub(super) fn handle_shortcuts_overlay(
 }
 
 /// 未 park 的审批/提问卡先于命令菜单、Viewer 和 Composer 消费输入。
-/// Ctrl+C 清空自定义回答或聊天草稿，空草稿时不取消审批或提问。
+/// Ctrl+C 暂放卡片并保留自填内容。主输入有草稿时沿用主输入的清空操作。
 pub(super) fn handle_blocking_card(
     key: &KeyEvent,
     shared: &SharedState,
@@ -243,6 +243,18 @@ pub(super) fn handle_blocking_card(
 ) -> KeyDisposition {
     match *key {
         _ if model.card_keyboard() => {
+            if model.question_focused()
+                && key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('n' | 'p'))
+            {
+                if key.kind == KeyEventKind::Press {
+                    model.cycle_question(key.code == KeyCode::Char('n'));
+                }
+                return KeyDisposition::Consumed;
+            }
+            if key.kind != KeyEventKind::Press && (key.code == KeyCode::Esc || is_ctrl_c(key)) {
+                return KeyDisposition::Consumed;
+            }
             if model.has_plan_review() {
                 if let Some(action) = model.handle_plan_review_key(key) {
                     shared.sink.lock().unwrap().push(action);
@@ -267,19 +279,31 @@ pub(super) fn handle_blocking_card(
                     code: KeyCode::Char('c'),
                     modifiers: KeyModifiers::CONTROL,
                     ..
-                } => match model.questions.last_mut() {
-                    Some(question) if question.cursor_on_custom() => {
-                        question.clear_freeform();
+                } => {
+                    if key.kind == KeyEventKind::Press {
+                        if model.active_freeform_question().is_some()
+                            || (textarea.text().is_empty() && model.image_chips().is_empty())
+                        {
+                            model.park_blocking_card();
+                        } else {
+                            super::composer::clear_composer_draft(textarea, model);
+                        }
                     }
-                    _ => super::composer::clear_composer_draft(textarea, model),
-                },
+                }
                 _ => {
-                    if !model.questions.is_empty() {
+                    if model.question_focused() {
+                        let preview = model.questions.last().is_some_and(|q| q.preview);
                         let actions = handle_question_key(key, model);
+                        if !actions.is_empty()
+                            || (!preview && model.questions.last().is_some_and(|q| q.preview))
+                        {
+                            model.sheet.runtime.guard_card_transition(key.code);
+                        }
                         for action in actions {
                             shared.sink.lock().unwrap().push(action);
                         }
                     } else if let Some(action) = handle_approval_key(key, model) {
+                        model.sheet.runtime.guard_card_transition(key.code);
                         shared.sink.lock().unwrap().push(action);
                     }
                 }

@@ -1025,10 +1025,12 @@ fn paint_chat_pane(
         y += rows;
     }
 
-    if let Some(q) = model.questions.last_mut() {
+    if model.question_focused()
+        && let Some(q) = model.questions.last_mut()
+    {
         q.layout.area = Rect::new(area.x, y, area.width, blocking_rows);
     }
-    if let Some(card) = model.approvals.front_mut() {
+    if let Some(card) = model.approvals.get_mut(model.approval_focus) {
         card.buttons.clear();
     }
     if blocking_rows > 0 {
@@ -1038,7 +1040,7 @@ fn paint_chat_pane(
         // neutral so theme::muted() can inherit the terminal fg.
         let lines =
             model.bounded_blocking_lines(area.width as usize, blocking_rows as usize, draft_empty);
-        if let Some(card) = model.approvals.front_mut() {
+        if let Some(card) = model.approvals.get_mut(model.approval_focus) {
             for (button, _) in &mut card.buttons {
                 button.x += area.x;
                 button.y = y + lines.len().saturating_sub(1) as u16;

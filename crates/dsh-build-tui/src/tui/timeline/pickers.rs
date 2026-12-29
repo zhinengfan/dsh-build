@@ -82,7 +82,7 @@ impl TimelineModel {
             && !self.transcript_open()
             && !self.todo_focused()
             && !self.queue_has_keyboard()
-            && !self.blocking_parked
+            && !self.blocking_parked()
             && self.menu.is_none()
             && self.shell_menu.is_none()
             && !self.file_reference_open()

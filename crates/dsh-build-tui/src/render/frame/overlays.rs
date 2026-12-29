@@ -1004,6 +1004,14 @@ pub(crate) fn render_work_surface_overlays(
                     UiLeaf::pointer(PointerTarget::Reader).declare(ctx, "reader-pointer", area);
                 },
             );
+            if plan_reader && crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                // The plan reader is already separated by its border. Preserve
+                // contrast outside it even when the modal backdrop applies DIM.
+                let buffer = frame.buffer_mut();
+                for pos in area.positions().filter(|pos| !panel.contains(*pos)) {
+                    buffer[pos].modifier.remove(Modifier::DIM);
+                }
+            }
             return Some(panel);
         }
         return None;

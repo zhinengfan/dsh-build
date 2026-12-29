@@ -448,8 +448,7 @@ impl TimelineModel {
     }
 
     pub(crate) fn release_frontier_if_unblocked(&mut self) {
-        if self.running_tool_count() == 0 && self.approvals.is_empty() && self.questions.is_empty()
-        {
+        if self.running_tool_count() == 0 && !self.waiting_for_user() {
             self.frontier_barrier = None;
         }
     }

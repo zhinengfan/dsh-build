@@ -368,7 +368,7 @@ test('request matching requires the exact entry, request kind, nonce, revision a
   assert.equal(matchesRequest(review, { ...decision, requestId: 'other' }), false);
   const question = { ...origin, kind: 'question' as const, requestId: 'q', revision: 0 };
   assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', revision: 0, answers: [] }), true);
-  assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', answers: [] }), false);
+  assert.equal(matchesRequest(question, { type: 'question-answer', origin, requestId: 'q', answers: [] } as unknown as TuiAction), false);
 });
 
 test('terminal refusals require the source claim and settle each attempt only once', async t => {
