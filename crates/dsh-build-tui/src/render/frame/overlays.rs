@@ -483,7 +483,8 @@ fn render_team_sheet(
         let team = model.team_panel.as_ref().unwrap();
         (
             team.is_confirm_off(),
-            team.detail_text().map(|text| (text, team.detail_scroll())),
+            team.detail_text(area.width)
+                .map(|text| (text, team.detail_scroll())),
             team.confirm_off_message().to_string(),
         )
     };
@@ -527,23 +528,28 @@ fn render_team_sheet(
     }
 
     if let Some((detail, requested_scroll)) = detail {
-        let doc = TeamDetailDoc {
-            title: tr(k::SHEET_TEAM_TITLE).to_string(),
-            text: detail,
-            scroll: requested_scroll,
-            footer: format!("Esc {}", tr(k::SHEET_BACK)),
-        };
-        let (layout, _) = DocDialog::render(frame, area, &doc);
-        // Measure the same wrapped document at the actually painted body width
-        // and height, then clamp the stored offset so resize/content updates can
-        // never leave the view out of range.
-        let body_w = usize::from(layout.body.width).max(1);
-        let page = usize::from(layout.body.height).max(1);
-        let wrapped_lines = doc.lines(body_w).len();
-        let max_scroll = wrapped_lines.saturating_sub(page);
-        if let Some(team) = model.team_panel.as_mut() {
-            team.set_detail_metrics(max_scroll, page);
-        }
+        let team = model.team_panel.as_mut().unwrap();
+        let layout =
+            if let Some(page) = team.render_job_detail(frame, area, model.screen_mode, &detail) {
+                page
+            } else {
+                let doc = TeamDetailDoc {
+                    title: tr(k::SHEET_TEAM_TITLE).to_string(),
+                    text: detail,
+                    scroll: requested_scroll,
+                    footer: format!("Esc {}", tr(k::SHEET_BACK)),
+                };
+                let (layout, _) = DocDialog::render(frame, area, &doc);
+                // Measure the same wrapped document at the actually painted body width
+                // and height, then clamp the stored offset so resize/content updates can
+                // never leave the view out of range.
+                let body_w = usize::from(layout.body.width).max(1);
+                let page = usize::from(layout.body.height).max(1);
+                let wrapped_lines = doc.lines(body_w).len();
+                let max_scroll = wrapped_lines.saturating_sub(page);
+                team.set_detail_metrics(max_scroll, page);
+                layout
+            };
         model.sheet.layout = layout.clone();
         model.sheet.panel = layout.panel;
         model.sheet.more = layout.footer.unwrap_or_default();
@@ -626,20 +632,38 @@ fn render_team_sheet(
     let mut vp = model.team_panel.as_ref().unwrap().viewport;
     let layout = {
         let team = model.team_panel.as_ref().unwrap();
-        team.render_members(frame, area, &mut vp)
-            .unwrap_or_else(|| {
-                ListSheet::render(
-                    frame,
-                    area,
-                    &TeamListSource {
-                        team,
-                        compact_sheet,
-                        compact_width: usize::from(area.width),
-                    },
-                    &mut vp,
-                )
-            })
+        team.render_jobs(
+            frame,
+            area,
+            model.screen_mode,
+            &mut vp,
+            model
+                .user_terminal
+                .has_background(model.session_id.as_deref()),
+        )
+        .or_else(|| team.render_members(frame, area, &mut vp))
+        .unwrap_or_else(|| {
+            ListSheet::render(
+                frame,
+                area,
+                &TeamListSource {
+                    team,
+                    compact_sheet,
+                    compact_width: usize::from(area.width),
+                },
+                &mut vp,
+            )
+        })
     };
+    if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+        // Brackets and bold mark the active tab. Inverted padding can leave
+        // half a wide cell highlighted when switching to the jobs page.
+        for &tab in &layout.tabs {
+            frame
+                .buffer_mut()
+                .set_style(tab, Style::default().remove_modifier(Modifier::REVERSED));
+        }
+    }
     {
         let team = model.team_panel.as_mut().unwrap();
         team.sync_viewport(layout.body, vp);

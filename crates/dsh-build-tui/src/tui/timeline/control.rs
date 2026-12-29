@@ -231,6 +231,12 @@ impl TimelineModel {
                 }
                 true
             }
+            None if ev.kind == kind::JOB_DETAIL_OUTPUT => {
+                if let Some(panel) = &mut self.team_panel {
+                    self.dirty |= panel.apply_job_output(&ev.payload);
+                }
+                true
+            }
             None if ev.kind == kind::JOB_OUTPUT => {
                 // (job-output notifications): fold the batch into the
                 // Fullscreen Timeline as process-live folded rows (summary +

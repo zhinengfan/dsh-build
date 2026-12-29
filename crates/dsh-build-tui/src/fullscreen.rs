@@ -329,6 +329,14 @@ pub(crate) struct ExecutionTrack {
     pub finished_at: Option<f64>,
 }
 
+/// Copied history retains the original owner. The raw id alone cannot
+/// address an execution once multiple sessions' logs share a timeline.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct JobKey {
+    owner: Option<String>,
+    id: String,
+}
+
 /// one linked job's effective presentation facts (durable fact wins, an
 /// observer-carried settlement covers a job whose durable registration failed).
 /// Derived per refresh; never a second authoritative job store.
@@ -353,6 +361,7 @@ pub(crate) struct JobSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LiveJobState {
     pub status: String,
+    pub description: Option<String>,
     pub label: Option<String>,
     pub started_at: Option<f64>,
 }
@@ -1525,7 +1534,10 @@ impl AppliedPresentation {
                     call_id: payload_str(&event.payload, "callId").unwrap_or_default(),
                     turn: payload_u64(&event.payload, "turn"),
                     step: payload_u64(&event.payload, "step"),
-                    view: event.payload.get("view").cloned(),
+                    view: event.payload.get("view").cloned().map(|mut view| {
+                        crate::work_surfaces::output::clean_presenter(&mut view);
+                        view
+                    }),
                     // DSH `tool/result` carries `error?: { name, code }` (an
                     // object; unchanged rc.7 → 0.1.5-rc.1, Reference/08 §5.2); the presenter path normalizes it
                     // to `error: true`. Any non-null/absent-error shape must be
@@ -1536,7 +1548,8 @@ impl AppliedPresentation {
                     // host-facts: the raw user-facing deny reason, present
                     // only when the projection forwarded one (deny paths; the
                     // synthetic failure shapes never carry it).
-                    reason: payload_str(&event.payload, "reason"),
+                    reason: payload_str(&event.payload, "reason")
+                        .map(|s| crate::work_surfaces::output::plain(&s)),
                     // complete durable result facts (raw content/meta,
                     // boolean isError, event-level error name/code, paired raw
                     // arguments). Absent fields stay absent.
@@ -2008,29 +2021,29 @@ pub struct PresentationModel {
     /// Evidenced working directory for the active session (from runtime-context
     /// `working-directory:current` or event payload `cwd`).
     session_cwd: Option<String>,
-    /// durable job facts by REAL jobId (`job/registered` + `job/settled`).
+    /// Durable job facts by original owner and jobId (`job/registered` + `job/settled`).
     /// This index is derived from the Session Log only; it is never a second
     /// authoritative message store.
-    job_facts: HashMap<String, crate::work_surfaces::JobFact>,
+    job_facts: HashMap<JobKey, crate::work_surfaces::JobFact>,
     /// the execution node folded by the CURRENT presentation event. Used
     /// only by the caller that just applied the event (Minimal binds its
     /// printed commit to this occurrence); never a durable index and never a
     /// cross-event relationship guess.
     last_folded_execution: Option<u64>,
-    /// real jobId → its ONE primary presentation node (tool node when the
+    /// Original owner and jobId → one primary presentation node (tool node when the
     /// exact occurrence matched, manual-shell node when the shell record
     /// carried the jobId, otherwise the honest unknown-relation task node).
     /// Joins are recomputed from `job_facts` intervals; there is no
     /// callId-keyed index and no hidden batch buffer.
-    job_nodes: HashMap<String, u64>,
+    job_nodes: HashMap<JobKey, u64>,
     /// terminal facts carried by a settlement `job_output` batch for a job
     /// whose durable registration append failed. Presentation fact only, used
     /// when no durable `job/settled` exists; a durable fact supersedes it.
-    observed_settlements: HashMap<String, crate::work_surfaces::JobSettledDto>,
-    /// accepted process-live job state by REAL jobId (`running` /
+    observed_settlements: HashMap<JobKey, crate::work_surfaces::JobSettledDto>,
+    /// Accepted process-live state by original owner and jobId (`running` /
     /// `stopping` only). Replaced wholesale from each accepted
     /// `work_surface_snapshot`.
-    live_job_states: HashMap<String, LiveJobState>,
+    live_job_states: HashMap<JobKey, LiveJobState>,
     // NOTE: `job_facts`, `job_nodes`, `observed_settlements` and
     // `live_job_states` are
     // DERIVED presentation indexes rebuilt from the durable Session Log fold.
@@ -2388,8 +2401,8 @@ pub struct PureHistory {
     pub(crate) turn_start_time: Option<f64>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_cwd: Option<String>,
-    pub(crate) job_facts: HashMap<String, crate::work_surfaces::JobFact>,
-    pub(crate) job_nodes: HashMap<String, u64>,
+    pub(crate) job_facts: HashMap<JobKey, crate::work_surfaces::JobFact>,
+    pub(crate) job_nodes: HashMap<JobKey, u64>,
     /// the durable-derived ↑ prompt history of this session. Restored on
     /// a warm switch-back so the composer's history navigation works without a
     /// full replay.
@@ -2531,8 +2544,16 @@ impl PureHistory {
             .map(|key| key.len() + SMALL_STRING_OVERHEAD)
             .sum::<usize>();
         total += self.shell_notice_message_ids.capacity() * std::mem::size_of::<String>();
+        let key_bytes = |key: &JobKey| {
+            key.id.len()
+                + SMALL_STRING_OVERHEAD
+                + key
+                    .owner
+                    .as_ref()
+                    .map_or(0, |owner| owner.len() + SMALL_STRING_OVERHEAD)
+        };
         for (key, fact) in &self.job_facts {
-            total += key.len() + SMALL_STRING_OVERHEAD;
+            total += key_bytes(key);
             total += fact.label.len();
             total += fact.kind.len();
             total += fact.job_id.len();
@@ -2544,15 +2565,11 @@ impl PureHistory {
             total += fact.root_call_id.as_deref().map_or(0, str::len);
         }
         total += self.job_facts.capacity()
-            * (std::mem::size_of::<String>()
+            * (std::mem::size_of::<JobKey>()
                 + std::mem::size_of::<crate::work_surfaces::JobFact>());
-        total += self
-            .job_nodes
-            .keys()
-            .map(|key| key.len() + SMALL_STRING_OVERHEAD)
-            .sum::<usize>();
+        total += self.job_nodes.keys().map(key_bytes).sum::<usize>();
         total += self.job_nodes.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<u64>());
+            * (std::mem::size_of::<JobKey>() + std::mem::size_of::<u64>());
         // the todo fold carries the WHOLE item list — todo/write replaces
         // it with an arbitrary-length array without producing display nodes, so
         // its content strings and the retained vector capacity must count or a

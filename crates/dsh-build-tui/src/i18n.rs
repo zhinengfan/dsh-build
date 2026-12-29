@@ -1086,7 +1086,7 @@ strings! {
     // unknown: the public seam carries no offset for the promoted consuming
     // read, so the section never claims to be disjoint from the canonical
     // result above it.
-    (FS_OBSERVED_SECTION, "fs.observed_section", "后台观察输出 · {job} · 可能与上方结果重叠（主机未提供已读位置）", "Background observer output · {job} · may overlap the result above (the host exposes no read offset)"),
+    (FS_OBSERVED_SECTION, "fs.observed_section", "后台观察输出 · {job} · 当前保留输出可能与上方结果重叠", "Background observer output · {job} · retained output may overlap the result above"),
     // a canonical primary result keeps the secondary
     // observer log collapsed behind one ordinary-user entry. The real job id
     // and overlap note stay inside the expanded diagnostic sections.

@@ -762,7 +762,10 @@ export async function enterChat(
   // 不投屏），1s 定时器对后台条目跳过计算（定时器本体存活）。
   if (entry.snapshotBuilder === null) {
     const sessionProjections = ctx.get('sessionProjections') as ProjectionsLike | undefined;
-    const jobs = ctx.get('jobs') as JobsLike | undefined;
+    // Count exactly the panel's owner-visible background jobs, including after a rebind.
+    const jobs: JobsLike | null = agent.ctx.get('jobs')
+      ? { list: () => entry.workSurfaces?.ownedJobs() ?? [] }
+      : null;
     entry.snapshotBuilder = new RuntimeSnapshotBuilder(
       {
         session: () => entry.session as SessionLike | null,
@@ -778,10 +781,8 @@ export async function enterChat(
         },
         projections: sessionProjections ?? null,
         planGoal: () => readPlanGoal(ctx, agent),
-        jobs: jobs ?? null,
+        jobs,
         git: gitInfoCache,
-        // 0.1.7-rc.2: jobs.list takes the caller's SESSION id (not the Agent).
-        caller: () => agent.session.id,
         canPush: () => state.native !== null && state.tuiReady,
         locale: () => state.languageEffective ? localeForSetting(state.languageEffective) : uiLocale(),
         orcaHooksActive: async () => (await readOrcaHooks(ctx))?.orcaHooksActive,

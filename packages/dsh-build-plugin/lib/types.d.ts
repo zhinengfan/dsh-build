@@ -405,6 +405,8 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * is durable — one standalone task node keyed by the real jobId.
  */
  | 'job_output'
+/** Non-consuming retained output for one open job detail, scoped by requestId. */
+ | 'job_detail_output'
 /**
  * Control-only kind (`/login`): ONE FULL
  * login-surface snapshot per state change — Rust drops frames whose
@@ -1104,10 +1106,14 @@ type PaneAction = {
     childSessionId: string;
     submissionId: string;
     text: string;
-} & DisplayWindow) | {
+} & DisplayWindow) | ({
     type: 'job-kill';
     jobId: string;
-} | {
+} & DisplayWindow) | ({
+    type: 'job-follow';
+    requestId: string;
+    jobId?: string;
+} & DisplayWindow) | {
     type: 'subagent-interrupt';
     childSessionId: string;
 } | ({

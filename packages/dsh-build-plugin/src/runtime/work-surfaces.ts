@@ -7,56 +7,19 @@ import { ToolPresenter } from '../tools.js';
 import { renameSession, type TeamProjection, type TeamSurface } from './team-session.js';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { JobId, type JobEvent, type JobEventFilter, type JobView } from '@deepseek-ai/dsh-jobs';
+import type { JobEvent, JobRegistry, JobView } from '@deepseek-ai/dsh-jobs';
 import type { SubagentInterruptAuthority } from '@deepseek-ai/dsh-subagent';
 import { currentProjection, type ProjectionRead } from './projection-read.js';
 import type { PresentationProjector } from '../projection.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import type { JsonValue, PresentationEvent, TuiAction } from '../types.js';
-import { TaskOriginTracker, originEventCallIds } from './task-origin.js';
-import type { OriginEventLike, TaskOrigin } from './task-origin.js';
+import { TaskOriginTracker, jobKey } from './task-origin.js';
+import type { OriginEventLike } from './task-origin.js';
 import type { ThemeSetting } from '../config/theme.js';
+import { JobOutput } from './job-output.js';
 
-/**
- * The consumed face of `ctx.jobs` (0.1.7-rc.2 `JobRegistry`). Access is
- * session-fenced: `list`/`get`/`kill` take the caller's `SessionId` (owned +
- * unowned jobs are visible; omission sees only unowned jobs) — the pre-0.1.7
- * `Agent`-typed caller is gone. Lifecycle/output changes arrive through the
- * registry's `events.subscribe(filter, listener)` (the old `onJobsChanged`
- * listener seam no longer exists). adds the observer-side non-consuming
- * `readAt(id, from, caller?)` — the host's `JobOutputRead`; it never moves the
- * model's consuming cursor (that stays with `read`, which this surface
- * deliberately does NOT expose: consuming it would steal the model's bytes).
- */
-export interface JobChunkLike {
-  /** Absolute offset of the chunk's first byte (verbatim host `JobChunk.at`). */
-  readonly at: number;
-  /** Chunk text exactly as appended. */
-  readonly text: string;
-  /** Stream label, when the producer supplied one. */
-  readonly channel?: 'stdout' | 'stderr' | 'log';
-  /** Bytes immediately before this chunk were lost (producer or retention). */
-  readonly gapBefore?: true;
-}
-
-/** Host `JobOutputRead`: retained chunks overlapping `[from, total)` plus the resume offset. */
-export interface JobOutputReadLike {
-  readonly chunks: readonly JobChunkLike[];
-  readonly next: number;
-  readonly lossy: boolean;
-}
-
-export interface JobsSurface {
-  list(caller?: SessionId): JobView[];
-  get(id: JobId, caller?: SessionId): JobView;
-  kill(id: JobId, caller?: SessionId, reason?: string): 'requested' | 'already-finished';
-  /** Non-consuming observer read: chunks overlapping `[from, ring total)`. */
-  readAt(id: JobId, from: number, caller?: SessionId): JobOutputReadLike;
-  readonly events: {
-    subscribe(filter: JobEventFilter, listener: (event: JobEvent) => void): () => void;
-  };
-  attachController(name: string): () => void;
-}
+/** The observer cannot consume the model's cursor or the producer's final result. */
+export type JobsSurface = Pick<JobRegistry, 'list' | 'get' | 'readAt' | 'kill' | 'events' | 'attachController'>;
 
 /**
  * One `listDescendants` row, mirroring the 0.2.1-rc.5 host shape
@@ -132,6 +95,8 @@ export interface SessionQuerySurface {
 
 export interface WorkSurfaceBridgeOptions {
   memberRuns?: MemberRuns;
+  jobStops?: Map<string, number>;
+  historyEnd?: number;
   sessionId: string;
   generation: number;
   agent: Agent;
@@ -176,7 +141,7 @@ export interface WorkSurfaceBridgeOptions {
    * notifications, read on every notification decision (a volatile-settings
    * read, so `/settings` edits apply immediately). `off` resolves to 0 and —
    * like an absent getter — disables the notification path entirely: no
-   * `readAt` calls, no `job_output` events; switching to it mid-flight drops
+   * automatic reads, no `job_output` events; switching to it mid-flight drops
    * pending batches and re-anchors read cursors at the current totals, so
    * re-enabling never replays the off window's bytes. `>0` coalesces dense
    * `output` pulses into one event per window; settlements always flush
@@ -185,56 +150,8 @@ export interface WorkSurfaceBridgeOptions {
   jobOutputThrottleMs?: () => number;
 }
 
-/**
- * The 0.1.7-rc.2 `JobView` → presentation JSON projection. The host's
- * `reported` flag (0.1.5) no longer exists and is not sent; `owner` (was
- * `ownerSession`), `progress` and the output ring coordinates (`total`/
- * `earliest`; the spill paths are host-internal and stay out of the
- * presentation DTO) are forwarded — the Rust DTO retains unknown fields, so
- * nothing is lost end-to-end.
- */
-/**
- * Clip one `readAt(from, …)` chunk back to the requested cursor. The public
- * seam documents that an offset inside a retained chunk returns the whole
- * chunk (its `at` may precede `from`); already-notified bytes must not be
- * duplicated or leak back into a later batch. Only the real byte coordinates
- * (`at`, `from`) and UTF-8 boundaries are used — never formatted text length
- * or matching. A cursor that would split a multibyte code point advances to
- * the next boundary.
- */
-function clipChunkToCursor(
-  chunk: JobChunkLike,
-  from: number,
-): JobChunkLike | undefined {
-  if (chunk.at >= from) return chunk;
-  const bytes = Buffer.from(chunk.text, 'utf8');
-  let skip = from - chunk.at;
-  if (skip >= bytes.length) return undefined;
-  while (skip < bytes.length && (bytes[skip]! & 0xc0) === 0x80) skip += 1;
-  if (skip >= bytes.length) return undefined;
-  return {
-    ...chunk,
-    at: chunk.at + skip,
-    text: bytes.subarray(skip).toString('utf8'),
-  };
-}
-
-function jobToJson(job: JobView, origin: TaskOrigin): Record<string, JsonValue> {
-  const out: Record<string, JsonValue> = {
-    id: job.id,
-    origin,
-    kind: job.kind,
-    label: job.label,
-    status: job.status,
-    startedAt: job.startedAt,
-    output: { total: job.output.total, earliest: job.output.earliest },
-  };
-  if (job.owner !== undefined) out.owner = job.owner;
-  if (job.outputLimitBytes !== undefined) out.outputLimitBytes = job.outputLimitBytes;
-  if (job.progress !== undefined) out.progress = job.progress;
-  if (job.detail !== undefined) out.detail = job.detail;
-  if (job.finishedAt !== undefined) out.finishedAt = job.finishedAt;
-  return out;
+function running(job: JobView): boolean {
+  return job.status === 'running' || job.status === 'stopping';
 }
 
 /**
@@ -314,54 +231,6 @@ function subagentToJson(entry: SubagentSurfaceEntry): Record<string, JsonValue> 
   return out;
 }
 
-// background-job output notifications (只读通知档).
-//
-// The registry stays the sole authority over the output ring. The bridge keeps
-// only a READ CURSOR per job id (`readOffsets` — the offset the next `readAt`
-// resumes from; a read position, never a second job state) plus an in-flight
-// presentation batch per job (`pending`). Every byte reaches the TUI through
-// one non-consuming `readAt`; the model's consuming cursor (`read`) is never
-// touched, and nothing here writes the Session Log.
-
-/** One accumulated `job_output` batch awaiting its throttle flush. */
-interface PendingOutputBatch {
-  startedAt: number;
-  chunks: JobChunkLike[];
-  /** Read cursor at the batch's first pulse (`readAt` offset). */
-  fromTotal: number;
-  /** Ring total after the latest pulse's read (= last read's `next`). */
-  toTotal: number;
-  /** True when any pulse's read slid below the retained window head. */
-  lossy: boolean;
-  /** Distinct channels seen, canonical order applied at flush. */
-  channels: Set<string>;
-  /** Coalesced `output`-event count (absent from the payload when 1). */
-  pulses: number;
-  /** Presence-only spill hint from the settlement event's job view, if any. */
-  spillPaths?: readonly string[];
-}
-
-/** Terminal facts riding the settlement flush (`payload.settled`). */
-export interface JobSettledInfo {
-  status: string;
-  detail?: string;
-  cause: 'producer' | 'kill' | 'teardown';
-  awaited: boolean;
-  startedAt?: number;
-  finishedAt?: number;
-}
-
-/** Tail-keep render cap for one flushed batch body (presentation bound, not a
- * data bound — the registry ring owns retention). */
-const JOB_OUTPUT_BATCH_MAX_CHARS = 64 * 1024;
-
-/** Canonical channel order for the summary row. */
-const JOB_OUTPUT_CHANNELS: ReadonlyArray<NonNullable<JobChunkLike['channel']>> = [
-  'stdout',
-  'stderr',
-  'log',
-];
-
 /**
  * One open read-only child transcript. Holds only the projection of the
  * child's durable Session events (presentation domain) plus the live
@@ -434,11 +303,9 @@ export class WorkSurfaceBridge {
   private readonly runs: MemberRuns;
   private readonly streams = new Map<string, string>();
   private subagents = new Map<string, SubagentSurfaceEntry>();
-  /** read cursor per job id (job id → next `readAt` offset). Plugin memory
-   * only — a read position, never a second job state. */
-  private readonly readOffsets = new Map<string, number>();
-  /** B plan: exact-callId three-state origin (classification inputs only). */
   private readonly origins = new TaskOriginTracker();
+  private readonly output?: JobOutput;
+  private readonly stops: Map<string, number>;
   /** Known descendant ids (start edge or a recursive catalog). Only used to
    * route lifecycle refresh; never a task state authority. */
   private readonly descendants = new Set<string>();
@@ -446,17 +313,16 @@ export class WorkSurfaceBridge {
   private readonly descendantWatchers = new Map<string, () => void>();
   /** The currently open read-only child transcript, if any. */
   private transcript: OpenTranscript | undefined;
-  /** in-flight presentation batch per job id (throttle window). */
-  private readonly pending = new Map<string, PendingOutputBatch>();
-  /** flush timers per job id (cleared on dispose — zero post-dispose work). */
-  private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** last observed notification window (0 = off). The off→on transition is
-   * the only boundary that seeds a live cursor; ordinary enabled refreshes must
-   * never reset one. */
-  private lastThrottleWindowMs = 0;
-
   constructor(private readonly options: WorkSurfaceBridgeOptions) {
     this.runs = options.memberRuns ?? new MemberRuns();
+    this.stops = options.jobStops ?? new Map();
+    if (options.jobs) {
+      this.output = new JobOutput(options.jobs, this.caller(), options.generation,
+        id => this.isLive() ? this.visibleJob(id) : undefined,
+        () => this.throttleWindowMs(), event => {
+          if (this.isLive()) options.push(event);
+        }, options.warn);
+    }
   }
 
   /** This bridge's caller identity for the session-fenced jobs surface. */
@@ -473,46 +339,15 @@ export class WorkSurfaceBridge {
   }
 
   async start(): Promise<void> {
-    // The attach window is already effective before the first refresh; the
-    // initial-refresh seed below handles a job that was live at attach. Later
-    // off→on transitions are handled by `observeThrottleBoundary`.
-    this.lastThrottleWindowMs = this.throttleWindowMs();
     const { jobs } = this.options;
-    if (jobs !== undefined) {
+    if (jobs) {
       this.disposers.push(jobs.attachController('dsh-build-tui'));
-      // 0.1.7-rc.2: `{ owner }` delivers this session's jobs plus every
-      // unowned job — exactly the set the old owner-filtered listener
-      // observed, now enforced by the registry's subscription filter.
-      // dispatches by event type: registered/output/settled additionally feed
-      // the read-only output-notification path; every event still refreshes
-      // the Tasks snapshot (existing behaviour unchanged).
-      this.disposers.push(jobs.events.subscribe({ owner: this.caller() }, (event) => {
+      this.disposers.push(jobs.events.subscribe({ owner: this.caller() }, event => {
         try {
-          switch (event.type) {
-            case 'registered':
-              this.noteJobRegistered(event.job.id);
-              break;
-            case 'output':
-              this.noteJobOutput(event);
-              break;
-            case 'settled':
-              this.noteJobSettled(event);
-              break;
-            case 'removed':
-              this.noteJobRemoved(event.job.id);
-              break;
-            default:
-              break;
-          }
-        } catch {
-          // Notification failures must never break the Tasks refresh path
-          // (the registry dispatches listeners synchronously after commit).
+          this.onJobEvent(event);
+        } catch (error) {
+          this.options.warn?.('job event failed: ' + String(error));
         }
-        // An `output` pulse only feeds the notification path; it does not
-        // change job identity/status/order, so it must not pay for a full
-        // jobs+descendants snapshot (the measured 10 pulses → 10
-        // enumerations on a chatty background job).
-        if (event.type !== 'output') void this.refresh(false);
       }));
     }
     // Origin inputs and the durable child-discovery trigger are owned here,
@@ -546,54 +381,22 @@ export class WorkSurfaceBridge {
     // listener above is attached: an event appended in the seed window is then
     // delivered live as well (idempotent), never lost between snapshot and
     // subscription.
-    this.origins.seed(this.options.initialSessionEvents ?? []);
+    this.origins.seed(this.options.initialSessionEvents ?? [], this.options.historyEnd);
     await this.refresh(true);
   }
 
-  /**
-   * Feed one durable Session event. `subagent/catalog` is the authoritative
-   * child-discovery append; it must refresh even though the host publishes
-   * `subagent/start` BEFORE the catalog row is durable (the blind spot that
-   * left a real, running child invisible for its whole lifetime). Job/tool
-   * events refresh only when they change an origin and a live job exists:
-   * the visible set or a foreground→background promotion may have moved.
-   */
   ingestSessionEvent(event: OriginEventLike): void {
     if (this.disposed) return;
-    // Only a call that some live job actually references can change that
-    // job's origin. Unrelated tool calls/results must not trigger a full
-    // jobs+descendants refresh (the measured one per tool call).
-    const touched = this.liveJobsForCallIds(originEventCallIds(event));
-    const before = touched.map((jobId) => this.origins.origin(jobId));
-    const changed = this.origins.feed(event);
     if (event.type === 'subagent/catalog' || event.type.startsWith('team/')) {
       void this.refresh(false);
       return;
     }
-    if (!changed || touched.length === 0) return;
-    const after = touched.map((jobId) => this.origins.origin(jobId));
-    if (after.some((origin, index) => origin !== before[index])) {
-      void this.refresh(false);
+    if (!event.type.startsWith('job/') && !event.type.startsWith('tool/ptc-dispatch')) return;
+    const before = [...this.jobs.values()].map(job => this.origins.origin(job.owner, job.id));
+    if (!this.origins.feed(event)) return;
+    if ([...this.jobs.values()].some((job, i) => this.origins.origin(job.owner, job.id) !== before[i])) {
+      this.publish(false);
     }
-  }
-
-  /** Live (running/stopping) job ids whose creating call appears in `callIds`. */
-  private liveJobsForCallIds(callIds: readonly string[]): string[] {
-    if (callIds.length === 0) return [];
-    const wanted = new Set(callIds);
-    const matched: string[] = [];
-    for (const job of this.jobs.values()) {
-      if (job.status !== 'running' && job.status !== 'stopping') continue;
-      const record = this.origins.jobCalls(job.id);
-      if (record === undefined) continue;
-      if (
-        (record.callId !== undefined && wanted.has(record.callId))
-        || (record.rootCallId !== undefined && wanted.has(record.rootCallId))
-      ) {
-        matched.push(job.id);
-      }
-    }
-    return matched;
   }
 
   noteEdge(childSessionId: string, kind: 'start' | 'end', runId?: string): void {
@@ -685,7 +488,7 @@ export class WorkSurfaceBridge {
    */
   reseed(sessionId: string, events: readonly OriginEventLike[]): boolean {
     if (this.disposed || sessionId !== this.options.sessionId) return false;
-    this.origins.seed(events);
+    this.origins.seed(events, this.options.historyEnd);
     void this.refresh(false);
     return true;
   }
@@ -734,39 +537,31 @@ export class WorkSurfaceBridge {
 
   async refresh(initial = false): Promise<void> {
     if (this.disposed || !this.options.live()) return;
-    // F-C: run the settings boundary synchronously BEFORE the in-flight guard.
-    // `recomputeSettings` calls this at the effective off→on commit, so all
-    // current owned live jobs are re-anchored at their CURRENT totals before
-    // the next event can arrive; an ordinary enabled refresh never seeds.
-    this.observeThrottleBoundary();
+    // Commit the synchronous read before yielding. A later subscription event
+    // always wins over this cut, even while descendant discovery is suspended.
+    try {
+      this.readRoster();
+    } catch (error) {
+      this.error('refresh', error);
+      return;
+    }
     if (this.refreshing) {
       this.refreshOwed = true;
       return;
     }
     this.refreshing = true;
     try {
-      const jobs = this.options.jobs?.list(this.caller()) ?? [];
-      // bounded attach cursor: the INITIAL refresh is the synchronous
-      // owner-filtered snapshot taken before the first yield. Seed a cursor
-      // for an already-live job at its current total so the first
-      // post-subscription output pulse is read as a delta, not mistaken for
-      // pre-subscription history. Never overwrite a cursor already started by
-      // `registered`/a prior pulse; ordinary refreshes never seed/reset.
-      if (initial && this.throttleWindowMs() > 0) {
-        for (const job of jobs) {
-          if (job.status !== 'running' && job.status !== 'stopping') continue;
-          if (this.readOffsets.has(job.id)) continue;
-          this.readOffsets.set(job.id, job.output.total);
-        }
-      }
       const subagents = this.options.subagents === undefined
         ? []
         : await this.options.subagents.listDescendants(
             SessionId(this.options.sessionId),
             this.abort.signal,
-          );
+          ).catch(error => {
+            // A failed descendant lookup must not hide the independent jobs roster.
+            this.publish(initial);
+            throw error;
+          });
       if (this.disposed || !this.options.live()) return;
-      this.jobs = new Map(jobs.map((job) => [job.id, job]));
       this.subagents = new Map(subagents.map((entry) => [entry.id, entry]));
       // Seed the lifecycle-routing set from the recursive catalog: a child
       // that settles while this window was elsewhere must still trigger a
@@ -783,48 +578,7 @@ export class WorkSurfaceBridge {
         if (entry?.kind === 'child' && this.options.agents?.get?.(SessionId(id))) continue;
         this.unwatchDescendant(id);
       }
-      const capacity = this.capacity();
-      this.lastCapacity = capacity;
-      const teamProjection = this.options.teamProjection?.();
-      // Honor the host's actual capabilities on EVERY frame: a legal host may
-      // provide jobs without the Team surface (`agentTeams`) or without the
-      // subagent prompt seam. The `team` block is still published with
-      // `available: false` so the TUI always has one workbench entry (its
-      // Commands tab keeps hosting background jobs) instead of falling back to
-      // the retired Tasks pane.
-      const teamAvailable = this.options.team !== undefined && teamProjection !== undefined;
-      this.options.push({
-        seq: RESYNC_CONTROL_SEQ,
-        kind: 'work_surface_snapshot',
-        payload: {
-          sessionId: this.options.sessionId,
-          generation: this.options.generation,
-          revision: ++this.revision,
-          initial,
-          jobs: jobs.map((job) => jobToJson(job, this.origins.origin(job.id))),
-          subagents: subagents.map(entry => this.member(entry)),
-          team: {
-            ...(capacity && { capacity }),
-            enabled: teamAvailable && (teamProjection?.enabled ?? false),
-            available: teamAvailable,
-            saving: teamAvailable && this.teamSaving,
-            ...(teamAvailable && this.teamSaveError !== undefined ? { saveError: this.teamSaveError } : {}),
-            ...(teamAvailable && teamProjection?.failure !== undefined ? { failure: teamProjection.failure } : {}),
-            tasks: (teamAvailable ? (teamProjection?.tasks ?? []) : []).map(task => ({
-              id: task.id,
-              subject: task.subject,
-              description: task.description,
-              status: task.status,
-              ready: task.ready,
-              blockedBy: [...task.blockedBy],
-              ...(task.ownerId === undefined ? {} : { ownerId: task.ownerId }),
-              ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
-              writeScopeWarnings: [...task.writeScopeWarnings],
-            })),
-          },
-        },
-        control: true,
-      });
+      this.publish(initial);
       // The open transcript's top bar follows the authoritative catalog (a
       // settled child must stop advertising "running" without requiring a
       // close/reopen). Rows are not a second task state: this reads the same
@@ -841,414 +595,190 @@ export class WorkSurfaceBridge {
     }
   }
 
-  kill(jobId: string): void {
-    const current = this.jobs.get(jobId);
-    if (current === undefined || !this.options.live()) return this.error('kill', t('ws.error.job_unavailable'));
-    if (current.status !== 'running' && current.status !== 'stopping') return this.error('kill', t('ws.error.job_finished'));
-    try {
-      this.options.jobs?.get(current.id, this.caller());
-      const result = this.options.jobs?.kill(current.id, this.caller(), 'cancelled from dsh-build TUI');
-      if (result === 'requested') this.notice(t('team.job_stop_requested'));
-      else if (result === 'already-finished') this.error('kill', t('ws.error.job_finished'));
-      void this.refresh(false);
-    } catch (error) {
-      this.error('kill', error);
-    }
-  }
-
-  /**
-   * F-C: observe the effective notification-window transition. Off→on
-   * re-anchors EVERY current owned live job at its CURRENT ring total — an old
-   * cursor can predate the off window, and a job created while off may have no
-   * cursor at all. This is one known settings transition, not a polling loop
-   * and not an ordinary refresh: bytes already present at the boundary stay
-   * off-window and are never replayed; bytes appended afterwards are delivered
-   * from the seeded cursor. On→off drops every pending batch/timer and
-   * re-anchors existing cursors at the current totals immediately.
-   */
-  private observeThrottleBoundary(): void {
-    if (this.disposed || !this.options.live()) return;
-    const window = this.throttleWindowMs();
-    const previous = this.lastThrottleWindowMs;
-    this.lastThrottleWindowMs = window;
-    if (previous <= 0 && window > 0) {
-      let jobs: readonly JobView[] = [];
-      try {
-        jobs = this.options.jobs?.list(this.caller()) ?? [];
-      } catch (error) {
-        this.options.warn?.(`job output boundary read failed: ${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-      for (const job of jobs) {
-        if (job.status !== 'running' && job.status !== 'stopping') continue;
-        // Re-anchor ALL live jobs, not only cursor-less ones: an existing
-        // cursor can predate bytes appended while notifications were off.
-        this.readOffsets.set(job.id, job.output.total);
-      }
-      return;
-    }
-    if (previous > 0 && window <= 0) {
-      this.discardAllPendingForOff();
-    } else if (previous > 0 && window > 0 && previous !== window) {
-      for (const [id, batch] of this.pending) {
-        if (this.pendingTimers.has(id)) this.scheduleOutputFlush(JobId(id), batch, window);
-      }
-    }
-  }
-
-  /** Drop every pending batch/timer and re-anchor existing cursors at the
-   * registry's CURRENT totals. Off-window bytes never replay. */
-  private discardAllPendingForOff(): void {
-    for (const timer of this.pendingTimers.values()) clearTimeout(timer);
-    this.pendingTimers.clear();
-    this.pending.clear();
-    const { jobs } = this.options;
-    if (jobs === undefined) {
-      this.readOffsets.clear();
-      return;
-    }
-    for (const jobId of [...this.readOffsets.keys()]) {
-      try {
-        this.readOffsets.set(jobId, jobs.get(jobId as JobId, this.caller()).output.total);
-      } catch {
-        // The job left the visible set between the event and this read; a
-        // later live registration/attach re-establishes the cursor.
-        this.readOffsets.delete(jobId);
-      }
-    }
-  }
-
-
-  /** `registered`: a job whose registration we witnessed starts its stream at 0. */
-  private noteJobRegistered(jobId: string): void {
-    if (this.throttleWindowMs() <= 0) return;
-    if (!this.readOffsets.has(jobId)) this.readOffsets.set(jobId, 0);
-  }
-
-  /**
-   * the throttle is (now) off — drop the job's pending batch
-   * and timer, and re-anchor its read cursor at the registry's CURRENT total,
-   * so bytes appended during the off window are never replayed when the
-   * notifications are re-enabled. A job we hold no bookkeeping for is left
-   * untouched (first-seen anchoring covers it on re-enable).
-   */
-  private discardPendingOutputForOff(jobId: JobId): void {
-    const timer = this.pendingTimers.get(jobId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.pendingTimers.delete(jobId);
-    }
-    this.pending.delete(jobId);
-    if (!this.readOffsets.has(jobId)) return;
-    const { jobs } = this.options;
-    if (jobs === undefined) {
-      this.readOffsets.delete(jobId);
-      return;
-    }
-    try {
-      this.readOffsets.set(jobId, jobs.get(jobId, this.caller()).output.total);
-    } catch {
-      // The job left the visible set between the event and this read: drop
-      // the cursor — first-seen anchoring re-anchors on any later event.
-      this.readOffsets.delete(jobId);
-    }
-  }
-
-  /**
-   * `removed`: the job left the visible set (settled already recycles the
-   * bookkeeping; removed aligns with it). Recycle the read cursor plus the
-   * pending batch/timer — a removed job can never be read again, and a stray
-   * timer would push a notification for a bare id.
-   */
-  private noteJobRemoved(jobId: JobId): void {
-    this.origins.forgetJob(jobId);
-    const timer = this.pendingTimers.get(jobId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      this.pendingTimers.delete(jobId);
-    }
-    this.pending.delete(jobId);
-    this.readOffsets.delete(jobId);
-  }
-
-  /**
-   * `output`: the ring total advanced — take ONE non-consuming delta from the
-   * read cursor and accumulate it into the job's pending batch. Offsets are
-   * strictly the previous cursor → this read's `next` (no reread, no gap);
-   * a job first seen mid-stream starts at the CURRENT total (the
-   * pre-subscription prefix is not fabricated into notifications).
-   */
-  private noteJobOutput(event: Extract<JobEvent, { type: 'output' }>): void {
-    const windowMs = this.throttleWindowMs();
-    // Every trigger path re-reads the live setting: `off` drops
-    // the in-flight batch and re-anchors the cursor at the current total —
-    // the off window's bytes are never pushed and never replayed.
-    if (windowMs <= 0 || this.disposed || !this.options.live()) {
-      if (windowMs <= 0 && !this.disposed && this.readOffsets.has(event.id)) {
-        this.discardPendingOutputForOff(event.id);
-      }
-      return;
-    }
-    const { jobs } = this.options;
-    if (jobs === undefined) return;
-    if (!this.readOffsets.has(event.id)) {
-      this.readOffsets.set(event.id, event.total);
-      return;
-    }
-    const from = this.readOffsets.get(event.id)!;
-    if (event.total <= from) return;
-    let read: JobOutputReadLike;
-    try {
-      read = jobs.readAt(event.id, from, this.caller());
-    } catch (error) {
-      this.options.warn?.(`job output read failed: ${error instanceof Error ? error.message : String(error)}`);
-      // Distinguish the throw causes by probing the registry (the host's
-      // readAt throws for an unknown or foreign job): a job that is genuinely
-      // gone can never be read again, so its cursor is dropped — the `removed`
-      // path recycles the same bookkeeping, and first-seen anchoring covers a
-      // surprise re-registration. Any OTHER throw is an unexpected read
-      // failure: KEEP the cursor so the next pulse — or the settlement's final
-      // tail read — retries the same delta; bytes are never silently skipped.
-      // No `lossy` is fabricated for a mere read error: genuine ring loss is
-      // reported by the next successful read and rendered as the omission line.
-      try {
-        jobs.get(event.id, this.caller());
-      } catch {
-        this.readOffsets.delete(event.id);
-      }
-      return;
-    }
-    this.readOffsets.set(event.id, read.next);
-    const chunks = read.chunks
-      .map((chunk) => clipChunkToCursor(chunk, from))
-      .filter((chunk): chunk is JobChunkLike => chunk !== undefined);
-    if (chunks.length === 0 && !read.lossy) {
-      // Nothing retained in [from, total) (already trimmed or empty append):
-      // keep the cursor, emit nothing.
-      return;
-    }
-    let batch = this.pending.get(event.id);
-    if (batch === undefined) {
-      batch = {
-        startedAt: Date.now(),
-        chunks: [],
-        fromTotal: from,
-        toTotal: read.next,
-        lossy: false,
-        channels: new Set(),
-        pulses: 0,
-      };
-      this.pending.set(event.id, batch);
-    }
-    batch.chunks.push(...chunks);
-    batch.toTotal = read.next;
-    batch.lossy = batch.lossy || read.lossy;
-    for (const chunk of chunks) {
-      if (chunk.channel !== undefined) batch.channels.add(chunk.channel);
-    }
-    batch.pulses += 1;
-    if (!this.pendingTimers.has(event.id)) this.scheduleOutputFlush(event.id, batch, windowMs);
-  }
-
-  private scheduleOutputFlush(jobId: JobId, batch: PendingOutputBatch, windowMs: number): void {
-    clearTimeout(this.pendingTimers.get(jobId));
-    const timer = setTimeout(() => {
-      this.pendingTimers.delete(jobId);
-      if (this.throttleWindowMs() <= 0) {
-        this.discardPendingOutputForOff(jobId);
-        return;
-      }
-      this.flushJobOutput(jobId);
-    }, Math.max(0, batch.startedAt + windowMs - Date.now()));
-    timer.unref?.();
-    this.pendingTimers.set(jobId, timer);
-  }
-
-  /**
-   * `settled`: the stream ended. Flush any pending batch plus one final
-   * non-consuming tail delta immediately (bypassing the throttle) with the
-   * terminal facts attached; a job with no subscribed stream still gets the
-   * terminal summary row (chunks stay empty — no fabricated history).
-   */
-  private noteJobSettled(event: Extract<JobEvent, { type: 'settled' }>): void {
-    if (this.disposed || !this.options.live()) return;
-    const { jobs } = this.options;
-    if (jobs === undefined) return;
-    const jobId = event.job.id;
-    // Off (or absent) throttles keep the notification path inert — but the
-    // settlement still recycles the bookkeeping exactly like a flush would
-    // (no cursor survives a terminal job).
-    if (this.throttleWindowMs() <= 0) {
-      const timer = this.pendingTimers.get(jobId);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        this.pendingTimers.delete(jobId);
-      }
-      this.pending.delete(jobId);
-      this.readOffsets.delete(jobId);
-      return;
-    }
-    const settled: JobSettledInfo = {
-      status: event.job.status,
-      ...(event.job.detail === undefined ? {} : { detail: event.job.detail }),
-      cause: event.cause,
-      awaited: event.awaited,
-      ...(Number.isFinite(event.job.startedAt) ? { startedAt: event.job.startedAt } : {}),
-      ...(event.job.finishedAt !== undefined && Number.isFinite(event.job.finishedAt)
-        ? { finishedAt: event.job.finishedAt }
-        : {}),
-    };
-    let batch = this.pending.get(jobId);
-    if (batch === undefined) {
-      batch = {
-        startedAt: Date.now(),
-        chunks: [],
-        fromTotal: this.readOffsets.get(jobId) ?? event.job.output.total,
-        toTotal: event.job.output.total,
-        lossy: false,
-        channels: new Set(),
-        pulses: 0,
-      };
-      this.pending.set(jobId, batch);
-    }
-    // Final tail read: the settlement event ends the stream, so anything
-    // between the cursor and the closing total is the last delta.
-    const from = this.readOffsets.get(jobId);
-    if (from !== undefined && from < event.job.output.total) {
-      try {
-        const read = jobs.readAt(jobId, from, this.caller());
-        this.readOffsets.set(jobId, read.next);
-        const chunks = read.chunks
-          .map((chunk) => clipChunkToCursor(chunk, from))
-          .filter((chunk): chunk is JobChunkLike => chunk !== undefined);
-        if (chunks.length > 0 || read.lossy) {
-          batch.chunks.push(...chunks);
-          batch.toTotal = read.next;
-          batch.lossy = batch.lossy || read.lossy;
-          for (const chunk of chunks) {
-            if (chunk.channel !== undefined) batch.channels.add(chunk.channel);
-          }
-          batch.pulses += 1;
-        }
-      } catch (error) {
-        this.options.warn?.(`job output final read failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-    if (event.job.output.spillPaths !== undefined) batch.spillPaths = event.job.output.spillPaths;
-    this.flushJobOutput(jobId, settled);
-  }
-
-  /**
-   * Flush one job's batch as a `job_output` control event. Zero durable
-   * writes: the event always carries the control sentinel seq and
-   * `control: true`, and the Rust side keeps it out of the Session Log fold.
-   */
-  private flushJobOutput(jobId: JobId, settled?: JobSettledInfo): void {
-    const pendingTimer = this.pendingTimers.get(jobId);
-    if (pendingTimer !== undefined) {
-      clearTimeout(pendingTimer);
-      this.pendingTimers.delete(jobId);
-    }
-    const batch = this.pending.get(jobId);
-    this.pending.delete(jobId);
-    if (settled !== undefined) this.readOffsets.delete(jobId);
-    if (this.disposed || !this.options.live() || batch === undefined) return;
-    // Kind/label come from a fresh session-fenced projection (the refreshed
-    // snapshot may lag; a removed job degrades to the bare id, never a guess).
-    let view: JobView | undefined;
-    try {
-      view = this.options.jobs?.get(jobId, this.caller());
-    } catch {
-      view = undefined;
-    }
-    // Tail-keep render cap: drop whole OLDEST chunks from the
-    // HEAD while the remainder still exceeds the cap — the newest bytes are
-    // the ones the user is waiting on. A single chunk that alone exceeds the
-    // cap keeps its own tail (slice at a code-point boundary); the sliced
-    // chunk advances `at` by the dropped UTF-8 bytes and carries
-    // `gapBefore: true`, so the Rust body renders the omission line before
-    // the retained tail and `truncatedHead` names the real direction.
-    let truncatedHead = false;
-    let chunks = batch.chunks;
-    let totalChars = chunks.reduce((sum, chunk) => sum + chunk.text.length, 0);
-    if (totalChars > JOB_OUTPUT_BATCH_MAX_CHARS) {
-      truncatedHead = true;
-      let head = 0;
-      // Drop whole oldest chunks while at least one chunk remains.
-      while (head < chunks.length - 1 && totalChars > JOB_OUTPUT_BATCH_MAX_CHARS) {
-        totalChars -= chunks[head]!.text.length;
-        head += 1;
-      }
-      if (head > 0) {
-        // Whole-chunk head drop: the first surviving chunk starts after
-        // dropped bytes, so it owns an explicit gap. This is the UI render
-        // cap, not ring loss: `lossy` stays untouched and `at` stays real.
-        const kept = chunks.slice(head);
-        const first = kept[0]!;
-        chunks = [{ ...first, gapBefore: true }, ...kept.slice(1)];
-      }
-      if (totalChars > JOB_OUTPUT_BATCH_MAX_CHARS) {
-        // The one remaining chunk alone exceeds the cap: keep its TAIL (the
-        // newest bytes), slicing at a code-point boundary.
-        const oversized = chunks[0]!;
-        let cut = oversized.text.length - JOB_OUTPUT_BATCH_MAX_CHARS;
-        const unit = oversized.text.charCodeAt(cut);
-        if (unit >= 0xdc00 && unit <= 0xdfff) cut += 1;
-        const text = oversized.text.slice(cut);
-        chunks = [
-          {
-            ...oversized,
-            at: oversized.at + Buffer.byteLength(oversized.text.slice(0, cut), 'utf8'),
-            text,
-            gapBefore: true,
-          },
-        ];
-        totalChars = text.length;
-      }
-    }
-    const channels = JOB_OUTPUT_CHANNELS.filter((channel) => batch.channels.has(channel));
-    const payload: Record<string, JsonValue> = {
-      sessionId: this.options.sessionId,
-      generation: this.options.generation,
-      jobId,
-      jobKind: view?.kind ?? 'unknown',
-      jobLabel: view?.label ?? jobId,
-      chunks: chunks.map((chunk) => {
-        const dto: Record<string, JsonValue> = { at: chunk.at, text: chunk.text };
-        if (chunk.channel !== undefined) dto.channel = chunk.channel;
-        if (chunk.gapBefore === true) dto.gapBefore = true;
-        return dto as JsonValue;
-      }),
-      fromTotal: batch.fromTotal,
-      toTotal: batch.toTotal,
-      lossy: batch.lossy,
-      channels,
-    };
-    // the job's ORIGINAL session id, verbatim when the registry
-    // reports one. Rust marks inherited history with it and never treats a
-    // parent-owned job as a local controllable execution.
-    if (view?.owner !== undefined) payload.jobOwner = view.owner;
-    if (batch.pulses > 1) payload.coalesced = batch.pulses;
-    if (truncatedHead) payload.truncatedHead = true;
-    if (batch.spillPaths !== undefined && batch.spillPaths.length > 0) {
-      payload.spillPaths = [...batch.spillPaths] as JsonValue;
-    }
-    if (settled !== undefined) {
-      payload.settled = {
-        status: settled.status,
-        ...(settled.detail === undefined ? {} : { detail: settled.detail }),
-        cause: settled.cause,
-        awaited: settled.awaited,
-        ...(settled.startedAt === undefined ? {} : { startedAt: settled.startedAt }),
-        ...(settled.finishedAt === undefined ? {} : { finishedAt: settled.finishedAt }),
-      } as JsonValue;
-    }
+  private publish(initial: boolean): void {
+    if (!this.isLive()) return;
+    const capacity = this.capacity();
+    this.lastCapacity = capacity;
+    const teamProjection = this.options.teamProjection?.();
+    // Honor the host's actual capabilities on EVERY frame: a legal host may
+    // provide jobs without the Team surface (`agentTeams`) or without the
+    // subagent prompt seam. The `team` block is still published with
+    // `available: false` so the TUI always has one workbench entry (its
+    // Commands tab keeps hosting background jobs) instead of falling back to
+    // the retired Tasks pane.
+    const teamAvailable = this.options.team !== undefined && teamProjection !== undefined;
     this.options.push({
       seq: RESYNC_CONTROL_SEQ,
-      kind: 'job_output',
-      payload,
+      kind: 'work_surface_snapshot',
+      payload: {
+        sessionId: this.options.sessionId,
+        generation: this.options.generation,
+        revision: ++this.revision,
+        initial,
+        jobs: this.jobRows(),
+        subagents: [...this.subagents.values()].map(entry => this.member(entry)),
+        team: {
+          ...(capacity && { capacity }),
+          enabled: teamAvailable && (teamProjection?.enabled ?? false),
+          available: teamAvailable,
+          saving: teamAvailable && this.teamSaving,
+          ...(teamAvailable && this.teamSaveError !== undefined ? { saveError: this.teamSaveError } : {}),
+          ...(teamAvailable && teamProjection?.failure !== undefined ? { failure: teamProjection.failure } : {}),
+          tasks: (teamAvailable ? (teamProjection?.tasks ?? []) : []).map(task => ({
+            id: task.id,
+            subject: task.subject,
+            description: task.description,
+            status: task.status,
+            ready: task.ready,
+            blockedBy: [...task.blockedBy],
+            ...(task.ownerId === undefined ? {} : { ownerId: task.ownerId }),
+            ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
+            writeScopeWarnings: [...task.writeScopeWarnings],
+          })),
+        },
+      },
       control: true,
     });
+  }
+
+  private isLive(): boolean {
+    return !this.disposed && this.options.live();
+  }
+
+  private visibleJob(id: string): JobView | undefined {
+    return this.jobs.get(jobKey(this.caller(), id)) ?? this.jobs.get(jobKey(undefined, id));
+  }
+
+  /** The status lane consumes the same caller-owned rows as the panel. */
+  ownedJobs(): JobView[] {
+    return [...this.jobs.values()].filter(job => job.owner === this.caller());
+  }
+
+  private readRoster(): void {
+    const list = this.options.jobs?.list(this.caller()) ?? [];
+    const rows = new Map<string, JobView>();
+    for (const job of list) {
+      if (job.owner !== undefined && job.owner !== this.caller()) continue;
+      this.origins.inRegistry(job.owner, job.id);
+      if (!job.attached) rows.set(jobKey(job.owner, job.id), job);
+    }
+    for (const [key, job] of this.jobs) {
+      if (!rows.has(key)) this.output?.remove(job.id);
+    }
+    // A job may have left the registry while another window was active.
+    for (const key of this.stops.keys()) {
+      if (!rows.has(key)) this.stops.delete(key);
+    }
+    this.jobs = rows;
+    this.output?.reconcile(rows.values());
+  }
+
+  private onJobEvent(event: JobEvent): void {
+    if (!this.isLive()) return;
+    if (event.type === 'output') {
+      const job = this.jobs.get(jobKey(event.owner, event.id));
+      if (job && running(job)) this.output?.output(job, event.total);
+      return;
+    }
+    const { job } = event;
+    if (job.owner !== undefined && job.owner !== this.caller()) return;
+    const key = jobKey(job.owner, job.id);
+    const previous = this.jobs.get(key);
+    this.origins.inRegistry(job.owner, job.id);
+    if (event.type === 'removed' || job.attached) {
+      if (event.type === 'removed') this.origins.forget(job.owner, job.id);
+      if (!this.jobs.delete(key)) return;
+      this.stops.delete(key);
+      this.output?.remove(job.id);
+    } else {
+      if (previous && !running(previous)) return;
+      this.jobs.set(key, job);
+      if (!previous) this.output?.registered(job, event.type !== 'registered');
+      if (event.type === 'settled') this.output?.settled(event);
+    }
+    this.publish(false);
+  }
+
+  private jobRows(): JsonValue[] {
+    const current: JsonValue[] = [], records: JsonValue[] = [], unowned: JsonValue[] = [], copied: JsonValue[] = [];
+    for (const [rowKey, job] of this.jobs) {
+      const scope = !job.owner ? 'unowned' : running(job) ? 'current' : 'record';
+      const stopRequestedAt = this.stops.get(rowKey);
+      const row: Record<string, JsonValue> = {
+        id: job.id, rowKey, scope, origin: this.origins.origin(job.owner, job.id),
+        kind: job.kind, label: job.label, status: job.status, startedAt: job.startedAt,
+        output: { total: job.output.total, earliest: job.output.earliest },
+      };
+      if (job.owner) row.owner = job.owner;
+      if (job.description?.trim()) row.description = job.description.trim();
+      if (job.outputLimitBytes !== undefined) row.outputLimitBytes = job.outputLimitBytes;
+      if (job.progress !== undefined) row.progress = job.progress;
+      if (job.detail !== undefined) row.detail = job.detail;
+      if (job.finishedAt !== undefined) row.finishedAt = job.finishedAt;
+      if (job.exitCode !== undefined) row.exitCode = job.exitCode;
+      if (stopRequestedAt !== undefined) row.stopRequestedAt = stopRequestedAt;
+      (scope === 'current' ? current : scope === 'record' ? records : unowned).push(row);
+    }
+    for (const fact of this.origins.history()) {
+      const scope = fact.owner === this.caller() ? 'record' : 'copied';
+      const row: Record<string, JsonValue> = {
+        id: fact.jobId, rowKey: jobKey(fact.owner, fact.jobId), scope, owner: fact.owner,
+        origin: this.origins.origin(fact.owner, fact.jobId),
+        label: fact.label, kind: fact.kind, startedAt: fact.startedAt,
+        status: 'status' in fact ? fact.status : 'unknown',
+      };
+      if ('finishedAt' in fact) row.finishedAt = fact.finishedAt;
+      if ('detail' in fact && fact.detail !== undefined) row.detail = fact.detail;
+      (scope === 'record' ? records : copied).push(row);
+    }
+    return [...current, ...records, ...unowned, ...copied];
+  }
+
+  follow(jobId: string | undefined, requestId: string): void {
+    if (!requestId || !this.isLive()) return;
+    if (jobId === undefined) return this.output?.close(requestId);
+    const job = this.visibleJob(jobId);
+    if (job) this.output?.follow(job, requestId);
+  }
+
+  kill(jobId: string): void {
+    const { jobs, agents, agent } = this.options;
+    const caller = this.caller();
+    const key = jobKey(caller, jobId);
+    const selected = this.jobs.get(key);
+    if (!this.isLive() || !jobs || !selected || agent.session.id !== caller) {
+      return this.error('kill', t('ws.error.job_unavailable'), jobId);
+    }
+    if (this.stops.has(key) || selected.status === 'stopping') return;
+    if (selected.status !== 'running') return this.error('kill', t('ws.error.job_finished'), jobId);
+    try {
+      const fresh = jobs.get(selected.id, caller);
+      if (fresh.id !== jobId || fresh.owner !== caller || fresh.attached || fresh.startedAt !== selected.startedAt
+        || !this.isLive() || (agents && agents.get(caller) !== agent)) {
+        return this.error('kill', t('ws.error.job_unavailable'), jobId);
+      }
+      if (fresh.status !== 'running') {
+        if (fresh.status !== 'stopping') this.error('kill', t('ws.error.job_finished'), jobId);
+        void this.refresh();
+        return;
+      }
+      // RC2 emits stopping synchronously inside kill. Keep the request clock
+      // through rebind and settlement, without inferring the final outcome.
+      this.stops.set(key, Date.now());
+      const result = jobs.kill(selected.id, caller, 'cancelled from dsh-build TUI');
+      if (result === 'requested') {
+        const current = this.jobs.get(key);
+        if (current && running(current)) this.notice(t('team.job_stop_requested'), jobId);
+        if (current === selected) this.publish(false);
+      } else {
+        this.stops.delete(key);
+        this.error('kill', t('ws.error.job_finished'), jobId);
+        void this.refresh();
+      }
+    } catch (error) {
+      this.stops.delete(key);
+      this.error('kill', error, jobId);
+    }
   }
 
   private exactRoot(): boolean {
@@ -1623,13 +1153,7 @@ export class WorkSurfaceBridge {
     this.disposed = true;
     this.closeTranscript();
     this.abort.abort();
-    // pending notification batches die with the bridge — timers cleared,
-    // nothing flushed after dispose (zero post-dispose side effects), read
-    // cursors dropped with the session they belonged to.
-    for (const timer of this.pendingTimers.values()) clearTimeout(timer);
-    this.pendingTimers.clear();
-    this.pending.clear();
-    this.readOffsets.clear();
+    this.output?.dispose();
     for (const dispose of this.disposers.splice(0).reverse()) {
       try { dispose(); } catch { /* teardown remains best-effort */ }
     }
@@ -1640,24 +1164,24 @@ export class WorkSurfaceBridge {
     this.descendantWatchers.clear();
   }
 
-  private notice(message: string): void {
+  private notice(message: string, jobId?: string): void {
     if (this.disposed || !this.options.live()) return;
     this.options.push({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'work_surface_notice',
-      payload: { sessionId: this.options.sessionId, generation: this.options.generation, message },
+      payload: { sessionId: this.options.sessionId, generation: this.options.generation, message, ...(jobId && { jobId }) },
       control: true,
     });
   }
 
-  private error(operation: 'refresh' | 'kill' | 'interrupt' | 'transcript' | 'team', value: unknown): void {
+  private error(operation: 'refresh' | 'kill' | 'interrupt' | 'transcript' | 'team', value: unknown, jobId?: string): void {
     if (this.disposed || !this.options.live()) return;
     const message = value instanceof Error ? value.message : String(value);
     this.options.warn?.(`${operation}: ${message}`);
     this.options.push({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'work_surface_error',
-      payload: { sessionId: this.options.sessionId, generation: this.options.generation, operation, message },
+      payload: { sessionId: this.options.sessionId, generation: this.options.generation, operation, message, ...(jobId && { jobId }) },
       control: true,
     });
   }

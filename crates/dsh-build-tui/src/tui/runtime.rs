@@ -555,6 +555,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 model.instance.as_deref(),
                 model.generation,
             );
+            team.sync_job_reader(model, shared);
             flush_control_actions(model, &mut textarea, shared);
         }
         // 1.5 Fold any SEALED dedicated history batch. `drain_work()` above

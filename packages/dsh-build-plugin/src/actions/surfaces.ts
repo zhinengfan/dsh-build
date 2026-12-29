@@ -5,7 +5,7 @@ import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js
 import { liveTableOf, currentLiveEntryOf, type RuntimeState } from '../runtime/state.js';
 import { buildResyncEvent, requestQuit } from '../pickers.js';
 import { handleTuiFatal, requestHangup } from '../runtime/teardown.js';
-import { pushControlNew } from '../runtime/window-control.js';
+import { acceptsNativeAction, pushControlNew } from '../runtime/window-control.js';
 import { claimSubmission } from '../runtime/submission-receipt.js';
 import { runInlineShell } from '../runtime/inline-shell.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
@@ -54,8 +54,13 @@ export function handleWorkSurfaceAction(ctx: Context, state: RuntimeState, logge
       }
       return true;
     }
+    case 'job-follow':
     case 'job-kill': {
-      currentLiveEntryOf(state)?.workSurfaces?.kill(action.jobId);
+      const entry = currentLiveEntryOf(state);
+      if (state.inputStopped || !entry || !acceptsNativeAction(state, action)
+        || action.sessionId !== entry.sessionId || action.generation !== state.transitionCoordinator.generation) return true;
+      if (action.type === 'job-kill') entry.workSurfaces?.kill(action.jobId);
+      else entry.workSurfaces?.follow(action.jobId, action.requestId);
       return true;
     }
     case 'subagent-interrupt': {

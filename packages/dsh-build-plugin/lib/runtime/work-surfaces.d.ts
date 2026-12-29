@@ -2,51 +2,15 @@ import type { ReceiptSink } from './submission-receipt.js';
 import { type TeamProjection, type TeamSurface } from './team-session.js';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { JobId, type JobEvent, type JobEventFilter, type JobView } from '@deepseek-ai/dsh-jobs';
+import type { JobRegistry, JobView } from '@deepseek-ai/dsh-jobs';
 import type { SubagentInterruptAuthority } from '@deepseek-ai/dsh-subagent';
 import { type ProjectionRead } from './projection-read.js';
 import type { PresentationProjector } from '../projection.js';
 import type { PresentationEvent, TuiAction } from '../types.js';
 import type { OriginEventLike } from './task-origin.js';
 import type { ThemeSetting } from '../config/theme.js';
-/**
- * The consumed face of `ctx.jobs` (0.1.7-rc.2 `JobRegistry`). Access is
- * session-fenced: `list`/`get`/`kill` take the caller's `SessionId` (owned +
- * unowned jobs are visible; omission sees only unowned jobs) — the pre-0.1.7
- * `Agent`-typed caller is gone. Lifecycle/output changes arrive through the
- * registry's `events.subscribe(filter, listener)` (the old `onJobsChanged`
- * listener seam no longer exists). adds the observer-side non-consuming
- * `readAt(id, from, caller?)` — the host's `JobOutputRead`; it never moves the
- * model's consuming cursor (that stays with `read`, which this surface
- * deliberately does NOT expose: consuming it would steal the model's bytes).
- */
-export interface JobChunkLike {
-    /** Absolute offset of the chunk's first byte (verbatim host `JobChunk.at`). */
-    readonly at: number;
-    /** Chunk text exactly as appended. */
-    readonly text: string;
-    /** Stream label, when the producer supplied one. */
-    readonly channel?: 'stdout' | 'stderr' | 'log';
-    /** Bytes immediately before this chunk were lost (producer or retention). */
-    readonly gapBefore?: true;
-}
-/** Host `JobOutputRead`: retained chunks overlapping `[from, total)` plus the resume offset. */
-export interface JobOutputReadLike {
-    readonly chunks: readonly JobChunkLike[];
-    readonly next: number;
-    readonly lossy: boolean;
-}
-export interface JobsSurface {
-    list(caller?: SessionId): JobView[];
-    get(id: JobId, caller?: SessionId): JobView;
-    kill(id: JobId, caller?: SessionId, reason?: string): 'requested' | 'already-finished';
-    /** Non-consuming observer read: chunks overlapping `[from, ring total)`. */
-    readAt(id: JobId, from: number, caller?: SessionId): JobOutputReadLike;
-    readonly events: {
-        subscribe(filter: JobEventFilter, listener: (event: JobEvent) => void): () => void;
-    };
-    attachController(name: string): () => void;
-}
+/** The observer cannot consume the model's cursor or the producer's final result. */
+export type JobsSurface = Pick<JobRegistry, 'list' | 'get' | 'readAt' | 'kill' | 'events' | 'attachController'>;
 /**
  * One `listDescendants` row, mirroring the 0.2.1-rc.5 host shape
  * (`SubagentDescendantListEntry`). The host catalog vocabulary has three
@@ -135,6 +99,8 @@ export interface SessionQuerySurface {
 }
 export interface WorkSurfaceBridgeOptions {
     memberRuns?: MemberRuns;
+    jobStops?: Map<string, number>;
+    historyEnd?: number;
     sessionId: string;
     generation: number;
     agent: Agent;
@@ -179,22 +145,13 @@ export interface WorkSurfaceBridgeOptions {
      * notifications, read on every notification decision (a volatile-settings
      * read, so `/settings` edits apply immediately). `off` resolves to 0 and —
      * like an absent getter — disables the notification path entirely: no
-     * `readAt` calls, no `job_output` events; switching to it mid-flight drops
+     * automatic reads, no `job_output` events; switching to it mid-flight drops
      * pending batches and re-anchors read cursors at the current totals, so
      * re-enabling never replays the off window's bytes. `>0` coalesces dense
      * `output` pulses into one event per window; settlements always flush
      * immediately.
      */
     jobOutputThrottleMs?: () => number;
-}
-/** Terminal facts riding the settlement flush (`payload.settled`). */
-export interface JobSettledInfo {
-    status: string;
-    detail?: string;
-    cause: 'producer' | 'kill' | 'teardown';
-    awaited: boolean;
-    startedAt?: number;
-    finishedAt?: number;
 }
 type MemberRun = {
     runId: string;
@@ -226,11 +183,9 @@ export declare class WorkSurfaceBridge {
     private readonly runs;
     private readonly streams;
     private subagents;
-    /** read cursor per job id (job id → next `readAt` offset). Plugin memory
-     * only — a read position, never a second job state. */
-    private readonly readOffsets;
-    /** B plan: exact-callId three-state origin (classification inputs only). */
     private readonly origins;
+    private readonly output?;
+    private readonly stops;
     /** Known descendant ids (start edge or a recursive catalog). Only used to
      * route lifecycle refresh; never a task state authority. */
     private readonly descendants;
@@ -238,31 +193,13 @@ export declare class WorkSurfaceBridge {
     private readonly descendantWatchers;
     /** The currently open read-only child transcript, if any. */
     private transcript;
-    /** in-flight presentation batch per job id (throttle window). */
-    private readonly pending;
-    /** flush timers per job id (cleared on dispose — zero post-dispose work). */
-    private readonly pendingTimers;
-    /** last observed notification window (0 = off). The off→on transition is
-     * the only boundary that seeds a live cursor; ordinary enabled refreshes must
-     * never reset one. */
-    private lastThrottleWindowMs;
     constructor(options: WorkSurfaceBridgeOptions);
     /** This bridge's caller identity for the session-fenced jobs surface. */
     private caller;
     /** the notification throttle window in ms (0 = notifications disabled). */
     private throttleWindowMs;
     start(): Promise<void>;
-    /**
-     * Feed one durable Session event. `subagent/catalog` is the authoritative
-     * child-discovery append; it must refresh even though the host publishes
-     * `subagent/start` BEFORE the catalog row is durable (the blind spot that
-     * left a real, running child invisible for its whole lifetime). Job/tool
-     * events refresh only when they change an origin and a live job exists:
-     * the visible set or a foreground→background promotion may have moved.
-     */
     ingestSessionEvent(event: OriginEventLike): void;
-    /** Live (running/stopping) job ids whose creating call appears in `callIds`. */
-    private liveJobsForCallIds;
     noteEdge(childSessionId: string, kind: 'start' | 'end', runId?: string): void;
     /**
      * Child catalogs can become durable after the root receives the start.
@@ -282,60 +219,16 @@ export declare class WorkSurfaceBridge {
     private capacity;
     private member;
     refresh(initial?: boolean): Promise<void>;
+    private publish;
+    private isLive;
+    private visibleJob;
+    /** The status lane consumes the same caller-owned rows as the panel. */
+    ownedJobs(): JobView[];
+    private readRoster;
+    private onJobEvent;
+    private jobRows;
+    follow(jobId: string | undefined, requestId: string): void;
     kill(jobId: string): void;
-    /**
-     * F-C: observe the effective notification-window transition. Off→on
-     * re-anchors EVERY current owned live job at its CURRENT ring total — an old
-     * cursor can predate the off window, and a job created while off may have no
-     * cursor at all. This is one known settings transition, not a polling loop
-     * and not an ordinary refresh: bytes already present at the boundary stay
-     * off-window and are never replayed; bytes appended afterwards are delivered
-     * from the seeded cursor. On→off drops every pending batch/timer and
-     * re-anchors existing cursors at the current totals immediately.
-     */
-    private observeThrottleBoundary;
-    /** Drop every pending batch/timer and re-anchor existing cursors at the
-     * registry's CURRENT totals. Off-window bytes never replay. */
-    private discardAllPendingForOff;
-    /** `registered`: a job whose registration we witnessed starts its stream at 0. */
-    private noteJobRegistered;
-    /**
-     * the throttle is (now) off — drop the job's pending batch
-     * and timer, and re-anchor its read cursor at the registry's CURRENT total,
-     * so bytes appended during the off window are never replayed when the
-     * notifications are re-enabled. A job we hold no bookkeeping for is left
-     * untouched (first-seen anchoring covers it on re-enable).
-     */
-    private discardPendingOutputForOff;
-    /**
-     * `removed`: the job left the visible set (settled already recycles the
-     * bookkeeping; removed aligns with it). Recycle the read cursor plus the
-     * pending batch/timer — a removed job can never be read again, and a stray
-     * timer would push a notification for a bare id.
-     */
-    private noteJobRemoved;
-    /**
-     * `output`: the ring total advanced — take ONE non-consuming delta from the
-     * read cursor and accumulate it into the job's pending batch. Offsets are
-     * strictly the previous cursor → this read's `next` (no reread, no gap);
-     * a job first seen mid-stream starts at the CURRENT total (the
-     * pre-subscription prefix is not fabricated into notifications).
-     */
-    private noteJobOutput;
-    private scheduleOutputFlush;
-    /**
-     * `settled`: the stream ended. Flush any pending batch plus one final
-     * non-consuming tail delta immediately (bypassing the throttle) with the
-     * terminal facts attached; a job with no subscribed stream still gets the
-     * terminal summary row (chunks stay empty — no fabricated history).
-     */
-    private noteJobSettled;
-    /**
-     * Flush one job's batch as a `job_output` control event. Zero durable
-     * writes: the event always carries the control sentinel seq and
-     * `control: true`, and the Rust side keeps it out of the Session Log fold.
-     */
-    private flushJobOutput;
     private exactRoot;
     memberQuoteEvent(child: string, seq: number): Promise<SessionEvent | undefined>;
     memberAction(action: MemberAction, settle?: ReceiptSink): Promise<void>;

@@ -457,7 +457,7 @@ fn live_tasks_render_the_persistent_running_row_and_cheatsheet_keeps_the_worksur
         kind::WORK_SURFACE_SNAPSHOT,
         json!({
             "sessionId": "parent", "generation": 1, "revision": 1, "initial": false,
-            "jobs": [{ "id": "job-1", "kind": "bash", "label": "sleep", "status": "running", "origin": "background" }],
+            "jobs": [{ "id": "job-1", "kind": "bash", "label": "sleep", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" }],
             "subagents": [], "team": {"available":true,"enabled":true,"saving":false,"tasks":[]},
         }),
     ));

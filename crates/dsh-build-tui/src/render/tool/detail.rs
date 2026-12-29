@@ -113,7 +113,7 @@ fn push_labeled(rows: &mut Vec<ToolDetailRow>, label: &str, value: String, tone:
     }
     rows.push(ToolDetailRow {
         label: Some(label.to_string()),
-        value,
+        value: crate::work_surfaces::output::plain(&value),
         delimiter: None,
         tone,
     });
@@ -132,7 +132,7 @@ fn push_notice(rows: &mut Vec<ToolDetailRow>, value: String, tone: ToolDetailTon
 }
 
 fn push_raw(rows: &mut Vec<ToolDetailRow>, text: &str) {
-    for (line, delimiter) in split_source_lines(text) {
+    for (line, delimiter) in split_source_lines(&crate::work_surfaces::output::plain(text)) {
         rows.push(ToolDetailRow {
             label: None,
             value: line,

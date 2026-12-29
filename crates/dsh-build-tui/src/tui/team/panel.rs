@@ -15,6 +15,9 @@ use crate::work_surfaces::{JobSnapshot, SubagentSnapshot};
 
 use super::*;
 
+mod jobs;
+use jobs::JobReader;
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TeamState {
@@ -132,6 +135,8 @@ pub(crate) struct TeamPanel {
     /// Identity the open detail belongs to; prevents a snapshot from silently
     /// binding the detail view to another row.
     detail_id: Option<String>,
+    reader: Option<JobReader>,
+    job_error: Option<(String, String)>,
     /// Wrapped-detail scroll position and the last rendered metrics used to
     /// clamp it (actual body height and wrapped line count).
     detail_scroll: usize,
@@ -160,6 +165,8 @@ impl TeamPanel {
             hide_history: false,
             detail: false,
             detail_id: None,
+            reader: None,
+            job_error: None,
             detail_scroll: 0,
             detail_max_scroll: 0,
             detail_page: 0,
@@ -301,6 +308,7 @@ impl TeamPanel {
         let was_open = self.detail;
         self.detail = false;
         self.detail_id = None;
+        self.reader = None;
         self.detail_scroll = 0;
         self.detail_max_scroll = 0;
         self.detail_page = 0;
@@ -950,7 +958,11 @@ impl TeamPanel {
     pub(crate) fn outside_close(&mut self) {
         if self.can_open_help() {
             self.open = false;
-            self.reset_detail_scroll();
+            if self.tab == Tab::Jobs {
+                self.close_detail();
+            } else {
+                self.reset_detail_scroll();
+            }
         }
     }
 
@@ -995,10 +1007,7 @@ impl TeamPanel {
             .work
             .jobs
             .iter()
-            .filter(|job| {
-                job.origin.as_deref() != Some("foreground")
-                    && matches!(job.status.as_str(), "running" | "stopping")
-            })
+            .filter(|job| job.active_for(&self.board.work.session_id))
             .count();
         (members, commands)
     }
@@ -1081,7 +1090,10 @@ impl TeamPanel {
                 }
                 Some(Row::Job(job)) => {
                     commands.enter = Some(Enter::Detail);
-                    if job.status == "running" {
+                    if job.active_for(&self.board.work.session_id)
+                        && job.status == "running"
+                        && job.stop_requested_at.is_none()
+                    {
                         commands.interrupt = Some(Target::Job(&job.id));
                     }
                 }
@@ -1153,12 +1165,7 @@ impl TeamPanel {
                 body: label("Task", "任务").to_string(),
                 status: label("Status", "状态").to_string(),
             },
-            Tab::Jobs => crate::render::sheet::ListSheetColumnRow {
-                leading: Vec::new(),
-                body: label("Command", "命令").to_string(),
-                status: label("Status", "状态").to_string(),
-            },
-            Tab::Members => crate::render::sheet::ListSheetColumnRow::default(),
+            Tab::Jobs | Tab::Members => crate::render::sheet::ListSheetColumnRow::default(),
         }
     }
 
@@ -1225,8 +1232,11 @@ impl TeamPanel {
                 ("Home/End", tr(k::SHEET_TEAM_DETAIL_SCROLL_ENDS)),
                 (label("Wheel", "滚轮"), tr(k::SHEET_TEAM_DETAIL_SCROLL)),
             ];
+            if self.reader.as_ref().is_some_and(JobReader::can_copy) {
+                help.push(("y", label("Copy output", "复制输出")));
+            }
             if matches!(commands.interrupt, Some(Target::Job(_))) {
-                help.push(("Ctrl+X", tr(k::SHEET_TEAM_STOP)));
+                help.push(("Ctrl+X", label("Request stop", "请求中断")));
             } else if matches!(commands.interrupt, Some(Target::Member(_))) {
                 help.push((
                     "Ctrl+X",
@@ -1270,7 +1280,7 @@ impl TeamPanel {
             _ => {}
         }
         if matches!(commands.interrupt, Some(Target::Job(_))) {
-            footer.push(("Ctrl+X", tr(k::SHEET_TEAM_STOP)));
+            footer.push(("Ctrl+X", label("Stop by ID", "按 ID 中断")));
         }
         footer.push(("Ctrl+T", tr(k::SHEET_TEAM_HIDE)));
 
@@ -1366,6 +1376,7 @@ impl TeamPanel {
                 };
                 self.detail = true;
                 self.detail_id = Some(id);
+                self.reader = self.open_job_reader();
                 Navigation::Stay
             }
             Some(Enter::Enable) => self
@@ -1376,6 +1387,7 @@ impl TeamPanel {
     }
 
     pub(super) fn key(&mut self, key: &KeyEvent) -> Navigation {
+        self.job_error = None;
         if self.confirm_off {
             return match DocDialogController::handle_key(key, false) {
                 DocDialogAction::Confirm => self
@@ -1393,6 +1405,9 @@ impl TeamPanel {
         if self.detail && !self.selection_stale {
             let page = self.detail_page.max(1) as isize;
             match key.code {
+                KeyCode::Char('y') if key.modifiers.is_empty() && self.reader.is_some() => {
+                    return self.copy_job_output();
+                }
                 KeyCode::Up => {
                     self.scroll_detail_by(-1);
                     return Navigation::Stay;
@@ -1426,7 +1441,11 @@ impl TeamPanel {
         }
         if crate::shortcuts::is_team_shortcut(key) {
             self.open = false;
-            self.reset_detail_scroll();
+            if self.tab == Tab::Jobs {
+                self.close_detail();
+            } else {
+                self.reset_detail_scroll();
+            }
             return Navigation::Stay;
         }
         if key.modifiers == KeyModifiers::CONTROL {
@@ -1700,6 +1719,7 @@ impl TeamPanel {
     }
 
     pub(crate) fn open(&mut self) {
+        self.job_error = None;
         self.open = true;
     }
 
@@ -1822,10 +1842,10 @@ impl TeamPanel {
         }
     }
 
-    pub(crate) fn detail_text(&self) -> Option<String> {
+    pub(crate) fn detail_text(&self, width: u16) -> Option<String> {
         match self.detail_row()? {
             Row::Task(task) => Some(task.details()),
-            Row::Job(job) => Some(job_details(job)),
+            Row::Job(job) => Some(self.job_details(job, width)),
             _ => None,
         }
     }
@@ -1859,14 +1879,7 @@ impl TeamPanel {
                         current: task.status == "in_progress",
                         indent: 0,
                     },
-                    Row::Job(job) => crate::render::sheet::ListSheetRow {
-                        label: job.label.clone(),
-                        detail: Some(job_status_label(&job.status)),
-                        badge: None,
-                        selected,
-                        current: job.status == "running",
-                        indent: 0,
-                    },
+                    Row::Job(_) => unreachable!(),
                 }
             })
             .collect()
@@ -1881,12 +1894,7 @@ impl TeamPanel {
                     body: task.subject.clone(),
                     status: task.state_label().to_string(),
                 }),
-                Row::Job(job) => Some(crate::render::sheet::ListSheetColumnRow {
-                    leading: Vec::new(),
-                    body: job.label.clone(),
-                    status: job_status_label(&job.status),
-                }),
-                Row::Group(..) | Row::Member(_) => None,
+                Row::Job(_) | Row::Group(..) | Row::Member(_) => None,
             })
             .collect()
     }
@@ -2098,7 +2106,7 @@ impl Row<'_> {
             Self::Group(group, _) => group,
             Self::Member(child) => &child.id,
             Self::Task(task) => &task.id,
-            Self::Job(job) => &job.id,
+            Self::Job(job) => job.row_key.as_deref().unwrap_or(&job.id),
         }
     }
 }
@@ -2181,38 +2189,6 @@ fn first_selectable(rows: &[Row<'_>], preferred: usize) -> usize {
                 .map(|(index, _)| index)
         })
         .unwrap_or(0)
-}
-
-fn job_status_label(status: &str) -> String {
-    match status {
-        "running" => tr(k::JOB_STATUS_RUNNING),
-        "stopping" => tr(k::JOB_STATUS_STOPPING),
-        "completed" => tr(k::JOB_STATUS_COMPLETED),
-        "failed" => tr(k::JOB_STATUS_FAILED),
-        "killed" => tr(k::JOB_STATUS_KILLED),
-        other => other,
-    }
-    .to_string()
-}
-
-fn job_details(job: &JobSnapshot) -> String {
-    let mut lines = vec![
-        job.label.clone(),
-        format!(
-            "{}: {}",
-            label("Status", "状态"),
-            job_status_label(&job.status)
-        ),
-    ];
-    if let Some(detail) = job
-        .detail
-        .as_deref()
-        .filter(|detail| !detail.trim().is_empty())
-    {
-        lines.push(detail.to_string());
-    }
-    lines.push(job.id.clone());
-    lines.join("\n")
 }
 
 impl SharedTask {

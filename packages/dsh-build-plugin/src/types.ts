@@ -448,6 +448,8 @@ export type PresentationKind =
    * is durable — one standalone task node keyed by the real jobId.
    */
   | 'job_output'
+  /** Non-consuming retained output for one open job detail, scoped by requestId. */
+  | 'job_detail_output'
   /**
    * Control-only kind (`/login`): ONE FULL
    * login-surface snapshot per state change — Rust drops frames whose
@@ -1017,7 +1019,8 @@ type PaneAction =
   | ({ type: 'member-submit'; childSessionId: string; submissionId: string; text: string; images?: SubmitImagePayload[]; scope?: 'queue' | 'steer' } & DisplayWindow)
   | ({ type: 'member-cancel'; childSessionId: string } & DisplayWindow)
   | ({ type: 'member-rename'; childSessionId: string; submissionId: string; text: string } & DisplayWindow)
-  | { type: 'job-kill'; jobId: string }
+  | ({ type: 'job-kill'; jobId: string } & DisplayWindow)
+  | ({ type: 'job-follow'; requestId: string; jobId?: string } & DisplayWindow)
   | { type: 'subagent-interrupt'; childSessionId: string }
   | ({ type: 'subagent-transcript-open'; childSessionId: string } & Partial<DisplayWindow>)
   | { type: 'subagent-transcript-close'; childSessionId: string }

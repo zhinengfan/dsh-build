@@ -639,8 +639,8 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
         "sessionId":"parent", "generation":1, "revision":1, "initial":false,
         "subagents":[{"id":"member-7","kind":"child","mode":"continuable","label":"Member"}],
         "jobs":[
-            {"id":"job-12","kind":"bash","label":"Active command","status":"running","detail":"Active detail witness"},
-            {"id":"job-13","kind":"bash","label":"Finished command","status":"completed","detail":"Finished detail witness"}
+            {"id":"job-12","kind":"bash","label":"Active command","owner":"parent","scope":"current","status":"running","detail":"Active detail witness"},
+            {"id":"job-13","kind":"bash","label":"Finished command","owner":"parent","scope":"record","status":"completed","detail":"Finished detail witness"}
         ],
         "team":{"available":true,"enabled":true,"saving":false,"tasks":[
             {"id":"task-1","subject":"Task with owner","description":"Task detail witness",
@@ -696,7 +696,7 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
     press(&mut model, &mut textarea, key(KeyCode::Tab));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Enter详情") && text.contains("Ctrl+X终止作业"),
+        text.contains("Enter详情") && text.contains("Ctrl+X按ID中断"),
         "{text}"
     );
     press(&mut model, &mut textarea, key(KeyCode::Enter));
@@ -710,14 +710,14 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
     press(&mut model, &mut textarea, key(KeyCode::Down));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Esc返回上一层") && text.contains("Activedetailwitness"),
+        text.contains("Esc返回") && text.contains("Activedetailwitness"),
         "{text}"
     );
     press(&mut model, &mut textarea, key(KeyCode::Esc));
     press(&mut model, &mut textarea, key(KeyCode::Down));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Enter详情") && !text.contains("Ctrl+X终止作业"),
+        text.contains("Enter详情") && !text.contains("Ctrl+X按ID中断"),
         "{text}"
     );
     assert!(press(&mut model, &mut textarea, ctrl('x')).is_empty());

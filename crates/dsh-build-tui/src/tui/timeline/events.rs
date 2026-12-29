@@ -181,6 +181,7 @@ impl TimelineModel {
                 // contract (只读通知档) — never the durable fold, never the
                 // seq watermark, even if a payload omitted the control flag.
                 | kind::JOB_OUTPUT
+                | kind::JOB_DETAIL_OUTPUT
                 | kind::RESUME_PICKER
                 | kind::RESUME_SEARCH_RESULTS
                 | kind::CONFIG_SAVE_RESULT

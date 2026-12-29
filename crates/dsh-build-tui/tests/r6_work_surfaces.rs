@@ -670,7 +670,7 @@ fn minimal_summary_updates_in_place_without_emitting_actions() {
             .map(|index| {
                 json!({
                     "id":format!("j{index}"),"kind":"bash","label":format!("job {index}"),
-                    "status":"running","origin":"background","reported":false
+                    "status":"running","origin":"tool","owner":"parent","scope":"current"
                 })
             })
             .collect::<Vec<_>>();

@@ -212,13 +212,14 @@ test('job stop and member interrupt receipts are distinct and localized', async 
     id: 'j1', kind: 'bash', label: 'sleep 60', status: 'running',
     owner: SessionId('root'), startedAt: 1, output: { total: 0, earliest: 0 },
   };
+  const jobs = [job, { ...job, id: 'j2' }];
   const bridge = new WorkSurfaceBridge({
     sessionId: 'root',
     generation: 7,
     agent: { session: { id: SessionId('root') } } as unknown as Agent,
     jobs: {
-      list: () => [job],
-      get: () => job,
+      list: () => jobs,
+      get: (id: string) => jobs.find(item => item.id === id),
       kill: () => 'requested' as const,
       events: { subscribe: () => () => undefined },
       attachController: () => () => undefined,
@@ -246,6 +247,8 @@ test('job stop and member interrupt receipts are distinct and localized', async 
   assert.notEqual(notices()[0], notices()[1]);
   setUiLocale('en');
   bridge.kill('j1');
+  assert.equal(notices().length, 2, 'a pending request is not sent again');
+  bridge.kill('j2');
   bridge.interrupt('child');
   assert.deepEqual(notices().slice(2, 4), ['Job stop requested', 'Interrupt turn requested']);
   setUiLocale('zh');

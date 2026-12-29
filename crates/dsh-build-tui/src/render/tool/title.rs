@@ -137,13 +137,13 @@ pub(crate) fn parse_raw_result_json(
 pub(crate) fn raw_result_plain_text(raw_result: Option<&serde_json::Value>) -> Option<String> {
     let value = raw_result?;
     match value {
-        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::String(text) => Some(crate::work_surfaces::output::plain(text)),
         serde_json::Value::Array(items) => {
             let joined: Vec<&str> = items
                 .iter()
                 .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
                 .collect();
-            (!joined.is_empty()).then(|| joined.join("\n"))
+            (!joined.is_empty()).then(|| crate::work_surfaces::output::plain(&joined.join("\n")))
         }
         _ => None,
     }
@@ -153,7 +153,9 @@ pub(crate) fn raw_result_debug_text(raw_result: Option<&serde_json::Value>) -> O
     let value = raw_result?;
     match value {
         serde_json::Value::Null => None,
-        serde_json::Value::String(text) => (!text.trim().is_empty()).then(|| text.clone()),
+        serde_json::Value::String(text) => {
+            (!text.trim().is_empty()).then(|| crate::work_surfaces::output::plain(text))
+        }
         serde_json::Value::Array(items) => {
             if items.is_empty() {
                 return None;
@@ -168,7 +170,7 @@ pub(crate) fn raw_result_debug_text(raw_result: Option<&serde_json::Value>) -> O
                     && obj.keys().all(|k| k == "type" || k == "text")
                 {
                     if !text.trim().is_empty() {
-                        parts.push(text.to_string());
+                        parts.push(crate::work_surfaces::output::plain(text));
                     }
                     continue;
                 }
