@@ -2,6 +2,7 @@ import { installTurnChanges } from './runtime/turn-changes.js';
 import { openWorkspace, releaseWorkspace } from './runtime/workspace-panel.js';
 import { explicitResume, verifyExplicitResume } from './runtime/team-session.js';
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
+import { refreshModelPanel, watchModelCatalog } from './runtime/model-panel.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
 import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
@@ -1121,6 +1122,17 @@ export async function enterChat(
       if (state.disposed) return;
       // Covered by the replay snapshot taken after the bind's only await.
       if (entry.rebindActive) return;
+      if (event.type === 'model/selection') {
+        // The host updates its session projection synchronously after append.
+        const applied = entry.modelSelectionAppliedIntent;
+        queueMicrotask(() => {
+          if (entry !== currentLiveEntryOf(state) || state.disposed || entry.rebindActive
+            || entry.disposeListener === null || entry.modelSelectionAppliedIntent !== applied) return;
+          refreshModelPanel(ctx, state, null);
+          const selected = agent.model.current();
+          if (selected) void pushModelDetail(ctx, state, selected.provider, selected.model);
+        });
+      }
       // The recorder publishes the summary just after append returns. Keep
       // synchronous followers in sequence until that stack has unwound.
       if (deferred.length || event.type === 'workspace/changes') {
@@ -1174,24 +1186,8 @@ export async function enterChat(
     });
   }
 
-  // adapters 更新（provider/model catalog 变化）→ revision 自增 + 重推
-  // 当前模型 model_detail（capability 可能随之变化）。
-  // 事件名未注册于官方 bus 类型面，按既有 `as never` 模式注入（
-  // 只订阅 + 推 presentation control，不改服务）。
-  // 观察面（重推的是当前屏幕的 model_detail）—— 切走卸下、
-  // 重绑重装（重装前先卸旧，零泄漏）。
   entry.disposeAdaptersWatch?.();
-  entry.disposeAdaptersWatch = (ctx.on(
-    'llm/adapters-updated' as never,
-    (() => {
-      // Late callback from a window that was unbound: never advance the new
-      // window's catalog revision or probe its model from this entry.
-      if (currentLiveEntryOf(state) !== entry) return;
-      state.modelCatalogRevision += 1;
-      const cur = agent.model.current();
-      if (cur !== undefined) void pushModelDetail(ctx, state, cur.provider, cur.model);
-    }) as never,
-  ) as (() => boolean) | null);
+  entry.disposeAdaptersWatch = watchModelCatalog(ctx, state);
 
   // 进程级权限目录热变化 →
   // 环数据面重推（下一轮 Shift+Tab 停靠点即时正确 + 危险确认门的 catalog

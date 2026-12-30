@@ -260,6 +260,7 @@ export function submitOrdinaryUserMessage(
       },
       {
         id: submissionId,
+        hasImages: images.length > 0 && !textOnly,
         cancelPreparation: () => { preparing.abort(); return true; },
         onChange: showQueue,
         onSettled: () => {

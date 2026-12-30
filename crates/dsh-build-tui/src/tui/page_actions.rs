@@ -76,6 +76,13 @@ impl TimelineModel {
 
     pub(super) fn handle_page_key(&mut self, sheet: ModalLayer, key: &KeyEvent) -> bool {
         self.sheet.page_click.clear();
+        if sheet == ModalLayer::Model
+            && self
+                .model_picker()
+                .is_some_and(|picker| picker.conflict.is_some() || picker.pending_pick.is_some())
+        {
+            return false;
+        }
         if sheet == ModalLayer::Workspace
             && self
                 .sheet

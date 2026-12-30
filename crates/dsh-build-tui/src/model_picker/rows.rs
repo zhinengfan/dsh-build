@@ -6,6 +6,29 @@ use crate::selection::{
 use crate::theme;
 use ratatui::text::{Line, Span};
 
+/// Wrap the value before adding its caption, so continuation lines keep the same column.
+pub(crate) fn model_field_rows(
+    label: &str,
+    indent: usize,
+    value: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(indent);
+    let value = Line::from(Span::styled(single_line(value), theme::primary_text()));
+    let mut rows = crate::tui::wrap_line(&value, if room < 2 { 0 } else { room });
+    for (index, row) in rows.iter_mut().enumerate() {
+        let caption = if index == 0 { label } else { "" };
+        row.spans.insert(
+            0,
+            Span::styled(pad_cell(caption, indent), theme::panel_caption()),
+        );
+    }
+    if width != 0 && room < 2 {
+        return crate::tui::wrap_line(&rows[0], width);
+    }
+    rows
+}
+
 pub(super) struct RowState {
     pub current: bool,
     pub saved: bool,
@@ -25,8 +48,14 @@ impl RowState {
             (false, false) => String::new(),
         };
         if self.current && display_width(&text) > room {
-            if self.saved && display_width(default) + 2 <= room {
-                return format!("{dot} {default}");
+            if self.saved {
+                let both = format!("{dot} {}/{default}", tr(k::MODEL_NOW_SHORT));
+                if display_width(&both) <= room {
+                    return both;
+                }
+            }
+            if display_width(current) + 2 <= room {
+                return format!("{dot} {current}");
             }
             return dot.to_owned();
         }
@@ -152,13 +181,19 @@ impl Catalog {
         let hit = ModelHitRow::Row(index);
         let name = single_line(&entry.name);
         let provider = single_line(&entry.provider);
-        // The flat catalog has no input modalities. Descriptions and model
-        // names cannot establish that a route accepts images.
-        let capability = tr(k::PAGE_UNKNOWN);
+        let capability = entry.capability.label();
+        let status = |room: usize| {
+            let invalid = entry.issue.is_some() || entry.invalid_effort(effort);
+            if invalid {
+                format!("! {}", state.status(room.saturating_sub(2)))
+            } else {
+                state.status(room)
+            }
+        };
         let caption = theme::panel_caption();
         if !self.cards() {
             let [name, provider, cap, status] =
-                self.columns(&name, &provider, capability, &state.status(self.status));
+                self.columns(&name, &provider, capability, &status(self.status));
             let cells = vec![
                 Span::styled(name, theme::primary_text()),
                 Span::styled(provider, caption),
@@ -188,12 +223,23 @@ impl Catalog {
             page_row(cells, self.width, state.focused, state.pending),
         ));
 
-        let status = state.status(room.saturating_sub(5));
+        let status = status(room.saturating_sub(5));
         let left = room.saturating_sub(display_width(&status));
         let effort = match effort {
             Some(level) => single_line(level),
             None if state.current || state.saved => tr(k::MODEL_OMIT).to_owned(),
-            None => "—".to_owned(),
+            None => entry
+                .efforts
+                .as_ref()
+                .filter(|levels| !levels.is_empty())
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|e| e.id.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_else(|| "—".to_owned()),
         };
         let info = format!(
             "{} {capability} · {} {effort}",

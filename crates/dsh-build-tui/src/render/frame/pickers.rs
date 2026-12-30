@@ -1206,6 +1206,10 @@ pub(crate) fn render_model_picker_overlay(
         return;
     }
 
+    if model.model_picker().is_some_and(|p| p.conflict.is_some()) {
+        return super::pages::model_image::render(frame, model, base);
+    }
+
     if model.sheet.help == Some(ModalLayer::Model) {
         return super::pages::actions(frame, model, base, ModalLayer::Model);
     }
@@ -1214,13 +1218,13 @@ pub(crate) fn render_model_picker_overlay(
     let mut layout = SheetFrameLayout::page(base, model.screen_mode);
     let width = usize::from(layout.body.width);
     if let Some(picker) = model.model_picker_mut().filter(|p| p.details.is_some()) {
-        let sections = picker.render_sections(Some(width));
-        let lines = sections
+        // Value rows already wrap at the value column. Wrapping them again loses the indent.
+        let rows = picker
+            .render_sections(Some(width))
             .list
             .into_iter()
             .map(|(_, line)| line)
             .collect::<Vec<_>>();
-        let rows = wrapped_rows(&lines, width);
         let total = rows.len();
         let count = usize::from(layout.body.height).min(total);
         let start = picker.details_viewport.anchor().min(total - count);
@@ -1258,12 +1262,12 @@ pub(crate) fn render_model_picker_overlay(
     let profile = picker.scope == Some(ModelPickerScope::Profile);
     let back = if !picker.filter.is_empty() {
         tr(k::MODEL_CLEAR_HINT)
-    } else if picker.previous_flat.is_some() {
+    } else if picker.previous_flat.is_some() || picker.image_only {
         tr(k::MODEL_BACK_HINT)
     } else {
         tr(k::SHEET_CLOSE_HINT)
     };
-    use super::pages::{action_footer, key_hints, rule};
+    use super::pages::{action_keys, key_hints, rule};
     use crate::selection::{display_width, truncate};
     use crate::theme;
     let narrow = width < 56;
@@ -1276,7 +1280,9 @@ pub(crate) fn render_model_picker_overlay(
         crate::render::tool::single_line(picker.browse_model.as_deref().unwrap_or_default());
     let (title, right) = if flat {
         (
-            tr(if narrow {
+            tr(if picker.image_only {
+                k::MODEL_CONFLICT_OTHER
+            } else if narrow {
                 k::MODEL_SCOPE_TITLE
             } else {
                 k::MODEL_PAGE
@@ -1320,15 +1326,25 @@ pub(crate) fn render_model_picker_overlay(
             .into()
     } else if action_row || profile || !picker.filter.is_empty() || !can_confirm {
         let keys = key_hints(width, &[&confirm, back]);
-        action_footer(
+        action_keys(
             width,
             &keys,
             action_row,
             picker.filter.is_empty(),
             picker.filter_focused,
+            tr(k::MODEL_ACTIONS),
         )
-    } else if flat {
+    } else if flat && narrow {
         super::pages::list_footer(width, &confirm, false)
+    } else if flat {
+        action_keys(
+            width,
+            &key_hints(width, &[tr(k::PAGE_ARROWS), &confirm]),
+            false,
+            true,
+            false,
+            tr(k::MODEL_ACTIONS),
+        )
     } else {
         let help = format!("? {}", tr(k::PAGE_HELP));
         if display_width(&confirm) + display_width(back) + display_width(&help) + 4 <= width {
@@ -1384,17 +1400,26 @@ pub(crate) fn render_model_picker_overlay(
         }
     }
     if flat {
+        let padded = layout.body.height >= 12;
+        if padded {
+            layout.take_top(1);
+        }
         let search = layout.take_top(1);
+        if padded {
+            layout.take_top(1);
+        }
         layout.search = Some(search);
-        if !picker.filter.is_empty() && (!picker.filter_focused || action_row) {
-            let label = tr(k::MODEL_SEARCH_FOCUS);
-            let text = picker
-                .filter
-                .fitted_display(width.saturating_sub(display_width(label)));
-            frame.render_widget(
-                Paragraph::new(format!("{label}{text}")).style(theme::panel_caption()),
-                search,
-            );
+        if !picker.filter_focused || action_row {
+            let prompt = if picker.filter.is_empty() {
+                tr(k::MODEL_SEARCH_EMPTY).to_owned()
+            } else {
+                let label = tr(k::MODEL_SEARCH_FOCUS);
+                let text = picker
+                    .filter
+                    .fitted_display(width.saturating_sub(display_width(label)));
+                format!("{label}{text}")
+            };
+            frame.render_widget(Paragraph::new(prompt).style(theme::panel_caption()), search);
         }
         if let Some(heading) = heading
             && layout.body.height >= 4
@@ -1413,7 +1438,16 @@ pub(crate) fn render_model_picker_overlay(
         picker.sections_with_focus(Some(row_width), !picker.filter_focused && !action_row);
     sections.tail.pop();
     let mut tail = sections.tail;
-    if flat && layout.body.height >= 6 {
+    if let Some(warning) = picker.warning() {
+        tail.clear();
+        let message = crate::render::tool::single_line(warning);
+        let lines = wrapped_rows(&[Line::styled(message, theme::page_warning())], width);
+        tail.extend(
+            lines
+                .into_iter()
+                .take(3.min(usize::from(layout.body.height.saturating_sub(entry_height)))),
+        );
+    } else if flat && layout.body.height >= 6 {
         let hint = picker.selected_explanation().unwrap_or_else(|| {
             if can_confirm && display_width(tr(k::MODEL_BROWSE_HINT)) <= width {
                 tr(k::MODEL_BROWSE_HINT)
@@ -1431,7 +1465,7 @@ pub(crate) fn render_model_picker_overlay(
         }
     }
     if !tail.is_empty() && layout.body.height > entry_height {
-        if layout.body.height >= entry_height + 3 {
+        if layout.body.height >= entry_height + 2 + tail.len() as u16 {
             tail.insert(0, rule(width));
         }
         let rect = layout.reserve_body_tail(tail.len() as u16, 0);

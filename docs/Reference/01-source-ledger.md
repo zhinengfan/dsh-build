@@ -46,7 +46,7 @@
 
 当前固定在 `dsh-v0.4.0-rc.2`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
 
-本仓 npm 锁实际解析到 `@earendil-works/pi-ai@1.12.0`。上游[源码锁](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/pnpm-lock.yaml)使用带补丁的 `1.11.0`。模拟适配器的结果不能证明真实供应商的消息回放行为相同。
+本仓 npm 锁实际解析到 `@earendil-works/pi-ai@1.12.0`。上游[源码锁](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/pnpm-lock.yaml)使用带补丁的 `1.11.0`。[上游补丁目录](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd/patches)中的 pi-ai 补丁在 OpenAI 兼容接口中读取并回放 Gemini 工具调用的 `extra_content.google.thought_signature`。本仓安装的 `1.12.0` 的 `dist/api/openai-completions.js` 中未见相同的字段读写。真实提供方的回放行为尚未验证。
 
 共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../../CONTRIBUTING.md#保护和恢复会话数据)。
 

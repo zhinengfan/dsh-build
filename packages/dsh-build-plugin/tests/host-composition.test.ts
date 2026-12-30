@@ -134,11 +134,25 @@ interface BootModule {
   }): Promise<{ entries: RuntimeEntry[] }>;
 }
 
-test('product composition: base + bundle resolves official sessionStats from the pinned host', async () => {
+async function hostInstall(): Promise<string> {
   const { resolveHostInstall } = await import(pathToFileURL(resolve('../../scripts/lib/host-install.mjs')).href) as {
     resolveHostInstall(): string;
   };
-  const hostRoot = resolveHostInstall();
+  return resolveHostInstall();
+}
+
+function createBundleProfile(profile: string): void {
+  mkdirSync(join(profile, 'node_modules', '@dsh-build'), { recursive: true });
+  symlinkSync(resolve('.'), join(profile, 'node_modules', '@dsh-build/tui'), 'dir');
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-composition-test', private: true,
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@dsh-build/tui'] } },
+  }));
+  for (const file of ['cordis.yml', 'cordis.patch.yml']) writeFileSync(join(profile, file), '[]\n');
+}
+
+test('product composition: base + bundle resolves official sessionStats from the pinned host', async () => {
+  const hostRoot = await hostInstall();
   const hostVersion = (JSON.parse(readFileSync(join(hostRoot, 'package.json'), 'utf8')) as {
     version: string;
   }).version;
@@ -157,17 +171,7 @@ test('product composition: base + bundle resolves official sessionStats from the
     '@deepseek-ai/dsh-app-boot',
   );
   const profileDir = mkdtempSync(join(tmpdir(), 'dsh-build-composition-'));
-  const pluginRoot = resolve('.');
-  mkdirSync(join(profileDir, 'node_modules', '@dsh-build'), { recursive: true });
-  symlinkSync(pluginRoot, join(profileDir, 'node_modules', '@dsh-build/tui'), 'dir');
-  writeFileSync(
-    join(profileDir, 'package.json'),
-    JSON.stringify({
-      name: 'dsh-profile-composition-test',
-      private: true,
-      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@dsh-build/tui'] } },
-    }),
-  );
+  createBundleProfile(profileDir);
 
   try {
     const profile = boot.loadProfileDirectory('dsh', profileDir, join(hostRoot, 'package.json'));
@@ -219,6 +223,26 @@ test('product composition: base + bundle resolves official sessionStats from the
   } finally {
     rmSync(profileDir, { recursive: true, force: true });
   }
+});
+
+test('required credentials fail on stderr before the TUI starts without echoing or replacing the document', async t => {
+  const hostRoot = await hostInstall();
+  const home = mkdtempSync(join(tmpdir(), 'dsh-build-credentials-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  createBundleProfile(join(home, 'profiles', 'boot-test'));
+  const file = join(home, '.credentials.yaml');
+  const document = 'version: invalid\nrefs: {sample: PRIVATE_TEST_MARKER}\n';
+  writeFileSync(file, document, { mode: 0o600 });
+  const run = spawnSync(process.execPath, [join(hostRoot, 'lib/bin.js'), 'boot-test'], {
+    cwd: home, env: { PATH: process.env.PATH, HOME: home, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1' },
+    encoding: 'utf8', timeout: 30_000,
+  });
+  assert.ifError(run.error);
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, '');
+  assert.match(run.stderr, /startup failed[\s\S]+credentials \(required\)[\s\S]+\.credentials\.yaml/);
+  assert.doesNotMatch(run.stderr, /PRIVATE_TEST_MARKER|\/login|requires a terminal/);
+  assert.equal(readFileSync(file, 'utf8'), document);
 });
 
 test('host peer check rejects mismatched pins, out-of-tree profiles and duplicate instances', (t) => {

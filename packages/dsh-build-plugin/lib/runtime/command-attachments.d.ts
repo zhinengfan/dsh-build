@@ -4,7 +4,7 @@ import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { CommandFileReceiptResolver } from '@deepseek-ai/dsh-commands';
 import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types';
 import type { Session } from '@deepseek-ai/dsh-session';
-import type { ExitDrafts } from '../types.js';
+import type { ExitDrafts, ModelDrafts } from '../types.js';
 import type { SubmitImagePayload } from '../attachments.js';
 import type { LiveSessionEntry } from './state.js';
 export interface FileReferenceServiceLike {
@@ -17,8 +17,8 @@ export interface SelectedFile {
     path: string;
     order: number;
 }
-export declare function commandExitDrafts(session: Session): ExitDrafts | undefined;
-export declare function withCommandSubmission<T>(session: Session, submissionId: string | undefined, execute: () => Promise<T>, drafts?: ExitDrafts): Promise<T>;
+export declare function commandExitDrafts(session: Session): (ExitDrafts & ModelDrafts) | undefined;
+export declare function withCommandSubmission<T>(session: Session, submissionId: string | undefined, execute: () => Promise<T>, drafts?: ExitDrafts & ModelDrafts): Promise<T>;
 export declare class CommandFileReceipts {
     private readonly receipts;
     readonly resolve: CommandFileReceiptResolver;

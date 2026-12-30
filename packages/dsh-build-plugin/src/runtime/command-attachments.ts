@@ -10,7 +10,7 @@ import type { CommandFileReceiptResolver } from '@deepseek-ai/dsh-commands';
 import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { uiLocale } from '../i18n.js';
-import type { ExitDrafts } from '../types.js';
+import type { ExitDrafts, ModelDrafts } from '../types.js';
 import type { SubmitImagePayload } from '../attachments.js';
 import type { WorkingDirectoryLike } from '../skills.js';
 import type { LiveSessionEntry } from './state.js';
@@ -37,10 +37,10 @@ interface Receipt {
 const executingSubmission = new AsyncLocalStorage<{
   session: Session;
   submissionId?: string;
-  drafts?: ExitDrafts;
+  drafts?: ExitDrafts & ModelDrafts;
 }>();
 
-export function commandExitDrafts(session: Session): ExitDrafts | undefined {
+export function commandExitDrafts(session: Session): (ExitDrafts & ModelDrafts) | undefined {
   const execution = executingSubmission.getStore();
   return execution?.session === session ? execution.drafts : undefined;
 }
@@ -49,7 +49,7 @@ export function withCommandSubmission<T>(
   session: Session,
   submissionId: string | undefined,
   execute: () => Promise<T>,
-  drafts?: ExitDrafts,
+  drafts?: ExitDrafts & ModelDrafts,
 ): Promise<T> {
   return executingSubmission.run({ session, submissionId, drafts }, execute);
 }

@@ -1,21 +1,13 @@
-import type { ModelPickerScope, TuiAction } from '../types.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import { type RuntimeState } from '../runtime/state.js';
+import type { ModelPickerScope, TuiAction } from '../types.js';
 import type { ModelSwitchOutcome, ThinkingCommandOutcome } from '../commands.js';
-/** Validate and select on the same lane as message admission. */
-export declare function applyModelSelection(ctx: Context, state: RuntimeState, logger: Logger, provider: string, model: string, reasoningEffort: string | undefined, revision: number, scope?: ModelPickerScope): void;
-/** Resolve the named model in the current provider first, then the catalog. */
+import { type RuntimeState } from '../runtime/state.js';
+type PickerApply = Extract<TuiAction, {
+    type: 'model-apply';
+}>;
+/** Admission and selection share a lane. Re-read the exact advertised route after any wait in that lane. */
+export declare function applyModelSelection(ctx: Context, state: RuntimeState, logger: Logger, provider: string, model: string, reasoningEffort: string | undefined, revision: number, scope?: ModelPickerScope, picker?: PickerApply): void;
 export declare function runModelDirectSwitch(ctx: Context, state: RuntimeState, logger: Logger, name: string, effort: string | undefined): Promise<ModelSwitchOutcome>;
-/**
- * `/effort [档位]` 的 TS 侧实现。无参：当前模型读 efforts 枚举——
- * reasoning 模型推 effort 子阶段浮层（面板即反馈，applied 臂结算空手）；
- * 非 reasoning 模型给中性提示（无 outcome 前缀）。带参：同一枚举校验，
- * 合法则原地改当前模型的 effort（provider/model 不变，走同一 apply 本体）。
- *
- * revision 与所有权都在首个 await 前捕获——推浮层用
- * 入口代际（不自赋最新），apply 本体在 lane 内按代际拒绝；await 窗口内
- * rebind 的旧命令静默放弃（不向新会话推浮层/入 lane）。
- */
 export declare function runEffortCommand(ctx: Context, state: RuntimeState, logger: Logger, arg: string | undefined): Promise<ModelSwitchOutcome>;
 /**
  * `/thinking [on|off]` 的 TS 侧实现。
@@ -31,3 +23,4 @@ export declare function runEffortCommand(ctx: Context, state: RuntimeState, logg
  */
 export declare function runThinkingCommand(state: RuntimeState, logger: Logger, mode: 'on' | 'off' | undefined): Promise<ThinkingCommandOutcome>;
 export declare function handleModelPickerAction(ctx: Context, state: RuntimeState, logger: Logger, action: TuiAction): boolean;
+export {};

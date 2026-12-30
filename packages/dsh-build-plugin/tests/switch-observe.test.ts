@@ -1124,6 +1124,7 @@ test('pushModelDetail：真实切换后迟到的旧窗口 capability 不落新�
     get: (name: string): unknown => (name === 'llm' ? llm : h.ctx.get(name)),
   } as unknown as Context;
 
+  withTestAgentModel(h.state.handle!, modelRef('old-provider', 'old-model'));
   const stale = pushModelDetail(ctxWithLlm, h.state, 'old-provider', 'old-model');
   for (let i = 0; i < 10 && !oldStarted; i += 1) await Promise.resolve();
   assert.equal(oldStarted, true, 'old capability probe started before the switch');
@@ -1183,7 +1184,12 @@ function llmCtx(
   return {
     ...h.ctx,
     get: (name: string): unknown => {
-      if (name === 'llm') return { resolveCallConfig };
+      if (name === 'llm') return {
+        listProviders: () => [{ id: 'provider-a' }, { id: 'provider-b' }],
+        listModels: async () => [{ id: 'model-new' }, { id: 'model-z' }],
+        resolveModelInfo: async () => ({}),
+        resolveCallConfig,
+      };
       return h.ctx.get(name);
     },
   } as unknown as Context;

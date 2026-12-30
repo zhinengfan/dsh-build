@@ -729,6 +729,7 @@ pub struct TimelineModel {
     /// 当前 exact-route 图片能力（`model_detail` 控制事件；composer gate
     /// 数据源）。缺失/未知 → 'unknown'（fail-closed）。
     pub(crate) model_capability: String,
+    pub(crate) model_catalog_revision: u32,
     /// `/model` picker overlay（打开时键盘优先路由到它）。
     pub(crate) model_picker: Option<ModelPicker>,
     pub(crate) pending_model_apply: Option<TuiAction>,

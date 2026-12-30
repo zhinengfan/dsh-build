@@ -152,7 +152,11 @@ Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行
 
 [创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](Reference/sessions.md#侧栏对话)单独记录父 ID 和 `side` 来源。
 
-`/model` 与 `/effort` 共用选择和保存逻辑。保存到 profile 时，Cordis 先更新当前会话，再交给宿主保存完整默认组合。新会话应用启动配置覆盖。只有供应商和模型都匹配时才继承已保存档位。恢复时，宿主 Agent 从日志取回模型和显式推理档位。选**自动**时省略档位，由供应商适配器逐步决定默认值。
+`/model` 与 `/effort` 共用[模型目录](../packages/dsh-build-plugin/src/runtime/model-catalog.ts)。提供方的 `listModels` 决定可选集合，`resolveModelInfo` 返回的 `reasoning.efforts` 和 `inputModalities` 决定档位和图片能力。确认前重新核对目录成员和 `resolveCallConfig`。**提供方默认**省略档位字段，适配器为本次请求补出的值不会写回选择。
+
+[模型面板](../packages/dsh-build-plugin/src/runtime/model-panel.ts)按窗口、会话实例、面板编号和读取版本丢弃过期结果。`llm/adapters-updated` 重建目录，`llm/models-updated(provider)` 只替换对应提供方的读取。Rust 按提供方和模型 ID 保留浏览位置，失效项等待用户重选。
+
+当前会话用 `agent.model.current/select` 读写，影响之后准备的步骤。只有选择**已保存默认**并确认后，才调用 `agentDefaultModel.saveSelection`。插件核对 `currentSelection()` 及配置编辑器中该条目的完整值。宿主省去与继承值相同的覆盖时，核对该条目的继承值。写入结果无法确认时，单独报告当前选择和保存状态。
 
 ## 设置编辑
 

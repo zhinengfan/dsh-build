@@ -1,353 +1,288 @@
-import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
-import { captureSurfaceOwnership, pushModelDetail, pushModelPickerResult, resolveRouteInfo, surfaceOwnershipHeld, } from '../pickers.js';
-import { pushCommandResult } from '../lifecycle.js';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import { currentLiveEntryOf, sameModelSelection } from '../runtime/state.js';
 import { t } from '../i18n.js';
-/**
- * Per-session latest-intent token. Every model/effort command takes a new
- * intent at admission; async work must still match it at every delivery
- * boundary. A newer intent (even one whose later admission fails) wins over a
- * late older result; a completed apply also bumps the token.
- */
-function nextModelSelectionIntent(entry) {
-    entry.modelSelectionIntent += 1;
-    return entry.modelSelectionIntent;
+import { pushCommandResult } from '../lifecycle.js';
+import { commandExitDrafts } from '../runtime/command-attachments.js';
+import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
+import { isUserQueueRow, messageId, messageTextParts } from '../runtime/submission-queue.js';
+import { sameModelSelection } from '../runtime/state.js';
+import { confirmedDefault, currentDefault, issueMessage, listProviderModels, modelDirectory, modelIssue, readSelectableRoute, resolveRouteInfo, waitForModelRead, } from '../runtime/model-catalog.js';
+import { beginModelPick, closeModelPanel, ownsModelPanel, pushModelDetail, pushModelPickerResult, refreshModelPanel, showEfforts, } from '../runtime/model-panel.js';
+/** A newer intent supersedes a read even when the model changed away and back. */
+function selectionIntent(state) {
+    const owner = deliveryToken(state);
+    const entry = owner.entry;
+    if (!entry)
+        return;
+    const agent = entry.handle.agent;
+    const previous = agent.model.current();
+    const intent = ++entry.modelSelectionIntent;
+    const current = () => deliveryAllowed(state, owner) && entry.modelSelectionIntent === intent
+        && sameModelSelection(previous, agent.model.current());
+    return { owner, entry, agent, previous, intent, current };
 }
-function modelSelectionIntentHeld(entry, intent) {
-    return entry.modelSelectionIntent === intent;
+function queuedImages(state, { agent }) {
+    const ids = new Set();
+    const inbox = agent.inbox;
+    if (inbox) {
+        for (const message of [...inbox.nextStep, ...inbox.nextTurn]) {
+            if (isUserQueueRow(message) && messageTextParts(message).images)
+                ids.add(messageId(message) ?? '?');
+        }
+    }
+    for (const item of state.submitLane.snapshot())
+        if (item.hasImages)
+            ids.add(item.id);
+    return [...ids];
 }
-/** Validate and select on the same lane as message admission. */
-export function applyModelSelection(ctx, state, logger, provider, model, reasoningEffort, revision, scope = 'session') {
-    const expectedEntry = currentLiveEntryOf(state);
-    if (expectedEntry === null) {
-        pushCommandResult(state, t('model.session_expired'), 'warning', true);
+/** The host serializes saves. Settlement and readback belong to this write even if its view is gone. */
+async function saveDefault(ctx, state, logger, action, selection, route) {
+    const { owner, entry, agent, intent } = action;
+    let failed = false;
+    try {
+        await ctx.get('agentDefaultModel')?.saveSelection(selection);
+    }
+    catch {
+        failed = true;
+    }
+    const saved = confirmedDefault(ctx, selection);
+    const visible = deliveryAllowed(state, owner);
+    if (visible)
+        refreshModelPanel(ctx, state, null);
+    if (!visible || entry.modelSelectionAppliedIntent !== intent || !sameModelSelection(agent.model.current(), selection)) {
+        if (!saved)
+            logger.warn(`[dsh-build-tui] default model unconfirmed for ${visible ? 'superseded selection' : 'background session'}`);
         return;
     }
-    const agentModel = expectedEntry.handle.agent.model;
-    const intent = nextModelSelectionIntent(expectedEntry);
-    const token = deliveryToken(state);
-    const previous = agentModel.current();
-    const ownsAction = () => deliveryAllowed(state, token) && modelSelectionIntentHeld(expectedEntry, intent);
-    const stillCurrent = () => ownsAction() && sameModelSelection(previous, agentModel.current());
-    state.submitLane.enqueue(stillCurrent, async () => {
-        if (revision !== state.modelCatalogRevision) {
-            pushCommandResult(state, t('model.expired'), 'warning', true);
-            return;
+    if (saved) {
+        pushCommandResult(state, t('model.switched', { route }), 'success', true);
+    }
+    else if (failed) {
+        pushCommandResult(state, t('model.save_failed', { route }), 'warning', true);
+    }
+    else {
+        pushCommandResult(state, t('model.not_saved', { route }), 'warning', true);
+    }
+}
+function invalidEffort(model, value, efforts) {
+    if (efforts.some(row => row.id === value))
+        return;
+    if (!efforts.length)
+        return t('model.effort_removed');
+    return t('model.effort_invalid', { model, effort: value, levels: efforts.map(row => row.id).join(', ') });
+}
+/** Admission and selection share a lane. Re-read the exact advertised route after any wait in that lane. */
+export function applyModelSelection(ctx, state, logger, provider, model, reasoningEffort, revision, scope = 'session', picker) {
+    const { requestId, snapshotId } = picker ?? {};
+    const fail = (text, outcome = 'error') => {
+        if (requestId)
+            pushModelPickerResult(state, { stage: 'failed', requestId, text, outcome });
+        else
+            pushCommandResult(state, text, outcome, true);
+    };
+    if (revision !== state.modelCatalogRevision || (picker && !ownsModelPanel(state, picker.snapshotId))) {
+        return fail(t('model.expired'), 'warning');
+    }
+    if (scope === 'profile' && state.sideParent)
+        return fail(t('side.main_action'));
+    const action = selectionIntent(state);
+    if (!action)
+        return fail(t('model.session_expired'), 'warning');
+    const { entry, previous, intent, current, agent } = action;
+    const drafts = picker?.values?.imageDrafts ?? commandExitDrafts(entry.session)?.imageDrafts ?? [];
+    const signal = picker && beginModelPick(state, picker.snapshotId);
+    if (picker && !signal)
+        return;
+    const cancelled = () => {
+        if (requestId && !signal?.aborted && deliveryAllowed(state, action.owner))
+            fail(t('model.expired'), 'warning');
+    };
+    const valid = () => {
+        if (signal?.aborted)
+            return false;
+        if (!current()) {
+            cancelled();
+            return false;
         }
+        if (revision === state.modelCatalogRevision)
+            return true;
+        fail(t('model.expired'), 'warning');
+        return false;
+    };
+    state.submitLane.enqueue(current, async () => {
+        if (!valid())
+            return;
         const llm = ctx.get('llm');
-        if (llm === undefined || typeof llm.resolveCallConfig !== 'function') {
-            pushCommandResult(state, t('model.unavailable'), 'error', true);
+        if (!llm?.resolveCallConfig)
+            return fail(t('model.unavailable'));
+        const info = await readSelectableRoute(ctx, provider, model, signal);
+        if (!valid())
             return;
+        if (info.issue)
+            return fail(issueMessage(info.issue, model));
+        if (reasoningEffort !== undefined) {
+            const invalid = invalidEffort(model, reasoningEffort, info.efforts);
+            if (invalid)
+                return fail(invalid);
         }
-        const desired = {
-            provider,
-            model,
-            ...(reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) }),
+        const selection = {
+            provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(reasoningEffort) }),
         };
         try {
-            const resolved = await llm.resolveCallConfig(desired, new AbortController().signal);
-            if (!stillCurrent()) {
-                logger.warn(`[dsh-build-tui] model apply dropped for session ${expectedEntry.sessionId}: the session or selection changed`);
+            const resolved = await waitForModelRead(llm.resolveCallConfig(selection, signal), signal);
+            if (!valid())
                 return;
+            if (resolved.provider !== provider || resolved.model !== model)
+                return fail(t('model.expired'), 'warning');
+            if (reasoningEffort !== undefined && resolved.reasoningEffort !== reasoningEffort) {
+                return fail(t('model.effort_removed'));
             }
-            if (revision !== state.modelCatalogRevision) {
-                pushCommandResult(state, t('model.expired'), 'warning', true);
-                return;
-            }
-            // resolveCallConfig materializes request defaults. Persist only the
-            // explicit effort, so Auto still follows the adapter on every step.
-            const selection = { ...desired, provider: resolved.provider, model: resolved.model };
-            agentModel.select(selection);
-            expectedEntry.modelSelectionAppliedIntent = intent;
-            const route = `${selection.provider}/${selection.model}${reasoningEffort === undefined ? '' : ` (${reasoningEffort})`}`;
-            void pushModelDetail(ctx, state, selection.provider, selection.model);
-            void expectedEntry.snapshotBuilder?.refresh();
-            if (scope !== 'profile') {
-                pushCommandResult(state, t('model.session_switched', { route }), 'success', true);
-                return;
-            }
-            const stillApplied = () => deliveryAllowed(state, token)
-                && expectedEntry.modelSelectionAppliedIntent === intent
-                && sameModelSelection(agentModel.current(), selection);
-            const defaultModel = ctx.get('agentDefaultModel');
-            // The host can fulfill without writing (no editor or no owning
-            // entry). Verify against the editor's on-disk profile projection.
-            const editor = ctx.get('configEditor');
-            const saveDefault = async () => {
-                try {
-                    await defaultModel?.saveSelection(selection);
-                    if (!stillApplied())
-                        return;
-                    const rows = editor?.configuration().filter(({ entry }) => entry.options.id === 'agent-default-model'
-                        || entry.options.name === '@deepseek-ai/dsh-agent-default-model') ?? [];
-                    const row = rows.length === 1 ? rows[0] : undefined;
-                    const saved = row === undefined ? undefined
-                        : Object.hasOwn(row.override, 'model') ? row.override : row.inherited;
-                    if (!sameModelSelection(defaultModel?.currentSelection?.(), selection)
-                        || saved?.provider !== selection.provider || saved.model !== selection.model
-                        || saved.reasoningEffort !== selection.reasoningEffort) {
-                        pushCommandResult(state, t('model.not_saved', { route }), 'warning', true);
-                        return;
-                    }
-                    pushCommandResult(state, t('model.switched', { route }), 'success', true);
+            if (info.capability !== 'supported' && (previous?.provider !== provider || previous.model !== model)) {
+                const queued = queuedImages(state, action);
+                if (queued.length || drafts.length) {
+                    pushModelPickerResult(state, { stage: 'image', requestId, provider, model, capability: info.capability, drafts, queued });
+                    return;
                 }
-                catch (error) {
-                    const message = error instanceof Error ? error.message : String(error);
-                    if (!deliveryAllowed(state, token)) {
-                        logger.warn(`[dsh-build-tui] model save failed for background session ${expectedEntry.sessionId}: ${message}`);
-                    }
-                    else if (!stillApplied()) {
-                        logger.warn(`[dsh-build-tui] model save failed for superseded selection (${route}): ${message}`);
-                    }
-                    else {
-                        pushCommandResult(state, t('model.save_failed', { route, error: message }), 'warning', true);
-                    }
-                }
-            };
-            void saveDefault();
+            }
+            // A materialized adapter default belongs to the request, never to the user's selection.
+            agent.model.select(selection);
+            if (!sameModelSelection(selection, agent.model.current()))
+                return fail(t('model.expired'), 'warning');
         }
         catch (error) {
-            if (!stillCurrent()) {
-                logger.warn(`[dsh-build-tui] model apply failed for an old window/selection (${expectedEntry.sessionId}): ${error instanceof Error ? error.message : String(error)}`);
-                return;
-            }
-            if (revision !== state.modelCatalogRevision) {
-                pushCommandResult(state, t('model.expired'), 'warning', true);
-                return;
-            }
-            pushCommandResult(state, t('model.switch_failed', { error: error instanceof Error ? error.message : String(error) }), 'error', true);
+            if (valid())
+                fail(issueMessage(modelIssue(error), model));
+            return;
         }
-    }, (error) => logger.error(`[dsh-build-tui] submit lane task failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`));
+        entry.modelSelectionAppliedIntent = intent;
+        if (requestId)
+            pushModelPickerResult(state, { stage: 'applied', requestId });
+        if (snapshotId !== undefined)
+            closeModelPanel(state, snapshotId);
+        void pushModelDetail(ctx, state, provider, model, info.capability);
+        void entry.snapshotBuilder?.refresh();
+        const route = `${provider}/${model}${reasoningEffort === undefined ? '' : ` (${reasoningEffort})`}`;
+        if (scope === 'profile')
+            void saveDefault(ctx, state, logger, action, selection, route);
+        else
+            pushCommandResult(state, t('model.session_switched', { route }), 'success', true);
+    }, () => {
+        logger.error('[dsh-build-tui] model selection failed');
+        if (valid())
+            fail(t('model.unavailable'));
+    }, cancelled);
 }
-/** Resolve the catalog row before the picker advances or sends an apply. */
 async function chainFlatPick(ctx, state, action) {
-    const { provider, model, revision, scope = 'session', requestId } = action;
-    const fail = (text, outcome) => {
-        pushModelPickerResult(state, { stage: 'failed', requestId, text, outcome });
-    };
-    if (revision !== state.modelCatalogRevision) {
-        fail(t('model.expired'), 'warning');
+    const { provider, model, revision, scope = 'session', requestId, snapshotId } = action;
+    const fail = (text, outcome) => pushModelPickerResult(state, { stage: 'failed', requestId, text, outcome });
+    if (revision !== state.modelCatalogRevision)
+        return fail(t('model.expired'), 'warning');
+    const signal = beginModelPick(state, snapshotId);
+    if (!signal)
         return;
+    const intent = selectionIntent(state);
+    if (!intent)
+        return fail(t('model.session_expired'), 'warning');
+    const info = await readSelectableRoute(ctx, provider, model, signal);
+    if (signal.aborted || !deliveryAllowed(state, intent.owner))
+        return;
+    if (!intent.current())
+        return pushModelPickerResult(state, { stage: 'failed', requestId });
+    if (revision !== state.modelCatalogRevision)
+        return fail(t('model.expired'), 'warning');
+    if (info.issue)
+        return fail(issueMessage(info.issue, model), 'error');
+    const saved = state.sideParent ? undefined : currentDefault(ctx);
+    const choices = scope === 'profile' ? [saved, intent.previous] : [intent.previous, saved];
+    const preferred = choices.find(s => s?.provider === provider && s.model === model);
+    if (info.efforts.length === 0 && preferred?.reasoningEffort === undefined) {
+        return pushModelPickerResult(state, { stage: 'resolved', requestId, provider, model, revision });
     }
-    const owned = captureSurfaceOwnership(state);
-    const entry = owned.entry;
-    if (entry === null) {
-        fail(t('model.session_expired'), 'warning');
-        return;
-    }
-    const selection = entry.handle.agent.model.current();
-    const intent = nextModelSelectionIntent(entry);
-    const info = await resolveRouteInfo(ctx, provider, model);
-    if (!surfaceOwnershipHeld(state, owned))
-        return;
-    if (!modelSelectionIntentHeld(entry, intent) || !sameModelSelection(entry.handle.agent.model.current(), selection)) {
-        pushModelPickerResult(state, { stage: 'failed', requestId });
-        return;
-    }
-    if (revision !== state.modelCatalogRevision) {
-        fail(t('model.expired'), 'warning');
-        return;
-    }
-    if (info === null) {
-        fail(t('model.capability_unavailable'), 'error');
-        return;
-    }
-    const efforts = info.reasoning?.efforts ?? [];
-    if (efforts.length === 0) {
-        pushModelPickerResult(state, { stage: 'resolved', requestId, provider, model, revision });
-        return;
-    }
-    pushModelPickerResult(state, {
-        stage: 'reasoning', requestId, provider, model, revision, scope, efforts,
-        saved: ctx.get('agentDefaultModel')?.currentSelection?.(),
-    });
+    showEfforts(ctx, state, { requestId, snapshotId, provider, model, scope, ...info });
 }
-/** Adapter ids are opaque. Auto omits the explicit effort from the selection. */
-function requestedEffort(model, value, efforts) {
-    if (value.toLowerCase() === 'auto')
-        return { accepted: true };
-    if (efforts.some(({ id }) => id === value))
-        return { accepted: true, effort: value };
-    return {
-        accepted: false,
-        outcome: {
-            status: 'rejected',
-            text: t('model.effort_invalid', {
-                model,
-                effort: value,
-                levels: ['auto', ...efforts.map(({ id }) => id)].join(', '),
-            }),
-            outcome: 'error',
-        },
-    };
-}
-/** Resolve the named model in the current provider first, then the catalog. */
+const rejected = (text) => ({ status: 'rejected', text, outcome: 'error' });
+const handled = { status: 'applied' };
 export async function runModelDirectSwitch(ctx, state, logger, name, effort) {
-    const llm = ctx.get('llm');
-    const revisionAtEntry = state.modelCatalogRevision;
-    const owned = captureSurfaceOwnership(state);
-    if (llm === undefined || typeof llm.listModels !== 'function') {
-        return { status: 'rejected', text: t('model.unavailable'), outcome: 'error' };
+    const revision = state.modelCatalogRevision;
+    const action = selectionIntent(state);
+    if (!action)
+        return rejected(t('model.session_expired'));
+    const { previous, current } = action;
+    let groups;
+    try {
+        groups = await Promise.all(modelDirectory(ctx).map(entry => listProviderModels(ctx, entry)));
     }
-    const entry = currentLiveEntryOf(state);
-    const selection = entry?.handle.agent.model.current();
-    const intent = entry === null ? 0 : nextModelSelectionIntent(entry);
-    const stillFresh = () => surfaceOwnershipHeld(state, owned)
-        && (entry === null || (currentLiveEntryOf(state) === entry
-            && modelSelectionIntentHeld(entry, intent)
-            && sameModelSelection(entry.handle.agent.model.current(), selection)));
-    const dropStale = () => {
-        logger.warn('[dsh-build-tui] /model dropped: a newer model selection intent exists');
-        return { status: 'applied' };
-    };
-    let provider;
-    {
-        const currentProvider = selection?.provider;
-        const otherHits = [];
-        // 任一 provider 目录读失败 → 本轮枚举不完整（跳过继续扫，但
-        // 唯一性主张要凭完整证据——见下方解析的 fail-closed 分支）。
-        let scanIncomplete = false;
-        for (const p of llm.listProviders?.() ?? []) {
-            let models;
-            try {
-                models = await llm.listModels(p.id, new AbortController().signal);
-            }
-            catch {
-                // 单 provider 目录读失败不中断遍历（advisory，跳过继续扫）。
-                scanIncomplete = true;
-                continue;
-            }
-            const hit = models.find((m) => m.id === name);
-            if (hit === undefined)
-                continue;
-            const routed = hit.provider ?? p.id;
-            if (currentProvider !== undefined && routed === currentProvider) {
-                provider = routed; // ① 当前 provider 的同 id 优先于枚举顺序。
-                break;
-            }
-            if (!otherHits.includes(routed))
-                otherHits.push(routed);
-        }
-        if (!stillFresh())
-            return dropStale();
-        if (provider === undefined) {
-            if (otherHits.length > 1) {
-                // ② 多个其它 provider 命中 → 歧义拒绝（不猜枚举顺序）。
-                return {
-                    status: 'rejected',
-                    text: t('model.ambiguous', {
-                        name,
-                        candidates: otherHits.map((h) => `${h}/${name}`).join(', '),
-                    }),
-                    outcome: 'error',
-                };
-            }
-            if (scanIncomplete && otherHits.length === 1) {
-                // 不完整枚举上的「唯一可见命中」≠「唯一存在命中」——被跳过
-                // 的 provider 可能正是当前 provider（归属翻转）或藏着第二候选，③的
-                // 独占前提不成立 → 可重试拒绝（fail-closed，与 resolveRouteInfo
-                // 同姿态；不复用 model.ambiguous，其断言复数此时只是可能）。
-                return {
-                    status: 'rejected',
-                    text: t('model.catalog_incomplete', { name }),
-                    outcome: 'error',
-                };
-            }
-            provider = otherHits[0]; // ③ 唯一其它 provider 命中才用之；空 → 走回退。
-        }
+    catch (error) {
+        return current() ? rejected(issueMessage(modelIssue(error), name)) : handled;
     }
-    provider ??= selection?.provider;
-    if (provider === undefined) {
-        return { status: 'rejected', text: t('model.no_provider', { name }), outcome: 'error' };
+    if (!current())
+        return handled;
+    if (revision !== state.modelCatalogRevision)
+        return rejected(t('model.expired'));
+    const hits = groups.filter(group => group.models.some(row => row.id === name));
+    const local = hits.find(group => group.provider === previous?.provider);
+    if (!local && previous?.model === name) {
+        const group = groups.find(group => group.provider === previous.provider);
+        return rejected(issueMessage(group?.issue ?? 'removed', name));
     }
-    const saved = ctx.get('agentDefaultModel')?.currentSelection?.();
-    const sameRoute = selection?.provider === provider && selection.model === name;
-    let desired;
-    if (effort === undefined && sameRoute) {
-        desired = selection.reasoningEffort;
+    if (!local && hits.length > 1) {
+        return rejected(t('model.ambiguous', { name, candidates: hits.map(hit => `${hit.provider}/${name}`).join(', ') }));
     }
-    else if (effort !== undefined && effort.toLowerCase() !== 'auto') {
-        const info = await resolveRouteInfo(ctx, provider, name);
-        if (!stillFresh())
-            return dropStale();
-        if (info === null) {
-            return { status: 'rejected', text: t('model.capability_unavailable'), outcome: 'error' };
-        }
-        const validated = requestedEffort(name, effort, info.reasoning?.efforts ?? []);
-        if (!validated.accepted)
-            return validated.outcome;
-        desired = validated.effort;
+    if (!local && groups.some(group => group.issue === 'unavailable')) {
+        return rejected(t('model.catalog_incomplete', { name }));
     }
-    else if (effort === undefined && saved?.provider === provider && saved.model === name && saved.reasoningEffort !== undefined) {
-        const info = await resolveRouteInfo(ctx, provider, name);
-        if (!stillFresh())
-            return dropStale();
-        if (info?.reasoning?.efforts.some(({ id }) => id === saved.reasoningEffort)) {
-            desired = saved.reasoningEffort;
-        }
+    const provider = (local ?? hits[0])?.provider;
+    if (!provider) {
+        const issue = groups.find(group => group.provider === previous?.provider)?.issue
+            ?? (groups.length && groups.every(group => group.issue === 'unauthorized') ? 'unauthorized' : 'removed');
+        return rejected(issueMessage(issue, name));
     }
-    if (!stillFresh())
-        return dropStale();
-    applyModelSelection(ctx, state, logger, provider, name, desired, revisionAtEntry);
-    return { status: 'applied' };
+    const saved = state.sideParent ? undefined : currentDefault(ctx);
+    const inherited = [previous, saved].find(s => s?.provider === provider && s.model === name);
+    const desired = effort === undefined ? inherited?.reasoningEffort : effort.toLowerCase() === 'auto' ? undefined : effort;
+    const info = await resolveRouteInfo(ctx, provider, name);
+    if (!current())
+        return handled;
+    if (revision !== state.modelCatalogRevision)
+        return rejected(t('model.expired'));
+    if (info.issue)
+        return rejected(issueMessage(info.issue, name));
+    if (desired !== undefined) {
+        const invalid = invalidEffort(name, desired, info.efforts);
+        if (invalid)
+            return rejected(invalid);
+    }
+    applyModelSelection(ctx, state, logger, provider, name, desired, revision);
+    return handled;
 }
-/**
- * `/effort [档位]` 的 TS 侧实现。无参：当前模型读 efforts 枚举——
- * reasoning 模型推 effort 子阶段浮层（面板即反馈，applied 臂结算空手）；
- * 非 reasoning 模型给中性提示（无 outcome 前缀）。带参：同一枚举校验，
- * 合法则原地改当前模型的 effort（provider/model 不变，走同一 apply 本体）。
- *
- * revision 与所有权都在首个 await 前捕获——推浮层用
- * 入口代际（不自赋最新），apply 本体在 lane 内按代际拒绝；await 窗口内
- * rebind 的旧命令静默放弃（不向新会话推浮层/入 lane）。
- */
 export async function runEffortCommand(ctx, state, logger, arg) {
-    const entry = currentLiveEntryOf(state);
-    const selection = entry?.handle.agent.model.current();
-    if (entry === null || selection === undefined
-        || typeof selection.provider !== 'string' || typeof selection.model !== 'string') {
+    const action = selectionIntent(state);
+    const selected = action?.previous;
+    if (!action || !selected)
         return { status: 'rejected', text: t('model.effort_no_current') };
-    }
-    const revisionAtEntry = state.modelCatalogRevision;
-    const owned = captureSurfaceOwnership(state);
-    // Latest-intent boundary: a newer model/effort command (or a completed
-    // apply) invalidates this result even before it reaches the lane.
-    const intent = nextModelSelectionIntent(entry);
-    const stillFresh = () => surfaceOwnershipHeld(state, owned)
-        && currentLiveEntryOf(state) === entry
-        && modelSelectionIntentHeld(entry, intent)
-        && sameModelSelection(entry.handle.agent.model.current(), selection);
-    const dropStale = (stage) => {
-        logger.warn(`[dsh-build-tui] /effort dropped at ${stage}: session ${entry.sessionId} has a newer model selection intent`);
-        return { status: 'applied' };
-    };
-    const info = await resolveRouteInfo(ctx, selection.provider, selection.model);
-    if (!stillFresh())
-        return dropStale('metadata');
-    if (revisionAtEntry !== state.modelCatalogRevision) {
-        return { status: 'rejected', text: t('model.expired'), outcome: 'warning' };
-    }
-    if (info === null) {
-        return { status: 'rejected', text: t('model.capability_unavailable'), outcome: 'error' };
-    }
-    const efforts = info.reasoning?.efforts ?? [];
-    if (efforts.length === 0) {
-        return { status: 'rejected', text: t('model.no_reasoning_current') };
-    }
+    const { provider, model } = selected;
+    const revision = state.modelCatalogRevision;
+    const info = await readSelectableRoute(ctx, provider, model);
+    if (!action.current())
+        return handled;
+    if (revision !== state.modelCatalogRevision)
+        return rejected(t('model.expired'));
+    if (info.issue)
+        return rejected(issueMessage(info.issue, model));
     if (arg === undefined) {
-        pushModelPickerResult(state, {
-            stage: 'reasoning', provider: selection.provider, model: selection.model,
-            revision: revisionAtEntry, scope: 'session', efforts,
-            saved: ctx.get('agentDefaultModel')?.currentSelection?.(),
-        });
-        return { status: 'applied' };
+        if (!info.efforts.length && selected.reasoningEffort === undefined) {
+            return { status: 'rejected', text: t('model.no_reasoning_current') };
+        }
+        showEfforts(ctx, state, { provider, model, scope: 'session', ...info });
+        return handled;
     }
-    const validated = requestedEffort(selection.model, arg, efforts);
-    if (!validated.accepted)
-        return validated.outcome;
-    applyModelSelection(ctx, state, logger, selection.provider, selection.model, validated.effort, revisionAtEntry);
-    return { status: 'applied' };
+    const desired = arg.toLowerCase() === 'auto' ? undefined : arg;
+    if (desired !== undefined) {
+        const invalid = invalidEffort(model, desired, info.efforts);
+        if (invalid)
+            return rejected(invalid);
+    }
+    applyModelSelection(ctx, state, logger, provider, model, desired, revision);
+    return handled;
 }
 /**
  * `/thinking [on|off]` 的 TS 侧实现。
@@ -414,18 +349,22 @@ export function handleModelPickerAction(ctx, state, logger, action) {
         case 'model-pick-model': {
             if (state.disposed || !action.provider || !action.model || !action.requestId)
                 return true;
-            void chainFlatPick(ctx, state, action).catch((error) => {
-                logger.error(`[dsh-build-tui] model capability lookup failed: ${String(error)}`);
+            void chainFlatPick(ctx, state, action).catch(() => {
+                logger.error('[dsh-build-tui] model capability lookup failed');
+                if (ownsModelPanel(state, action.snapshotId)) {
+                    pushModelPickerResult(state, { stage: 'failed', requestId: action.requestId, text: t('model.unavailable'), outcome: 'error' });
+                }
             });
             return true;
         }
+        case 'model-close':
+            if (Number.isSafeInteger(action.snapshotId))
+                closeModelPanel(state, action.snapshotId);
+            return true;
         case 'model-apply': {
-            // `/model` picker effort 子阶段确认 —— 旧 revision 拒绝（catalog
-            // 已变）；应用本体抽为 `applyModelSelection`，直切路径
-            // （`/model <name> [effort]`、`/effort <档位>`）复用同一函数。
             if (state.disposed || action.provider === undefined || action.model === undefined)
                 return true;
-            applyModelSelection(ctx, state, logger, action.provider, action.model, action.reasoningEffort, action.revision, action.scope);
+            applyModelSelection(ctx, state, logger, action.provider, action.model, action.reasoningEffort, action.revision, action.scope, action);
             return true;
         }
         default:

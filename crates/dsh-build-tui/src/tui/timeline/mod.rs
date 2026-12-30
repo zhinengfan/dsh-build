@@ -142,6 +142,7 @@ impl TimelineModel {
             minimal_modal_active: false,
             notify_pending: Vec::new(),
             model_capability: "unknown".into(),
+            model_catalog_revision: 0,
             model_picker: None,
             pending_model_apply: None,
             model_picker_hit: None,

@@ -10,6 +10,7 @@ use crate::tui::DeleteDecision;
 use crate::tui::modal_sheet::ModalLayer;
 use crate::tui::ui_runtime::{UiIntent, UiLeaf};
 
+pub(super) mod model_image;
 mod workspace;
 pub(super) use workspace::render as workspace;
 
@@ -63,7 +64,24 @@ pub(super) fn action_footer(
     empty: bool,
     editing: bool,
 ) -> String {
-    let menu = tr(k::PAGE_ACTION_ROW);
+    action_keys(
+        width,
+        primary,
+        focused,
+        empty,
+        editing,
+        tr(k::PAGE_ACTION_ROW),
+    )
+}
+
+pub(super) fn action_keys(
+    width: usize,
+    primary: &str,
+    focused: bool,
+    empty: bool,
+    editing: bool,
+    menu: &str,
+) -> String {
     if focused {
         let marker = theme::single_cell(|g| &g.selection_bar);
         let open = tr(k::PAGE_OPEN);
@@ -364,6 +382,17 @@ fn buttons(
     rect: Rect,
     labels: [&str; 2],
     second: bool,
+    styles: (Style, Style),
+) -> [Rect; 2] {
+    choice_buttons(frame, rect, labels, second, theme::primary_text(), styles)
+}
+
+fn choice_buttons(
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    labels: [&str; 2],
+    second: bool,
+    first_gutter: Style,
     (accent, armed): (Style, Style),
 ) -> [Rect; 2] {
     let mut x = rect.x;
@@ -377,11 +406,7 @@ fn buttons(
             (_, true) => armed,
             (_, false) => accent,
         };
-        let gutter = if i == 0 {
-            theme::primary_text()
-        } else {
-            accent
-        };
+        let gutter = if i == 0 { first_gutter } else { accent };
         let space = usize::from(rect.width).saturating_sub(crate::selection::MARKER_GUTTER);
         let label = match space.saturating_sub(display_width(text)) {
             4.. => format!("[ {text} ]"),

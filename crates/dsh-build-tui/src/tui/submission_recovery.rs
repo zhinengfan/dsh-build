@@ -471,6 +471,103 @@ impl SubmissionRecovery {
 }
 
 impl TimelineModel {
+    /// Only chip numbers and submission ids cross the bridge. Messages, bytes and paths stay here.
+    pub(super) fn attach_model_drafts(&self, action: &mut TuiAction) {
+        if action.r#type != "model-apply"
+            && !(action.r#type == "command-submit"
+                && matches!(
+                    action
+                        .line
+                        .as_deref()
+                        .and_then(super::input::head_command_token),
+                    Some("model" | "effort")
+                ))
+        {
+            return;
+        }
+        let mut drafts = Vec::new();
+        let mut add = |source: &str, chips: &[(std::ops::Range<usize>, ImageChip)]| {
+            if chips.is_empty() {
+                return;
+            }
+            let images = chips
+                .iter()
+                .map(|(_, chip)| format!("[Image #{}]", chip.display_number))
+                .collect::<Vec<_>>()
+                .join(" ");
+            drafts.push(format!("{source} {images}"));
+        };
+        let recovery = &self.recovery;
+        let child = action
+            .side_window
+            .as_ref()
+            .and_then(|window| window.child.as_ref());
+        if action.side_window.is_none() {
+            if let Some((_, draft)) = recovery.stashed_drafts.get(&self.session_id) {
+                add(tr(k::MODEL_IMAGE_STASH), &draft.chips);
+            }
+            if let Some(draft) = self
+                .session_id
+                .as_ref()
+                .and_then(|id| recovery.session_drafts.get(id))
+            {
+                add(tr(k::MODEL_IMAGE_RESTORE), &draft.chips);
+            }
+            if let Some(draft) = &self.queue_edit_restore {
+                add(tr(k::MODEL_IMAGE_RESTORE), &draft.chips);
+            }
+        }
+        for pending in recovery
+            .pending_image_submits
+            .iter()
+            .chain(&recovery.pending_text_submits)
+            .chain(&recovery.text_submit_restore)
+        {
+            if pending.session_id != self.session_id || pending.instance != self.instance {
+                continue;
+            }
+            let target = pending.recipient.as_ref().or(pending.session_id.as_ref());
+            if child.map_or(
+                action.side_window.is_none() && target == self.session_id.as_ref(),
+                |id| target == Some(id),
+            ) {
+                add(&pending.submission_id, &pending.draft.chips);
+            }
+        }
+        if action.side_window.is_none() {
+            for draft in &recovery.draft_restore {
+                if draft.session_id == self.session_id && draft.instance == self.instance {
+                    drafts.extend(draft.chips.iter().map(|chip| {
+                        format!(
+                            "{} [Image #{}]",
+                            tr(k::MODEL_IMAGE_RESTORE),
+                            chip.display_number
+                        )
+                    }));
+                }
+            }
+            if !self.image_chips.is_empty() {
+                drafts.insert(
+                    0,
+                    self.image_chips
+                        .iter()
+                        .map(|chip| format!("[Image #{}]", chip.display_number))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        if !drafts.is_empty() {
+            let values = action.values.get_or_insert_with(Default::default);
+            let list = values
+                .entry("imageDrafts".into())
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(items) = list.as_array_mut() {
+                items.extend(drafts.into_iter().map(serde_json::Value::String));
+            }
+        }
+    }
+
     pub(super) fn attach_exit_drafts(
         &self,
         textarea: &TextArea,

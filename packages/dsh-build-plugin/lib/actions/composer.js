@@ -236,6 +236,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             showQueue();
         }, {
             id: submissionId,
+            hasImages: images.length > 0 && !textOnly,
             cancelPreparation: () => { preparing.abort(); return true; },
             onChange: showQueue,
             onSettled: () => {

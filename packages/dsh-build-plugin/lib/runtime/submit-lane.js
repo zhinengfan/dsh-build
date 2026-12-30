@@ -68,6 +68,7 @@ export class SubmitLane {
             this.tracked.set(trackedId, {
                 state: 'queued',
                 cancelled: false,
+                hasImages: tracking?.hasImages,
                 cancelPreparation: tracking?.cancelPreparation,
                 onChange: tracking?.onChange,
                 text: tracking?.text,
@@ -157,6 +158,7 @@ export class SubmitLane {
             .map(([id, item]) => ({
             id,
             state: item.state,
+            ...(item.hasImages ? { hasImages: true } : {}),
             ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
             ...(item.text === undefined ? {} : { text: item.text }),
         }));

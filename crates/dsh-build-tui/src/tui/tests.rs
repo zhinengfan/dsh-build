@@ -4972,15 +4972,16 @@ mod picker_panel_unification_tests {
 
         assert!(hit.scopes.iter().all(|area| !area.is_empty()));
         assert_eq!(
-            hit.rows[..4],
+            hit.rows[..5],
             [
                 ModelHitRow::Filter,
+                ModelHitRow::None,
                 ModelHitRow::None,
                 ModelHitRow::None,
                 ModelHitRow::Row(0)
             ]
         );
-        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom() + 2);
+        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom() + 3);
         assert_eq!(
             model.model_picker().unwrap().scope,
             Some(ModelPickerScope::Session)
@@ -5047,13 +5048,19 @@ mod picker_panel_unification_tests {
         );
         assert_eq!(model.model_picker().unwrap().filter.text(), "model");
 
-        // Refreshing an unchanged catalog keeps the current list geometry.
+        // Refreshes keep the editor, pending scope and list geometry across revisions.
+        let refreshed = |count, revision| {
+            let mut payload = model_payload(count);
+            payload["projection"] = json!(true);
+            payload["revision"] = json!(revision);
+            payload
+        };
         draw_model(&mut model, area);
         let hit = model.model_picker_hit().unwrap().clone();
         model.apply(&PresentationEvent::new(
             0xffff_ffff,
             kind::MODEL_PICKER,
-            model_payload(30),
+            refreshed(30, 4),
         ));
         draw_model(&mut model, area);
         let picker = model.model_picker().unwrap();
@@ -5066,14 +5073,14 @@ mod picker_panel_unification_tests {
         model.apply(&PresentationEvent::new(
             0xffff_ffff,
             kind::MODEL_PICKER,
-            model_payload(10),
+            refreshed(6, 5),
         ));
         draw_model(&mut model, area);
         let picker = model.model_picker().unwrap();
         assert_eq!(picker.filter.split_at_cursor(), ("mode", "l"));
         assert_eq!(picker.scope, Some(ModelPickerScope::Profile));
         let resized = model.model_picker_hit().unwrap();
-        assert_eq!(resized.body.height, 10);
+        assert_eq!(resized.body.height, 6);
         assert!(resized.inner.height < hit.inner.height);
         assert_eq!(model.sheet.search_cursor.unwrap().y, resized.inner.y);
     }
@@ -8110,6 +8117,73 @@ mod session_resume_drafts {
         model.arm_pending_input_ownership_if_takes_over("/resume");
         reset(&mut model, "other", 2, false);
         assert!(model.resume_loading.is_none());
+    }
+
+    #[test]
+    fn model_commands_keep_editor_anchors_and_send_only_image_labels() {
+        for command in ["/model flash high", "/effort high", "/model [Image #1]"] {
+            let mut model = TimelineModel::new();
+            let mut editor = TextArea::new();
+            reset(&mut model, "source", 1, false);
+            model.consume_switch_draft_restore(&mut editor);
+            editor.insert_str(&format!("{command} "));
+            insert_image_chip_preflighted(&mut editor, &mut model, "image/png", b"private bytes");
+            let text = editor.text().to_owned();
+            let cursor = editor.cursor();
+            let anchor = editor.elements()[0].range.clone();
+            let mut action = super::input::composer_submit_action(&mut editor, &mut model).unwrap();
+            model.attach_model_drafts(&mut action);
+            assert_eq!(action.r#type, "command-submit");
+            assert_eq!(action.line.as_deref(), Some(command));
+            assert_eq!(action.values.unwrap()["imageDrafts"], json!(["[Image #1]"]));
+            assert!(action.images.is_none());
+            assert_eq!(editor.text(), text);
+            assert_eq!(editor.cursor(), cursor);
+            assert_eq!(editor.elements()[0].range, anchor);
+            assert_eq!(model.image_chips().len(), 1);
+        }
+    }
+
+    #[test]
+    fn model_apply_includes_only_its_own_stashed_or_pending_drafts() {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        reset(&mut model, "source", 1, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.insert_str("private draft");
+        insert_image_chip_preflighted(&mut editor, &mut model, "image/png", b"private bytes");
+        model.stash_draft(&editor);
+        model.apply(&control(
+            kind::MODEL_DETAIL,
+            json!({"capability":"supported"}),
+        ));
+        let pending = super::input::composer_submit_action(&mut editor, &mut model).unwrap();
+        assert!(editor.text().is_empty());
+        let apply = || TuiAction::model_apply("p", "text", None, 2);
+        let mut action = apply();
+        model.attach_model_drafts(&mut action);
+        let labels = action.values.unwrap()["imageDrafts"].clone();
+        assert_eq!(labels.as_array().unwrap().len(), 2);
+        assert!(
+            labels
+                .to_string()
+                .contains(pending.submission_id.as_deref().unwrap())
+        );
+        assert!(!labels.to_string().contains("private"));
+        let mut child = apply();
+        child.side_window = Some(crate::dto::SideWindow {
+            parent: "source".into(),
+            generation: 1,
+            child: Some("other".into()),
+            opening: None,
+        });
+        model.attach_model_drafts(&mut child);
+        assert!(child.values.is_none());
+        reset(&mut model, "other", 2, false);
+        model.consume_switch_draft_restore(&mut editor);
+        let mut other = apply();
+        model.attach_model_drafts(&mut other);
+        assert!(other.values.is_none());
     }
 
     #[test]

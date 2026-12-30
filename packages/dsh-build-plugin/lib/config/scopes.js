@@ -633,7 +633,7 @@ export function buildSettingsPickerPayload(options) {
         });
     }
     for (const field of payload.fields) {
-        if (field.id === "presetDefault")
+        if (field.id === "presetDefault" || field.id === "model")
             continue;
         field.labels = settingsLabels(`settings.field.${field.id}`);
         const source = options.sources?.[field.id];

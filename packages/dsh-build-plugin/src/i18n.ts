@@ -93,24 +93,24 @@ const STRINGS: Record<string, [string, string]> = {
   'preset.save_failed_after_switch': ['{feedback}。未能保存默认预设：{reason}', '{feedback}. Could not save the default preset: {reason}'],
   'preset.save_failed': ['未能保存默认预设：{reason}', 'Could not save the default preset: {reason}'],
   'preset.switch_failed': ['未能切换当前会话的 Agent 预设：{reason}', 'Could not switch this session’s agent preset: {reason}'],
-  'model.list_failed': ['模型列表加载失败：{error}', 'Failed to load models: {error}'],
-  'model.capability_failed': ['模型能力加载失败：{error}', 'Failed to load model capabilities: {error}'],
-  'model.switch_failed': ['模型切换失败：{error}', 'Failed to switch model: {error}'],
+  'model.settings': ['主模型与推理档位', 'Model and reasoning effort'],
+  'model.removed': ['目录中已没有 {model}。请用 /model 重选。', '{model} is no longer listed. Choose another model with /model.'],
+  'model.unauthorized': ['提供方未授权。请用 /login 检查登录或密钥后重试。', 'Provider access unavailable. Check sign-in or credentials with /login and retry.'],
+  'model.effort_removed': ['原档位已不支持。请用 /effort 重选，或用 /effort auto 沿用提供方默认。', 'The previous effort is unavailable. Choose with /effort or use /effort auto for the provider default.'],
   'model.not_saved': ['当前对话已切换到 {route}。未能确认默认设置已保存。', 'This conversation switched to {route}. Could not confirm that Defaults were saved.'],
   'model.switched': ['当前对话已切换到 {route}，并已设为默认。', 'This conversation switched to {route} and set it as the default.'],
-  'model.session_switched': ['已切换模型：{route}', 'Switched model: {route}'],
-  'model.effort_invalid': ['模型 {model} 不支持 {effort}。可用思考深度：{levels}', 'Model {model} does not support {effort}. Available thinking depths: {levels}'],
-  'model.no_reasoning_current': ['当前模型不支持调节思考深度', 'This model has no adjustable thinking depth'],
-  'model.effort_no_current': ['先选择模型，再调整思考深度', 'Select a model before adjusting thinking depth'],
-  'model.no_provider': ['找不到模型 {name} 的供应商', 'Could not find a provider for model {name}'],
+  'model.session_switched': ['已切换模型：{route}。后续准备的步骤生效。', 'Switched model to {route} for steps prepared from now on.'],
+  'model.effort_invalid': ['模型 {model} 不支持 {effort}。请选择 {levels}，或用 auto 沿用提供方默认。', 'Model {model} does not support {effort}. Choose {levels} or use auto for the provider default.'],
+  'model.no_reasoning_current': ['当前模型不支持调节推理档位', 'This model has no adjustable reasoning effort'],
+  'model.effort_no_current': ['先选择模型，再调整推理档位', 'Select a model before adjusting reasoning effort'],
   // 同名 id 跨 provider 歧义（宿主去重仅限单
   // provider）——当前 provider 无命中而多个其它 provider 命中时拒绝并列候选。
-  'model.ambiguous': ['多个供应商都提供 {name}：{candidates}。请用 /model 选择。', 'More than one provider offers {name}: {candidates}. Choose one with /model.'],
+  'model.ambiguous': ['多个提供方都提供 {name}：{candidates}。请用 /model 选择。', 'More than one provider offers {name}: {candidates}. Choose one with /model.'],
   // 目录扫描不完整（任一 provider listModels 抛错）
   // 时「唯一可见命中」不作数——可重试拒绝，不凭不完整证据路由。不复用
   // model.ambiguous（其断言复数，此时只是可能不是事实）。
   'model.catalog_incomplete': ['目录读取不完整，无法唯一确定 {name}，请重试或用 /model 列表选择', 'Catalog read was incomplete; cannot uniquely determine {name} — retry or pick from the /model list'],
-  'model.catalog_empty': ['模型目录为空', 'The model catalog is empty'],
+  'model.catalog_empty': ['模型目录为空，请检查 /login 或提供方设置', 'No models listed. Check /login or provider settings.'],
   'fork.entered': ['已进入分支会话 {id}', 'Opened forked session {id}'],
   'skill.unavailable': ['技能目录暂不可读取，草稿已保留', 'Skill lookup is temporarily unavailable; draft kept'],
   'command.unknown': ['未知命令 {name}（已解析命令不会发送给模型）', 'Unknown command {name} (parsed commands are never sent to the model)'],
@@ -170,8 +170,8 @@ const STRINGS: Record<string, [string, string]> = {
   //  （copy.no_turn / copy.scope_turn）逐字一致，两条复制路径呈现同一文案。
   'copy.no_turn': ['没有第 {n} 回合可复制', 'No turn {n} to copy'],
   'copy.scope.turn': ['回合 {n} 全文', 'turn {n} in full'],
-  'model.unavailable': ["模型服务不可用", "Model service unavailable"],
-  'model.capability_unavailable': ["模型能力服务不可用", "Model capability service unavailable"],
+  'model.unavailable': ['模型服务不可用。请检查 /doctor 后重试。', 'Model service unavailable. Check /doctor and retry.'],
+  'model.capability_unavailable': ['模型目录暂不可用。请检查 /doctor，稍后重试 /model。', 'Model catalog unavailable. Check /doctor and retry /model.'],
   'permission.unavailable': ["当前组合不提供权限控制", "Permission controls are unavailable in this composition"],
   // 危险确认送 TS 复验失败（代际/在场性/危险等级不符）→
   // 错误卡 + 重推列表。
@@ -194,7 +194,7 @@ const STRINGS: Record<string, [string, string]> = {
   'model.session_expired': ["模型选择已过期（会话已切换），未保存", "Model selection expired after a session switch; nothing was saved"],
   // saveSelection settle 分流——失败推非阻塞错误
   // 卡（含原因摘要），不回滚本次会话应用。
-  'model.save_failed': ['当前对话已切换到 {route}。未能保存默认设置：{error}', 'This conversation switched to {route}. Could not save Defaults: {error}'],
+  'model.save_failed': ['当前对话已切换到 {route}。未能保存默认设置，请检查配置档写入权限后重试。', 'This conversation switched to {route}. Could not save Defaults. Check profile write access and try again.'],
   'side.operation_attachments': ['侧栏对话管理命令不接受附件', 'Side conversation management commands do not accept attachments'],
   'side.question_hint': ['问题 | close | new', 'question | close | new'],
   'side.usage': ['用法：/btw [close | new]', 'Use /btw [close | new]'],
@@ -270,10 +270,10 @@ const STRINGS: Record<string, [string, string]> = {
   'cmd.timeline.unavailable': ['时间线设置暂不可用（配置服务未就绪）', 'Timeline setting unavailable (config service not ready)'],
   'cmd.timeline.failed': ['无法保存时间线设置', 'Could not save the timeline setting'],
   'cmd.timeline.overridden': ['已写入用户层，但当前项目/会话层设置覆盖了它', 'Saved to the user layer, but a project/session override wins'],
-  'cmd.model.desc': ['选择模型和思考深度', 'Choose a model and thinking depth'],
-  'cmd.model.usage': ['用法：/model <模型名> [思考深度]', 'Usage: /model <name> [effort]'],
-  'cmd.effort.desc': ['调整当前模型的思考深度', 'Adjust the current model’s thinking depth'],
-  'cmd.effort.usage': ['用法：/effort <思考深度>', 'Usage: /effort <level>'],
+  'cmd.model.desc': ['选择模型和推理档位', 'Choose a model and reasoning effort'],
+  'cmd.model.usage': ['用法：/model <模型名> [推理档位]', 'Usage: /model <name> [effort]'],
+  'cmd.effort.desc': ['调整当前模型的推理档位', 'Adjust the current model’s reasoning effort'],
+  'cmd.effort.usage': ['用法：/effort <推理档位>', 'Usage: /effort <level>'],
   // 用户级思考默认展开态（on=展开 / off=收起，
   // 标题始终可见；不是隐藏 Thinking 的 visibility 开关）。
   'timeline.file': ['文件', 'File'],
@@ -313,8 +313,8 @@ const STRINGS: Record<string, [string, string]> = {
 
   // 参数占位符只翻译提示文字，命令名与关键字语法保持不变。
   'cmd.fork.hint': ['[指令]', '[directive]'],
-  'cmd.model.hint': ['<模型名> [思考深度]', '<name> [effort]'],
-  'cmd.effort.hint': ['[思考深度]', '[level]'],
+  'cmd.model.hint': ['<模型名> [推理档位]', '<name> [effort]'],
+  'cmd.effort.hint': ['[推理档位]', '[level]'],
   'cmd.rename.hint': ['<标题>', '<title>'],
   'cmd.steer.hint': ['<文本>', '<text>'],
   'cmd.queue.desc': ['查看全文、编辑、撤回或插话发送尚未开始的排队消息', 'Open the submission queue to view, edit, withdraw or steer entries that have not started'],

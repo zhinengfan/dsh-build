@@ -171,12 +171,10 @@ export interface CommandBridgeOptions {
      * （全目录条目 + provider 行元数据，无 providers 阶段），且因 listModels
      * 异步读目录可为 Promise（已有的同步构造方保持兼容——union 类型）。
      */
-    modelPickerEvent: () => PresentationEvent | Promise<PresentationEvent>;
+    modelPickerEvent: () => PresentationEvent | Promise<PresentationEvent | undefined>;
     /**
      * `/model <name> [effort]` 直切。两词参数的解析在 bridge（本文件
-     * execute 拦截臂）；provider 定位（目录命中 → 目录 provider，未命中 →
-     * 沿用当前 provider，绝不以目录缺席拒绝）与 effort 枚举校验在回调
-     * （lifecycle 注入，TS 动作侧——Rust 不持校验策略）。applied 臂的结算
+     * execute 拦截臂）。目录成员、精确档位与实际调用配置由动作侧统一校验。结算
      * 见 `ModelSwitchOutcome`。
      */
     modelDirectSwitch?: (name: string, effort: string | undefined) => Promise<ModelSwitchOutcome>;

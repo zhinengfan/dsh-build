@@ -39,6 +39,7 @@ import type { RuntimeState } from '../src/index.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { activeModelSelectionOf, adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
+import { modelRequest } from './helpers/model-picker.js';
 import { liveTableOf } from '../src/runtime/state.js';
 
 
@@ -382,6 +383,9 @@ test('generation guard: model-apply is dropped when a transition commits during 
   (harness.ctx as unknown as { get: (name: string) => unknown }).get = (name: string): unknown => {
     if (name === 'llm') {
       return {
+        listProviders: () => [{ id: 'r0-controlled' }],
+        listModels: async () => [{ id: 'r0-model-a' }],
+        resolveModelInfo: async () => ({}),
         resolveCallConfig: async (c: { provider: string; model: string }): Promise<{ provider: string; model: string }> => {
           await callConfigDeferred;
           return { provider: c.provider, model: c.model };
@@ -402,7 +406,7 @@ test('generation guard: model-apply is dropped when a transition commits during 
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: 0,
+    ...await modelRequest(harness.ctx, state),
   });
   await new Promise((resolve) => setTimeout(resolve, 5));
 

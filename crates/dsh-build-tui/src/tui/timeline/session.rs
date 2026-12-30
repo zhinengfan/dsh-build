@@ -955,6 +955,7 @@ impl TimelineModel {
 
         // Model capability (session route).
         self.model_capability = "unknown".into();
+        self.model_catalog_revision = 0;
 
         // Esc arms and blocking state.
         self.quit_confirm_armed = None;

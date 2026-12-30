@@ -1,9 +1,9 @@
-import { type LiveSessionEntry, type RuntimeState } from './runtime/state.js';
+import { type RuntimeState } from './runtime/state.js';
 import { ResumeNotice } from './runtime/session-startup.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
-import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
-import type { BoundWindow, ExitDrafts, ModelPickerScope, PresentationEvent } from './types.js';
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { BoundWindow, ExitDrafts, PresentationEvent } from './types.js';
 import type { ScopeId } from './config/scopes.js';
 import { ToolPresenter } from './tools.js';
 export declare function buildDisplayPickerControlEvent(state: RuntimeState, projection?: boolean): PresentationEvent;
@@ -65,53 +65,8 @@ export interface CurrentPermissionFact {
  * `optionOf` 名透传（徽标与列表面同源）。
  */
 export declare function computeCurrentPermission(ctx: Context, state: RuntimeState, session?: Session | null): CurrentPermissionFact | null;
-/**
- * 当前模型图片能力探测（composer gate 数据源）。经官方 llm seam
- * resolveModelInfo 读 inputModalities；缺失 / 异常一律 'unknown'（不阻断）。
- */
-export declare function resolveCapability(ctx: Context, provider: string, model: string): Promise<'supported' | 'unsupported' | 'unknown'>;
-/** 推送 `model_detail`（先探测 capability，再推 control 事件）。 */
-export declare function pushModelDetail(ctx: Context, state: RuntimeState, provider: string, model: string): Promise<void>;
-/** Capture the displayed Agent before an asynchronous model query. */
-export declare function captureSurfaceOwnership(state: RuntimeState): {
-    entry: LiveSessionEntry | null;
-    handle: AgentHandle | undefined;
-    generation: number;
-};
-export declare function surfaceOwnershipHeld(state: RuntimeState, owned: ReturnType<typeof captureSurfaceOwnership>): boolean;
-/**
- * LLM 能力面的只读折取 helper —— 精确 provider/model 的
- * reasoning efforts 枚举（`resolveModelInfo.reasoning.efforts` 的 id 列表）。
- * 服务缺失/失败返回 null（调用方 fail-closed，不猜测）；目录外模型同样可查
- * （resolveModelInfo 独立于 advisory catalog，不做路由校验）。
- */
-export declare function resolveRouteInfo(ctx: Context, provider: string, model: string): Promise<import("@deepseek-ai/dsh-llm").LlmResolvedModelInfo | null>;
-export declare function buildModelPickerFlatEvent(ctx: Context, state: RuntimeState): Promise<PresentationEvent>;
-export declare function pushModelPickerResult(state: RuntimeState, result: {
-    stage: 'failed';
-    requestId: string;
-    text?: string;
-    outcome?: 'warning' | 'error';
-} | {
-    stage: 'resolved';
-    requestId: string;
-    provider: string;
-    model: string;
-    revision: number;
-} | {
-    stage: 'reasoning';
-    requestId?: string;
-    provider: string;
-    model: string;
-    revision: number;
-    scope: ModelPickerScope;
-    efforts: readonly {
-        id: string;
-        name: string;
-        description?: string;
-    }[];
-    saved?: Readonly<ModelSelection>;
-}): void;
+export { resolveCapability } from './runtime/model-catalog.js';
+export { buildModelPickerFlatEvent, pushModelDetail } from './runtime/model-panel.js';
 /**
  * （数据面）：`/permission` picker 事件 —— 数据源从
  * `pp.names` 静态快照改为进程级 `catalog()` 实时内容（`options` contribution
@@ -164,6 +119,5 @@ interface SessionSnapshotSource {
     snapshotEvents(): readonly SessionEvent[];
     seq: number;
 }
-export {};
 /** Build a control-plane snapshot suffix from the sole authoritative Session
  * Log. This is used both for JS firehose gaps and Rust ingress overflow. */

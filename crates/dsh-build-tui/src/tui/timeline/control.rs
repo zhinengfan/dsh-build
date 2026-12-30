@@ -567,51 +567,68 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::MODEL_PICKER => {
-                let request_id = ev.payload.get("requestId").and_then(|id| id.as_str());
-                if let Some(request_id) = request_id {
-                    let Some(flat) = self
-                        .model_picker
-                        .as_mut()
-                        .filter(|picker| picker.pending_pick.as_deref() == Some(request_id))
-                    else {
+                let payload = &ev.payload;
+                let stage = payload["stage"].as_str();
+                if let Some(request_id) = payload["requestId"].as_str() {
+                    let Some(open) = self.model_picker.as_mut().filter(|p| {
+                        p.pending_pick.as_deref() == Some(request_id)
+                            && payload["revision"]
+                                .as_u64()
+                                .is_none_or(|r| r == u64::from(p.revision))
+                    }) else {
                         return true;
                     };
-                    flat.pending_pick = None;
-                    match ev.payload.get("stage").and_then(|stage| stage.as_str()) {
+                    match stage {
                         Some("reasoning") => {
-                            if let Some(mut picker) = ModelPicker::from_payload(&ev.payload) {
+                            if let Some(mut picker) = ModelPicker::from_payload(payload) {
+                                open.pending_pick = None;
                                 picker.previous_flat = self.model_picker.take().map(Box::new);
                                 self.model_picker = Some(picker);
-                                self.model_picker_hit = None;
                             }
                         }
                         Some("resolved") => {
-                            if let Some((provider, model)) = ev
-                                .payload
-                                .get("provider")
-                                .and_then(|value| value.as_str())
-                                .zip(ev.payload.get("model").and_then(|value| value.as_str()))
+                            if let Some((provider, model)) =
+                                payload["provider"].as_str().zip(payload["model"].as_str())
                             {
                                 let mut action =
-                                    TuiAction::model_apply(provider, model, None, flat.revision);
-                                action.scope = flat.scope.map(|scope| scope.id().into());
-                                self.close_model_picker();
+                                    TuiAction::model_apply(provider, model, None, open.revision);
+                                action.scope = open.scope.map(|scope| scope.id().into());
+                                action.snapshot_id = open.snapshot_id;
+                                action.request_id = open.pending_pick.clone();
                                 self.pending_model_apply = Some(action);
                             }
                         }
+                        Some("applied") => self.close_model_picker(),
+                        Some("image") => open.show_conflict(payload),
                         Some("failed") => {
-                            self.command_hint = CommandHint::from_payload(&ev.payload);
+                            open.pending_pick = None;
+                            open.feedback = payload["text"].as_str().map(str::to_owned);
                         }
-                        _ => {}
+                        _ => return true,
                     }
-                } else if let Some(mut picker) = ModelPicker::from_payload(&ev.payload) {
-                    self.resolve_pending_to_composer();
-                    if let Some(previous) = self.model_picker.as_ref() {
+                } else if let Some(mut picker) = ModelPicker::from_payload(payload) {
+                    let projection = payload["projection"].as_bool() == Some(true);
+                    if picker.snapshot_id.is_some() && picker.revision < self.model_catalog_revision
+                    {
+                        return true;
+                    }
+                    if projection {
+                        let Some(previous) = self.model_picker.as_ref().filter(|p| {
+                            p.snapshot_id == picker.snapshot_id && picker.revision > p.revision
+                        }) else {
+                            return true;
+                        };
                         picker.preserve_window_from(previous);
+                    } else {
+                        self.resolve_pending_to_composer();
                     }
+                    if picker.snapshot_id.is_some() {
+                        self.model_catalog_revision = picker.revision;
+                    }
+                    self.pending_model_apply = None;
                     self.model_picker = Some(picker);
-                    self.model_picker_hit = None;
                 }
+                self.model_picker_hit = None;
                 self.dirty = true;
                 true
             }
@@ -1115,6 +1132,15 @@ impl TimelineModel {
             None if ev.kind == kind::MODEL_DETAIL => {
                 // DSH 的 exact-route 图片能力声明（composer gate 数据源）。
                 // 缺失/未知值 → 不更新（fail-closed 由 'unknown' 初值保证）。
+                if let Some(revision) = ev.payload["revision"]
+                    .as_u64()
+                    .and_then(|r| u32::try_from(r).ok())
+                {
+                    if revision < self.model_catalog_revision {
+                        return true;
+                    }
+                    self.model_catalog_revision = revision;
+                }
                 if let Some(v) = ev.payload.get("capability").and_then(|x| x.as_str()) {
                     self.model_capability = v.to_string();
                 }

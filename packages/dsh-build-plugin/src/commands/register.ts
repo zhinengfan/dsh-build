@@ -203,7 +203,8 @@ export function registerTuiCommands(
         input: { hint: t('cmd.model.hint') },
         submitBare: true,
         handler: async () => {
-          pushControl(await options.modelPickerEvent());
+          const picker = await options.modelPickerEvent();
+          if (picker) pushControl(picker);
           return { kind: 'success' };
         },
       })
