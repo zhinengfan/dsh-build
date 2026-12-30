@@ -8,6 +8,7 @@ use crate::terminal::Frame;
 use crate::theme;
 use crate::tui::DeleteDecision;
 use crate::tui::modal_sheet::ModalLayer;
+use crate::tui::session_delete::DeleteStatus;
 use crate::tui::ui_runtime::{UiIntent, UiLeaf};
 
 pub(super) mod auxiliary;
@@ -442,6 +443,9 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     let Some(prompt) = &mut model.sheet.delete else {
         return;
     };
+    if !prompt.confirming() {
+        return delete_status(frame, model, area);
+    }
     let mut layout = SheetFrameLayout::page(area, model.screen_mode);
     let width = usize::from(layout.body.width);
     let labels = [tr(k::MCP_CANCEL), tr(k::DELETE_CONFIRM)];
@@ -549,7 +553,15 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     .map(tr)
     .find(|s| display_width(s) + 2 <= width)
     .unwrap_or(tr(k::DELETE_SHORT_WARNING));
-    if space >= lines.len() + 3 {
+    let work = if prompt.message.is_empty() {
+        Vec::new()
+    } else {
+        wrap_line(
+            &Line::styled(single_line(&prompt.message), theme::page_warning()),
+            width,
+        )
+    };
+    if space >= lines.len() + work.len() + 3 {
         lines.push(Line::default());
     }
     lines.push(callout(
@@ -557,16 +569,36 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         width,
         danger.0.add_modifier(Modifier::BOLD),
     ));
+    if !work.is_empty() && lines.len() + work.len() > space {
+        // An actionable choice must never hide part of the local work warning.
+        prompt.reset();
+        layout.paint_page(frame, heading, badge, tr(k::HINT_BACK), true);
+        let notice = wrap_line(
+            &Line::styled(tr(k::DELETE_RESIZE), theme::page_warning()),
+            width,
+        );
+        frame.render_widget(Paragraph::new(notice), layout.body);
+        model
+            .sheet
+            .runtime
+            .sheet(frame.buffer_mut(), area, layout.panel, sheet, |_| {});
+        model.sheet.more = Rect::default();
+        model.sheet.panel = layout.panel;
+        model.sheet.layout = layout;
+        return;
+    }
+    lines.extend(work);
     let body = layout.body;
     let above = space.min(lines.len() + 2);
     layout.body.height = above as u16;
     frame.render_widget(Paragraph::new(lines), layout.body);
     let tail = Rect::new(body.x, layout.body.bottom(), body.width, rows);
-    let targets = buttons(
+    let targets = choice_buttons(
         frame,
         tail,
         labels,
         prompt.focus == DeleteDecision::Confirm,
+        theme::focus(),
         danger,
     );
     let info = if help {
@@ -575,6 +607,15 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         k::DELETE_LOCAL
     };
     let mut note = wrap_line(&Line::styled(tr(info), theme::panel_caption()), width);
+    if help {
+        let keys = wrap_line(
+            &Line::styled(tr(k::DELETE_HELP_KEYS), theme::primary_text()),
+            width,
+        );
+        if space > above + note.len() + keys.len() {
+            note.splice(0..0, keys);
+        }
+    }
     if !help && display_width(tr(k::DELETE_LOCAL)) > width {
         note = vec![Line::styled(
             tr(k::DELETE_LOCAL_SHORT),
@@ -608,5 +649,90 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         });
     model.sheet.more = more;
     model.sheet.panel = layout.panel;
+    model.sheet.layout = layout;
+}
+
+fn delete_status(frame: &mut Frame<'_>, model: &mut TimelineModel, area: Rect) {
+    use crate::render::tool::single_line;
+    use DeleteStatus::*;
+    let released = model.released_notice().is_some();
+    let Some(prompt) = &mut model.sheet.delete else {
+        return;
+    };
+    let title = match prompt.status {
+        Checking => k::DELETE_CHECKING,
+        Ready => return,
+        Waiting => k::DELETE_WAITING,
+        Success => k::DELETE_SUCCESS,
+        Unsupported => k::DELETE_UNSUPPORTED,
+        Failed => k::DELETE_FAILED,
+        Timeout => k::DELETE_TIMEOUT,
+        Partial => k::DELETE_PARTIAL,
+        Unknown => k::DELETE_UNKNOWN,
+    };
+    let danger = matches!(prompt.status, Failed | Timeout | Partial | Unknown);
+    let mut layout = SheetFrameLayout::page(area, model.screen_mode);
+    let width = usize::from(layout.body.width);
+    let height = usize::from(layout.body.height);
+    let footer = key_hints(
+        width,
+        &[
+            if prompt.can_refresh() {
+                tr(k::DELETE_REFRESH)
+            } else {
+                ""
+            },
+            tr(k::HINT_BACK),
+            tr(k::HINT_SCROLL),
+        ],
+    );
+    layout.paint_page(frame, tr(title), "", &footer, danger);
+    let mut lines = vec![
+        Line::styled(
+            shorten_middle(&single_line(&prompt.title), width),
+            theme::primary_text().add_modifier(Modifier::BOLD),
+        ),
+        field_line(
+            "ID",
+            4,
+            &single_line(&prompt.id),
+            theme::panel_caption(),
+            width,
+        ),
+        rule(width),
+    ];
+    if prompt.status == Waiting && prompt.message.is_empty() {
+        lines.push(Line::styled(tr(k::DELETE_PENDING), theme::primary_text()));
+    }
+    for text in prompt.message.lines() {
+        lines.push(Line::styled(single_line(text), theme::primary_text()));
+    }
+    if danger {
+        lines.push(Line::styled(tr(k::DELETE_STOPPED), theme::page_warning()));
+    }
+    if released {
+        lines.push(Line::styled(tr(k::DELETE_RELEASED), theme::page_warning()));
+        // The release notice is in this document. Keep the same notification
+        // from covering the receipt title with a truncated second copy.
+        layout.header = Rect::new(layout.panel.x, layout.panel.y, layout.panel.width, 1);
+    }
+    let rows = wrapped_rows(&lines, width);
+    prompt.last = rows.len().saturating_sub(height);
+    prompt.scroll = prompt.scroll.min(prompt.last);
+    let visible = prompt.scroll..(prompt.scroll + height).min(rows.len());
+    frame.render_widget(Paragraph::new(rows[visible.clone()].to_vec()), layout.body);
+    if visible.len() < rows.len() {
+        let track = Rect::new(layout.body.right(), layout.body.y, 1, layout.body.height);
+        crate::render::sheet::paint_scroll_thumb(frame, Some(track), visible, rows.len());
+    }
+    model.sheet.runtime.sheet(
+        frame.buffer_mut(),
+        area,
+        layout.panel,
+        ModalLayer::DeleteSession,
+        |_| {},
+    );
+    model.sheet.panel = layout.panel;
+    model.sheet.more = Rect::default();
     model.sheet.layout = layout;
 }

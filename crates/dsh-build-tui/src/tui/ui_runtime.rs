@@ -211,6 +211,13 @@ impl UiRuntime {
         self.guard_card_char = false;
     }
 
+    pub(super) fn inherit_key_guard(&mut self, previous: &Self) {
+        self.transition_key = previous.transition_key;
+        self.reports_enter_release = previous.reports_enter_release;
+        self.ignored_press = previous.ignored_press;
+        self.guard_card_char = previous.guard_card_char;
+    }
+
     // A legacy PTY sends another Press, even when the user is still holding
     // the digit that answered the previous card. Other pages keep their own
     // key semantics, and a release always allows the next deliberate press.

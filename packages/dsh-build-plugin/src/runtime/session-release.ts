@@ -4,7 +4,8 @@ import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import { stopInlineShells } from './inline-shell.js';
 import { disposeEntrySurfaces, dropLiveEntry } from './live-entry.js';
-import { buildResumePickerControlEvent, liveResumeSnapshot, releaseResumeSnapshot } from './resume-picker-runtime.js';
+import { buildResumePickerControlEvent, releaseResumeSnapshot } from './resume-picker-runtime.js';
+import { noteSessionDeletion } from './session-delete.js';
 import { dropViewportCheckpoint } from './resume-viewport-runtime.js';
 import type { OwnedSide } from './side-chat.js';
 import { clearSessionWatermark, currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from './state.js';
@@ -119,16 +120,7 @@ export function bindSessionRelease(ctx: Context, state: RuntimeState, logger: Lo
     if (released && !released.deleted && gone.has(released.sessionId)) {
       state.releasedWindow = { ...released, deleted: true };
       showReleasedWindow(ctx, state, logger);
-    } else {
-      const snapshot = liveResumeSnapshot(state);
-      if (!snapshot || !([...gone].some(id => snapshot.records.has(id))
-        || snapshot.lastCandidates.some(row => gone.has(row.sessionId)))) return;
-      const window = state.deliveredWindow;
-      void buildResumePickerControlEvent(ctx, state, undefined, logger).then(event => {
-        if (window === state.deliveredWindow) pushControlNew(state, event);
-      }).catch(error => {
-        if (error?.name !== 'AbortError') logger.warn(`[dsh-build-tui] deleted session picker: ${String(error)}`);
-      });
     }
+    noteSessionDeletion(state, sessionIds);
   });
 }

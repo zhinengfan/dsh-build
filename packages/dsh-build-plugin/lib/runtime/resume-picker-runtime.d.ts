@@ -69,6 +69,8 @@ export interface ResumePickerSnapshot {
      */
     prewarm: ResumePrewarm;
     records: ReadonlyMap<string, PersistedSessionRecord>;
+    /** Only an unfiltered, complete read proves a session was absent. */
+    inventory?: ReadonlySet<string>;
     remaining?: AbortController;
     /**
      * On-demand lazy load: the deferred full-corpus read of this open.
@@ -81,6 +83,7 @@ export interface ResumePickerSnapshot {
     /** Set by close/apply/reset; a destroyed life accepts nothing further. */
     destroyed: boolean;
 }
+export declare function removeResumeSessions(state: RuntimeState, ids: readonly string[]): void;
 /** The live (non-destroyed) snapshot for this state, if one is registered. */
 export declare function liveResumeSnapshot(state: RuntimeState): ResumePickerSnapshot | undefined;
 /**

@@ -16,8 +16,13 @@ export function decideLeave(reason, { transitionInProgress, losses = [], }) {
     });
     if (!affected.length)
         return { kind: 'keep' };
-    const items = [...new Set(affected.map(({ id, kind }) => [id, t('cmd.exit.' + kind)].filter(Boolean).join(' · ')))].join(' · ');
-    if (reason === 'quit' || reason === 'close-side') {
+    // The delete prompt already names the single selected session. Keep its
+    // warning short, but retain every owner and version in the confirmation.
+    const items = [...new Set(affected.map(({ id, kind }) => {
+            const label = t('cmd.exit.' + kind);
+            return reason === 'delete' || !id ? label : id + ' · ' + label;
+        }))].join(' · ');
+    if (reason === 'quit' || reason === 'close-side' || reason === 'delete') {
         return { kind: 'confirm', items, key: JSON.stringify(affected) };
     }
     return { kind: 'block', hint: t('resume.guard.protected', { items }) };

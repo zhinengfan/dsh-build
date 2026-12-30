@@ -158,6 +158,7 @@ pub mod kind {
     pub const RESUME_PICKER: &str = "resume_picker";
     pub const WORKSPACE_PANEL: &str = "workspace_panel";
     pub const RESUME_WORKSPACE: &str = "resume_workspace";
+    pub const RESUME_DELETE: &str = "resume_delete";
     /// Versioned search snapshot for the open picker. Each frame replaces
     /// the annotations on known rows, including partial results on failure.
     /// The index coverage and ability to request another batch are independent.

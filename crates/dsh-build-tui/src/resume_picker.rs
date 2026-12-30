@@ -2174,6 +2174,17 @@ impl ResumePicker {
         notes
     }
 
+    pub(crate) fn delete_target(&self) -> Option<(String, String, u32, u32)> {
+        let id = self.details.as_ref()?;
+        let row = self.sessions.iter().find(|row| row.session_id == *id)?;
+        Some((
+            id.clone(),
+            row_title(row).to_owned(),
+            self.snapshot_id?,
+            self.revision?,
+        ))
+    }
+
     fn workspace_action(&self, scope: &str) -> Option<TuiAction> {
         Some(TuiAction {
             r#type: "resume-workspace".into(),

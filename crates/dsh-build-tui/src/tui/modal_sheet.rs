@@ -43,7 +43,7 @@ pub(crate) struct SheetState {
     pub(super) workspace_snapshot: u32,
     pub(super) workspace_close: Option<TuiAction>,
     pub(crate) delete: Option<super::session_delete::DeletePrompt>,
-    pub(crate) decision: Option<super::DeleteDecision>,
+    pub(crate) decision: Option<(String, super::DeleteDecision)>,
     pub(crate) panel: Rect,
     pub(crate) layout: crate::render::sheet::SheetFrameLayout,
     pub(crate) more: Rect,
@@ -195,7 +195,7 @@ impl TimelineModel {
                 .workspace
                 .as_ref()
                 .is_some_and(|panel| panel.can_open_help()),
-            ModalLayer::DeleteSession => true,
+            ModalLayer::DeleteSession => self.sheet.delete.as_ref().is_some_and(|p| p.confirming()),
             ModalLayer::Auxiliary => self
                 .sheet
                 .auxiliary

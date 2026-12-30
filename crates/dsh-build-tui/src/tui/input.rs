@@ -507,6 +507,15 @@ pub fn handle_rewind_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel)
 /// 会话：Esc 关闭 emit 恰一次 `resume-close`， —— 关闭臂之后浮层
 /// 已被移除，寿命就此终止）。
 pub fn handle_resume_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
+    if key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Char('d')
+        && key.modifiers.is_empty()
+        && model
+            .resume_picker()
+            .is_some_and(|picker| picker.details.is_some())
+    {
+        return model.prepare_session_delete().into_iter().collect();
+    }
     let mut actions = Vec::new();
     let confirmed = {
         let Some(picker) = model.resume_picker_mut() else {

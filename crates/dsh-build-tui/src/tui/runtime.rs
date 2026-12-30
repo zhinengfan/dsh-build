@@ -1017,7 +1017,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                     "subagent-transcript-open" => team.note_opening(action, model),
                     "quit" | "command-submit" | "resume-apply" | "resume-archive"
                     | "resume-unarchive" | "fork-apply" | "rewind-apply" | "agent-preset-apply"
-                    | "workspace" => {
+                    | "workspace" | "resume-delete" => {
                         let probe = shared.paste_probe_rx.lock().unwrap();
                         let probing = probe
                             .as_ref()
@@ -1837,6 +1837,9 @@ pub(super) fn flush_control_actions(
 }
 
 pub(super) fn flush_picker_actions(model: &mut TimelineModel, shared: &SharedState) {
+    if let Some(action) = model.take_delete_action() {
+        shared.sink.lock().unwrap().push(action);
+    }
     let replay_search = model
         .take_pending_picker_query()
         .and_then(|_| model.resume_picker().map(ResumePicker::search_request));
