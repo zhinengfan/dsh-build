@@ -10,10 +10,10 @@
 
 use serde_json::json;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 
 use dsh_build_tui::dto::PresentationEvent;
-use dsh_build_tui::theme::palette;
+use dsh_build_tui::theme::{ColorSupport, color_support, palette};
 use dsh_build_tui::tui::{CommittedBlock, CommittedKind, LiveTailKind, TimelineModel};
 
 fn ev(seq: u32, kind: &str, payload: serde_json::Value) -> PresentationEvent {
@@ -32,6 +32,23 @@ fn fg_of(block: &CommittedBlock) -> Option<Color> {
         .first()
         .and_then(|line| line.spans.first())
         .and_then(|span| span.style.fg)
+}
+
+fn failure_title(block: &CommittedBlock) -> String {
+    let mut spans = block.lines[0].spans.as_slice();
+    if color_support() == ColorSupport::Mono {
+        let (badge, body) = spans.split_first().unwrap();
+        assert_eq!(badge.content, "[ERROR] ");
+        assert!(
+            badge
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+        spans = body;
+    }
+    assert_eq!(spans[0].style.fg, Some(palette().accent_error));
+    spans.iter().map(|s| s.content.as_ref()).collect()
 }
 
 #[test]
@@ -55,7 +72,7 @@ fn turn_end_error_renders_low_key_error_block() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .expect("error block committed");
-    let text = error.lines[0].to_string();
+    let text = failure_title(error);
     assert!(text.starts_with("✗ 模型错误"), "reason text: {text}");
     assert!(
         !text.contains("✗ ✗"),
@@ -68,11 +85,6 @@ fn turn_end_error_renders_low_key_error_block() {
     assert!(
         text.contains("再次输入"),
         "steer hint pointing at DSH capability: {text}"
-    );
-    assert_eq!(
-        fg_of(error),
-        Some(palette().accent_error),
-        "failure title and reason use the error accent"
     );
     let (status, _) = model.status_line();
     assert!(
@@ -119,13 +131,8 @@ fn turn_end_cancel_and_max_tokens_render_blocks() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .unwrap();
-    let text = max_tokens.lines[0].to_string();
+    let text = failure_title(max_tokens);
     assert!(text.contains("token 上限"), "{text}");
-    assert_eq!(
-        fg_of(max_tokens),
-        Some(palette().accent_error),
-        "max-tokens is a failed endpoint (red)"
-    );
 }
 
 #[test]
@@ -408,13 +415,8 @@ fn minimal_replay_keeps_failure_red_and_cancel_warning_toned() {
         .collect();
     assert_eq!(errors.len(), 2, "both turn-end blocks replay");
 
-    let failure = errors[0].lines[0].to_string();
+    let failure = failure_title(errors[0]);
     assert!(failure.starts_with("✗ 模型错误"), "failure row: {failure}");
-    assert_eq!(
-        fg_of(errors[0]),
-        Some(palette().accent_error),
-        "replayed failure stays red"
-    );
 
     let cancel = errors[1].lines[0].to_string();
     assert!(cancel.starts_with("⊘ 已取消"), "cancel row: {cancel}");

@@ -3,11 +3,10 @@ import { DEFAULT_THEME } from "./config/theme.js";
 import { settingsViewRevision } from './config/settings-commit.js';
 import { normalizeWorkspaceSection } from './config/workspace.js';
 import type { AppearanceScopeValues, SettingsFieldPayload } from './config/scopes.js';
-import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials';
 import type { FileReferenceServiceLike } from './runtime/command-attachments.js';
 import type { SessionReferenceResolver } from '@deepseek-ai/dsh-session-reference';
 import { confirmQuit, teardown } from './runtime/teardown.js';
-import { activeModelSelectionOf, activeSessionOf, currentLiveEntryOf, type LiveSessionEntry, type RuntimeState, sameModelSelection } from './runtime/state.js';
+import { activeSessionOf, currentLiveEntryOf, type RuntimeState } from './runtime/state.js';
 //! Moved out of `index.ts` (pickers.ts).
 
 import { inputLockSeq } from './runtime/session-startup.js';
@@ -16,12 +15,10 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
-import { createUserMessage, ToolCallId, type LlmConfigurableProvider } from '@deepseek-ai/dsh-llm';
+import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { admitEncodedImages } from '@deepseek-ai/dsh-attachment';
 import type { Session, SessionEvent, SessionHeader, SessionStore } from '@deepseek-ai/dsh-session';
-import { installModelSelection } from '@deepseek-ai/dsh-agent';
-import type { Agent, AgentCancelCause, AgentHandle, AgentRegistry, ModelSelection } from '@deepseek-ai/dsh-agent';
-import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model';
+import type { Agent, AgentCancelCause, AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent';
 import { EventBatcher } from './batcher.js';
 import { foldTurnCopyText, PresentationProjector } from './projection.js';
 import { attachmentImageLimits, submitWithImages } from './attachments.js';
@@ -31,7 +28,7 @@ import { AgentTransitionCoordinator, describeTransitionError } from './runtime/a
 import { SubmissionQueueProjection, messageId } from './runtime/submission-queue.js';
 import type { QueueItemKind } from './runtime/submission-queue.js';
 import { RESYNC_CONTROL_SEQ } from './types.js';
-import type { BoundWindow, ExitDrafts, JsonValue, ModelPickerScope, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
+import type { BoundWindow, ExitDrafts, JsonValue, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from './types.js';
 import {
   SettingsNamespaceSchema,
   normalizeLanguageSection,
@@ -193,6 +190,7 @@ export function buildSettingsPickerControlEvent(
   });
   payload.fields.push({ id: 'presetDefault', label: t('preset.settings'), labels: settingsLabels('preset.settings'), kind: 'action', value: '', saveScope: 'user' });
   payload.fields.push(
+    { id: 'model', label: t('model.settings'), labels: settingsLabels('model.settings'), kind: 'action', value: '', saveScope: 'user' },
     { id: 'display', label: t('settings.display'), labels: settingsLabels('settings.display'), kind: 'action', value: '' },
     { id: 'status', label: t('settings.status'), labels: settingsLabels('settings.status'), kind: 'action', value: '' },
   );
@@ -358,211 +356,8 @@ export function computeCurrentPermission(
   return fact;
 }
 
-/**
- * 当前模型图片能力探测（composer gate 数据源）。经官方 llm seam
- * resolveModelInfo 读 inputModalities；缺失 / 异常一律 'unknown'（不阻断）。
- */
-
-export async function resolveCapability(ctx: Context, provider: string, model: string): Promise<'supported' | 'unsupported' | 'unknown'> {
-  const llm = ctx.get('llm') as
-    | { resolveModelInfo?(p: string, m: string, s?: AbortSignal): Promise<{ inputModalities?: readonly string[] }> }
-    | undefined;
-  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return 'unknown';
-  try {
-    const info = await llm.resolveModelInfo(provider, model, new AbortController().signal);
-    const mods = info.inputModalities;
-    if (mods === undefined) return 'unknown';
-    return mods.includes('image') ? 'supported' : 'unsupported';
-  } catch {
-    return 'unknown';
-  }
-}
-
-/** `model_detail` 控制 payload（current 精确路由 + capability + revision）。 */
-
-function buildModelDetailPayload(
-  state: RuntimeState,
-  entry: LiveSessionEntry,
-  provider: string,
-  model: string,
-  capability: 'supported' | 'unsupported' | 'unknown',
-): Record<string, JsonValue> {
-  const selection = entry.handle.agent.model.current();
-  // The detail describes one exact route. The selection may have advanced in
-  // this same window while capability was resolving; never attach the new
-  // effort to the old route.
-  const reasoningEffort = selection !== undefined && selection.provider === provider && selection.model === model
-    ? selection.reasoningEffort
-    : undefined;
-  const p: Record<string, JsonValue> = { provider, model, capability, revision: state.modelCatalogRevision };
-  if (reasoningEffort !== undefined) p.reasoningEffort = reasoningEffort;
-  return p;
-}
-
-/** 推送 `model_detail`（先探测 capability，再推 control 事件）。 */
-
-export async function pushModelDetail(ctx: Context, state: RuntimeState, provider: string, model: string): Promise<void> {
-  // switch-hardening：capability 探测是真实 await；期间可能发生
-  // 进程内切换或失败 rollback。旧窗口的迟到结果不得以新窗口地址投屏，也
-  // 不得在 push 之后再丢弃（先核对再产生任何呈现副作用）。
-  const owned = captureSurfaceOwnership(state);
-  const capability = await resolveCapability(ctx, provider, model);
-  if (!surfaceOwnershipHeld(state, owned) || owned.entry === null) return;
-  const current = owned.entry.handle.agent.model.current();
-  if (current?.provider !== provider || current.model !== model) return;
-  pushControlNew(state, {
-    seq: RESYNC_CONTROL_SEQ,
-    kind: 'model_detail',
-    payload: buildModelDetailPayload(state, owned.entry, provider, model, capability),
-    control: true,
-  });
-}
-
-/** Capture the displayed Agent before an asynchronous model query. */
-export function captureSurfaceOwnership(state: RuntimeState) {
-  const entry = currentLiveEntryOf(state);
-  return { entry, handle: entry?.handle, generation: state.transitionCoordinator.generation };
-}
-
-export function surfaceOwnershipHeld(state: RuntimeState, owned: ReturnType<typeof captureSurfaceOwnership>): boolean {
-  const entry = currentLiveEntryOf(state);
-  return !state.disposed && entry === owned.entry && entry?.handle === owned.handle
-    && state.transitionCoordinator.generation === owned.generation;
-}
-
-/**
- * LLM 能力面的只读折取 helper —— 精确 provider/model 的
- * reasoning efforts 枚举（`resolveModelInfo.reasoning.efforts` 的 id 列表）。
- * 服务缺失/失败返回 null（调用方 fail-closed，不猜测）；目录外模型同样可查
- * （resolveModelInfo 独立于 advisory catalog，不做路由校验）。
- */
-
-export async function resolveRouteInfo(ctx: Context, provider: string, model: string) {
-  const llm = ctx.get('llm');
-  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return null;
-  try {
-    return await llm.resolveModelInfo(provider, model, new AbortController().signal);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * `/model` 无参扁平列表事件（取代 providers 阶段事件
- * 三阶段合同由 flat+reasoning 两态取代）。全目录条目单列
- * （`LlmModelInfo` 自带 provider，保留为行元数据），catalog revision 自增
- * （旧 apply 凭 revision 拒绝），current 从当前 Agent 读。listModels 逐
- * provider 串行取全量；服务缺失/失败/空目录 → command_result（不开浮层）。
- */
-
-async function nativeModelCredentialAvailable(
-  ctx: Context,
-  route: LlmConfigurableProvider,
-): Promise<boolean> {
-  const native = route.nativeAuth;
-  if (native === undefined) return true;
-  const settings = ctx.get('settings');
-  const credentials = ctx.get('credentials');
-  if (settings === undefined || credentials === undefined) return false;
-  let profile: unknown = settings.describe({ redactSecrets: true })
-    .find(entry => entry.ns === route.settingsNs)?.value;
-  for (const key of route.settingsPath) {
-    profile = typeof profile === 'object' && profile !== null ? Reflect.get(profile, key) : undefined;
-  }
-  // Explicit references are enforced by the adapter's listModels. Only
-  // provider-native authentication needs this complementary check.
-  if (profile !== null && typeof profile === 'object' && 'apiKeyEnv' in profile
-    && typeof profile.apiKeyEnv === 'string' && profile.apiKeyEnv.length > 0) return true;
-  for (const name of native.env) {
-    if ((await credentials.describe(credentialRef(name))).configured) return true;
-  }
-  return native.oauth && (await credentials.describeRecord(credentialKey('llm-pi-ai', route.provider))).configured;
-}
-
-export async function buildModelPickerFlatEvent(ctx: Context, state: RuntimeState): Promise<PresentationEvent> {
-  const llm = ctx.get('llm');
-  state.modelCatalogRevision += 1;
-  if (llm === undefined || typeof llm.listModels !== 'function') {
-    return {
-      seq: RESYNC_CONTROL_SEQ,
-      kind: 'command_result',
-      payload: { text: t('model.unavailable'), outcome: 'error' },
-      control: true,
-    };
-  }
-  try {
-    const revision = state.modelCatalogRevision;
-    const providers = llm.listProviders?.() ?? [];
-    const directory = new Map((llm.listConfigurableProviders?.() ?? []).map(route => [route.provider, route]));
-    const listModels = llm.listModels.bind(llm);
-    const catalog = await Promise.allSettled(providers.map(async ({ id }) => {
-      const route = directory.get(id);
-      if (route !== undefined && !await nativeModelCredentialAvailable(ctx, route)) return [];
-      return (await listModels(id)).map(model => ({
-        provider: model.provider ?? id,
-        id: model.id,
-        name: model.name,
-        ...(model.description === undefined ? {} : { description: model.description }),
-      }));
-    }));
-    const models = catalog.flatMap(result => result.status === 'fulfilled' ? result.value : []);
-    const failure = catalog.find(result => result.status === 'rejected');
-    if (models.length === 0 && failure !== undefined) throw failure.reason;
-    if (models.length === 0) {
-      return {
-        seq: RESYNC_CONTROL_SEQ,
-        kind: 'command_result',
-        payload: { text: t('model.catalog_empty'), outcome: 'warning' },
-        control: true,
-      };
-    }
-    return {
-      seq: RESYNC_CONTROL_SEQ,
-      kind: 'model_picker',
-      payload: {
-        stage: 'flat',
-        revision,
-        models,
-        current: { ...activeModelSelectionOf(state) },
-        ...(state.sideParent ? { sessionOnly: true } : { saved: { ...ctx.get('agentDefaultModel')?.currentSelection?.() } }),
-      } as unknown as JsonValue,
-      control: true,
-    };
-  } catch (e) {
-    return {
-      seq: RESYNC_CONTROL_SEQ,
-      kind: 'command_result',
-      payload: { text: t('model.list_failed', { error: e instanceof Error ? e.message : String(e) }), outcome: 'error' },
-      control: true,
-    };
-  }
-}
-
-export function pushModelPickerResult(
-  state: RuntimeState,
-  result:
-    | { stage: 'failed'; requestId: string; text?: string; outcome?: 'warning' | 'error' }
-    | { stage: 'resolved'; requestId: string; provider: string; model: string; revision: number }
-    | {
-        stage: 'reasoning';
-        requestId?: string;
-        provider: string;
-        model: string;
-        revision: number;
-        scope: ModelPickerScope;
-        efforts: readonly { id: string; name: string; description?: string }[];
-        saved?: Readonly<ModelSelection>;
-      },
-): void {
-  pushControlNew(state, {
-    seq: RESYNC_CONTROL_SEQ,
-    kind: 'model_picker',
-    payload: result.stage === 'reasoning'
-      ? { ...result, efforts: result.efforts.map(effort => ({ ...effort })), current: { ...activeModelSelectionOf(state) }, ...(state.sideParent ? { sessionOnly: true } : { saved: { ...result.saved } }) }
-      : result,
-    control: true,
-  });
-}
+export { resolveCapability } from './runtime/model-catalog.js';
+export { buildModelPickerFlatEvent, pushModelDetail } from './runtime/model-panel.js';
 
 /**
  * （数据面）：`/permission` picker 事件 —— 数据源从

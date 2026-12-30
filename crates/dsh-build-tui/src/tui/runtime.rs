@@ -883,9 +883,11 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             shared.sink.lock().unwrap().push(result);
         }
         let actions = shared.sink.lock().unwrap().drain_prepared(|action| {
-            if action.side_window.is_none()
-                && let TuiMode::Chat(model) = &mut mode
-            {
+            if let TuiMode::Chat(model) = &mut mode {
+                model.attach_model_drafts(action);
+                if action.side_window.is_some() {
+                    return;
+                }
                 model.note_submission_attempt(action);
                 match action.r#type.as_str() {
                     "subagent-transcript-open" => team.note_opening(action, model),

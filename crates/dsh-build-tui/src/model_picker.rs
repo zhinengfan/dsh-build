@@ -2,7 +2,13 @@
 //! session selection and Profile persistence. The picker owns navigation and
 //! accepts lookup results only while their request is open.
 
+mod catalog;
+mod conflict;
 mod rows;
+
+use catalog::{Capability, Failure, Issue, read_efforts};
+pub(crate) use conflict::ImageConflict;
+pub(crate) use rows::model_field_rows;
 use rows::{Catalog, RowState};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -15,7 +21,7 @@ use crate::i18n::{k, tr, tw};
 use crate::list_input::{
     ClickTracker, ListCursor, ListEdge, ListViewport, QueryEditor, keep_identity,
 };
-use crate::render::primitives::{detail_field, muted_line, section_heading};
+use crate::render::primitives::{muted_line, section_heading};
 use crate::tui::sheet_controller::{
     DocDialogAction, DocDialogController, ListSheetAction, ListSheetController,
 };
@@ -53,6 +59,9 @@ pub struct FlatModelEntry {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    capability: Capability,
+    efforts: Option<Vec<EffortOption>>,
+    issue: Option<Issue>,
 }
 
 /// 一个 reasoning effort 选项。
@@ -106,6 +115,14 @@ pub struct ModelPicker {
     pub models: Vec<FlatModelEntry>,
     pub efforts: Vec<EffortOption>,
     saved: Option<SavedModel>,
+    issue: Option<Issue>,
+    failures: Vec<Failure>,
+    stale_effort: Option<String>,
+    pinned: Option<usize>,
+    pub(crate) image_only: bool,
+    pub(crate) snapshot_id: Option<u32>,
+    pub(crate) feedback: Option<String>,
+    pub(crate) conflict: Option<ImageConflict>,
     pub(crate) pending_pick: Option<String>,
     pub(crate) previous_flat: Option<Box<ModelPicker>>,
     pub current_provider: Option<String>,
@@ -120,7 +137,7 @@ pub struct ModelPicker {
     pub revision: u32,
     /// 选中行（可见列表空间）+ 浏览态 `gg`/`G`；上下到端停住。
     pub cursor: ListCursor,
-    /// 扁平阶段过滤串（模糊匹配；阶段载荷替换时复位）。仅扁平阶段消费；
+    /// 目录刷新保留过滤串和编辑光标。仅扁平阶段消费；
     /// 共用 [`QueryEditor`]：直接打字即筛，左右/Home/End 移动查询光标，
     /// Backspace/Delete 编辑中间字符，粘贴剔除控制字符。
     pub filter: QueryEditor,
@@ -144,7 +161,7 @@ pub struct ModelPicker {
 impl ModelPicker {
     // Omission follows the provider default. It is not an adapter effort ID.
     fn has_default_action(&self) -> bool {
-        !self.efforts.is_empty()
+        !self.efforts.is_empty() || self.stale_effort.is_some()
     }
 
     fn effort_index(&self, id: Option<&str>) -> Option<usize> {
@@ -154,6 +171,7 @@ impl ModelPicker {
         self.efforts
             .iter()
             .position(|effort| effort.id.as_deref() == id)
+            .or_else(|| (id == self.stale_effort.as_deref()).then_some(self.efforts.len() + 1))
     }
 
     fn default_selected(&self) -> bool {
@@ -166,7 +184,11 @@ impl ModelPicker {
     pub(crate) fn stage_rows(&self) -> usize {
         match self.stage {
             ModelStage::Flat => self.visible_models().len(),
-            ModelStage::Reasoning => self.efforts.len() + usize::from(self.has_default_action()),
+            ModelStage::Reasoning => {
+                self.efforts.len()
+                    + usize::from(self.has_default_action())
+                    + usize::from(self.stale_effort.is_some())
+            }
         }
     }
 
@@ -176,16 +198,31 @@ impl ModelPicker {
     /// （与 slash 菜单同一匹配器与排序约定）。
     pub fn visible_models(&self) -> Vec<usize> {
         let query = self.filter.text().trim();
+        let visible = |idx: usize, entry: &FlatModelEntry| {
+            !self.image_only
+                || self.pinned == Some(idx)
+                || entry.capability == Capability::Supported && entry.issue.is_none()
+        };
         if query.is_empty() {
-            return (0..self.models.len()).collect();
+            return self
+                .models
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, m)| visible(idx, m).then_some(idx))
+                .collect();
         }
         let mut scored: Vec<(usize, i64)> = self
             .models
             .iter()
             .enumerate()
             .filter_map(|(idx, m)| {
+                if !visible(idx, m) {
+                    return None;
+                }
                 let haystack = format!("{} {} {}", m.id, m.name, m.provider);
-                crate::fuzzy::fuzzy_match(&haystack, query).map(|hit| (idx, hit.score))
+                crate::fuzzy::fuzzy_match(&haystack, query)
+                    .map(|hit| (idx, hit.score))
+                    .or_else(|| (self.pinned == Some(idx)).then_some((idx, i64::MIN)))
             })
             .collect();
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -206,6 +243,13 @@ impl ModelPicker {
         self.saved
             .as_ref()
             .filter(|saved| saved.provider == provider && saved.model == model)
+    }
+
+    fn browse_default(&self) -> Option<&SavedModel> {
+        self.default_route(
+            self.browse_provider.as_deref()?,
+            self.browse_model.as_deref()?,
+        )
     }
 
     pub(crate) fn selection_summary(&self, width: usize) -> Vec<Line<'static>> {
@@ -268,7 +312,7 @@ impl ModelPicker {
         use crate::selection::{display_width, shorten_middle};
         let effort = effort.unwrap_or_else(|| tr(k::MODEL_OMIT));
         let width = width.unwrap_or(usize::MAX);
-        let full = format!("{label} {provider} / {model} · {effort}");
+        let full = format!("{label} {provider}/{model} · {effort}");
         let text = if display_width(&full) <= width {
             full
         } else {
@@ -349,14 +393,6 @@ impl ModelPicker {
         .filter(|text| !text.trim().is_empty())
     }
 
-    pub(crate) fn can_confirm(&self) -> bool {
-        self.pending_pick.is_none() && self.stage_rows() != 0
-    }
-
-    pub(crate) fn can_open_details(&self) -> bool {
-        self.can_confirm()
-    }
-
     fn profile_route_hint(&self, width: Option<usize>) -> Option<Line<'static>> {
         use crate::selection::{display_width, truncate};
 
@@ -416,12 +452,24 @@ impl ModelPicker {
     /// 取代的 三阶段 `'providers'`/`'models'`）时返回 `None`。
     pub fn from_payload(payload: &Value) -> Option<Self> {
         let stage = match payload.get("stage")?.as_str()? {
-            "flat" => ModelStage::Flat,
+            "flat" | "image" => ModelStage::Flat,
             "reasoning" => ModelStage::Reasoning,
             _ => return None,
         };
-        let mut models = Vec::new();
-        let mut efforts = Vec::new();
+        let models = if payload["stage"] == "flat" {
+            payload["models"]
+                .as_array()?
+                .iter()
+                .filter_map(FlatModelEntry::read)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let efforts = if stage == ModelStage::Reasoning {
+            read_efforts(&payload["efforts"])?
+        } else {
+            Vec::new()
+        };
         let saved: Option<SavedModel> = payload
             .get("saved")
             .and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -444,60 +492,6 @@ impl ModelPicker {
             .and_then(|v| v.as_str())
             .map(String::from);
 
-        if stage == ModelStage::Flat {
-            for item in payload.get("models")?.as_array()? {
-                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(provider) = item.get("provider").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if id.trim().is_empty() || provider.trim().is_empty() {
-                    continue;
-                }
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or(id)
-                    .to_string();
-                let description = item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                models.push(FlatModelEntry {
-                    provider: provider.to_string(),
-                    id: id.to_string(),
-                    name,
-                    description,
-                });
-            }
-        } else {
-            for item in payload.get("efforts")?.as_array()? {
-                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if id.trim().is_empty() {
-                    continue;
-                }
-                let name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or(id)
-                    .to_string();
-                let description = item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                efforts.push(EffortOption {
-                    id: Some(id.to_string()),
-                    name,
-                    description,
-                });
-            }
-        }
-
         let browse_provider = payload
             .get("provider")
             .and_then(|v| v.as_str())
@@ -511,52 +505,27 @@ impl ModelPicker {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
-        let browse_is_current =
-            browse_provider == current_provider && browse_model == current_model;
-
-        let rows = match stage {
-            ModelStage::Flat => models.len(),
-            ModelStage::Reasoning => efforts.len() + usize::from(!efforts.is_empty()),
-        };
-        let cursor_index = match stage {
-            // 光标落当前 exact 路由（provider+model 双匹配；不在列表时回 0）。
-            ModelStage::Flat => models
-                .iter()
-                .position(|m| {
-                    current_provider.as_deref() == Some(m.provider.as_str())
-                        && current_model.as_deref() == Some(m.id.as_str())
-                })
-                .unwrap_or(0),
-            ModelStage::Reasoning => {
-                let saved_for_route = saved.as_ref().filter(|saved| {
-                    Some(saved.provider.as_str()) == browse_provider.as_deref()
-                        && Some(saved.model.as_str()) == browse_model.as_deref()
-                });
-                let preferred = if browse_is_current {
-                    current_effort.as_deref()
-                } else {
-                    saved_for_route.and_then(|saved| saved.reasoning_effort.as_deref())
-                };
-                efforts
-                    .iter()
-                    .position(|row| row.id.as_deref() == preferred)
-                    .unwrap_or(efforts.len())
-            }
-        };
-        let mut cursor = ListCursor::new();
-        cursor.place(cursor_index, rows);
-
         let scope = match payload.get("scope").and_then(Value::as_str) {
             _ if payload["sessionOnly"].as_bool() == Some(true) => None,
             Some("profile") => Some(ModelPickerScope::Profile),
             _ => Some(ModelPickerScope::Session),
         };
-        Some(Self {
+        let mut picker = Self {
             stage,
             scope,
             models,
             efforts,
             saved,
+            issue: serde_json::from_value(payload["issue"].clone()).ok(),
+            failures: serde_json::from_value(payload["failures"].clone()).unwrap_or_default(),
+            stale_effort: None,
+            pinned: None,
+            image_only: payload["imageOnly"].as_bool() == Some(true),
+            feedback: None,
+            conflict: None,
+            snapshot_id: payload["snapshotId"]
+                .as_u64()
+                .and_then(|id| id.try_into().ok()),
             pending_pick: None,
             previous_flat: None,
             current_provider,
@@ -565,9 +534,9 @@ impl ModelPicker {
             browse_provider,
             browse_model,
             revision,
-            cursor,
+            cursor: ListCursor::new(),
             filter: QueryEditor::new(),
-            filter_focused: stage == ModelStage::Flat && rows == 0,
+            filter_focused: false,
             viewport: ListViewport::new(),
             details: None,
             details_viewport: ListViewport::new(),
@@ -575,7 +544,39 @@ impl ModelPicker {
             details_total: 0,
             click: ClickTracker::new(),
             closed: false,
-        })
+        };
+        match stage {
+            ModelStage::Flat => {
+                let key = picker
+                    .current_provider
+                    .clone()
+                    .zip(picker.current_model.clone());
+                if let Some((provider, id)) = &key {
+                    picker.retain_route(provider, id, None);
+                }
+                if let Some(saved) = picker.saved.clone() {
+                    picker.retain_route(&saved.provider, &saved.model, None);
+                }
+                picker.refilter(key);
+                picker.filter_focused = picker.models.is_empty();
+            }
+            ModelStage::Reasoning => {
+                let saved = picker.browse_default();
+                let preferred = if picker.browse_is_current()
+                    && !(picker.scope == Some(ModelPickerScope::Profile) && saved.is_some())
+                {
+                    picker.current_effort.clone()
+                } else {
+                    saved.and_then(|saved| saved.reasoning_effort.clone())
+                };
+                picker.restore_effort(preferred.as_deref());
+            }
+        }
+        if payload["stage"] == "image" {
+            picker.show_conflict(payload);
+            picker.conflict.as_ref()?;
+        }
+        Some(picker)
     }
 
     pub(crate) fn cancel_click(&mut self) {
@@ -597,51 +598,6 @@ impl ModelPicker {
         }
     }
 
-    pub(crate) fn preserve_window_from(&mut self, previous: &Self) {
-        if self.revision != previous.revision
-            || self.stage != previous.stage
-            || self.browse_provider != previous.browse_provider
-            || self.browse_model != previous.browse_model
-        {
-            return;
-        }
-        if self.scope.is_some() {
-            self.scope = previous.scope.or(self.scope);
-        }
-        match self.stage {
-            ModelStage::Flat => {
-                self.filter = previous.filter.clone();
-                self.filter_focused = previous.filter_focused;
-                self.refilter(previous.selected_key());
-            }
-            ModelStage::Reasoning => {
-                let id = previous
-                    .efforts
-                    .get(previous.cursor.cursor())
-                    .and_then(|row| row.id.as_deref());
-                if let Some(index) = self.effort_index(id) {
-                    self.cursor.place(index, self.stage_rows());
-                }
-            }
-        }
-        self.viewport = previous.viewport;
-        self.viewport.forget_rows();
-        if let Some(target) = &previous.details {
-            let available = match target {
-                ModelDetailsTarget::Model { provider, id } => self
-                    .models
-                    .iter()
-                    .any(|entry| &entry.provider == provider && &entry.id == id),
-                ModelDetailsTarget::Effort(id) => self.effort_index(id.as_deref()).is_some(),
-            };
-            if available {
-                self.details = Some(target.clone());
-                self.details_viewport = previous.details_viewport;
-                self.details_restore = Some(self.viewport);
-            }
-        }
-    }
-
     pub fn handle_key(&mut self, key: &KeyEvent) -> Option<TuiAction> {
         if key.kind == KeyEventKind::Release
             || (key.kind == KeyEventKind::Repeat
@@ -653,9 +609,14 @@ impl ModelPicker {
         {
             return None;
         }
-        if self.pending_pick.is_some() && key.code != KeyCode::Esc {
+        if self.conflict.is_some() {
+            return self.handle_conflict_key(key);
+        }
+        if self.pending_pick.is_some() {
+            self.closed = key.code == KeyCode::Esc;
             return None;
         }
+        self.feedback = None;
         if self.details.is_some() {
             self.cursor.cancel_pending();
             return self.handle_details_key(key);
@@ -694,7 +655,10 @@ impl ModelPicker {
             ListSheetAction::Back => {
                 if let Some(previous) = self.previous_flat.take() {
                     *self = *previous;
-                } else if !self.filter.is_empty() && self.pending_pick.is_none() {
+                } else if !self.filter.is_empty() {
+                    self.clear_filter();
+                } else if self.image_only {
+                    self.image_only = false;
                     self.clear_filter();
                 } else {
                     self.closed = true;
@@ -724,31 +688,12 @@ impl ModelPicker {
             self.viewport.reveal();
             return None;
         }
-        match self.stage {
+        let mut action = match self.stage {
             ModelStage::Flat => {
-                // 光标在过滤后可见列表空间；换算回 models 索引。
-                let visible = self.visible_models();
-                let model_idx = *visible.get(self.cursor.cursor())?;
-                let entry = self.models.get(model_idx)?;
-                let mut action = TuiAction::model_pick_model(
-                    entry.provider.clone(),
-                    entry.id.clone(),
-                    self.revision,
-                );
-                action.scope = self.scope.map(|scope| scope.id().into());
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static NEXT_PICK: AtomicU64 = AtomicU64::new(1);
-                let request_id = NEXT_PICK.fetch_add(1, Ordering::Relaxed).to_string();
-                self.pending_pick = Some(request_id.clone());
-                action.request_id = Some(request_id);
-                Some(action)
+                let entry = self.selected_entry()?;
+                TuiAction::model_pick_model(&entry.provider, &entry.id, self.revision)
             }
             ModelStage::Reasoning => {
-                let effort = self
-                    .efforts
-                    .get(self.cursor.cursor())
-                    .and_then(|e| e.id.clone());
-                // 用浏览的 exact 路由（顶层 provider/model），非当前选择。
                 let (provider, model) = self
                     .browse_provider
                     .clone()
@@ -758,16 +703,29 @@ impl ModelPicker {
                             .clone()
                             .zip(self.current_model.clone())
                     })?;
-                self.closed = true;
-                let mut action = TuiAction::model_apply(provider, model, effort, self.revision);
-                action.scope = self.scope.map(|scope| scope.id().into());
-                Some(action)
+                TuiAction::model_apply(
+                    provider,
+                    model,
+                    self.selected_effort().map(str::to_owned),
+                    self.revision,
+                )
             }
-        }
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_PICK: AtomicU64 = AtomicU64::new(1);
+        let request_id = NEXT_PICK.fetch_add(1, Ordering::Relaxed).to_string();
+        self.pending_pick = Some(request_id.clone());
+        action.scope = self.scope.map(|scope| scope.id().into());
+        action.snapshot_id = self.snapshot_id;
+        action.request_id = Some(request_id);
+        Some(action)
     }
 
     /// 打开详情：从正文起点开始，并记住原列表窗口供关闭时恢复。
     pub(crate) fn open_details(&mut self) {
+        if !self.can_open_details() {
+            return;
+        }
         self.details = self.row_identity(self.cursor.cursor());
         if self.details.is_some() {
             self.details_restore = Some(self.viewport);
@@ -845,18 +803,21 @@ impl ModelPicker {
             ListSheetAction::Text(c) => {
                 let previous = self.selected_key();
                 if self.filter.insert_char(c) {
+                    self.pinned = None;
                     self.refilter(previous);
                 }
             }
             ListSheetAction::Backspace => {
                 let previous = self.selected_key();
                 if self.filter.backspace() {
+                    self.pinned = None;
                     self.refilter(previous);
                 }
             }
             ListSheetAction::Delete => {
                 let previous = self.selected_key();
                 if self.filter.delete() {
+                    self.pinned = None;
                     self.refilter(previous);
                 }
             }
@@ -900,6 +861,7 @@ impl ModelPicker {
         self.click.clear();
         let previous = self.selected_key();
         self.filter.clear();
+        self.pinned = None;
         self.filter_focused = self.models.is_empty();
         self.refilter(previous);
     }
@@ -931,7 +893,7 @@ impl ModelPicker {
             return false;
         }
         // 详情是只读层：粘贴绝不改一个看不见的查询（也不上溢 composer）。
-        if self.details.is_some() || self.stage != ModelStage::Flat {
+        if self.conflict.is_some() || self.details.is_some() || self.stage != ModelStage::Flat {
             return false;
         }
         let previous = self.selected_key();
@@ -940,6 +902,7 @@ impl ModelPicker {
         }
         self.filter_focused = true;
         self.click.clear();
+        self.pinned = None;
         self.refilter(previous);
         true
     }
@@ -954,7 +917,11 @@ impl ModelPicker {
                 })
             }
             ModelStage::Reasoning => (index < self.stage_rows()).then(|| {
-                ModelDetailsTarget::Effort(self.efforts.get(index).and_then(|e| e.id.clone()))
+                ModelDetailsTarget::Effort(if index == self.efforts.len() + 1 {
+                    self.stale_effort.clone()
+                } else {
+                    self.efforts.get(index).and_then(|e| e.id.clone())
+                })
             }),
         }
     }
@@ -976,12 +943,13 @@ impl ModelPicker {
 
     /// 同一行的第二次单击才执行，筛选行只定位光标。
     pub fn handle_click(&mut self, row: Option<ModelHitRow>) -> Option<TuiAction> {
-        if self.pending_pick.is_some() {
+        if self.conflict.is_some() || self.pending_pick.is_some() {
             return None;
         }
         if self.details.is_some() {
             return None;
         }
+        self.feedback = None;
         let row = row?;
         match row {
             ModelHitRow::None => None,
@@ -1015,6 +983,10 @@ impl ModelPicker {
     /// 滚轮：**只滚视口、不改选中**（夹取，不环回）。选中因此可以停在屏幕
     /// 外，第一次 Enter 只把它显露回来。
     pub fn handle_wheel(&mut self, delta: isize) {
+        if let Some(conflict) = &mut self.conflict {
+            conflict.scroll(delta);
+            return;
+        }
         if self.pending_pick.is_some() {
             return;
         }
@@ -1047,7 +1019,7 @@ impl ModelPicker {
 
     pub(crate) fn sections_with_focus(&self, width: Option<usize>, focused: bool) -> ModelSections {
         if self.details.is_some() {
-            return self.render_details_sections();
+            return self.render_details_sections(width.unwrap_or(0));
         }
         let rows = self.stage_rows();
         let mut header: Vec<(ModelHitRow, Line<'static>)> = Vec::new();
@@ -1151,6 +1123,14 @@ impl ModelPicker {
                         )),
                     ));
                 }
+                if let Some(stale) = &self.stale_effort {
+                    list.push(effort_row(
+                        self.efforts.len() + 1,
+                        Some(stale),
+                        &format!("! {stale}"),
+                        None,
+                    ));
+                }
                 let provider = self
                     .browse_provider
                     .as_deref()
@@ -1161,10 +1141,7 @@ impl ModelPicker {
                     .as_deref()
                     .or(self.current_model.as_deref())
                     .unwrap_or("?");
-                let effort = self
-                    .efforts
-                    .get(self.cursor.cursor())
-                    .and_then(|effort| effort.id.as_deref());
+                let effort = self.selected_effort();
                 if self.scope != Some(ModelPickerScope::Profile) && rows > 0 {
                     tail.push(Self::target_line(
                         tr(k::MODEL_SELECTED_ROUTE),
@@ -1196,7 +1173,7 @@ impl ModelPicker {
     }
 
     /// 详情视图三段（完整显示名 / provider / id / 描述 / 是否当前）。
-    fn render_details_sections(&self) -> ModelSections {
+    fn render_details_sections(&self, width: usize) -> ModelSections {
         let header = vec![(
             ModelHitRow::None,
             Line::from(Span::styled(
@@ -1205,8 +1182,27 @@ impl ModelPicker {
             )),
         )];
         let mut list: Vec<(ModelHitRow, Line<'static>)> = Vec::new();
-        for (label, value) in self.detail_entries() {
-            list.push((ModelHitRow::None, detail_field(label, value)));
+        let entries = self.detail_entries();
+        let indent = entries
+            .iter()
+            .map(|(label, _)| crate::selection::display_width(label))
+            .max()
+            .unwrap_or(0)
+            + 2;
+        for (label, value) in entries {
+            list.extend(
+                model_field_rows(label, indent, &value, width)
+                    .into_iter()
+                    .map(|line| (ModelHitRow::None, line)),
+            );
+        }
+        if let Some(issue) = self.warning() {
+            let warning = Line::styled(issue.to_owned(), crate::theme::page_warning());
+            list.extend(
+                crate::tui::wrap_line(&warning, width)
+                    .into_iter()
+                    .map(|line| (ModelHitRow::None, line)),
+            );
         }
         ModelSections {
             header,
@@ -1233,6 +1229,15 @@ impl ModelPicker {
 
     /// 详情条目（渲染与测试共用的同一份事实源）。
     fn detail_entries(&self) -> Vec<(&'static str, String)> {
+        let status = |current, saved| {
+            let text = match (current, saved) {
+                (true, true) => format!("{} · {}", tr(k::COMMON_CURRENT), tr(k::MODEL_SAVED)),
+                (true, false) => tr(k::COMMON_CURRENT).to_owned(),
+                (false, true) => tr(k::MODEL_SAVED).to_owned(),
+                _ => tr(k::MODEL_DETAIL_NOT_CURRENT).to_owned(),
+            };
+            (tr(k::MODEL_DETAIL_STATUS), text)
+        };
         match &self.details {
             Some(ModelDetailsTarget::Model { provider, id }) => {
                 let entry = self
@@ -1245,6 +1250,24 @@ impl ModelPicker {
                 }
                 entries.push((tr(k::MODEL_DETAIL_PROVIDER), provider.clone()));
                 entries.push((tr(k::MODEL_DETAIL_ID), id.clone()));
+                if let Some(row) = entry {
+                    entries.push((tr(k::MODEL_CAPABILITY), row.capability.label().into()));
+                    if let Some(efforts) = &row.efforts
+                        && row.issue.is_none()
+                    {
+                        let value = if efforts.is_empty() {
+                            tr(k::MODEL_NO_REASONING).to_owned()
+                        } else {
+                            efforts
+                                .iter()
+                                .filter_map(|e| e.id.as_deref())
+                                .chain([tr(k::MODEL_OMIT)])
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        };
+                        entries.push((tr(k::MODEL_EFFORT_LABEL), value));
+                    }
+                }
                 if let Some(description) = entry
                     .and_then(|entry| entry.description.as_deref())
                     .filter(|text| !text.is_empty())
@@ -1253,15 +1276,7 @@ impl ModelPicker {
                 }
                 let current = self.current_provider.as_deref() == Some(provider.as_str())
                     && self.current_model.as_deref() == Some(id.as_str());
-                entries.push((
-                    tr(k::MODEL_DETAIL_STATUS),
-                    tr(if current {
-                        k::COMMON_CURRENT
-                    } else {
-                        k::MODEL_DETAIL_NOT_CURRENT
-                    })
-                    .to_string(),
-                ));
+                entries.push(status(current, self.default_route(provider, id).is_some()));
                 entries
             }
             Some(ModelDetailsTarget::Effort(id)) => {
@@ -1286,15 +1301,10 @@ impl ModelPicker {
                     entries.push((tr(k::MODEL_DETAIL_DESCRIPTION), description.to_string()));
                 }
                 let current = self.browse_is_current() && self.current_effort == *id;
-                entries.push((
-                    tr(k::MODEL_DETAIL_STATUS),
-                    tr(if current {
-                        k::COMMON_CURRENT
-                    } else {
-                        k::MODEL_DETAIL_NOT_CURRENT
-                    })
-                    .to_string(),
-                ));
+                let saved = self
+                    .browse_default()
+                    .is_some_and(|saved| saved.reasoning_effort == *id);
+                entries.push(status(current, saved));
                 entries
             }
             None => Vec::new(),
@@ -1420,14 +1430,16 @@ mod tests {
             1
         );
         assert!(rows[0].1.to_string().contains('●'));
-        // 当前不在目录时回 0（不悬空）。
+        // A missing current model remains visible and must be reselected.
         let payload = json!({
             "stage": "flat",
             "models": [{ "provider": "p", "id": "m1", "name": "M1" }],
             "current": { "provider": "ghost", "model": "m-x" },
         });
-        let p = ModelPicker::from_payload(&payload).unwrap();
-        assert_eq!(p.cursor.cursor(), 0);
+        let mut p = ModelPicker::from_payload(&payload).unwrap();
+        assert_eq!(p.cursor.cursor(), 1);
+        assert_eq!(p.warning(), Some(tr(k::MODEL_REMOVED)));
+        assert!(p.handle_key(&key(KeyCode::Enter)).is_none());
     }
 
     #[test]
@@ -1485,7 +1497,9 @@ mod tests {
 
     #[test]
     fn flat_filter_no_match_row_and_enter_disabled() {
-        let mut p = ModelPicker::from_payload(&flat_payload()).unwrap();
+        let mut payload = flat_payload();
+        payload["failures"] = json!([{ "provider": "zzz", "issue": "unauthorized" }]);
+        let mut p = ModelPicker::from_payload(&payload).unwrap();
         p.handle_key(&key(KeyCode::Char('z')));
         p.handle_key(&key(KeyCode::Char('z')));
         assert!(p.visible_models().is_empty());
@@ -1499,10 +1513,17 @@ mod tests {
             p.handle_key(&key(KeyCode::Enter)).is_none(),
             "空结果 Enter 不 emit"
         );
+        assert_eq!(
+            p.warning(),
+            None,
+            "unrelated providers cannot explain a miss"
+        );
+        p.handle_key(&key(KeyCode::Char('z')));
+        assert_eq!(p.warning(), Some(tr(k::MODEL_UNAUTHORIZED)));
     }
 
     #[test]
-    fn reasoning_enter_emits_apply_with_effort_and_closes() {
+    fn reasoning_enter_waits_for_acknowledgement_after_applying_effort() {
         let mut p = ModelPicker::from_payload(&reasoning_payload()).unwrap();
         assert_eq!(p.stage, ModelStage::Reasoning);
         p.cursor.place(1, p.stage_rows());
@@ -1512,7 +1533,8 @@ mod tests {
         assert_eq!(action.model.as_deref(), Some("deepseek-reasoner"));
         assert_eq!(action.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(action.revision, Some(7));
-        assert!(p.closed, "effort Enter 后关闭");
+        assert!(!p.closed);
+        assert_eq!(p.pending_pick, action.request_id);
     }
 
     #[test]
@@ -1580,7 +1602,7 @@ mod tests {
         // footer 链也展示浏览路由。
         let lines: Vec<String> = p.render_lines().iter().map(|l| l.to_string()).collect();
         assert!(
-            lines.iter().any(|l| l.contains("provider-A / m1")),
+            lines.iter().any(|l| l.contains("provider-A/m1")),
             "{lines:?}"
         );
     }
@@ -1689,7 +1711,7 @@ mod tests {
         assert_eq!(p.cursor.cursor(), 0, "光标落当前 effort");
         let rows = p.render_sections(None).list;
         assert!(marked_current(&rows[0].1, "Low"));
-        // Unsupported previous effort falls back to Auto.
+        // A removed effort stays visible until the user deliberately picks a replacement.
         let payload = json!({
             "stage": "reasoning",
             "provider": "p",
@@ -1700,8 +1722,16 @@ mod tests {
             ],
             "current": { "provider": "p", "model": "m", "reasoningEffort": "ghost" },
         });
-        let p = ModelPicker::from_payload(&payload).unwrap();
-        assert_eq!(p.cursor.cursor(), 2);
+        let mut p = ModelPicker::from_payload(&payload).unwrap();
+        assert_eq!(p.selected_effort(), Some("ghost"));
+        assert_eq!(p.warning(), Some(tr(k::MODEL_INVALID_EFFORT)));
+        assert!(p.handle_key(&key(KeyCode::Enter)).is_none());
+        p.handle_key(&key(KeyCode::Up));
+        assert!(p.default_selected());
+        assert_eq!(
+            p.handle_key(&key(KeyCode::Enter)).unwrap().reasoning_effort,
+            None
+        );
     }
 
     #[test]
@@ -1749,7 +1779,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("provider-A / m1") && l.contains(tr(k::MODEL_OMIT))),
+                .any(|l| l.contains("provider-A/m1") && l.contains(tr(k::MODEL_OMIT))),
             "footer 显示待选 Auto: {lines:?}"
         );
 
@@ -2063,6 +2093,41 @@ mod interaction_tests {
                 .is_none()
         );
         assert!(picker.details.is_none());
+    }
+
+    #[test]
+    fn model_details_distinguish_missing_data_from_no_reasoning() {
+        let mut payload = json!({
+            "stage": "flat", "models": [{"provider":"p","id":"m","efforts":[]}]
+        });
+        let mut picker = ModelPicker::from_payload(&payload).unwrap();
+        picker.open_details();
+        assert!(
+            picker
+                .detail_entries()
+                .iter()
+                .any(|(label, value)| *label == tr(k::MODEL_EFFORT_LABEL)
+                    && value == tr(k::MODEL_NO_REASONING))
+        );
+        payload["models"][0]["issue"] = json!("unavailable");
+        let mut picker = ModelPicker::from_payload(&payload).unwrap();
+        picker.open_details();
+        assert!(
+            !picker
+                .detail_entries()
+                .iter()
+                .any(|(label, _)| *label == tr(k::MODEL_EFFORT_LABEL))
+        );
+    }
+
+    #[test]
+    fn model_detail_continuations_align_even_at_narrow_widths() {
+        let rows = model_field_rows("Effort", 13, "low · high · Provider default", 40);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].to_string(), "Effort       low · high · Provider");
+        assert_eq!(rows[1].to_string(), "             default");
+        assert_eq!(rows[0].spans[0].style, crate::theme::panel_caption());
+        assert!(rows.iter().all(|line| line.width() <= 40));
     }
 
     #[test]

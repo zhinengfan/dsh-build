@@ -4,6 +4,7 @@ export type SubmitLaneState = 'queued' | 'running';
 
 export interface SubmitLaneTrackedItem {
   id: string;
+  hasImages?: boolean;
   state: SubmitLaneState;
   cancellable?: boolean;
   /** Mutable text of a not-yet-delivered prompt submission. */
@@ -13,6 +14,7 @@ export interface SubmitLaneTrackedItem {
 export interface SubmitLaneTracking {
   /** Stable UI identity. Empty ids are intentionally treated as untracked. */
   id: string;
+  hasImages?: boolean;
   /** A running attachment preparation is cancellable until the synchronous handoff. */
   cancelPreparation?: () => boolean;
   /** Synchronous projection hook after every state change. */
@@ -55,6 +57,7 @@ export class SubmitLane {
     {
       state: SubmitLaneState;
       cancelled: boolean;
+      hasImages?: boolean;
       cancelPreparation?: () => boolean;
       onChange?: () => void;
       text?: string;
@@ -88,6 +91,7 @@ export class SubmitLane {
       this.tracked.set(trackedId, {
         state: 'queued',
         cancelled: false,
+        hasImages: tracking?.hasImages,
         cancelPreparation: tracking?.cancelPreparation,
         onChange: tracking?.onChange,
         text: tracking?.text,
@@ -179,6 +183,7 @@ export class SubmitLane {
       .map(([id, item]) => ({
         id,
         state: item.state,
+        ...(item.hasImages ? { hasImages: true } : {}),
         ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
         ...(item.text === undefined ? {} : { text: item.text }),
       }));

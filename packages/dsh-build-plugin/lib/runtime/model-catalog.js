@@ -1,0 +1,229 @@
+import { credentialKey, credentialRef } from '@deepseek-ai/dsh-credentials';
+import { LlmError } from '@deepseek-ai/dsh-llm';
+import { t } from '../i18n.js';
+import { DEEPSEEK_OFFICIAL_NS, readOfficialKeyRef } from '../login.js';
+import { sameModelSelection } from './state.js';
+export function modelIssue(error) {
+    const facts = error instanceof LlmError ? error.failure : error;
+    const { code, status } = (facts ?? {});
+    if (status === 401 || status === 403)
+        return 'unauthorized';
+    switch (code) {
+        case 'HTTP_401':
+        case 'HTTP_403':
+        case 'AUTH':
+        case 'ACCOUNT_SIGN_IN_REQUIRED':
+        case 'ACCOUNT_TOKEN_INVALID':
+        case 'MISSING_CREDENTIAL':
+        case 'INVALID_CREDENTIAL':
+        case 'NO_CREDENTIAL_STORE': return 'unauthorized';
+        case 'UNKNOWN_MODEL':
+        case 'MODEL_UNSUPPORTED':
+        case 'NO_ADAPTER': return 'removed';
+        case 'UNSUPPORTED_REASONING_EFFORT': return 'effort';
+        default: return 'unavailable';
+    }
+}
+export function issueMessage(issue, model) {
+    switch (issue) {
+        case 'removed': return t('model.removed', { model });
+        case 'unauthorized': return t('model.unauthorized');
+        case 'effort': return t('model.effort_removed');
+        case 'unavailable': return t('model.capability_unavailable');
+    }
+}
+function failed(issue) {
+    return { capability: 'unknown', efforts: [], issue };
+}
+/** Exact adapter metadata also drives attachment admission. Missing modalities convey no capability. */
+export async function resolveRouteInfo(ctx, provider, model, signal) {
+    try {
+        const llm = ctx.get('llm');
+        if (!llm)
+            return failed('unavailable');
+        const info = await llm.resolveModelInfo(provider, model, signal);
+        const modes = info.inputModalities;
+        return {
+            capability: modes === undefined ? 'unknown' : modes.includes('image') ? 'supported' : 'unsupported',
+            efforts: (info.reasoning?.efforts ?? []).map(({ id, name, description }) => ({ id, name: name || id, ...(description === undefined ? {} : { description }) })),
+        };
+    }
+    catch (error) {
+        return failed(modelIssue(error));
+    }
+}
+export async function resolveCapability(ctx, provider, model) {
+    return (await resolveRouteInfo(ctx, provider, model)).capability;
+}
+/** Only credential presence crosses this boundary. An empty listing alone does not prove an auth failure. */
+async function credentialMissing(ctx, provider, route, empty) {
+    if (empty && provider === 'deepseek-account')
+        return (await ctx.get('deepseekAccount')?.getState())?.status === 'signed-out';
+    const settings = ctx.get('settings');
+    const credentials = ctx.get('credentials');
+    if (empty && provider === 'deepseek-official' && settings && credentials) {
+        const { ref } = readOfficialKeyRef(settings, DEEPSEEK_OFFICIAL_NS);
+        if (ref)
+            return !(await credentials.describe(credentialRef(ref))).configured;
+    }
+    if (!route || (!empty && !route.nativeAuth))
+        return false;
+    if (!settings || !credentials)
+        return !!route.nativeAuth;
+    let profile = settings.describe({ redactSecrets: true }).find(entry => entry.ns === route.settingsNs)?.value;
+    for (const key of route.settingsPath) {
+        profile = typeof profile === 'object' && profile !== null ? Reflect.get(profile, key) : undefined;
+    }
+    // listModels already enforces an explicit reference. Never fall back to ambient credentials for it.
+    if (profile && typeof profile === 'object' && 'apiKeyEnv' in profile
+        && typeof profile.apiKeyEnv === 'string' && profile.apiKeyEnv) {
+        return empty && !(await credentials.describe(credentialRef(profile.apiKeyEnv))).configured;
+    }
+    if (!route.nativeAuth)
+        return false;
+    for (const name of route.nativeAuth.env) {
+        if ((await credentials.describe(credentialRef(name))).configured)
+            return false;
+    }
+    return !route.nativeAuth.oauth || !(await credentials.describeRecord(credentialKey('llm-pi-ai', provider))).configured;
+}
+export function modelDirectory(ctx) {
+    const llm = ctx.get('llm');
+    if (!llm)
+        throw new Error('LLM service unavailable');
+    const routes = new Map((llm.listConfigurableProviders?.() ?? []).map(route => [route.provider, route]));
+    return llm.listProviders().map(({ id }) => ({ id, route: routes.get(id) }));
+}
+export async function listProviderModels(ctx, { id: provider, route }) {
+    try {
+        const llm = ctx.get('llm');
+        if (!llm)
+            return { provider, models: [], issue: 'unavailable' };
+        const models = await llm.listModels(provider);
+        if (await credentialMissing(ctx, provider, route, models.length === 0)) {
+            return { provider, models: [], issue: 'unauthorized' };
+        }
+        if (models.length === 0 && route?.error)
+            return { provider, models, issue: 'unavailable' };
+        return { provider, models };
+    }
+    catch (error) {
+        return { provider, models: [], issue: modelIssue(error) };
+    }
+}
+/**
+ * RC.2 listModels has no signal and an adapter can also ignore a supplied signal.
+ * Detach obsolete reads from the command or submit lane. Never race a write.
+ */
+export function waitForModelRead(work, signal) {
+    if (!signal)
+        return work;
+    return new Promise((resolve, reject) => {
+        const cancel = () => reject(signal.reason);
+        if (signal.aborted)
+            cancel();
+        else
+            signal.addEventListener('abort', cancel, { once: true });
+        void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    });
+}
+/** A route can resolve even after it disappeared from the advertised catalog. Check both. */
+export async function readSelectableRoute(ctx, provider, model, signal) {
+    try {
+        const entry = modelDirectory(ctx).find(p => p.id === provider);
+        if (!entry)
+            return failed('removed');
+        const listing = await waitForModelRead(listProviderModels(ctx, entry), signal);
+        if (listing.issue)
+            return failed(listing.issue);
+        if (!listing.models.some(m => m.id === model))
+            return failed('removed');
+        signal?.throwIfAborted();
+        return await waitForModelRead(resolveRouteInfo(ctx, provider, model, signal), signal);
+    }
+    catch (error) {
+        return failed(modelIssue(error));
+    }
+}
+async function loadProvider(ctx, entry, signal) {
+    if (signal.aborted)
+        return { provider: entry.id, models: [], issue: undefined };
+    const { provider, models, issue } = await listProviderModels(ctx, entry);
+    if (signal.aborted)
+        return { provider, issue, models: [] };
+    const rows = await Promise.all(models.map(async ({ id, name, description }) => ({
+        provider, id, name, ...(description === undefined ? {} : { description }),
+        ...await resolveRouteInfo(ctx, provider, id, signal),
+    })));
+    return { provider, issue, models: rows };
+}
+/** A provider notification replaces only that provider's work. Concurrent changes to other
+ * providers remain part of the next complete frame, even if their reads are still pending. */
+export class ModelCatalog {
+    reads = new Map();
+    read(ctx, changed) {
+        const entries = modelDirectory(ctx);
+        const next = new Map();
+        for (const entry of entries) {
+            const existing = this.reads.get(entry.id);
+            if (existing && changed !== undefined && changed !== entry.id) {
+                next.set(entry.id, existing);
+            }
+            else {
+                const controller = new AbortController();
+                // A listing may synchronously notify its observers. Install the whole frame before loading it.
+                const work = Promise.resolve().then(() => loadProvider(ctx, entry, controller.signal));
+                const result = waitForModelRead(work, controller.signal)
+                    .catch(error => ({ provider: entry.id, issue: modelIssue(error), models: [] }));
+                next.set(entry.id, { controller, result });
+            }
+        }
+        for (const [id, previous] of this.reads) {
+            if (next.get(id) !== previous)
+                previous.controller.abort();
+        }
+        this.reads = next;
+        return Promise.all([...next.values()].map(item => item.result));
+    }
+    /** Share the current provider read with the composer. An aborted panel no longer owns it. */
+    async capability(provider, model) {
+        const item = this.reads.get(provider);
+        if (!item)
+            return 'unknown';
+        const group = await item.result;
+        if (item.controller.signal.aborted)
+            return;
+        return group.models.find(row => row.id === model)?.capability ?? 'unknown';
+    }
+    close() {
+        for (const read of this.reads.values())
+            read.controller.abort();
+        this.reads.clear();
+    }
+}
+export function currentDefault(ctx) {
+    try {
+        return ctx.get('agentDefaultModel')?.currentSelection?.();
+    }
+    catch {
+        return undefined;
+    }
+}
+/** The editor removes an override when the complete selection equals its inherited base. */
+export function confirmedDefault(ctx, selected) {
+    try {
+        const current = currentDefault(ctx);
+        // The optional RC.2 boot service is not a plugin dependency.
+        const editor = ctx.get('configEditor');
+        const rows = editor?.configuration().filter(({ entry }) => entry.options.id === 'agent-default-model' || entry.options.name === '@deepseek-ai/dsh-agent-default-model');
+        if (rows?.length !== 1 || !sameModelSelection(current, selected))
+            return false;
+        const { override, inherited } = rows[0];
+        const saved = Object.keys(override).length ? override : inherited;
+        return saved.provider === selected.provider && saved.model === selected.model && saved.reasoningEffort === selected.reasoningEffort;
+    }
+    catch {
+        return false;
+    }
+}
+//# sourceMappingURL=model-catalog.js.map

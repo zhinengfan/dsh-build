@@ -84,7 +84,7 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 
 ### 可选的首次对话
 
-新配置没有可用凭据时，`/model` 会提示**模型目录为空**，不会打开选择器。先用 [`/login`](Reference/accounts.md) 授权供应商。只在掩码输入框中填写密钥。授权后，输入 `/model` 查看可用模型。
+新配置没有可用凭据时，`/model` 可能显示未授权的当前模型或提示目录为空。先用 [`/login`](Reference/accounts.md) 授权提供方。只在掩码输入框中填写密钥。授权后，输入 `/model` 查看可用模型。
 
 核对工作目录、模型、计费和工具权限后，再发送一条不含私人信息的消息。
 

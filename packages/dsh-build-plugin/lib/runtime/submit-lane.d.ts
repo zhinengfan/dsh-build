@@ -2,6 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 export type SubmitLaneState = 'queued' | 'running';
 export interface SubmitLaneTrackedItem {
     id: string;
+    hasImages?: boolean;
     state: SubmitLaneState;
     cancellable?: boolean;
     /** Mutable text of a not-yet-delivered prompt submission. */
@@ -10,6 +11,7 @@ export interface SubmitLaneTrackedItem {
 export interface SubmitLaneTracking {
     /** Stable UI identity. Empty ids are intentionally treated as untracked. */
     id: string;
+    hasImages?: boolean;
     /** A running attachment preparation is cancellable until the synchronous handoff. */
     cancelPreparation?: () => boolean;
     /** Synchronous projection hook after every state change. */

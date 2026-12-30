@@ -701,6 +701,7 @@ export type ConfigSaveScope = {
   pendingFrom?: number;
 };
 
+export type ModelDrafts = { imageDrafts?: string[]; imageOnly?: boolean };
 export type ExitDrafts = { draftSessions?: string[]; draftRevision?: number; draftSignature?: string };
 
 export type TuiAction = PaneAction & {
@@ -928,7 +929,7 @@ type PaneAction =
   | {
       type: 'command-submit';
       scope?: 'text-only';
-      values?: ExitDrafts;
+      values?: ExitDrafts & ModelDrafts;
       line: string;
       images?: SubmitImagePayload[];
       files?: SelectedFile[];
@@ -1013,16 +1014,16 @@ type PaneAction =
       /** Durable Session Log seq represented by the rewind picker. */
       projectionRevision?: number;
     }
+  | { type: 'model-close'; snapshotId: number }
   /** Resolve a catalog row. The response echoes the request and catalog revision. */
-  | { type: 'model-pick-model'; requestId: string; provider: string; model: string; revision: number; scope?: ModelPickerScope }
+  | { type: 'model-pick-model'; snapshotId: number; requestId: string; provider: string; model: string; revision: number; scope?: ModelPickerScope }
   /**
    * `/model` picker — final apply: the user confirmed the exact route
    * (provider + model + optional reasoning effort) at the picker's `revision`.
-   * The host saves the selection, re-emits `model_detail` and pushes a
-   * `command_result` confirmation. Since the direct-switch paths
-   * (`/model <name> [effort]`, `/effort <level>`) reuse the same apply body.
+   * Only explicit profile scope requests a default write. The request stays open
+   * until an apply, error, image conflict or refreshed snapshot arrives.
    */
-  | { type: 'model-apply'; provider: string; model: string; reasoningEffort?: string; revision: number; scope?: ModelPickerScope }
+  | { type: 'model-apply'; snapshotId: number; requestId: string; values?: ModelDrafts; provider: string; model: string; reasoningEffort?: string; revision: number; scope?: ModelPickerScope }
   /** Open the session's user terminal and optionally write the command. */
   | { type: 'shell-execute'; submissionId: string; command: string; sessionId?: string; cols?: number; rows?: number }
   | { type: 'side-decide'; sessionId: string; generation: number; requestId: string; scope: 'apply' | 'cancel' | 'confirmed' }

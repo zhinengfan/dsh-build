@@ -478,7 +478,7 @@ fn model_and_effort_preview_preserve_the_list_and_default_action() {
                 assert!(
                     text.contains("Enter save & apply")
                         && text.contains("Esc")
-                        && text.contains("→ Actions"),
+                        && text.contains("→ actions"),
                     "{text}"
                 );
             } else {
@@ -504,8 +504,8 @@ fn single_saved_model_does_not_reserve_an_unused_route_line() {
     assert_eq!(hit.body.height, 1);
     assert_eq!(
         hit.body.y,
-        hit.inner.y + 3,
-        "only the column headings and divider separate search and results"
+        hit.inner.y + 4,
+        "the search gutter, column headings and divider separate search and results"
     );
     let row = &rows[usize::from(hit.body.y)];
     assert!(
@@ -552,7 +552,7 @@ fn default_model_and_effort_footers_show_save_and_escape_in_both_languages() {
                 assert!(
                     compact_text.contains(&tr(save).replace(' ', ""))
                         && compact_text.contains(&tr(k::SHEET_CLOSE_HINT).replace(' ', ""))
-                        && compact_text.contains(tr(k::PAGE_ACTION_ROW)),
+                        && compact_text.contains(tr(k::MODEL_ACTIONS)),
                     "{locale:?}, {stage}, {width}x{height}: {text}"
                 );
                 if height == 7 {

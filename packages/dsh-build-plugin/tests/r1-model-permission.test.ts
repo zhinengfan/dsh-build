@@ -4,7 +4,7 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands';
  * `CommandBridge` wiring, not the picker UI.
  *
  * - model-apply: same persistent ModelSelectionRef updated; saveSelection
- *   best-effort; model_detail + command_result pushed; stale revision rejects.
+ *   only for explicit profile scope. A stale revision cannot change either selection.
  * model picker chain (flat list): model-pick-model chains the reasoning
  *   stage for reasoning routes, applies directly otherwise.
  * - /permission decoration: bare `/permission` pushes permission_picker; a
@@ -40,6 +40,7 @@ import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf, activeModelSelectionOf, ModelFixture } from './helpers/window.js';
+import { modelRequest } from './helpers/model-picker.js';
 
 function loggerStub(): Logger {
   return { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
@@ -148,6 +149,12 @@ function deferred<T>(): Promise<T> & { settled: boolean; resolve: (value: T) => 
 }
 
 function llmCtx(overrides: Record<string, unknown>): Context {
+  if (overrides.llm) overrides = { ...overrides, llm: {
+    listProviders: () => [{ id: 'r0-controlled' }],
+    listModels: async () => [{ id: 'r0-model-a' }, { id: 'r0-model-b' }],
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high', name: 'High' }] } }),
+    ...overrides.llm,
+  } };
   return { get: (key: string): unknown => overrides[key] } as unknown as Context;
 }
 
@@ -173,7 +180,7 @@ test('model-apply：成功切换写同一 ref + 推 model_detail/command_result'
     provider: 'r0-controlled',
     model: 'r0-model-a',
     reasoningEffort: 'high',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -198,12 +205,13 @@ test('model-apply：旧 revision 拒绝，ref 与 Agent 不变', async () => {
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV - 1,
+    ...await modelRequest(ctx, state),
+    revision: state.modelCatalogRevision - 1,
   });
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-v4-flash', 'stale apply does not change the ref');
-  assert.ok(pushed.some((e) => e.kind === 'command_result' && (e.payload as { text: string }).text.includes('已过期')), 'stale revision rejected');
+  assert.ok(pushed.some((e) => e.kind === 'model_picker' && (e.payload as { text: string }).text.includes('已过期')), 'stale revision rejected');
 });
 
 test('model-apply：同一 AgentHandle 跨切换持久（不替换 Agent，后续 submit 仍走原 agent）', async () => {
@@ -230,7 +238,7 @@ test('model-apply：同一 AgentHandle 跨切换持久（不替换 Agent，后�
     provider: 'r0-controlled',
     model: 'r0-model-a',
     reasoningEffort: 'high',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -256,7 +264,7 @@ test('model-pick-model：reasoning 模型链入 effort 阶段（C3 扁平列表�
     },
   });
 
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'r0-controlled', model: 'r0-model-a', revision: 2 });
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', provider: 'r0-controlled', model: 'r0-model-a', ...await modelRequest(ctx, state) });
   await new Promise((r) => setTimeout(r, 10));
   const reasoningEv = pushed.filter((e) => e.kind === 'model_picker').pop();
   assert.equal((reasoningEv?.payload as { stage: string }).stage, 'reasoning', 'flat Enter（reasoning 模型）→ effort 子阶段载荷');
@@ -280,11 +288,12 @@ test('model-pick-model：非 reasoning 模型直接应用（不推 effort 阶段
     },
   });
 
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'r0-controlled', model: 'r0-model-b', revision: 3 });
+  const request = await modelRequest(ctx, state);
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', provider: 'r0-controlled', model: 'r0-model-b', ...request });
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(pushed.some((e) => e.kind === 'model_picker' && (e.payload as { stage: string }).stage === 'resolved'));
   assert.equal(activeModelSelectionOf(state)?.model, IMAGE_MODEL.model, 'waits for the picker to accept the result');
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-apply', provider: 'r0-controlled', model: 'r0-model-b', revision: 3 });
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-apply', provider: 'r0-controlled', model: 'r0-model-b', ...request });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(activeModelSelectionOf(state)?.model, 'r0-model-b');
 });
@@ -600,7 +609,7 @@ test('lane 方向 a：slow model-apply 先到，image submit 后到 —— capab
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   // 让 enqueue 微任务跑完：apply task 已在 lane，resolveCallConfig 已 await。
   await Promise.resolve();
@@ -690,7 +699,7 @@ test('lane 方向 b：slow image admission 先到，model-apply 后到 —— �
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-b',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await Promise.resolve();
   await Promise.resolve();
@@ -762,7 +771,7 @@ test('lane identity guard：等待期间替换 handle agent 或 ref，旧 apply 
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await Promise.resolve();
   await Promise.resolve();

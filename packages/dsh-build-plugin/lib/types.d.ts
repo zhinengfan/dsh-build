@@ -621,6 +621,10 @@ export type ConfigSaveScope = {
     /** Oldest outstanding preview in the originating window at the time of this edit. */
     pendingFrom?: number;
 };
+export type ModelDrafts = {
+    imageDrafts?: string[];
+    imageOnly?: boolean;
+};
 export type ExitDrafts = {
     draftSessions?: string[];
     draftRevision?: number;
@@ -951,7 +955,7 @@ type PaneAction = {
  | {
     type: 'command-submit';
     scope?: 'text-only';
-    values?: ExitDrafts;
+    values?: ExitDrafts & ModelDrafts;
     line: string;
     images?: SubmitImagePayload[];
     files?: SelectedFile[];
@@ -1045,10 +1049,14 @@ type PaneAction = {
     generation?: number;
     /** Durable Session Log seq represented by the rewind picker. */
     projectionRevision?: number;
+} | {
+    type: 'model-close';
+    snapshotId: number;
 }
 /** Resolve a catalog row. The response echoes the request and catalog revision. */
  | {
     type: 'model-pick-model';
+    snapshotId: number;
     requestId: string;
     provider: string;
     model: string;
@@ -1058,12 +1066,14 @@ type PaneAction = {
 /**
  * `/model` picker — final apply: the user confirmed the exact route
  * (provider + model + optional reasoning effort) at the picker's `revision`.
- * The host saves the selection, re-emits `model_detail` and pushes a
- * `command_result` confirmation. Since the direct-switch paths
- * (`/model <name> [effort]`, `/effort <level>`) reuse the same apply body.
+ * Only explicit profile scope requests a default write. The request stays open
+ * until an apply, error, image conflict or refreshed snapshot arrives.
  */
  | {
     type: 'model-apply';
+    snapshotId: number;
+    requestId: string;
+    values?: ModelDrafts;
     provider: string;
     model: string;
     reasoningEffort?: string;

@@ -182,7 +182,7 @@ export function resolveThinkingDefaultFromRead(
 
 
 /** `/settings` 面板四个字段（批量写 / scope 回读的字段域； 增 jobOutputThrottle）。 */
-export type SettingsBatchFieldId = Exclude<SettingsFieldId, 'presetDefault'>;
+export type SettingsBatchFieldId = Exclude<SettingsFieldId, 'presetDefault' | 'model'>;
 
 /** 一次批量写携带的字段值（只携带请求中合法归一化后的字段）。 */
 export type ScalarSettingsPatch = {
@@ -776,6 +776,7 @@ export function buildDisplayPickerPayload(
 /** `/settings` 浮层的稳定字段 id。
  * thinking 默认态是用户级 `/thinking on|off`，不再是本面板字段。 */
 export type SettingsFieldId =
+  | 'model'
   | 'display'
   | 'status'
   | 'language'
@@ -894,7 +895,7 @@ export function buildSettingsPickerPayload(options: {
     });
   }
   for (const field of payload.fields) {
-    if (field.id === "presetDefault") continue;
+    if (field.id === "presetDefault" || field.id === "model") continue;
     field.labels = settingsLabels(`settings.field.${field.id}`);
     const source = options.sources?.[field.id];
     if (source !== undefined) field.source = source;

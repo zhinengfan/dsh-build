@@ -16,6 +16,10 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
   if (!origin || !entry || !window || !entry.instance || entry.instance !== window.instance
     || origin.instance !== entry.instance || origin.sessionId !== entry.sessionId
     || origin.sessionId !== window.sessionId || origin.generation !== window.generation) return false;
+  if (action.type === 'model-close' || action.type === 'model-pick-model' || action.type === 'model-apply') {
+    if (!Number.isSafeInteger(action.snapshotId) || action.snapshotId < 1) return false;
+    if (action.type !== 'model-close' && (!action.requestId || !Number.isSafeInteger(action.revision))) return false;
+  }
   const member = action.type === 'member-submit' || action.type === 'member-rename' || action.type === 'member-cancel';
   if (origin.pane !== (member ? 'member' : sideWindow || state.sideParent ? 'side' : 'main')) return false;
   if (sideWindow && !state.sideChats?.accepts(entry.handle.agent, sideWindow)) return false;

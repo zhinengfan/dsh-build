@@ -798,10 +798,6 @@ pub fn handle_jump_picker_key(key: &KeyEvent, model: &mut TimelineModel) {
     }
 }
 
-/// `/model` 扁平 picker 打开时的按键处理（键盘优先路由到 picker；与
-/// config picker 同层、相邻臂）。返回要 emit 的 action（`model-pick-model`
-/// —— TS 决定链入 effort 子阶段或直接应用 / `model-apply`）；Esc 关闭不
-/// emit。
 pub(crate) fn handle_preset_picker_key(
     key: &KeyEvent,
     model: &mut TimelineModel,
@@ -892,6 +888,17 @@ pub(crate) fn handle_preset_picker_mouse(
     action.and_then(|action| confirm_preset_choice(model, action))
 }
 
+/// Closing a live picker also cancels its host lookups. A standalone image prompt owns no catalog.
+fn dismiss_model_picker(model: &mut TimelineModel) -> Option<TuiAction> {
+    let snapshot_id = model.model_picker().and_then(|p| p.snapshot_id);
+    model.close_model_picker();
+    Some(TuiAction {
+        r#type: "model-close".into(),
+        snapshot_id: Some(snapshot_id?),
+        ..TuiAction::cancel()
+    })
+}
+
 pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
     let mut actions = Vec::new();
     let confirmed = {
@@ -907,7 +914,7 @@ pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec
     };
     let closed = model.model_picker().is_some_and(|picker| picker.closed);
     if closed {
-        model.close_model_picker();
+        actions.extend(dismiss_model_picker(model));
     }
     if closed || confirmed.is_some() {
         model.sheet.runtime.guard_transition(key.code);
@@ -934,8 +941,15 @@ pub fn handle_model_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel) 
             model.toggle_page_actions(Model);
             None
         }
-        UiIntent::Dismiss => {
-            model.close_model_picker();
+        UiIntent::Dismiss => dismiss_model_picker(model),
+        UiIntent::ModelImageChoice(other) => {
+            if let Some(choice) = model.model_picker_mut().and_then(|p| p.conflict.as_mut()) {
+                choice.choose_images = other;
+                return handle_model_picker_key(
+                    &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    model,
+                );
+            }
             None
         }
         UiIntent::ScopeTab(index) => {
@@ -958,10 +972,12 @@ pub fn handle_model_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel) 
             .and_then(|picker| picker.click_identity(id)),
         _ => None,
     };
+    let mut actions = Vec::new();
     if model.model_picker().is_some_and(|picker| picker.closed) {
-        model.close_model_picker();
+        actions.extend(dismiss_model_picker(model));
     }
-    action.into_iter().collect()
+    actions.extend(action);
+    actions
 }
 
 /// `/permission` picker 打开时的按键处理（键盘优先路由到 picker；与
@@ -1112,6 +1128,29 @@ pub fn composer_submit_action(
         return Some(action);
     }
     let draft = model.capture_editor_draft(textarea);
+    // Model commands act on the current draft. Leave its real anchors, text,
+    // cursor and undo history intact until the user chooses what to do.
+    if !draft.chips.is_empty()
+        && draft.references.is_empty()
+        && matches!(head_command_token(raw), Some("model" | "effort"))
+    {
+        let mut line = draft.text.clone();
+        for element in textarea
+            .elements()
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == KIND_IMAGE)
+        {
+            line.replace_range(element.range.clone(), " ");
+        }
+        let line = line.trim();
+        model.menu = None;
+        model.command_hint = None;
+        model.arm_pending_input_ownership_if_takes_over(line);
+        let mut action = TuiAction::command_submit(line);
+        action.session_id = model.session_id.clone();
+        return Some(action);
+    }
     let command_shaped = head_command_token(raw).is_some();
     if command_shaped {
         if let Some(token) = head_command_token(raw)

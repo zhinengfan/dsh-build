@@ -89,10 +89,10 @@ impl TimelineModel {
             Some(Diff)
         } else if self.preset_picker.is_some() {
             Some(Preset)
-        } else if self.settings_picker_open() {
-            Some(Settings)
         } else if self.is_model_picker_open() {
             Some(Model)
+        } else if self.settings_picker_open() {
+            Some(Settings)
         } else if self.is_permission_picker_open() {
             Some(Permission)
         } else if self.login_open() {

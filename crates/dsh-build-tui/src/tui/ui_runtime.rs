@@ -15,6 +15,7 @@ pub(crate) enum UiIntent {
     Key(UiSurface, KeyEvent),
     Pointer(PointerTarget, MouseEvent),
     ModelRow(crate::model_picker::ModelDetailsTarget),
+    ModelImageChoice(bool),
     Directory(String),
     DeleteChoice(super::DeleteDecision),
     DiscardChoice(bool),

@@ -1089,6 +1089,7 @@ impl SettingsPicker {
             }
             (SettingsFieldKind::Action, FormSheetAction::ToggleOrConfirm) if enter => {
                 let action = match field.id.as_str() {
+                    "model" => TuiAction::command_submit("/model"),
                     "display" => TuiAction::command_submit("/display"),
                     "status" => TuiAction::command_submit("/status"),
                     "presetDefault"
