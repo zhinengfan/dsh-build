@@ -526,11 +526,14 @@ fn timeline_blocker_is_fullscreen_only_and_yields_to_other_surfaces() {
 
     // Approval/question cards own their own key hints.
     let mut card = TimelineModel::new();
-    card.apply(&ev(
-        1,
-        kind::APPROVAL_REQUEST,
-        json!({ "callId": "call-1", "toolName": "bash" }),
-    ));
+    card.apply(
+        &ev(
+            1,
+            kind::APPROVAL_REQUEST,
+            json!({"requestId":"ap-test","revision":1, "callId": "call-1", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     assert!(card.shortcuts_line(true).is_none());
 
     // Panels/overlays carry their own footer; the shared bar stays empty.

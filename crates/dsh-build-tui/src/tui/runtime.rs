@@ -1096,7 +1096,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 // Alacritty ≤0.14 文档里记录的正是这类双击）。
                 Event::Key(key) => match &mut mode {
                     TuiMode::Chat(model) => {
-                        model.sheet.runtime.last_question_click = None;
+                        model.sheet.runtime.last_card_click = None;
                         if let Some(q) = model.questions.last_mut() {
                             q.press = None;
                         }
@@ -1270,13 +1270,13 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
             .iter()
             .find(|(rect, _)| rect.contains(point.into()))
             .map(|(_, target)| *target)
-    } else if composer && !model.blocking_parked {
+    } else if composer && !q.parked {
         Some(Park)
     } else {
         None
     };
     let press = q.press.take();
-    if layout.item != q.current_index || layout.parked != model.blocking_parked {
+    if layout.item != q.current_index || layout.parked != q.parked {
         return None;
     }
     match mouse.kind {
@@ -1294,7 +1294,7 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
             return None;
         }
         Moved => {
-            if !model.blocking_parked
+            if !q.parked
                 && let Some(Option(i)) = target
             {
                 q.option_cursor = i;
@@ -1311,13 +1311,13 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
     }
     let target = target?;
     let click = (mouse.column, mouse.row, Instant::now());
-    if model.blocking_parked {
+    if q.parked {
         match target {
             Option(i) => q.option_cursor = i,
             Custom => q.option_cursor = q.current_item()?.options.len(),
             _ => {}
         }
-        model.sheet.runtime.last_question_click = Some(click);
+        model.sheet.runtime.last_card_click = Some(click);
         model.unpark_blocking_card();
         return None;
     }
@@ -1325,41 +1325,39 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
     let item = q.current_item()?;
     let multi = item.multi_select;
     let count = item.options.len();
-    let action = match target {
-        Option(i) => {
+    let preview = q.preview;
+    match target {
+        Submit => {
+            let action = q.submit_preview()?;
+            model.sheet.runtime.last_card_click = Some(click);
+            return Some(action);
+        }
+        Edit => q.edit_preview(),
+        Option(i) if q.editing() => {
             q.option_cursor = i;
             if multi {
                 q.toggle_cursor();
-                None
             } else {
-                q.select_option(index, i)
+                q.select_option(i);
             }
         }
-        Custom => {
+        Custom if q.editing() => {
             q.option_cursor = count;
             q.reveal_cursor();
-            None
         }
         Confirm if q.show_confirm() => q.confirm_selection(),
-        Confirm => None,
-        Skip => q.skip(index),
+        Skip => q.skip(),
         Park => {
-            model.sheet.runtime.last_question_click = Some(click);
-            model.park_blocking_card();
+            model.sheet.runtime.last_card_click = Some(click);
+            model.close_or_park_question();
             return None;
         }
-        Restore => None,
-        Previous | Next => {
-            q.nav_question(target == Next);
-            None
-        }
-    };
-    model.sheet.runtime.last_question_click = (q.current_index != index).then_some(click);
-    if action.is_some() {
-        model.questions.retain(|q| !q.is_answered());
-        model.release_frontier_if_unblocked();
+        Previous | Next if q.editing() => q.nav_question(target == Next),
+        _ => {}
     }
-    action
+    model.sheet.runtime.last_card_click =
+        (q.current_index != index || q.preview != preview).then_some(click);
+    None
 }
 
 fn dispatch_workspace_mouse(
@@ -1379,6 +1377,7 @@ fn dispatch_workspace_mouse(
         && model.menu.is_none()
         && model.shell_menu.is_none()
         && !model.file_reference_open()
+        && model.question_focused()
         && model
             .questions
             .last()
@@ -1389,7 +1388,7 @@ fn dispatch_workspace_mouse(
     ) && model
         .sheet
         .runtime
-        .last_question_click
+        .last_card_click
         .is_some_and(|(x, y, time)| {
             (mouse.column, mouse.row) == (x, y) && time.elapsed() < Duration::from_millis(300)
         })
@@ -1397,7 +1396,7 @@ fn dispatch_workspace_mouse(
         return None;
     }
     if question
-        && (!model.blocking_parked
+        && (!model.blocking_parked()
             || model.questions.last().is_some_and(|q| {
                 q.layout.area.contains((mouse.column, mouse.row).into()) || q.press.is_some()
             })
@@ -1429,12 +1428,17 @@ pub(super) fn dispatch_workspace_intent(
         UiIntent::Queue(target) => model.handle_queue_pointer(mouse.kind, Some(target))?.action,
         UiIntent::OpenPreset => model.open_preset_action(),
         UiIntent::Approval(id, key)
-            if model.approvals.front().is_some_and(|card| card.key == id) =>
+            if model
+                .approvals
+                .get(model.approval_focus)
+                .is_some_and(|card| card.binding.request_id == id) =>
         {
             model.dirty = true;
+            model.sheet.runtime.last_card_click = Some((mouse.column, mouse.row, Instant::now()));
             handle_approval_key(&key, model)
         }
-        UiIntent::RestoreParkedCard => {
+        UiIntent::RestoreParkedCard if model.approval_parked && !model.question_focused() => {
+            model.sheet.runtime.last_card_click = Some((mouse.column, mouse.row, Instant::now()));
             model.unpark_blocking_card();
             model.dirty = true;
             return None;
@@ -1553,7 +1557,7 @@ pub(crate) fn composer_owns_text_input(model: &TimelineModel) -> bool {
         return false;
     }
     if model.has_pending_approval() || !model.questions.is_empty() {
-        return model.blocking_parked;
+        return model.blocking_parked();
     }
     model.screen_mode() != ScreenMode::Fullscreen
         || (model.fullscreen_focus() == FullscreenFocus::Composer
@@ -1589,7 +1593,7 @@ pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
         && !model.transcript_open()
         && !model.todo_focused()
         && !model.queue_has_keyboard()
-        && !model.blocking_parked
+        && !model.blocking_parked()
         && model.menu.is_none()
         && model.shell_menu.is_none()
         && !model.file_reference_open()

@@ -273,6 +273,7 @@ pub mod kind {
     /// multiSelect?, options?: [{ label, description? }] }] }`; the answer
     /// returns via the `question-answer` action.
     pub const QUESTION: &str = "question";
+    pub const QUESTION_SETTLED: &str = "question_settled";
     pub const PLAN_REVIEW_SETTLED: &str = "plan_review_settled";
     /// Durable retry projection: `llm/retry` — the DSH runtime
     /// scheduled a provider retry; the TUI only projects the state.
@@ -705,8 +706,8 @@ pub struct TuiAction {
     /// `subagent-*` — the child session id from the current descendant catalog.
     #[serde(rename = "childSessionId")]
     pub child_session_id: Option<String>,
-    /// `approve`/`deny` — the user answered the pending approval node; the
-    /// key echoes the node's `callId` (fallback `toolName`).
+    /// Optional host callId. The request nonce is required even when this is absent.
+    #[serde(rename = "approvalKey")]
     pub approval_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
@@ -877,6 +878,23 @@ pub struct QuestionAnswerItem {
     /// absent: their answer is the selected labels and nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<String>,
+}
+
+/// Interactive control identity inside one bound window. The action sink adds
+/// the window's session, instance, generation and pane before delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestBinding {
+    pub request_id: String,
+    pub revision: u32,
+    pub call_id: Option<String>,
+}
+
+impl RequestBinding {
+    pub(crate) fn read(payload: &serde_json::Value) -> Option<Self> {
+        let binding = Self::deserialize(payload).ok()?;
+        (!binding.request_id.trim().is_empty()).then_some(binding)
+    }
 }
 
 impl TuiAction {
@@ -2140,109 +2158,16 @@ impl TuiAction {
         }
     }
 
-    /// `approval-cancel` — the user cancelled the pending approval request
-    /// (grok permission-prompt Ctrl+C / approval card Ctrl+C on an empty
-    /// draft). The TS bridge resolves the request with DSH `'cancelled'`:
-    /// the tool is denied with an approval-cancelled reason (it does not run)
-    /// while the turn itself keeps going.
-    pub fn approval_cancel(key: impl Into<String>) -> Self {
-        Self {
-            r#type: "approval-cancel".into(),
-            text: None,
-            cols: None,
-            rows: None,
-            session_id: None,
-            job_id: None,
-            child_session_id: None,
-            approval_key: Some(key.into()),
-            request_id: None,
-            answers: None,
-            line: None,
-            from_seq: None,
-            preset: None,
-            items: None,
-            scope: None,
-            boundary: None,
-            images: None,
-            files: None,
-            submission_id: None,
-            command: None,
-            background: None,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            query: None,
-            search_scope: None,
-            revision: None,
-            generation: None,
-            projection_revision: None,
-            origin: None,
-            attempt: None,
-            side_window: None,
-            values: None,
-            armed_current: None,
-            row_id: None,
-            value: None,
-            snapshot_id: None,
-            terminal_id: None,
-            attachment_id: None,
-            data: None,
-            view: None,
-            status: None,
-            reason: None,
-        }
-    }
-
-    pub fn approval(approve: bool, key: impl Into<String>) -> Self {
+    pub(crate) fn approval(approve: bool, binding: &RequestBinding) -> Self {
         Self {
             r#type: if approve { "approve" } else { "deny" }.into(),
-            text: None,
-            cols: None,
-            rows: None,
-            session_id: None,
-            job_id: None,
-            child_session_id: None,
-            approval_key: Some(key.into()),
-            request_id: None,
             answers: None,
-            line: None,
-            from_seq: None,
-            preset: None,
-            items: None,
-            scope: None,
-            boundary: None,
-            images: None,
-            files: None,
-            submission_id: None,
-            command: None,
-            background: None,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            query: None,
-            search_scope: None,
-            revision: None,
-            generation: None,
-            projection_revision: None,
-            origin: None,
-            attempt: None,
-            side_window: None,
-            values: None,
-            armed_current: None,
-            row_id: None,
-            value: None,
-            snapshot_id: None,
-            terminal_id: None,
-            attachment_id: None,
-            data: None,
-            view: None,
-            status: None,
-            reason: None,
+            ..Self::question_answer(binding, Vec::new())
         }
     }
 
-    pub fn question_answer(
-        request_id: impl Into<String>,
+    pub(crate) fn question_answer(
+        binding: &RequestBinding,
         answers: Vec<QuestionAnswerItem>,
     ) -> Self {
         Self {
@@ -2253,8 +2178,8 @@ impl TuiAction {
             session_id: None,
             job_id: None,
             child_session_id: None,
-            approval_key: None,
-            request_id: Some(request_id.into()),
+            approval_key: binding.call_id.clone(),
+            request_id: Some(binding.request_id.clone()),
             answers: Some(answers),
             line: None,
             from_seq: None,
@@ -2272,7 +2197,7 @@ impl TuiAction {
             reasoning_effort: None,
             query: None,
             search_scope: None,
-            revision: None,
+            revision: Some(binding.revision),
             generation: None,
             projection_revision: None,
             origin: None,
@@ -2293,8 +2218,7 @@ impl TuiAction {
     }
 
     pub(crate) fn plan_review_decision(
-        request_id: &str,
-        call_id: Option<&str>,
+        binding: &RequestBinding,
         session_id: &str,
         generation: i64,
         value: &str,
@@ -2304,11 +2228,10 @@ impl TuiAction {
             r#type: "plan-review-decision".into(),
             text,
             session_id: Some(session_id.into()),
-            approval_key: call_id.map(String::from),
             answers: None,
             generation: Some(generation),
             value: Some(value.into()),
-            ..Self::question_answer(request_id, Vec::new())
+            ..Self::question_answer(binding, Vec::new())
         }
     }
 

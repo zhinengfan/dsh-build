@@ -78,6 +78,7 @@ pub(crate) enum ApprovalWait {
 /// 节点，未配对时整体为 None（卡片诚实降级、不伪造参数）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ApprovalCallDetail {
+    pub(crate) node_id: u64,
     pub(crate) patch_targets: Vec<String>,
     pub(crate) preview: Vec<String>,
     pub(crate) arguments: Option<String>,
@@ -1305,19 +1306,8 @@ pub enum PresentationMutation {
         /// Real per-turn decode `(ms, output_tokens)` from `turn/end`.
         decode_stats: Option<(u64, u64)>,
     },
-    ApprovalRequest {
-        request_id: Option<String>,
-        tool_name: String,
-        /// Echoed back to the host; callId when the approval carried one.
-        key: String,
-        /// The approval's own callId. `None` means the host did not supply an
-        /// identity: preview/arguments must NOT fall back to a tool-name or
-        /// last-node guess (identity discipline).
-        call_id: Option<String>,
-        reason: Option<String>,
-    },
+    ApprovalRequest,
     ApprovalDecided {
-        request_id: Option<String>,
         outcome: String,
     },
     Retry {
@@ -1560,24 +1550,8 @@ impl AppliedPresentation {
                     usage: payload_turn_usage(&event.payload),
                     decode_stats: payload_turn_decode_stats(&event.payload),
                 },
-                kind::APPROVAL_REQUEST => {
-                    let tool_name = payload_str(&event.payload, "toolName")
-                        .or_else(|| payload_str(&event.payload, "name"))
-                        .unwrap_or_else(|| "tool".into());
-                    let call_id = payload_str(&event.payload, "callId").filter(|id| !id.is_empty());
-                    let key = call_id.clone().unwrap_or_else(|| tool_name.clone());
-                    PresentationMutation::ApprovalRequest {
-                        request_id: payload_str(&event.payload, "id")
-                            .filter(|id| !id.trim().is_empty()),
-                        tool_name,
-                        key,
-                        call_id,
-                        reason: payload_str(&event.payload, "reason"),
-                    }
-                }
+                kind::APPROVAL_REQUEST => PresentationMutation::ApprovalRequest,
                 kind::APPROVAL_DECIDED => PresentationMutation::ApprovalDecided {
-                    request_id: payload_str(&event.payload, "id")
-                        .filter(|id| !id.trim().is_empty()),
                     outcome: payload_str(&event.payload, "outcome")
                         .unwrap_or_else(|| "decided".into()),
                 },

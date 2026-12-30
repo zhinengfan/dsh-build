@@ -201,11 +201,14 @@ fn approval_model(mode: ScreenMode) -> TimelineModel {
             "arguments": long_arguments(),
         }),
     ));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-long" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-long" }),
+        )
+        .with_control(true),
+    );
     model
 }
 
@@ -402,11 +405,14 @@ fn missing_or_duplicate_call_id_never_borrows_another_calls_arguments() {
             "arguments": "{\"secret\":\"B\"}",
         }),
     ));
-    duplicate.apply(&ev(
-        3,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "dup" }),
-    ));
+    duplicate.apply(
+        &ev(
+            3,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "dup" }),
+        )
+        .with_control(true),
+    );
     let card = duplicate
         .blocking_lines()
         .iter()
@@ -449,7 +455,14 @@ fn missing_or_duplicate_call_id_never_borrows_another_calls_arguments() {
             "arguments": "{\"secret\":\"solo\"}",
         }),
     ));
-    missing.apply(&ev(2, "approval_request", json!({ "toolName": "bash" })));
+    missing.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let card = missing
         .blocking_lines()
         .iter()
@@ -478,11 +491,14 @@ fn missing_or_duplicate_call_id_never_borrows_another_calls_arguments() {
             "arguments": "{\"secret\":\"unique\"}",
         }),
     ));
-    unique.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "uniq" }),
-    ));
+    unique.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "uniq" }),
+        )
+        .with_control(true),
+    );
     let card = unique
         .blocking_lines()
         .iter()
@@ -529,15 +545,18 @@ fn long_reason_model(mode: ScreenMode) -> TimelineModel {
             .expect("arguments serialize"),
         }),
     ));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({
-            "toolName": "bash",
-            "callId": "call-j06-host",
-            "reason": long_reason(),
-        }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1,
+                "toolName": "bash",
+                "callId": "call-j06-host",
+                "reason": long_reason(),
+            }),
+        )
+        .with_control(true),
+    );
     model
 }
 
@@ -661,7 +680,7 @@ fn parked_long_reason_card_restores_the_choices_via_the_capsule_gesture() {
         "a parked card does not advertise the expansion: {text}"
     );
     assert!(
-        text.contains("[?1待审批·Ctrl+A展开]"),
+        text.contains("[?已暂放1条审批·Tab恢复整组]"),
         "the capsule names the return gesture: {text}"
     );
     assert!(
@@ -671,14 +690,17 @@ fn parked_long_reason_card_restores_the_choices_via_the_capsule_gesture() {
     assert!(model.has_pending_approval());
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
-    let restore = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let restore = key(KeyCode::Tab);
     handle_key(&restore, &shared, &mut textarea, &mut model);
     let restored = screen_text(&render_fullscreen(&mut model, 100, 29));
     assert!(
         restored.contains("允许一次") && restored.contains("拒绝"),
         "{restored}"
     );
-    assert!(!restored.contains("待审批·Ctrl+A展开"), "{restored}");
+    assert!(
+        !restored.contains("已暂放1条审批·Tab恢复整组"),
+        "{restored}"
+    );
     assert!(shared.sink.lock().unwrap().is_empty());
 }
 
@@ -699,8 +721,8 @@ fn missing_call_id_long_reason_has_no_entry_in_a_windowed_card() {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "reason": long_reason() }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "reason": long_reason() }),
+    ).with_control(true));
     let text = screen_text(&render_fullscreen(&mut model, 100, 20));
     assert!(
         !text.contains("Ctrl+F"),
@@ -715,16 +737,19 @@ fn missing_call_id_long_reason_has_no_entry_in_a_windowed_card() {
 fn reason_model(mode: ScreenMode) -> TimelineModel {
     let mut model = TimelineModel::new();
     model.screen_mode = mode;
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({
-            "toolName": "bash",
-            "callId": "c-reason",
-            "reason": "REASON_ROW",
-            "arguments": "{\"command\":\"printf REASON_ROW\"}"
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1,
+                "toolName": "bash",
+                "callId": "c-reason",
+                "reason": "REASON_ROW",
+                "arguments": "{\"command\":\"printf REASON_ROW\"}"
+            }),
+        )
+        .with_control(true),
+    );
     model
 }
 

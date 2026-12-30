@@ -768,8 +768,8 @@ fn probe_outcome_is_dropped_when_composer_does_not_own_input() {
     model.apply(&dsh_build_tui::dto::PresentationEvent::new(
         1,
         "approval_request",
-        serde_json::json!({ "toolName": "bash", "callId": "c-1" }),
-    ));
+        serde_json::json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-1" }),
+    ).with_control(true));
     assert!(model.has_pending_approval());
     apply_paste_probe(
         &mut textarea,

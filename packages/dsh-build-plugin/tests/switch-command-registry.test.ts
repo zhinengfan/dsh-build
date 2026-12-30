@@ -342,7 +342,7 @@ function makeHarness(opts: { duplicateRefusing: boolean }): Harness {
   ): Promise<unknown> => {
     const listener = [...(agent.listeners.get('approval/request') ?? [])].at(-1);
     assert.ok(listener, `approval answerer installed on ${agent.id}`);
-    return listener(req, () => Promise.resolve('unavailable'));
+    return listener({ ...req, agent }, () => Promise.resolve('unavailable'));
   };
   const fireQuestion = (
     agent: FakeAgent,
@@ -350,7 +350,7 @@ function makeHarness(opts: { duplicateRefusing: boolean }): Harness {
   ): Promise<unknown> => {
     const listener = [...(agent.listeners.get('user-questions/request') ?? [])].at(-1);
     assert.ok(listener, `question bridge installed on ${agent.id}`);
-    return listener(req, () => Promise.reject(new Error('question bridge must own the request')));
+    return listener({ ...req, agent }, () => Promise.reject(new Error('question bridge must own the request')));
   };
 
   return {

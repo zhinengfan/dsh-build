@@ -1415,8 +1415,8 @@ fn blocking_card_keeps_keyboard_over_an_open_reader_query() {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-reader", "reason": "probe" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-reader", "reason": "probe" }),
+    ).with_control(true));
     assert!(model.card_keyboard(), "blocking card owns the keyboard");
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
@@ -1713,7 +1713,7 @@ fn plan_request() -> PresentationEvent {
         u32::MAX,
         kind::QUESTION,
         json!({
-            "requestId":"r",
+            "revision":1,"phase":"blocking","callId":"exit","requestId":"r",
             "questions":[{
                 "id":"plan-review",
                 "question":"Proceed?",
@@ -1724,6 +1724,7 @@ fn plan_request() -> PresentationEvent {
         }),
     )
     .with_control(true)
+    .with_session_address("parent")
 }
 
 fn review_frame(model: &mut TimelineModel, w: u16, h: u16) -> String {
@@ -1747,14 +1748,11 @@ fn plan_full_view_replaces_only_its_own_card() {
     let shared = SharedState::new();
     let mut editor = TextArea::new();
     let card = review_frame(&mut model, 60, 20);
-    assert!(card.contains("←→/Tab"), "{card}");
+    assert!(card.contains("Tab"), "{card}");
     handle_key(&key(KeyCode::Enter), &shared, &mut editor, &mut model);
     for (w, h) in [(60, 20), (80, 30)] {
         let frame = review_frame(&mut model, w, h);
-        assert!(
-            !frame.contains("←→/Tab") && frame.contains("Plan"),
-            "{frame}"
-        );
+        assert!(!frame.contains("Tab") && frame.contains("Plan"), "{frame}");
         if w == 80 {
             assert!(
                 frame.contains("A short plan line.") && frame.contains("Second."),
@@ -1764,7 +1762,7 @@ fn plan_full_view_replaces_only_its_own_card() {
     }
     handle_key(&key(KeyCode::Esc), &shared, &mut editor, &mut model);
     assert!(model.card_keyboard());
-    assert!(review_frame(&mut model, 60, 20).contains("←→/Tab"));
+    assert!(review_frame(&mut model, 60, 20).contains("Tab"));
     assert_eq!(model.presentation().viewer_modal_rect(), None);
 }
 
@@ -1780,7 +1778,7 @@ fn incoming_plan_keeps_attached_reader_visible_and_takes_keyboard() {
     let before = model.presentation().viewer_modal_rect().unwrap();
     model.apply(&plan_request());
     let after = review_frame(&mut model, 60, 20);
-    assert!(model.card_keyboard() && after.contains("←→/Tab"), "{after}");
+    assert!(model.card_keyboard() && after.contains("Tab"), "{after}");
     assert_eq!(after.matches("alpha body").count(), 2, "{after}");
     assert_ne!(model.presentation().viewer_modal_rect(), Some(before));
 }
@@ -1821,8 +1819,8 @@ fn blocking_card_owns_summary_hint_and_first_escape() {
         model.apply(&ev(
             4,
             "approval_request",
-            json!({"toolName":"bash","callId":"qa","reason":"waiting"}),
-        ));
+            json!({"requestId":"ap-test","revision":1,"toolName":"bash","callId":"qa","reason":"waiting"}),
+        ).with_control(true));
         let shared = SharedState::new();
         let mut editor = TextArea::new();
         let card = review_frame(&mut model, 100, 24);
@@ -2039,11 +2037,12 @@ fn missing_image_question_owns_first_escape_unless_details_are_detached() {
             &ev(
                 u32::MAX,
                 kind::QUESTION,
-                json!({"requestId":"q","questions":[
+                json!({"revision":1,"phase":"blocking","requestId":"q","questions":[
                     {"id":"c","question":"CARDPROBE","options":[{"label":"Stay"},{"label":"Leave"}]}
                 ]}),
             )
-            .with_control(true),
+            .with_control(true)
+            .with_session_address("parent"),
         );
         let frame = review_frame(&mut model, 100, 24);
         assert_eq!(frame.replace(' ', "").contains("错误详情"), detached);

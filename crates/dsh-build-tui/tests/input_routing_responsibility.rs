@@ -95,8 +95,8 @@ fn unparked_card_swallows_global_chords_and_queue_entry() {
     model.apply(&PresentationEvent::new(
         1,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
+    ).with_control(true));
     // A non-empty queue stays visible/actionable; only the card's priority can
     // keep it from taking the keyboard.
     model.apply(&queue_with_one_item());

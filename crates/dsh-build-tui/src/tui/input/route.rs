@@ -170,21 +170,6 @@ pub(crate) fn dispatch_chat_key(
     if surfaces::handle_parked_return_chord(key, model).is_consumed() {
         return Consumed;
     }
-    if model.blocking_parked
-        && model.questions.is_empty()
-        && model
-            .approvals
-            .front()
-            .is_some_and(|a| a.tool_name == "apply_patch")
-        && key.code == KeyCode::Enter
-        && key.modifiers.is_empty()
-        && textarea.text().is_empty()
-        && model.image_chips().is_empty()
-    {
-        model.unpark_blocking_card();
-        model.dirty = true;
-        return Consumed;
-    }
     if surfaces::handoff_tab_to_visible_queue(key, model).is_consumed() {
         return Consumed;
     }

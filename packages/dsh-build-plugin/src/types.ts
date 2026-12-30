@@ -125,6 +125,7 @@ export type PresentationKind =
    * `question-answer` action.
    */
   | 'question'
+  | 'question_settled'
   | 'plan_review_settled'
   /**
    * Control-only kind: the current `ctx.commands` registry view.
@@ -886,23 +887,18 @@ type PaneAction =
    * `/login`（contract）：listing 的 Esc —— 关闭浮层，零状态变化。
    */
   | { type: 'login-close'; revision: number }
-  /** Approval answer: `approvalKey` echoes the pending approval node. */
-  | { type: 'approve'; approvalKey: string; requestId?: string; revision?: number }
-  | { type: 'deny'; approvalKey: string; requestId?: string; revision?: number }
-  /**
-   * Approval request cancellation (grok permission-prompt Ctrl+C): the
-   * bridge resolves the request with DSH `'cancelled'` — the tool is denied
-   * with an approval-cancelled reason while the turn keeps going.
-   */
-  | { type: 'approval-cancel'; approvalKey: string; requestId?: string; revision?: number }
+  /** approvalKey echoes a real callId only. The nonce identifies the callback. */
+  | { type: 'approve'; approvalKey?: string; requestId: string; revision: number }
+  | { type: 'deny'; approvalKey?: string; requestId: string; revision: number }
   /** Ask-User-Question answer: one answer item per question. */
   | {
       type: 'question-answer';
       requestId: string;
-      revision?: number;
+      approvalKey?: string;
+      revision: number;
       answers: Array<{ id: string; selected: string[]; custom?: string }>;
     }
-  | { type: 'plan-review-decision'; requestId: string; sessionId: string; generation: number; revision?: number;
+  | { type: 'plan-review-decision'; requestId: string; sessionId: string; generation: number; revision: number;
       value: 'approve' | 'continue' | 'close'; text?: string; approvalKey?: string }
   /**
    * Slash-command execution: the typed line starting with `/`.

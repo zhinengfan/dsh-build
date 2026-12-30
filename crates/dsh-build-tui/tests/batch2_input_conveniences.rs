@@ -318,11 +318,14 @@ fn approval_card_pairs_call_args_preview_by_call_id() {
             },
         }),
     ));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "callId": "call-1", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "call-1", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let card = model
         .blocking_lines()
         .iter()
@@ -338,11 +341,14 @@ fn approval_card_pairs_call_args_preview_by_call_id() {
 
     // 未配对（key 是工具名回退/无该 callId）→ 诚实降级为无预览。
     let mut bare = TimelineModel::new();
-    bare.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "callId": "ghost", "toolName": "bash" }),
-    ));
+    bare.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "ghost", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let card = bare
         .blocking_lines()
         .iter()
@@ -602,17 +608,23 @@ fn approval_resolution_restores_running_title_without_another_alert() {
     use dsh_build_tui::notify::{NotifyEvent, sequence};
     let mut model = TimelineModel::new();
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "id": "r9", "callId": "call-9", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"revision":1, "requestId": "r9", "callId": "call-9", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     model.take_pending_notifications();
-    model.apply(&ev(
-        3,
-        "approval_decided",
-        json!({ "id": "r9", "outcome": "allowed-once" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_decided",
+            json!({"revision":1,"callId":"call-9", "requestId": "r9", "outcome": "allowed-once" }),
+        )
+        .with_control(true),
+    );
     let events = model.take_pending_notifications();
     assert_eq!(events, vec![NotifyEvent::ApprovalResumed]);
     assert_eq!(sequence(&events[0]), "\x1b]2;◐ dsh-build\x07".as_bytes());
@@ -625,11 +637,14 @@ fn approval_arrival_queues_notification_and_display_item_gates_it() {
         model.notifications_enabled(),
         "`notifications` display 项默认开（Grok [ui.notifications] 对齐）"
     );
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "callId": "call-9", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "call-9", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let events = model.take_pending_notifications();
     assert_eq!(
         events,

@@ -1,4 +1,5 @@
-import { withSessionAddress, type PresentationEvent, type RequestBinding, type TuiAction } from '../types.js';
+import { randomUUID } from 'node:crypto';
+import { RESYNC_CONTROL_SEQ, withSessionAddress, type EntryAddress, type JsonValue, type PresentationEvent, type RequestBinding, type TuiAction } from '../types.js';
 import { currentLiveEntryOf, currentSessionIdOf, liveTableOf, type RuntimeState } from './state.js';
 
 /** Check the native callback against the published window, before routing
@@ -29,6 +30,25 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
   return true;
 }
 
+export function bindRequest(owner: EntryAddress, kind: RequestBinding['kind'], callId?: string): RequestBinding {
+  return {
+    sessionId: owner.sessionId, instance: owner.instance, kind,
+    requestId: `${kind === 'approval' ? 'ap' : 'q'}-${randomUUID()}`, revision: 1,
+    ...(callId === undefined ? {} : { callId }),
+  };
+}
+
+export function requestControl(
+  kind: 'approval_request' | 'approval_decided' | 'question' | 'question_settled' | 'plan_review_settled',
+  { sessionId, instance, requestId, revision, callId }: RequestBinding,
+  fields: Record<string, JsonValue>,
+): PresentationEvent {
+  return {
+    seq: RESYNC_CONTROL_SEQ, sessionId, kind, control: true,
+    payload: { ...fields, instance, requestId, revision, ...(callId === undefined ? {} : { callId }) },
+  };
+}
+
 /** A response must name the exact owner, nonce and revision of the live
  * callback or authorized record. A display change alone cannot settle it. */
 export function matchesRequest(request: RequestBinding, action: TuiAction): boolean {
@@ -36,12 +56,12 @@ export function matchesRequest(request: RequestBinding, action: TuiAction): bool
     || request.instance !== action.origin.instance || request.sessionId !== action.origin.sessionId
     || !Number.isSafeInteger(request.revision) || request.revision < 0) return false;
   switch (action.type) {
-    case 'approve': case 'deny': case 'approval-cancel': case 'question-answer': case 'plan-review-decision': {
+    case 'approve': case 'deny': case 'question-answer': case 'plan-review-decision': {
       const kind = action.type === 'question-answer' ? 'question'
         : action.type === 'plan-review-decision' ? 'plan-review' : 'approval';
       if (action.type === 'plan-review-decision' && action.sessionId !== request.sessionId) return false;
       return request.kind === kind && request.requestId === action.requestId && request.revision === action.revision
-        && request.callId === ('approvalKey' in action ? action.approvalKey : undefined);
+        && request.callId === action.approvalKey;
     }
     default: return false;
   }

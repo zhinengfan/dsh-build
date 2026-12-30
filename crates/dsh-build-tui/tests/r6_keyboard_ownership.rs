@@ -753,8 +753,8 @@ fn global_toggles_are_inert_under_an_unparked_blocking_card() {
     model.apply(&PresentationEvent::new(
         1,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
     handle_key(
         &key(KeyCode::Char('t'), KeyModifiers::CONTROL),

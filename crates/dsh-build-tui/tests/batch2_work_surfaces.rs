@@ -801,8 +801,8 @@ fn compressed_approval_keeps_both_decision_rows_visible() {
         model.apply(&PresentationEvent::new(
             6,
             kind::APPROVAL_REQUEST,
-            json!({"toolName": "bash", "callId": "approval-c"}),
-        ));
+            json!({"requestId":"ap-test","revision":1,"toolName": "bash", "callId": "approval-c"}),
+        ).with_control(true));
         let mut textarea = xai_ratatui_textarea::TextArea::new();
         let mut terminal = fullscreen_terminal(FrameBackend::new(80, height));
         render_frame(

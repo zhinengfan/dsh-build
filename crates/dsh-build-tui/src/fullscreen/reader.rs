@@ -1849,7 +1849,9 @@ impl Reader {
             {
                 line.style
             } else if selected {
-                crate::theme::picker_label(true).bg(line.style.bg.unwrap_or(Color::Reset))
+                crate::theme::picker_label(true)
+                    .bg(line.style.bg.unwrap_or(Color::Reset))
+                    .remove_modifier(Modifier::REVERSED | Modifier::DIM)
             } else {
                 Style::default()
             };

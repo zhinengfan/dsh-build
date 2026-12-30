@@ -22,8 +22,8 @@ impl TimelineModel {
     /// True when the current fold is entirely durable-derived and may be
     /// stashed as a warm-switch prefix.
     pub fn is_stashable(&self) -> bool {
-        // A cached prefix cannot restore an interactive request for a later decision.
-        self.presentation.is_stashable() && !self.approvals.iter().any(|a| a.request_id.is_some())
+        // Request controls are kept outside the pure fold.
+        self.presentation.is_stashable()
     }
 
     /// Take the pure folded history for the LRU (Unit 4). Every interactive
@@ -76,6 +76,14 @@ impl TimelineModel {
         self.current_turn = history.timeline_turn;
         self.current_step = history.timeline_step;
         self.presentation.restore_pure_history(history);
+        let calls: Vec<_> = self
+            .approvals
+            .iter()
+            .filter_map(|card| card.binding.call_id.clone())
+            .collect();
+        for call in calls {
+            self.refresh_approval_details(Some(&call));
+        }
     }
 
     /// The watermark of the last durable event this model folded (per the
@@ -124,9 +132,6 @@ impl TimelineModel {
         if ev.is_transient() {
             self.presentation.mark_transient_touched();
         }
-        if ev.kind == kind::QUESTION {
-            self.presentation.break_tool_group();
-        }
         // Known control vocabulary is non-durable even when an older fixture
         // omitted `control: true`. Keep it out of the shared Session Log fold
         // and sequence watermark defensively.
@@ -141,6 +146,7 @@ impl TimelineModel {
                 | kind::INPUT_UNLOCK
                 | kind::DRAFT_RESTORE
                 | kind::QUESTION
+                | kind::QUESTION_SETTLED
                 | kind::PLAN_REVIEW_SETTLED
                 | kind::COMMANDS
                 | kind::SKILLS
@@ -269,8 +275,12 @@ impl TimelineModel {
         // and re-set Running, freezing the status after every turn; inter-turn
         // unknown events did the same. Chunks only drive the live projection.
         let mutation = applied.as_ref().map(|value| &value.mutation);
-        let _handled = self.apply_assistant_family(ev, mutation, render_minimal)
-            || self.apply_session_family(ev, mutation, render_minimal, durable)
+        if ev.kind == kind::TOOL_CALL && !self.approvals.is_empty() {
+            self.refresh_approval_details(ev.payload["callId"].as_str());
+        }
+        let _handled = self.apply_interaction(ev, render_minimal)
+            || self.apply_assistant_family(ev, mutation, render_minimal)
+            || self.apply_session_family(ev, mutation)
             || self.apply_ledger_family(ev, mutation, render_minimal)
             || self.apply_config_family(ev, mutation, render_minimal)
             || self.apply_picker_family(ev, mutation)
@@ -576,21 +586,8 @@ impl TimelineModel {
                     }
                     self.running_tool_ids.clear();
                     self.anonymous_running_tools = 0;
-                    self.approvals.clear();
-                    let replaying_history = self
-                        .brand_replay_through
-                        .is_some_and(|through| ev.seq <= through);
-                    // A live is settled by its provider receipt. On
-                    // rebind the control tier may precede historical turn/end,
-                    // so only clear questions on live turn/end boundaries.
-                    if !replaying_history {
-                        self.questions.retain(|question| question.review.is_some());
-                        // turn/end 是硬生命周期边界——卡片随边界清空，park
-                        // 标志必须一起摘掉，否则跨 turn 泄漏并降级下一张卡。
-                        if self.questions.is_empty() {
-                            self.reset_blocking_park();
-                        }
-                    }
+                    // Only the owning request can withdraw an interaction. History
+                    // replay and a turn boundary may precede its live receipt.
                     if render_minimal {
                         self.frontier_barrier = None;
                     }
@@ -714,73 +711,6 @@ impl TimelineModel {
                 }
                 true
             }
-            Some(PresentationMutation::ApprovalRequest {
-                request_id,
-                tool_name,
-                key,
-                call_id,
-                reason,
-            }) => {
-                if request_id.is_some()
-                    && self.approvals.iter().any(|a| a.request_id == *request_id)
-                {
-                    return true;
-                }
-                if self.approvals.is_empty() && self.questions.is_empty() {
-                    self.reset_blocking_park();
-                }
-                // callId 关联同 callId 工具调用节点
-                // 的 view/args → 参数预览（Rust 侧配对，fullscreen 节点本就
-                // 持久存 call_id+view）。同一配对再取完整原始
-                // 参数，新卡一律从折叠态开始。缺/空/重复 callId 时配对为
-                // None（不猜身份），key 仍按宿主原值回传审批结果。
-                let candidates = self
-                    .presentation
-                    .approval_candidates(call_id.as_deref(), tool_name);
-                let detail = call_id
-                    .as_deref()
-                    .filter(|_| candidates.len() == 1)
-                    .and_then(|id| self.presentation.approval_call_detail(id));
-                let (preview, patch_targets, argument_lines) = match detail {
-                    Some(detail) => (
-                        Some(detail.preview),
-                        detail.patch_targets,
-                        detail
-                            .arguments
-                            .as_deref()
-                            .map(prepare_approval_argument_lines),
-                    ),
-                    None => (None, Vec::new(), None),
-                };
-                self.approvals.push_back(PendingApproval {
-                    request_id: request_id.clone(),
-                    candidates,
-                    key: key.clone(),
-                    tool_name: tool_name.clone(),
-                    reason: reason.clone(),
-                    preview,
-                    patch_targets,
-                    argument_lines,
-                    argument_wrap: None,
-                    expanded: false,
-                    scroll: 0,
-                    view_rows: 0,
-                    scroll_max: 0,
-                    buttons: Vec::new(),
-                    cursor: usize::from(tool_name == "apply_patch"),
-                    hint_shown: true,
-                });
-                // 审批到达 = 通知事件（失焦提醒面）。
-                self.notify_pending
-                    .push(crate::notify::NotifyEvent::ApprovalArrived {
-                        tool: tool_name.clone(),
-                    });
-                if render_minimal {
-                    self.block_frontier();
-                }
-                self.status = AgentStatus::WaitingApproval;
-                true
-            }
             Some(PresentationMutation::Retry {
                 failure,
                 attempt,
@@ -814,44 +744,6 @@ impl TimelineModel {
     ) -> bool {
         let _ = ev;
         match mutation {
-            Some(PresentationMutation::ApprovalDecided {
-                request_id: Some(request_id),
-                outcome,
-            }) => {
-                let Some(index) = self
-                    .approvals
-                    .iter()
-                    .position(|a| a.request_id.as_ref() == Some(request_id))
-                else {
-                    return true;
-                };
-                let approval = self.approvals.remove(index).unwrap();
-                if outcome != "allowed-once" {
-                    self.presentation
-                        .stop_approval_activity(&approval.candidates);
-                }
-                if render_minimal {
-                    self.queue_commit(PendingCommit::Marker(format!(
-                        "? approval · {} · {}",
-                        approval.tool_name, outcome
-                    )));
-                }
-                if index == 0 && self.questions.is_empty() {
-                    self.reset_blocking_park();
-                }
-                if self.has_pending_approval() {
-                    return true;
-                }
-                if render_minimal {
-                    self.release_frontier_if_unblocked();
-                }
-                if self.status == AgentStatus::WaitingApproval {
-                    self.status = AgentStatus::Running;
-                    self.notify_pending
-                        .push(crate::notify::NotifyEvent::ApprovalResumed);
-                }
-                true
-            }
             Some(PresentationMutation::SessionMeta) => {
                 // Meta envelope events do not change agent status.
                 true

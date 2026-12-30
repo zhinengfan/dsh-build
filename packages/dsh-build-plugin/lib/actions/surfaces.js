@@ -5,7 +5,7 @@ import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js
 import { liveTableOf, currentLiveEntryOf } from '../runtime/state.js';
 import { buildResyncEvent, requestQuit } from '../pickers.js';
 import { handleTuiFatal, requestHangup } from '../runtime/teardown.js';
-import { pushControlNew } from '../runtime/window-control.js';
+import { acceptsNativeAction, pushControlNew } from '../runtime/window-control.js';
 import { claimSubmission } from '../runtime/submission-receipt.js';
 import { runInlineShell } from '../runtime/inline-shell.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
@@ -109,62 +109,23 @@ export function handleConfirmationAction(state, logger, action) {
     switch (action.type) {
         case 'approve':
         case 'deny':
-        case 'approval-cancel': {
-            // the user answered the pending approval node (allowed-once /
-            // rejected), or cancelled the request (approval-cancel → DSH
-            // 'cancelled': the tool is denied with an approval-cancelled reason
-            // while the turn itself keeps going — grok permission-prompt Ctrl+C).
-            const outcome = action.type === 'approve'
-                ? 'allowed-once'
-                : action.type === 'deny'
-                    ? 'rejected'
-                    : 'cancelled';
-            const token = deliveryToken(state);
-            if (!deliveryAllowed(state, token)) {
-                logger.warn(`[dsh-build-tui] approval ${action.type} dropped: generation no longer current`);
-                break;
-            }
-            // （审批归属）：应答按**当前投影会话**的桥执行 —— 切走后
-            // stale UI 提交的异会话 answer 打空（桥内查无此 key → false，零
-            // settle、零副作用；后台会话的待审批只能在其重新成为当前窗口时被
-            // 应答，归属合同）。活会话表无登记（旧夹具/降级组合）时按平面
-            // 镜像折算，行为与既有完全等价。
-            const entry = currentLiveEntryOf(state);
-            const decided = entry?.approvalAnswerer?.decide(action.approvalKey, outcome) ?? false;
-            logger.info(`[dsh-build-tui] approval ${action.type} (${action.approvalKey}) decided=${decided}`);
-            break;
-        }
-        case 'plan-review-decision': {
-            const window = state.deliveredWindow;
-            const token = deliveryToken(state);
-            if (window?.sessionId === action.sessionId && window.generation === action.generation
-                && token.entry?.sessionId === action.sessionId && deliveryAllowed(state, token)) {
-                token.entry.questionBridge?.decidePlan(action.requestId, action.value, action.text, action.approvalKey);
-            }
-            break;
-        }
+        case 'plan-review-decision':
         case 'question-answer': {
-            // the user answered the pending Ask-User-Question.
-            // generation delivery guard (final delivery boundary): a transition
-            // that committed between the question and this answer must not route
-            // the answer into the new binding.
             const token = deliveryToken(state);
-            if (!deliveryAllowed(state, token)) {
-                logger.warn(`[dsh-build-tui] question-answer dropped: generation no longer current`);
-                break;
-            }
-            // （提问归属）：同审批 —— 按当前投影会话的桥执行；异会话
-            // answer fail-closed（requestId 进程唯一 + 桥内查无即拒，不 settle
-            // 任何后台表项）。
-            const entry = currentLiveEntryOf(state);
-            const answered = entry?.questionBridge?.answer(action.requestId, action.answers) ?? false;
-            logger.info(`[dsh-build-tui] question-answer ${action.requestId} answered=${answered}`);
-            break;
+            if (!acceptsNativeAction(state, action) || !deliveryAllowed(state, token))
+                return true;
+            if (action.type === 'plan-review-decision' && action.generation !== token.window?.generation)
+                return true;
+            const handled = action.type === 'approve' || action.type === 'deny'
+                ? token.entry?.approvalAnswerer?.decide(action)
+                : token.entry?.questionBridge?.respond(action);
+            if (!handled)
+                logger.debug('[dsh-build-tui] ignored stale or invalid interaction');
+            return true;
         }
         default:
             return false;
     }
-    return true;
 }
 export function handleResyncAction(state, action) {
     switch (action.type) {

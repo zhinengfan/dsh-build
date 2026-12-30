@@ -1068,30 +1068,13 @@ impl PresentationModel {
         }
     }
 
-    pub(crate) fn stop_approval_activity(&mut self, candidates: &[u64]) {
-        for &id in candidates {
-            if let Some(track) = self
-                .node_mut(id)
-                .and_then(|node| node.execution.as_deref_mut())
-            {
-                track.approval_stopped = true;
-            }
+    pub(crate) fn stop_approval_activity(&mut self, id: u64) {
+        if let Some(track) = self
+            .node_mut(id)
+            .and_then(|node| node.execution.as_deref_mut())
+        {
+            track.approval_stopped = true;
         }
-    }
-
-    pub(crate) fn approval_candidates(&self, call_id: Option<&str>, tool: &str) -> Vec<u64> {
-        self.unsettled_tools
-            .iter()
-            .copied()
-            .filter(|&id| {
-                self.source_node(id).is_some_and(|node| {
-                    node.settled_tool_name.as_deref() == Some(tool)
-                        && call_id.is_none_or(|call| node.call_id.as_deref() == Some(call))
-                        && !node.shadowed
-                        && !node.settled
-                })
-            })
-            .collect()
     }
 
     /// 审批参数预览配对——按 callId 找同 callId 的
@@ -1104,7 +1087,11 @@ impl PresentationModel {
     /// 同 callId 的工具节点才算配对；空 callId、缺 callId 或重复 callId
     /// 一律返回 None——审批卡诚实降级为无预览、无展开入口，绝不把另一个
     /// 调用的参数展示给当前审批。
-    pub(crate) fn approval_call_detail(&self, call_id: &str) -> Option<ApprovalCallDetail> {
+    pub(crate) fn approval_call_detail(
+        &self,
+        call_id: &str,
+        tool: &str,
+    ) -> Option<ApprovalCallDetail> {
         if call_id.trim().is_empty() {
             return None;
         }
@@ -1112,10 +1099,14 @@ impl PresentationModel {
             node.kind == FullscreenNodeKind::Tool && node.call_id.as_deref() == Some(call_id)
         });
         let node = matches.next()?;
-        if matches.next().is_some() {
+        if matches.next().is_some()
+            || node.settled
+            || node.shadowed
+            || node.settled_tool_name.as_deref() != Some(tool)
+        {
             return None;
         }
-        if node.settled_tool_name.as_deref() == Some("apply_patch")
+        if tool == "apply_patch"
             && let Some(plan) = node
                 .view
                 .as_ref()
@@ -1182,12 +1173,19 @@ impl PresentationModel {
                 raw.push_str(&serde_json::to_string_pretty(object).ok()?);
             }
             return Some(ApprovalCallDetail {
+                node_id: node.id,
                 preview,
                 patch_targets: targets,
                 arguments: Some(raw),
             });
         }
-        let mut preview = vec![node.title.to_string()];
+        let command = node
+            .raw_arguments
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|args| args["command"].as_str().map(str::to_owned))
+            .filter(|value| !value.trim().is_empty());
+        let mut preview = vec![command.unwrap_or_else(|| node.title.to_string())];
         if let Some(description) = node
             .view
             .as_ref()
@@ -1198,6 +1196,7 @@ impl PresentationModel {
             preview.push(description.to_string());
         }
         Some(ApprovalCallDetail {
+            node_id: node.id,
             preview,
             patch_targets: Vec::new(),
             arguments: node

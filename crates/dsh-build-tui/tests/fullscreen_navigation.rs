@@ -145,7 +145,7 @@ fn paste_and_modified_enter_only_mutate_the_active_composer() {
         &ev(
             u32::MAX,
             "question",
-            json!({ "requestId": "paste-q", "questions": [{ "id": "x", "question": "Continue?" }] }),
+            json!({ "revision":1,"phase":"blocking","requestId": "paste-q", "questions": [{ "id": "x", "question": "Continue?" }] }),
         )
         .with_control(true),
     );
@@ -361,7 +361,7 @@ fn command_completion_and_blocking_question_precede_fullscreen_navigation() {
         &ev(
             u32::MAX,
             "question",
-            json!({ "requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
+            json!({ "revision":1,"phase":"blocking","requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
         )
         .with_control(true),
     );
@@ -377,6 +377,18 @@ fn command_completion_and_blocking_question_precede_fullscreen_navigation() {
     assert!(shared.sink.lock().unwrap().drain().is_empty());
     handle_key(&key(KeyCode::Char('y')), &shared, &mut textarea, &mut model);
     assert_eq!(textarea.text(), "/minimal");
+    handle_key(&key(KeyCode::Enter), &shared, &mut textarea, &mut model);
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+    handle_key(
+        &KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        ),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
     handle_key(&key(KeyCode::Enter), &shared, &mut textarea, &mut model);
     assert!(
         shared
@@ -397,7 +409,7 @@ fn fullscreen_blocking_surface_shows_the_current_multi_item_question() {
             u32::MAX,
             "question",
             json!({
-                "requestId": "multi",
+                "revision":1,"phase":"blocking","requestId": "multi",
                 "questions": [
                     { "id": "first", "question": "First?", "options": [{ "label": "yes" }] },
                     { "id": "second", "header": "Current", "question": "Second?", "detail": "important detail", "options": [{ "label": "continue", "description": "safe path" }] }
@@ -527,7 +539,7 @@ fn mouse_respects_blocking_viewer_completion_and_rendered_timeline_rect() {
         &ev(
             u32::MAX,
             "question",
-            json!({ "requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
+            json!({ "revision":1,"phase":"blocking","requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
         )
         .with_control(true),
     );
@@ -546,8 +558,8 @@ fn mouse_respects_blocking_viewer_completion_and_rendered_timeline_rect() {
     approval.apply(&ev(
         20,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-approval" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-approval" }),
+    ).with_control(true));
     assert!(approval.handle_fullscreen_mouse(scroll_up));
     assert!(approval.fullscreen().follow());
 

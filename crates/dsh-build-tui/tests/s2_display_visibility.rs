@@ -304,8 +304,8 @@ fn s2_errors_and_approvals_stay_reachable_with_every_item_off() {
     model.apply(&ev(
         3,
         "approval_request",
-        json!({ "callId": "c1", "toolName": "bash", "reason": "needs approval" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "callId": "c1", "toolName": "bash", "reason": "needs approval" }),
+    ).with_control(true));
     let text = rows_text(&mut model);
     assert!(!text.contains("路由"), "route remains gated off: {text}");
     assert!(text.contains("✗"), "error stays visible: {text}");

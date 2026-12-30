@@ -264,16 +264,8 @@ pub(crate) fn compute_live_height(
     let mut tail_rows = 1usize; // placeholder row when nothing is live
     if let Some(rows) = model.plan_review_rows(width) {
         tail_rows = rows;
-    } else if model
-        .approvals
-        .front()
-        .is_some_and(|approval| approval.expanded)
-    {
-        // The expanded card is windowed to the live viewport; asking for the
-        // full height keeps the largest usable reading area without wrapping
-        // the complete argument payload just to measure it. The renderer
-        // windows the card and the key handler scrolls its cached rows.
-        tail_rows = term_height.max(1) as usize;
+    } else if model.has_pending_approval() && !model.blocking_parked() {
+        tail_rows = model.blocking_row_count(width, textarea.text().is_empty());
     } else {
         let tail = model.live_tail_with_width(width, textarea.text().trim().is_empty());
         if !tail.is_empty() {

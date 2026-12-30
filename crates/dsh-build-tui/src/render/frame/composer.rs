@@ -93,9 +93,9 @@ pub(super) fn paint_composer_block(
     let mut inline_badge_w = 0u16;
     let mut inline_parked_rect = None;
     if single_line_44x7 {
-        if model.blocking_parked && model.has_pending_approval() {
-            let badge = tr(k::PARKED_APPROVAL_PILL_SHORT);
-            let bw = UnicodeWidthStr::width(badge) as u16;
+        if model.approval_parked && !model.question_focused() {
+            let badge = tw!(k::PARKED_APPROVAL_PILL_SHORT, "n" => model.approvals.len());
+            let bw = UnicodeWidthStr::width(badge.as_str()) as u16;
             if inner.width > hpad * 2 + COMPOSER_PROMPT_COLS + bw + 2 {
                 let bx = inner.x.saturating_add(hpad);
                 frame.buffer_mut().set_string(
@@ -176,14 +176,23 @@ pub(super) fn paint_composer_block(
     if textarea.text().is_empty() {
         let placeholder = if model.card_keyboard() {
             tr(k::CARD_ACTIVE)
-        } else if model.blocking_parked
+        } else if model.blocking_parked()
             && (model.has_pending_approval() || !model.questions.is_empty())
         {
             tr(k::CARD_PARKED)
         } else if model.queue_editing().is_none() && model.has_draft_stash() {
             tr(k::COMPOSER_STASH_PLACEHOLDER)
         } else if model.agent_busy() && !model.foreground_shell_running() {
-            tr(k::COMPOSER_BUSY_PLACEHOLDER)
+            let hint = chrome::fitted_hint(
+                ta.width,
+                k::COMPOSER_BUSY_PLACEHOLDER,
+                k::COMPOSER_BUSY_PLACEHOLDER_SHORT,
+            );
+            if UnicodeWidthStr::width(hint) <= usize::from(ta.width) {
+                hint
+            } else {
+                tr(k::COMPOSER_PLACEHOLDER)
+            }
         } else {
             tr(k::COMPOSER_PLACEHOLDER)
         };
@@ -324,19 +333,15 @@ pub(super) fn paint_composer_block(
     let mut left_spans: Vec<Span<'static>> = Vec::new();
     let mut left_w = 0usize;
     let mut parked_pill_rect = inline_parked_rect;
-    if block_area.height >= 3 && row_w > 0 && model.blocking_parked && model.has_pending_approval()
-    {
-        let full = tr(k::PARKED_APPROVAL_PILL);
-        let short = tr(k::PARKED_APPROVAL_PILL_SHORT);
-        let pill = if base_area.height > 8
-            && block_area.width > 44
-            && UnicodeWidthStr::width(full) <= row_w
-        {
+    if block_area.height >= 3 && row_w > 0 && model.approval_parked && !model.question_focused() {
+        let full = tw!(k::PARKED_APPROVAL_PILL, "n" => model.approvals.len());
+        let short = tw!(k::PARKED_APPROVAL_PILL_SHORT, "n" => model.approvals.len());
+        let pill = if base_area.height > 8 && UnicodeWidthStr::width(full.as_str()) <= row_w {
             full
         } else {
             short
         };
-        let w = UnicodeWidthStr::width(pill);
+        let w = UnicodeWidthStr::width(pill.as_str());
         if w <= row_w {
             let px = block_area.x + pad as u16;
             parked_pill_rect = Some(Rect::new(px, bottom_y, w as u16, 1));
@@ -422,8 +427,8 @@ pub(super) fn declare_workspace(
     };
     let approval = model
         .approvals
-        .front()
-        .filter(|_| surface == UiSurface::Card && model.questions.is_empty());
+        .get(model.approval_focus)
+        .filter(|_| surface == UiSurface::Card && !model.question_focused());
     let team = model.team_panel.as_ref().filter(|team| !team.is_open());
     model
         .sheet
@@ -437,11 +442,8 @@ pub(super) fn declare_workspace(
             }
             if let Some(card) = approval {
                 for (i, (rect, key)) in card.buttons.iter().enumerate() {
-                    UiLeaf::click(UiIntent::Approval(card.key.clone(), *key)).declare(
-                        ctx,
-                        format!("approval-{i}"),
-                        *rect,
-                    );
+                    UiLeaf::click(UiIntent::Approval(card.binding.request_id.clone(), *key))
+                        .declare(ctx, format!("approval-{i}"), *rect);
                 }
             }
             if let Some(rect) = parked_pill_rect {

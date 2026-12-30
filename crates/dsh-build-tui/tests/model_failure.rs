@@ -267,27 +267,45 @@ fn resync_replays_from_the_model_watermark_without_repeating_committed_prefix() 
 }
 
 #[test]
-fn failed_turn_clears_stale_interaction_prompts() {
+fn failed_turn_is_distinct_from_the_two_request_withdrawals() {
     let mut model = TimelineModel::new();
     model.apply(&ev(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "reason": "needs approval" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "reason": "needs approval" }),
+    ).with_control(true));
     model.apply(&ev(
         2,
         "question",
         json!({
-            "requestId": "q1",
+            "revision":1,"phase":"blocking","requestId": "q1",
             "questions": [{ "id": "kind", "question": "Which?", "options": [{ "label": "one" }] }]
         }),
-    ));
+    ).with_control(true));
     model.apply(&ev(
         3,
         "turn",
         json!({ "turn": 1, "reason": { "kind": "aborted", "reason": "user" } }),
     ));
     assert!(!model.agent_busy());
+    assert!(model.has_pending_approval() && model.has_pending_questions());
+    model.apply(
+        &ev(
+            u32::MAX,
+            "approval_decided",
+            json!({"requestId":"ap-test","revision":1,"outcome":"cancelled"}),
+        )
+        .with_control(true),
+    );
+    assert!(model.has_pending_questions() && !model.has_pending_approval());
+    model.apply(
+        &ev(
+            u32::MAX,
+            "question_settled",
+            json!({"requestId":"q1","revision":1,"outcome":"interrupted"}),
+        )
+        .with_control(true),
+    );
     assert!(
         model.live_tail().is_empty(),
         "approval/question prompts are gone"

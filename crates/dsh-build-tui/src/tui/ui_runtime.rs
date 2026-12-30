@@ -8,7 +8,7 @@ use ratcn::runtime::{
 use std::time::{Duration, Instant};
 
 // Press-only terminals can wait 500–660 ms before the first repeat.
-const LEGACY_ENTER_QUIET: Duration = Duration::from_secs(1);
+const LEGACY_KEY_QUIET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub(crate) enum UiIntent {
@@ -84,8 +84,9 @@ pub(crate) struct UiRuntime {
     pub(crate) composer_needs_release: bool,
     pub(super) transition_key: Option<(KeyCode, Instant)>,
     reports_enter_release: bool,
-    ignored_enter: bool,
-    pub(crate) last_question_click: Option<(u16, u16, std::time::Instant)>,
+    guard_card_char: bool,
+    ignored_press: bool,
+    pub(crate) last_card_click: Option<(u16, u16, std::time::Instant)>,
     pub(crate) tree: Ratcn<UiInput, UiIntent>,
 }
 
@@ -203,12 +204,29 @@ impl UiRuntime {
 
     pub(super) fn guard_transition(&mut self, code: KeyCode) {
         self.transition_key = Some((code, Instant::now()));
-        self.ignored_enter = false;
+        self.ignored_press = false;
+        self.guard_card_char = false;
+    }
+
+    // A legacy PTY sends another Press, even when the user is still holding
+    // the digit that answered the previous card. Other pages keep their own
+    // key semantics, and a release always allows the next deliberate press.
+    pub(super) fn guard_card_transition(&mut self, code: KeyCode) {
+        self.guard_transition(code);
+        self.guard_card_char = matches!(code, KeyCode::Char(_));
+    }
+
+    pub(crate) fn card_quiet_hint(&self) -> bool {
+        self.guard_card_char
+            && self.ignored_press
+            && self
+                .transition_key
+                .is_some_and(|(_, at)| at.elapsed() < LEGACY_KEY_QUIET)
     }
 
     pub(crate) fn enter_quiet_hint(&self) -> bool {
-        self.ignored_enter
-            && matches!(self.transition_key, Some((KeyCode::Enter, at)) if at.elapsed() < LEGACY_ENTER_QUIET)
+        self.ignored_press
+            && matches!(self.transition_key, Some((KeyCode::Enter, at)) if at.elapsed() < LEGACY_KEY_QUIET)
     }
 
     // Ratcn drops releases. Observe Enter itself before dispatch, since a
@@ -232,16 +250,19 @@ impl UiRuntime {
                 KeyCode::Enter => {
                     self.reports_enter_release
                         || key.kind == KeyEventKind::Repeat
-                        || at.elapsed() < LEGACY_ENTER_QUIET
+                        || at.elapsed() < LEGACY_KEY_QUIET
                 }
-                _ => key.kind == KeyEventKind::Repeat && key.modifiers.is_empty(),
+                _ => {
+                    key.modifiers.is_empty()
+                        && (key.kind == KeyEventKind::Repeat
+                            || (self.guard_card_char && at.elapsed() < LEGACY_KEY_QUIET))
+                }
             };
         // Restart the quiet period on every repeat so a long hold cannot leak.
         self.transition_key = repeated.then(|| (code, Instant::now()));
-        self.ignored_enter = repeated
-            && code == KeyCode::Enter
+        self.ignored_press = repeated
             && key.kind == KeyEventKind::Press
-            && !self.reports_enter_release;
+            && (self.guard_card_char || (code == KeyCode::Enter && !self.reports_enter_release));
         repeated
     }
 

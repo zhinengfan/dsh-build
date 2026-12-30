@@ -219,17 +219,8 @@ pub(super) fn handle_parked_return_chord(
             modifiers,
             ..
         } if (modifiers.is_empty() || modifiers == KeyModifiers::SHIFT)
-            && model.blocking_parked =>
+            && model.blocking_parked() =>
         {
-            model.unpark_blocking_card();
-            model.dirty = true;
-        }
-        KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::CONTROL,
-            kind: KeyEventKind::Press,
-            ..
-        } if model.blocking_parked && model.has_pending_approval() => {
             model.unpark_blocking_card();
             model.dirty = true;
         }
@@ -270,7 +261,7 @@ pub(super) fn handoff_tab_to_visible_queue(
         || model.menu.is_some()
         || model.shell_menu.is_some()
         || model.file_reference_open()
-        || model.blocking_parked
+        || model.blocking_parked()
         || model.has_pending_approval()
         || !model.questions.is_empty()
     {

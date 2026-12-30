@@ -345,7 +345,7 @@ pub(super) fn handle_composer_escape_ladders(
                 panel.request_leave();
                 return KeyDisposition::Consumed;
             }
-            if !model.cancelling && (model.agent_busy() || model.blocking_parked) {
+            if !model.cancelling && (model.agent_busy() || model.waiting_for_user()) {
                 model.rewind_esc_armed = None;
                 let mut action = TuiAction::cancel();
                 action.session_id = model.session_id().map(str::to_owned);
@@ -354,7 +354,7 @@ pub(super) fn handle_composer_escape_ladders(
                 model.dirty = true;
             } else if !model.is_side_pane
                 && !model.agent_busy()
-                && !model.blocking_parked
+                && !model.waiting_for_user()
                 && !model.cancelling
                 && textarea.text().is_empty()
                 && !model.input_lock_alive()

@@ -17,7 +17,7 @@ impl TimelineModel {
     /// (spec §3g① 不抢焦点、不夺键).
     pub fn queue_has_keyboard(&self) -> bool {
         self.submission_queue.has_keyboard()
-            && !self.blocking_parked
+            && !self.blocking_parked()
             && !self.file_reference_open()
             && self.menu.is_none()
             && self.shell_menu.is_none()
@@ -26,7 +26,7 @@ impl TimelineModel {
     }
 
     pub fn can_open_queue(&self) -> bool {
-        !self.blocking_parked
+        !self.blocking_parked()
             && !self.file_reference_open()
             && self.menu.is_none()
             && self.shell_menu.is_none()
@@ -61,7 +61,7 @@ impl TimelineModel {
     pub(crate) fn queue_mouse_enabled(&self) -> bool {
         self.queue_editing.is_none()
             && self.presentation.viewer().is_none()
-            && !self.blocking_parked
+            && !self.blocking_parked()
             && self.questions.is_empty()
             && self.approvals.is_empty()
             && self.submission_queue.is_open()

@@ -201,24 +201,14 @@ pub(crate) fn render_live_tail(
     if rect.height == 0 {
         return;
     }
-    if model.has_pending_questions() {
+    if model.question_focused() && model.blocking_card_visible() {
         let lines =
             model.bounded_blocking_lines(rect.width as usize, rect.height as usize, draft_empty);
         frame.render_widget(Paragraph::new(lines), rect);
         return;
     }
-    // an expanded approval body is read through the same bounded
-    // card window as Fullscreen. The generic live tail below deliberately
-    // follows its newest rows, which would make a long argument's head
-    // unreachable in Minimal; the window pins the decisions and exposes the
-    // head/tail range + scroll keys instead. Collapsed cards keep the normal
-    // tail (the small preview is readable where it is). Bottom-align the
-    // window because the live region may be taller than the card.
-    let expanded_approval = model
-        .approvals
-        .front()
-        .is_some_and(|approval| approval.expanded);
-    if expanded_approval {
+    // The same bounded card keeps identity and decisions visible in both modes.
+    if model.has_pending_approval() && !model.blocking_parked() {
         let height = rect.height as usize;
         let lines = model.bounded_blocking_lines(rect.width as usize, height, draft_empty);
         let pad = height.saturating_sub(lines.len());

@@ -1,4 +1,5 @@
-import { withSessionAddress } from '../types.js';
+import { randomUUID } from 'node:crypto';
+import { RESYNC_CONTROL_SEQ, withSessionAddress } from '../types.js';
 import { currentLiveEntryOf, currentSessionIdOf, liveTableOf } from './state.js';
 /** Check the native callback against the published window, before routing
  * sessionId (which can instead be the target of a picker or member action). */
@@ -35,6 +36,19 @@ export function acceptsNativeAction(state, action) {
     }
     return true;
 }
+export function bindRequest(owner, kind, callId) {
+    return {
+        sessionId: owner.sessionId, instance: owner.instance, kind,
+        requestId: `${kind === 'approval' ? 'ap' : 'q'}-${randomUUID()}`, revision: 1,
+        ...(callId === undefined ? {} : { callId }),
+    };
+}
+export function requestControl(kind, { sessionId, instance, requestId, revision, callId }, fields) {
+    return {
+        seq: RESYNC_CONTROL_SEQ, sessionId, kind, control: true,
+        payload: { ...fields, instance, requestId, revision, ...(callId === undefined ? {} : { callId }) },
+    };
+}
 /** A response must name the exact owner, nonce and revision of the live
  * callback or authorized record. A display change alone cannot settle it. */
 export function matchesRequest(request, action) {
@@ -45,7 +59,6 @@ export function matchesRequest(request, action) {
     switch (action.type) {
         case 'approve':
         case 'deny':
-        case 'approval-cancel':
         case 'question-answer':
         case 'plan-review-decision': {
             const kind = action.type === 'question-answer' ? 'question'
@@ -53,7 +66,7 @@ export function matchesRequest(request, action) {
             if (action.type === 'plan-review-decision' && action.sessionId !== request.sessionId)
                 return false;
             return request.kind === kind && request.requestId === action.requestId && request.revision === action.revision
-                && request.callId === ('approvalKey' in action ? action.approvalKey : undefined);
+                && request.callId === action.approvalKey;
         }
         default: return false;
     }

@@ -251,14 +251,13 @@ fn a_warm_switch_back_hits_with_monotonic_generations_and_equals_a_cold_fold() {
     assert_eq!(model.session_id(), Some("session-a"));
     assert_eq!(model.history_watermark(), Some(base_end));
 
-    // A live-only card on A (same seq: a durable live event that does not move
-    // the log watermark) must not travel with the cached history.
+    // A live-only card on A must not travel with the cached history.
     model.apply(&ev(
         base_end,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "live-a", "reason": "run tests" }),
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "live-a", "reason": "run tests" }),
         "session-a",
-    ));
+    ).with_control(true));
     assert!(model.blocking_card_visible(), "A has a live approval card");
 
     // Switch to B under generation 2. This MUST stash A even though the global

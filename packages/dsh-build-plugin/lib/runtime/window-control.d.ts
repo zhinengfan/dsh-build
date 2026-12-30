@@ -1,8 +1,10 @@
-import { type PresentationEvent, type RequestBinding, type TuiAction } from '../types.js';
+import { type EntryAddress, type JsonValue, type PresentationEvent, type RequestBinding, type TuiAction } from '../types.js';
 import { type RuntimeState } from './state.js';
 /** Check the native callback against the published window, before routing
  * sessionId (which can instead be the target of a picker or member action). */
 export declare function acceptsNativeAction(state: RuntimeState, action: TuiAction): boolean;
+export declare function bindRequest(owner: EntryAddress, kind: RequestBinding['kind'], callId?: string): RequestBinding;
+export declare function requestControl(kind: 'approval_request' | 'approval_decided' | 'question' | 'question_settled' | 'plan_review_settled', { sessionId, instance, requestId, revision, callId }: RequestBinding, fields: Record<string, JsonValue>): PresentationEvent;
 /** A response must name the exact owner, nonce and revision of the live
  * callback or authorized record. A display change alone cannot settle it. */
 export declare function matchesRequest(request: RequestBinding, action: TuiAction): boolean;

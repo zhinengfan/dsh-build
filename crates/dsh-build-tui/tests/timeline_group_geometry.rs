@@ -565,11 +565,15 @@ fn only_the_live_member_moves_and_retry_stops_the_thought() {
         kind::TOOL_CALL,
         json!({"callId":"writer","name":"write"}),
     ));
-    model.apply(&ev(
-        5,
-        kind::APPROVAL_REQUEST,
-        json!({"id":"r","callId":"writer","toolName":"write"}),
-    ));
+    model.apply(
+        &ev(
+            5,
+            kind::APPROVAL_REQUEST,
+            json!({"revision":1,"requestId":"r","callId":"writer","toolName":"write"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     let frame = render(&mut model, 100, 28);
     let row = &frame.rows[frame.find_row("Read ×")];
     assert!(!row.contains("Approve") && !row.contains('▸'), "{row}");
@@ -580,11 +584,15 @@ fn only_the_live_member_moves_and_retry_stops_the_thought() {
     ));
     let frame = render(&mut model, 100, 28);
     assert!(frame.rows[frame.find_row("Read ×")].contains('▸'));
-    model.apply(&ev(
-        7,
-        kind::APPROVAL_DECIDED,
-        json!({"id":"r","outcome":"allowed-once"}),
-    ));
+    model.apply(
+        &ev(
+            7,
+            kind::APPROVAL_DECIDED,
+            json!({"revision":1,"callId":"writer","requestId":"r","outcome":"allowed-once"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     model.apply(&ev(
         8,
         kind::TOOL_RESULT,
@@ -661,11 +669,15 @@ fn decisions_follow_request_ids_while_keys_follow_the_front_card() {
     setup(&mut m);
     for (seq, id) in [(3, "a"), (5, "b"), (7, "c")] {
         m.apply(&read_call(seq, id));
-        m.apply(&ev(
-            seq + 1,
-            kind::APPROVAL_REQUEST,
-            json!({"id":format!("req-{id}"),"toolName":"read","callId":id}),
-        ));
+        m.apply(
+            &ev(
+                seq + 1,
+                kind::APPROVAL_REQUEST,
+                json!({"revision":1,"requestId":format!("req-{id}"),"toolName":"read","callId":id}),
+            )
+            .with_control(true)
+            .with_session_address("group-geometry"),
+        );
     }
     let row = group(&mut m, 80, "Read ×");
     assert!(row.contains("▸") && row.contains("Approve"), "{row}");
@@ -675,27 +687,50 @@ fn decisions_follow_request_ids_while_keys_follow_the_front_card() {
         (10, json!("unknown")),
         (11, json!(null)),
     ] {
-        m.apply(&ev(
-            seq,
-            kind::APPROVAL_DECIDED,
-            json!({"id":id,"outcome":"cancelled"}),
-        ));
+        m.apply(
+            &ev(
+                seq,
+                kind::APPROVAL_DECIDED,
+                json!({"revision":1,"callId":"b","requestId":id,"outcome":"cancelled"}),
+            )
+            .with_control(true)
+            .with_session_address("group-geometry"),
+        );
         assert!(m.blocking_parked());
     }
-    m.apply(&ev(
-        12,
-        kind::APPROVAL_DECIDED,
-        json!({"id":"req-a","outcome":"rejected"}),
-    ));
-    assert!(!m.blocking_parked());
+    m.apply(
+        &ev(
+            12,
+            kind::APPROVAL_DECIDED,
+            json!({"revision":1,"callId":"a","requestId":"req-a","outcome":"rejected"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
+    assert!(
+        m.blocking_parked(),
+        "settling one parked card leaves the group parked"
+    );
+    let shared = dsh_build_tui::tui::SharedState::new();
+    let mut editor = xai_ratatui_textarea::TextArea::new();
+    dsh_build_tui::tui::handle_key(
+        &crossterm::event::KeyEvent::new(Tab, crossterm::event::KeyModifiers::NONE),
+        &shared,
+        &mut editor,
+        &mut m,
+    );
     assert_eq!(approval_key(&mut m, Enter).as_deref(), Some("c"));
     let row = group(&mut m, 80, "Read ×");
     assert!(row.contains("▸") && !row.contains("Approve"), "{row}");
-    m.apply(&ev(
-        13,
-        kind::APPROVAL_DECIDED,
-        json!({"id":"req-c","outcome":"allowed-once"}),
-    ));
+    m.apply(
+        &ev(
+            13,
+            kind::APPROVAL_DECIDED,
+            json!({"revision":1,"callId":"c","requestId":"req-c","outcome":"allowed-once"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     assert!(!m.has_pending_approval());
     assert!(!group(&mut m, 80, "Read ×").contains("▸"));
     m.apply(&ev(
@@ -715,14 +750,21 @@ fn missing_or_repeated_call_identity_never_marks_an_unrelated_tool() {
         setup(&mut m);
         m.apply(&read_call(3, "a"));
         m.apply(&read_call(4, "a"));
-        m.apply(&ev(
-            5,
-            kind::APPROVAL_REQUEST,
-            json!({"id":"first","toolName":"read","callId":call}),
-        ));
+        m.apply(
+            &ev(
+                5,
+                kind::APPROVAL_REQUEST,
+                json!({"revision":1,"requestId":"first","toolName":"read","callId":call}),
+            )
+            .with_control(true)
+            .with_session_address("group-geometry"),
+        );
         approval_key(&mut m, Esc);
         let row = group(&mut m, 80, "Read ×");
-        assert!(row.contains("▸") && !row.contains("Approve"), "{row}");
+        assert!(
+            !row.contains("Approve"),
+            "ambiguous requests cannot mark a tool: {row}"
+        );
         m.apply(&ev(
             6,
             kind::TOOL_CALL,
@@ -747,14 +789,18 @@ fn expanded_default_reserves_space_for_the_live_tool_status() {
         let row = group(&mut m, width, "a.rs");
         assert!(row.contains("running"), "{row}");
     }
-    m.apply(&ev(
-        4,
-        kind::APPROVAL_REQUEST,
-        json!({"id":"req","toolName":"read"}),
-    ));
+    m.apply(
+        &ev(
+            4,
+            kind::APPROVAL_REQUEST,
+            json!({"revision":1,"requestId":"req","toolName":"read"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     approval_key(&mut m, Esc);
     let row = group(&mut m, 44, "a.rs");
-    assert!(row.contains("Approve") && !row.contains("running"), "{row}");
+    assert!(row.contains("running") && !row.contains("Approve"), "{row}");
 }
 
 #[test]
@@ -794,30 +840,59 @@ fn duplicate_bridge_keys_do_not_answer_another_request() {
         let mut model = TimelineModel::new();
         setup(&mut model);
         for (seq, id) in [(3, "first"), (4, "second")] {
-            model.apply(&ev(
-                seq,
-                kind::APPROVAL_REQUEST,
-                json!({"toolName":"read","id":id,"callId":call}),
-            ));
+            model.apply(
+                &ev(
+                    seq,
+                    kind::APPROVAL_REQUEST,
+                    json!({"revision":1,"toolName":"read","requestId":id,"callId":call}),
+                )
+                .with_control(true)
+                .with_session_address("group-geometry"),
+            );
         }
-        assert!(!model.is_stashable());
-        for key in [Enter, Char(' '), Char('1'), Char('2')] {
-            assert_eq!(approval_key(&mut model, key), None);
+        assert!(model.is_stashable(), "the pure fold contains no request");
+        let decide = |model: &mut TimelineModel, code| {
+            dsh_build_tui::tui::handle_approval_key(
+                &crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE),
+                model,
+            )
+        };
+        let first = decide(&mut model, Enter).unwrap();
+        assert_eq!(first.request_id.as_deref(), Some("first"));
+        assert_eq!(first.approval_key.as_deref(), call.as_str());
+        for key in [Char(' '), Char('1'), Char('2')] {
+            assert!(decide(&mut model, key).is_none());
         }
-        model.apply(&ev(
-            5,
-            kind::APPROVAL_DECIDED,
-            json!({"id":"first","outcome":"unavailable"}),
-        ));
-        assert_eq!(
-            approval_key(&mut model, Char('2')).as_deref(),
-            Some(call.as_str().unwrap_or("read"))
+        model.apply(
+            &ev(
+                5,
+                kind::APPROVAL_DECIDED,
+                json!({"revision":1,"requestId":"first","callId":call,"outcome":"allowed-once"}),
+            )
+            .with_control(true)
+            .with_session_address("group-geometry"),
         );
+        let second = decide(&mut model, Char('2')).unwrap();
+        assert_eq!(second.request_id.as_deref(), Some("second"));
+        assert_eq!(second.approval_key.as_deref(), call.as_str());
         model.apply(&ev(
             6,
             kind::TURN,
             json!({"turn":1,"reason":{"kind":"cancelled"}}),
         ));
+        assert!(
+            model.has_pending_approval(),
+            "a log entry cannot settle the callback"
+        );
+        model.apply(
+            &ev(
+                7,
+                kind::APPROVAL_DECIDED,
+                json!({"revision":1,"requestId":"second","callId":call,"outcome":"rejected"}),
+            )
+            .with_control(true)
+            .with_session_address("group-geometry"),
+        );
         assert!(!model.has_pending_approval());
         assert_eq!(approval_key(&mut model, Enter), None);
     }
@@ -860,7 +935,7 @@ fn retry_replay_and_cancel_do_not_create_or_restart_thoughts() {
 }
 
 #[test]
-fn replay_distinguishes_same_call_id_by_tool_and_question_owns_the_card() {
+fn replay_rejects_a_repeated_call_id_even_for_distinct_tools() {
     use crossterm::event::KeyCode::*;
     set_locale(Locale::En);
     let mut model = TimelineModel::new();
@@ -872,20 +947,24 @@ fn replay_distinguishes_same_call_id_by_tool_and_question_owns_the_card() {
         kind::TOOL_CALL,
         json!({"name":"bash","callId":"shared","view":{"card":"terminal","title":"echo hi"}}),
     ));
-    model.apply(&ev(
-        5,
-        kind::APPROVAL_REQUEST,
-        json!({"id":"pending","toolName":"read","callId":"shared"}),
-    ));
+    model.apply(
+        &ev(
+            5,
+            kind::APPROVAL_REQUEST,
+            json!({"revision":1,"requestId":"pending","toolName":"read","callId":"shared"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     model.end_history_batch_fold();
     let row = group(&mut model, 100, "Read ×");
     assert!(!row.contains("Approve") && !row.contains("▸"), "{row}");
-    model.apply(&control(kind::QUESTION,json!({"requestId":"q","questions":[{"id":"dest","question":"Where?","options":[{"label":"here"},{"label":"there"}]}]})));
+    model.apply(&control(kind::QUESTION,json!({"revision":1,"phase":"blocking","requestId":"q","questions":[{"id":"dest","question":"Where?","options":[{"label":"here"},{"label":"there"}]}]})).with_session_address("group-geometry"));
     assert_eq!(approval_key(&mut model, Enter), None);
     model.fullscreen_mut().jump_end();
     model.fullscreen_mut().toggle_selected_fold();
     let row = group(&mut model, 100, "shared.rs");
-    assert!(row.contains("Approve") && !row.contains("running"), "{row}");
+    assert!(row.contains("running") && !row.contains("Approve"), "{row}");
     let row = group(&mut model, 100, "echo hi");
     assert!(row.contains("running") && !row.contains("Approve"), "{row}");
 }
@@ -895,28 +974,48 @@ fn anonymous_requests_and_decisions_do_not_consume_identified_cards() {
     use crossterm::event::KeyCode::*;
     let mut m = TimelineModel::new();
     setup(&mut m);
-    m.apply(&ev(
-        3,
-        kind::APPROVAL_REQUEST,
-        json!({"id":"r","toolName":"read","callId":"c"}),
-    ));
-    m.apply(&ev(4, kind::APPROVAL_REQUEST, json!({"toolName":"write"})));
-    m.apply(&ev(
-        5,
-        kind::APPROVAL_DECIDED,
-        json!({"callId":"c","outcome":"allowed-once"}),
-    ));
+    m.apply(
+        &ev(
+            3,
+            kind::APPROVAL_REQUEST,
+            json!({"revision":1,"requestId":"r","toolName":"read","callId":"c"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
+    m.apply(
+        &ev(
+            4,
+            kind::APPROVAL_REQUEST,
+            json!({"requestId":"ap-test","revision":1,"toolName":"write"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
+    m.apply(
+        &ev(
+            5,
+            kind::APPROVAL_DECIDED,
+            json!({"callId":"c","outcome":"allowed-once"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
     assert_eq!(approval_key(&mut m, Enter).as_deref(), Some("c"));
-    m.apply(&ev(
-        6,
-        kind::APPROVAL_DECIDED,
-        json!({"id":"r","outcome":"rejected"}),
-    ));
-    m.apply(&ev(
-        7,
-        kind::APPROVAL_DECIDED,
-        json!({"outcome":"cancelled"}),
-    ));
+    m.apply(
+        &ev(
+            6,
+            kind::APPROVAL_DECIDED,
+            json!({"revision":1,"callId":"c","requestId":"r","outcome":"rejected"}),
+        )
+        .with_control(true)
+        .with_session_address("group-geometry"),
+    );
+    m.apply(
+        &ev(7, kind::APPROVAL_DECIDED, json!({"outcome":"cancelled"}))
+            .with_control(true)
+            .with_session_address("group-geometry"),
+    );
     assert!(m.has_pending_approval());
     m.reset_session_projection();
     assert!(!m.has_pending_approval());

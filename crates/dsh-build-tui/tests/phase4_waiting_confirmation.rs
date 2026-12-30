@@ -60,15 +60,15 @@ fn approval() -> PresentationEvent {
     ev(
         2,
         "approval_request",
-        json!({ "id": "r1", "toolName": "bash", "callId": "c1", "reason": "rm -rf" }),
-    )
+        json!({"revision":1, "requestId": "r1", "toolName": "bash", "callId": "c1", "reason": "rm -rf" }),
+    ).with_control(true)
 }
 
 fn question() -> PresentationEvent {
     control(
         "question",
         json!({
-            "requestId": "q1",
+            "revision":1,"phase":"blocking","requestId": "q1",
             "questions": [{
                 "id": "dest",
                 "question": "选择目录",
@@ -82,7 +82,7 @@ fn plan_review() -> PresentationEvent {
     control(
         "question",
         json!({
-            "requestId": "review-1",
+            "revision":1,"phase":"blocking","callId":"call-1","requestId": "review-1",
             "questions": [{
                 "id": "plan-review",
                 "question": "May I proceed?",
@@ -182,11 +182,14 @@ fn the_wait_clock_does_not_carry_into_the_next_turn_or_session() {
     );
 
     // The card settles: the wait folds into the accumulated total.
-    model.apply(&ev(
-        3,
-        "approval_decided",
-        json!({ "id": "r1", "outcome": "allowed-once" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_decided",
+            json!({"revision":1,"callId":"c1", "requestId": "r1", "outcome": "allowed-once" }),
+        )
+        .with_control(true),
+    );
     assert!(
         model.turn_wait_clock_for_test().1.is_none(),
         "a settled card stops waiting"

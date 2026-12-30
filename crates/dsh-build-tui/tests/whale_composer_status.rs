@@ -1037,7 +1037,7 @@ fn minimal_blocking_card_keeps_the_compact_composer() {
     model.apply(&control(
         "question",
         json!({
-            "requestId": "q-composer-priority",
+            "revision":1,"phase":"blocking","requestId": "q-composer-priority",
             "questions": [{
                 "id": "long",
                 "question": "长问题\n".repeat(12),
@@ -1233,7 +1233,7 @@ fn minimal_inline_question_card_gets_the_composer_rows() {
     model.apply(&control(
         "question",
         json!({
-            "requestId": "q-inline",
+            "revision":1,"phase":"blocking","requestId": "q-inline",
             "questions": [{
                 "id": "long",
                 "question": "长问题\n".repeat(12),
@@ -1269,8 +1269,8 @@ fn minimal_inline_approval_card_gets_the_composer_rows() {
     model.apply(&ev(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "reason": "runs a command" }),
+    ).with_control(true));
     let mut textarea = TextArea::new();
     let buf = render_inline(&mut model, &mut textarea, 40, 8);
     let top = composer_top(&model);

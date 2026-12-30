@@ -109,6 +109,47 @@ function replayFixture(): FixtureEvent[] {
   ];
 }
 
+test('progress guidance projects only real assistant text in step order, with no generated percentages', () => {
+  for (const showProgress of [false, true]) {
+    const events: FixtureEvent[] = [];
+    const append = (type: string, data: JsonValue, surfaceOp?: 'append') => {
+      const seq = events.length;
+      events.push({ type, data, seq, time: seq, surfaceOp });
+    };
+    append('turn/start', { turn: 1 });
+    for (const step of [1, 2, 3]) {
+      append('step/start', { turn: 1, step });
+      const callId = 'check-' + step;
+      const content: JsonValue[] = [];
+      if (showProgress || step === 3) content.push({ type: 'text', text: step === 3 ? 'Results' : 'Phase ' + step });
+      if (step < 3) content.push({ type: 'tool-call', id: callId, name: 'bash', arguments: '{}' });
+      append('assistant/message', { turn: 1, step, message: { id: 'm-' + step, role: 'assistant', content,
+        source: { provider: 'fixture', model: 'fixture' } } }, 'append');
+      if (step < 3) {
+        append('tool/call', { turn: 1, step, callId, name: 'bash', arguments: '{}' });
+        append('tool/result', { turn: 1, step, message: {
+          id: 'result-' + step, role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'ok' }],
+        } }, 'append');
+      }
+      append('step/end', { turn: 1, step });
+    }
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    const replay = new PresentationProjector().fold(events.map(sessionEvent));
+    const projector = new PresentationProjector();
+    const live = events.map(e => projector.project(sessionEvent(e)));
+    assert.deepEqual(live, replay);
+    const sequence = live.flatMap(({ kind, payload }) => {
+      const fields = payload as { content?: string; callId?: string };
+      if (kind === 'assistant_message' && fields.content) return [fields.content];
+      return kind === 'tool_call' ? [fields.callId] : [];
+    });
+    assert.deepEqual(sequence, showProgress
+      ? ['Phase 1', 'check-1', 'Phase 2', 'check-2', 'Results']
+      : ['check-1', 'check-2', 'Results']);
+    assert.ok(!JSON.stringify(replay).includes('%'));
+  }
+});
+
 test('fold 与增量 apply 产生相同节点（identity/order/content）', () => {
   const events = replayFixture();
 

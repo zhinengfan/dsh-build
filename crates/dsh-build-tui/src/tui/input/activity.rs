@@ -146,14 +146,15 @@ fn observe_surface(model: &TimelineModel, surface: UiSurface) -> Change {
                         q.current_index,
                         q.option_cursor,
                         q.scroll_offset,
-                        q.selections.clone(),
+                        q.selected().to_vec(),
+                        q.preview,
                         q.freeform_editor().map(query),
                         q.review.as_ref().map(|r| r.input_position()),
                     )
                 }),
                 m.approvals
-                    .front()
-                    .map(|a| (a.cursor, a.scroll, a.expanded)),
+                    .get(m.approval_focus)
+                    .map(|a| (m.approval_focus, a.cursor, a.scroll, a.expanded)),
             )
         }),
         UiSurface::Workspace => observe(model, |m| {
