@@ -28,6 +28,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { SessionSearchOptions, SessionSearchQuery } from '@deepseek-ai/dsh-session-search';
 
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
@@ -47,6 +48,7 @@ import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RepoIdentityResolver, type CwdIdentity } from '../src/runtime/repo-identity.js';
 import { SessionCatalog } from '../src/runtime/session-catalog.js';
+import { runResumeSearch } from '../src/runtime/resume-picker-runtime.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
@@ -72,6 +74,9 @@ interface PickerPayload {
   sessions?: Array<Record<string, unknown>>;
   currentSessionId?: string;
   remainingState?: string;
+  searchIncomplete?: boolean;
+  projectScopeIncomplete?: boolean;
+  worktreeScopeIncomplete?: boolean;
 }
 
 interface Harness {
@@ -1793,6 +1798,7 @@ test('pin/archive getter 不可用不把异常当空集：保留最近一次可�
   } as unknown as Context;
   const blind = (await buildResumePickerRefreshEvent(blindCtx, harness.state))
     ?.payload as unknown as PickerPayload;
+  assert.equal(blind.searchIncomplete, true);
   assert.deepEqual(
     orderedIds(blind),
     ['s2', 's1', 's3'],
@@ -1919,5 +1925,130 @@ test('a new full read aborts the previous read even before the newer list has re
   assert.equal(await first, undefined);
   assert.ok(await second);
   assert.equal(h.state.resumeFrameRead, undefined);
+  releaseResumeSnapshot(h.state);
+});
+
+function searchResults(h: Harness) {
+  return h.pushed.filter(e => e.kind === 'resume_search_results').map(e => e.payload as Record<string, unknown>);
+}
+
+test('首屏未展开的目录可能属于当前项目，空范围不发全文请求也不冒充完整', async t => {
+  t.mock.method(RepoIdentityResolver.prototype, 'resolve', async (cwd: string) => ({
+    dirStatus: 'dir', repoStatus: 'repo', dir: cwd, worktreeRoot: cwd, commonDir: cwd,
+  }));
+  const h = makeHarness({ persistedHeaders: [
+    { header: { id: 'local', cwd: '/here' } },
+    { header: { id: 'no-dir' } },
+    { header: { id: 'hidden', origin: 'side' } },
+  ] });
+  t.after(() => releaseResumeSnapshot(h.state));
+  bindTestWindow(h.state, { session: { id: 'local', header: { id: 'local', cwd: '/here' } } });
+  const event = await buildResumePickerControlEvent(h.ctx, h.state, undefined, h.logger);
+  const first = event.payload as unknown as PickerPayload;
+  assert.deepEqual(orderedIds(first), ['local']);
+  assert.equal(first.projectScopeIncomplete, true);
+  assert.equal(first.worktreeScopeIncomplete, true);
+  const request = searchAction(first);
+  request.searchScope.includeSessionIds = ['hidden', 'no-dir'];
+  request.searchScope.scopeIncomplete = true;
+  await runResumeSearch(h.ctx, h.state, request);
+  assert.deepEqual(h.searchSignals, []);
+  assert.equal(searchResults(h).at(-1)?.scopeIncomplete, true);
+  assert.deepEqual(searchResults(h).at(-1)?.items, []);
+});
+
+test('续查绑定已经发布的查询、范围、会话池与最后一帧，换词和关闭会撤销未完成的读', async () => {
+  const h = makeHarness();
+  const frame = await openPicker(h);
+  const initial = searchAction(frame);
+  initial.searchScope.includeSessionIds = ['session-real', 'session-real', 'missing'];
+  const requests: SessionSearchQuery[] = [];
+  const gate = deferredListGate([2]);
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream(request: SessionSearchQuery, options: SessionSearchOptions) {
+      requests.push(request);
+      h.searchSignals.push(options.signal);
+      await gate.gate()();
+      yield { type: 'matches', items: ['missing', 'session-real', 'session-archived'].map(sessionId => ({
+        sessionId, match: { field: 'prompt', seq: 0, time: 1, snippet: 'snippet', highlights: [] },
+      })) };
+      yield { type: 'done', complete: true, hasMore: true };
+    },
+  });
+  const run = (action: typeof initial) => runResumeSearch(h.ctx, h.state, action);
+  const results = () => searchResults(h);
+  await run(initial);
+  assert.deepEqual(requests[0]?.includeSessionIds, ['session-real']);
+  assert.deepEqual(results().at(-1)?.items, [
+    { sessionId: 'session-real', field: 'prompt', seq: 0, time: 1, snippet: 'snippet' },
+  ]);
+  const more = {
+    ...initial,
+    searchScope: {
+      ...initial.searchScope, followUp: 'more' as const, resultFrameRevision: Number(results().at(-1)?.resultFrameRevision),
+    },
+  };
+  for (const changed of [
+    { queryRevision: 2 }, { scopeRevision: 1 }, { sourceFrameRevision: 0 }, { resultFrameRevision: 1 },
+    { includeSessionIds: ['session-archived'] }, { waitingForScope: true }, { followUp: 'retry' as const },
+  ]) await run({ ...more, searchScope: { ...more.searchScope, ...changed } });
+  await run({ ...more, query: 'other' });
+  await run({ ...more, snapshotId: more.snapshotId + 1 });
+  assert.equal(requests.length, 1);
+  const active = run(more);
+  await gate.entered;
+  await run(more);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1]?.excludeSessionIds, ['session-real']);
+  assert.equal(h.searchSignals[1], h.searchSignals[0]);
+  const before = results().length;
+  await run({ ...searchAction(frame, 2), query: 'other' });
+  assert.equal(h.searchSignals[1]?.aborted, true);
+  gate.release();
+  await active;
+  await run(more);
+  assert.equal(requests.length, 3);
+  assert.ok(results().slice(before).every(result => result.queryRevision === 2));
+  releaseResumeSnapshot(h.state);
+  assert.equal(h.searchSignals[2]?.aborted, true);
+  await run({ ...more, searchScope: { ...more.searchScope, queryRevision: 2 } });
+  assert.equal(requests.length, 3);
+});
+
+test('改词、补查和供应商故障不会把查询或错误详情写进日志，已有命中保留', async () => {
+  const h = makeHarness();
+  const frame = await openPicker(h);
+  const logs: unknown[][] = [];
+  const capture = (...args: unknown[]) => logs.push(args);
+  Object.assign(h.logger, { error: capture, info: capture, warn: capture, debug: capture });
+  const query = 'private-query-marker';
+  let calls = 0;
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream(_request: SessionSearchQuery, { continuation }: SessionSearchOptions) {
+      calls++;
+      if (continuation) throw new Error('secret-provider-detail ' + query);
+      yield { type: 'matches', items: [{
+        sessionId: 'session-real', match: { field: 'response', seq: 3, time: 1, snippet: 'ok', highlights: [] },
+      }] };
+      yield { type: 'done', complete: false, hasMore: false, progress: { state: 'indexing' } };
+    },
+  });
+  const action = { ...searchAction(frame), query };
+  const send = (request: typeof action) => handleAction(h.ctx, h.config, h.state, h.logger, request);
+  const last = () => searchResults(h).at(-1)!;
+  send(action);
+  await settle();
+  const retry = { ...action.searchScope, followUp: 'retry' as const, resultFrameRevision: Number(last().resultFrameRevision) };
+  send({ ...action, searchScope: retry });
+  await settle();
+  assert.equal(calls, 2);
+  assert.match(String(last().error), /失败/);
+  assert.equal(last().retryAfterMs, undefined);
+  assert.equal(last().resultFrameRevision, retry.resultFrameRevision + 1);
+  assert.deepEqual(last().items, [{ sessionId: 'session-real', field: 'response', seq: 3, time: 1, snippet: 'ok' }]);
+  send({ ...searchAction(frame, 2), query: '' });
+  await settle();
+  assert.doesNotMatch(JSON.stringify(logs), /private-query-marker|secret-provider-detail/);
+  assert.doesNotMatch(JSON.stringify(h.pushed), /secret-provider-detail/);
   releaseResumeSnapshot(h.state);
 });

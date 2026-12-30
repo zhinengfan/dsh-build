@@ -100,3 +100,40 @@ test('control payload fixture equals the real TS builder output', () => {
     assert.equal(event.control, true);
   }
 });
+
+test('resume search fixture preserves the exact UTF-16 segments, coverage and continuation offered to Rust', async () => {
+  const { SessionId, SessionSeq } = await import('@deepseek-ai/dsh-session');
+  const { ResumeSearch } = await import('../src/runtime/resume-search.js');
+  const { setUiLocale } = await import('../src/i18n.js');
+  setUiLocale('zh');
+  const sessionId = SessionId('s-body');
+  const snippet = '实测 迁移脚本 🚀 后遇 timeout，请检查。';
+  const ctx = {
+    get: () => ({
+      capabilities: () => ({ enabled: true, indexedFields: ['response'], maxLimit: 1 }),
+      async *stream() {
+        yield { type: 'matches', items: [{
+          sessionId, createdAt: 1,
+          match: {
+            field: 'response', seq: SessionSeq(42), time: 1_700_000_000_000, snippet,
+            highlights: ['迁移脚本 🚀', 'timeout'].map(text => ({
+              start: snippet.indexOf(text), end: snippet.indexOf(text) + text.length,
+            })),
+          },
+        }] };
+        yield { type: 'done', hasMore: true, complete: false, progress: {
+          state: 'indexing', counts: { indexed: 3, total: 8 },
+        } };
+      },
+    }),
+  } as unknown as import('@deepseek-ai/cordis').Context;
+  const results: unknown[] = [];
+  const search = new ResumeSearch(ctx, {
+    query: '迁移脚本 🚀 timeout', includeSessionIds: [sessionId, SessionId('s-title')],
+  }, false, new AbortController().signal, result => results.push(result));
+  await search.read();
+  const fixture = JSON.parse(readFileSync(
+    fileURLToPath(new URL('../../tests/fixtures/resume-search.json', import.meta.url)), 'utf8',
+  ));
+  assert.deepEqual(results.at(-1), fixture);
+});

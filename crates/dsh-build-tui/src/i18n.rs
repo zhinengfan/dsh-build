@@ -1666,8 +1666,24 @@ strings! {
     // 全文搜索（搜索独立一行；键位指导在底栏）。`{q}` = 当前查询。
     (RESUME_SEARCH, "resume.search", "搜索：{q}", "Search: {q}"),
     (RESUME_SEARCH_PLACEHOLDER, "resume.search_placeholder", "输入关键词（标题 / 正文）…", "type a keyword (title / content)…"),
-    (RESUME_SEARCH_BUILDING, "resume.search_building", "正在检索（首次搜索需建立索引）…", "Searching (the first search builds the index)…"),
-    (RESUME_EMPTY_SEARCH, "resume.empty_search", "没有匹配「{query}」的会话", "no sessions match \"{query}\""),
+    (RESUME_SEARCH_BUILDING, "resume.search_building", "正在检索…", "Searching…"),
+    (RESUME_EMPTY_SEARCH, "resume.empty_search", "当前条件无匹配", "No matches for these filters"),
+    (RESUME_MATCH_TITLE, "resume.match_title", "标题", "Title"),
+    (RESUME_MATCH_PROMPT, "resume.match_prompt", "提问", "Prompt"),
+    (RESUME_MATCH_RESPONSE, "resume.match_response", "回复", "Reply"),
+    (RESUME_MATCH_THINKING, "resume.match_thinking", "思考", "Thinking"),
+    (RESUME_MATCH_CALL, "resume.match_call", "工具调用", "Tool call"),
+    (RESUME_MATCH_RESULT, "resume.match_result", "工具返回", "Tool result"),
+    (RESUME_SCOPE_INCOMPLETE, "resume.scope_incomplete", "范围未齐 · 待补查", "Scope incomplete · more to check"),
+    (RESUME_INDEX_GLOBAL, "resume.index_global", "全库索引", "Whole index"),
+    (RESUME_MORE, "resume.more", "还有更多", "More results"),
+    (RESUME_LOAD_MORE, "resume.load_more", "继续加载 · 单击或 Enter", "Load more · Click or Enter"),
+    (RESUME_RECHECK, "resume.recheck", "稍后自动复查", "Checking again soon"),
+    (RESUME_REFRESH, "resume.refresh", "F5 重新检索", "F5 refresh"),
+    (RESUME_REFRESH_HELP, "resume.refresh_help", "用同一条件从头检索", "Search again from the first page"),
+    (RESUME_RESELECT, "resume.reselect", "原会话已不在结果中 · 请重新选择", "Selection gone · choose again"),
+    (RESUME_STALLED, "resume.stalled", "无新增 · 已停止续查", "No new results · stopped"),
+    (RESUME_UNKNOWN_COVERAGE, "resume.unknown_coverage", "索引覆盖未知", "Index coverage unknown"),
 
     // login /logout：登录模态浮层（`login_attempt` 全量快照 + 掩
     // 码 secret 输入）。照功能分节惯例插在 resume 族邻位（code-map (g)：

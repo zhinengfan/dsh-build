@@ -10,6 +10,10 @@
 //! Ctrl+T 切换置顶，Ctrl+X 两次确认归档，归档视图中 Ctrl+R 取消归档。
 //! 插件在写入前复核目标和列表版本。
 
+mod search;
+
+pub use search::SearchHit;
+use search::{SearchProgress, snippet_line};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -66,9 +70,7 @@ pub struct ResumeSessionRow {
     /// 面板重设计：**最近消息活动时间**（宿主只按 message 事件折出）。行的
     /// 时间列与排序键都是它；缺省 = 该会话没有消息（草稿/未读卷），不冒充。
     pub last_activity_time: Option<f64>,
-    /// 全文命中片段（载荷侧：仅当该行命中**推送时**的查询；远端
-    /// `resume_search_results` 的片段走 `ResumePicker::remote_hits`，两者在
-    /// `row_snippet` 合流）。渲染为行下一条 dim 行，缺省不占行。
+    /// 可选会话摘要只在空查询下显示。查询片段来自 `resume_search_results`。
     pub snippet: Option<String>,
     /// 用户层 `lastOpenedAt` 偏好（TS 只在切换**提交**时写；缺省 None）。
     /// `r`（跳到最近）读它；**不参与排序**。
@@ -189,7 +191,7 @@ pub enum ResumeArchiveView {
     Archived,
 }
 
-/// 搜索结果帧的状态位（面板里共用**一条** dim 状态行；后到的帧覆盖前者）。
+/// 搜索进程与覆盖提示。是否还有下一批单独记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeSearchStatus {
     /// 检索/建索引中（首次搜索要建索引，可能数秒）。
@@ -207,6 +209,8 @@ pub enum ResumeHitRow {
     Search,
     /// 候选行（**可见行**索引，与 `cursor` 同域）。
     Row(usize),
+    /// Separate from session rows: one click requests another batch.
+    More,
 }
 
 /// List row hit data from the same frame that painted the picker.
@@ -247,6 +251,7 @@ struct TreeSlot {
     /// `chain.clone()` 在深层树上是 O(depth²) 的空间与复制成本）。
     parent: Option<usize>,
     has_children: bool,
+    arrival: Option<usize>,
 }
 
 /// 一行在载荷里的**结构形状**：置顶标记 / 呈现深度 / 呈现父行。重推前后任一
@@ -313,8 +318,7 @@ impl SearchSelection {
 
 /// `/resume` 浮层状态机。
 ///
-/// 打开时键盘优先路由到它（`tui::handle_resume_picker_key`）。行 = 可见候选
-/// 会话（载荷序 = 展示序，排序唯一职责在 TS）；「新建会话」行已退役。
+/// 面板打开时优先处理键盘输入。目录提供候选行，全文结果只标注范围内的已知会话。
 #[derive(Debug, Clone, Default)]
 pub struct ResumePicker {
     remaining: Option<RemainingSessions>,
@@ -328,6 +332,10 @@ pub struct ResumePicker {
     search_selection: SearchSelection,
     search_anchor: Option<String>,
     search_incomplete: bool,
+    project_incomplete: bool,
+    worktree_incomplete: bool,
+    progress: SearchProgress,
+    more_focused: bool,
     query_revision: u32,
     scope_revision: u32,
     result_frame_revision: u32,
@@ -354,7 +362,7 @@ pub struct ResumePicker {
     pub closed: bool,
     pub notice: Option<String>,
     last_unversioned_notice: Option<(String, bool)>,
-    /// 候选会话行（**载荷序 = 展示序**；行序由 TS 打开快照保持）。
+    /// 会话目录。空查询时按载荷序展示，正文命中按返回顺序追加。
     pub sessions: Vec<ResumeSessionRow>,
     /// 宿主时区偏移（JS `getTimezoneOffset()` 语义：UTC 之后的分钟数；
     /// UTC+8 → -480）。载荷缺省/畸形 → 0（UTC 回退）。行时间必须渲染宿主
@@ -383,8 +391,8 @@ pub struct ResumePicker {
     /// 持有文本与**字符**光标：中间插入、退格/Delete、左右/Home/End 与
     /// 单行安全粘贴都走同一份状态，渲染与匹配读的也是这一份。
     pub query: QueryEditor,
-    /// 当前远端结果集（`remote_query` 同源）：sessionId → snippet。
-    pub remote_hits: HashMap<String, String>,
+    /// 当前查询的命中、来源、位置与首次到达顺序。
+    pub remote_hits: HashMap<String, SearchHit>,
     /// 当前远端结果集所属查询（None = 无有效结果集）。
     pub remote_query: Option<String>,
     /// 最近一帧结果的状态位（building / error；None = 不占行）。
@@ -429,6 +437,10 @@ impl ResumePicker {
             search_selection: SearchSelection::Automatic,
             search_anchor: None,
             search_incomplete: payload["searchIncomplete"] == true,
+            project_incomplete: payload["projectScopeIncomplete"] == true,
+            worktree_incomplete: payload["worktreeScopeIncomplete"] == true,
+            progress: SearchProgress::default(),
+            more_focused: false,
             query_revision: 0,
             scope_revision: 0,
             result_frame_revision: 0,
@@ -491,9 +503,8 @@ impl ResumePicker {
     /// revision 的后台刷新保留它（只按仍存在的 id 裁剪）。`notice` 只在载荷
     /// 显式携带 notice 时更新 —— 后台刷新不会让刚出现的动作反馈瞬间消失。
     ///
-    /// **行序**：载荷序 = 展示序（TS 在 `buildResumePickerFrame` 里按打开
-    /// 快照合并；普通后台活动不重排，宿主 pin/归档变化才采用新序）。Rust 只
-    /// 原样采用，并在重推后按 session id 回定位光标。
+    /// TS 冻结会话目录的树序。Rust 保留本地命中顺序并稳定追加正文命中，
+    /// 按会话 ID 找回光标和视口锚点。
     ///
     /// Accepted frames return whether the retained query needs a new search.
     pub fn apply_payload(&mut self, payload: &Value) -> Option<bool> {
@@ -535,19 +546,21 @@ impl ResumePicker {
         // 同时认出哪些行被**搬动**过（见 `keep_view`），不能只记下标。
         let previous_anchor = self.viewport_anchor;
         let anchor_id = self.anchor_session_id();
-        // 排序的唯一职责在 TS（`assembleSessionListRows`）：载荷序 = 展示序，
-        // 这里原样采用。重推保持顺序由 TS 侧的打开冻结序负责，Rust 不再重排。
+        // TS 保持目录的树序，刷新目录时保留本次查询的命中顺序。
         let searching = !self.query.text().trim().is_empty();
         let previous_scope = searching.then(|| self.search_ids());
+        self.remember_search_target();
         let previous_rows = std::mem::replace(&mut self.sessions, parse_sessions(obj));
         if obj.contains_key("notice") {
             self.notice = payload_str(payload, "notice").filter(|text| !text.is_empty());
         }
         let remaining = remaining_sessions(payload);
         let loaded = self.remaining.is_some() && remaining.is_none();
-        let scope_changed = self.search_incomplete != (payload["searchIncomplete"] == true)
-            || (self.location == ResumeLocation::All && self.remaining != remaining);
+        let was_incomplete = self.scope_incomplete();
         self.search_incomplete = payload["searchIncomplete"] == true;
+        self.project_incomplete = payload["projectScopeIncomplete"] == true;
+        self.worktree_incomplete = payload["worktreeScopeIncomplete"] == true;
+        let remaining_changed = self.location == ResumeLocation::All && self.remaining != remaining;
         self.remaining = remaining;
         // A completed or failed remaining state releases the one-shot request:
         // completion needs no repeat, a failure may be retried on re-entry.
@@ -622,7 +635,11 @@ impl ResumePicker {
         let selected_id =
             selected_id.or_else(|| loaded.then(|| self.waiting_selection.take()).flatten());
         let repeat_search = previous_scope.is_some_and(|ids| {
-            revision_advanced || loaded || scope_changed || ids != self.search_ids()
+            revision_advanced
+                || loaded
+                || remaining_changed
+                || was_incomplete != self.scope_incomplete()
+                || ids != self.search_ids()
         });
         if repeat_search {
             if self.search_anchor.is_none() {
@@ -710,7 +727,7 @@ impl ResumePicker {
             return false;
         }
         self.result_frame_revision = frame;
-        let selected = self.selected_session_id();
+        self.remember_search_target();
         // A body-only anchor can disappear between batches of a repeated query.
         let anchor_id = self
             .search_anchor
@@ -721,23 +738,19 @@ impl ResumePicker {
         if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
             let allowed: HashSet<String> = self.search_ids().into_iter().collect();
             for item in items {
-                let Some(item) = item.as_object() else {
+                let Some(id) = item["sessionId"].as_str() else {
                     continue;
                 };
-                let Some(id) = item.get("sessionId").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if !allowed.contains(id) {
+                if !allowed.contains(id) || self.remote_hits.contains_key(id) {
                     continue;
                 }
-                self.remote_hits.insert(
-                    id.to_string(),
-                    item.get("snippet")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                );
+                let hit = SearchHit::from_item(item, self.remote_hits.len());
+                self.remote_hits.insert(id.to_owned(), hit);
             }
+        }
+        self.progress = SearchProgress::from_payload(payload);
+        if payload["building"] != true && !self.more_available() {
+            self.more_focused = false;
         }
         self.search_status = if obj
             .get("building")
@@ -750,15 +763,16 @@ impl ResumePicker {
                 .and_then(|v| v.as_str())
                 .filter(|text| !text.is_empty())
                 .map(|text| ResumeSearchStatus::Error(text.to_string()))
+                .or_else(|| {
+                    (self.search_flat() && !self.progress.complete && !self.pending_scope())
+                        .then(|| ResumeSearchStatus::Error(tr(k::RESUME_UNKNOWN_COVERAGE).into()))
+                })
         };
         self.clamp_cursor();
-        self.settled_search_frame = self
-            .search_status
-            .is_none()
-            .then_some(self.search_from_frame);
-        let kept = self
-            .restore_search_choice()
-            .unwrap_or_else(|| selected.is_some_and(|id| self.restore_cursor_by_id(&id)));
+        self.settled_search_frame =
+            (self.search_status.is_none() && !self.pending_scope() && !self.progress.has_more)
+                .then_some(self.search_from_frame);
+        let kept = self.restore_search_choice().unwrap_or(false);
         if !kept {
             self.cursor = 0;
             self.viewport_anchor = 0;
@@ -767,7 +781,7 @@ impl ResumePicker {
             let index = self.visible_rows().position(|row| row.session_id == id);
             if let Some(index) = index {
                 self.viewport_anchor = index;
-            } else if self.search_status.is_some() {
+            } else if self.settled_search_frame.is_none() {
                 self.search_anchor = Some(id);
             }
         }
@@ -788,7 +802,26 @@ impl ResumePicker {
             .collect()
     }
 
+    fn scope_incomplete(&self) -> bool {
+        self.search_incomplete
+            || match self.location {
+                ResumeLocation::CurrentProject => {
+                    self.project_incomplete || !self.project_scope_available
+                }
+                ResumeLocation::CurrentWorktree => {
+                    self.worktree_incomplete || !self.worktree_scope_available
+                }
+                ResumeLocation::All => self.remaining.is_some(),
+            }
+    }
+
+    fn pending_scope(&self) -> bool {
+        self.progress.scope_incomplete || self.scope_incomplete()
+    }
+
     fn start_search(&mut self) {
+        self.more_focused = false;
+        self.progress = SearchProgress::default();
         self.search_from_frame = self.frame_revision.unwrap_or_default();
         self.result_frame_revision = 0;
         self.settled_search_frame = None;
@@ -807,6 +840,9 @@ impl ResumePicker {
             source_frame_revision: self.search_from_frame,
             include_session_ids: self.search_ids(),
             waiting_for_scope: self.location == ResumeLocation::All && self.remaining.is_some(),
+            scope_incomplete: self.scope_incomplete(),
+            follow_up: None,
+            result_frame_revision: None,
         });
         action
     }
@@ -889,6 +925,7 @@ impl ResumePicker {
     fn refilter(&mut self, change: impl FnOnce(&mut Self)) {
         let selected = self.selected_session_id();
         self.archive_confirm = None;
+        self.last_click = None;
         if self.search_flat() && self.search_anchor.is_none() {
             self.search_anchor = self.anchor_session_id();
         }
@@ -948,27 +985,18 @@ impl ResumePicker {
     /// 远端结果集是否包含该行（当前查询的结果才算数）。官方全文搜索是
     /// 词元/短语语义，命中行的片段未必字面包含查询串（词形、去重音），所以
     /// 「结果集里有这个 id」必须独立成为一条可见判据，不能只看片段文本。
-    fn remote_contains(&self, session_id: &str) -> bool {
-        self.remote_query
-            .as_deref()
-            .is_some_and(|query| query.trim() == self.query.text().trim())
-            && self.remote_hits.contains_key(session_id)
+    fn row_hit(&self, row: &ResumeSessionRow) -> Option<&SearchHit> {
+        let hit = self.remote_hits.get(&row.session_id)?;
+        (self.remote_query.as_deref()?.trim() == self.query.text().trim()).then_some(hit)
     }
 
-    /// 本地匹配（大小写不敏感子串；query 为空恒真）：title / id / snippet
-    /// （有效片段 = 远端片段优先，回退载荷片段）。
-    fn row_matches(&self, row: &ResumeSessionRow) -> bool {
-        let query = self.query.text().trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        row.title
-            .as_deref()
-            .is_some_and(|title| title.to_lowercase().contains(&query))
-            || row.session_id.to_lowercase().contains(&query)
-            || self
-                .row_snippet(row)
-                .is_some_and(|snippet| snippet.to_lowercase().contains(&query))
+    fn local_match(row: &ResumeSessionRow, query: &str) -> bool {
+        query.is_empty()
+            || row
+                .title
+                .as_deref()
+                .is_some_and(|title| title.to_lowercase().contains(query))
+            || row.session_id.to_lowercase().contains(query)
     }
 
     /// 搜索非空 → 整体退回平铺：不缩进、不折叠、不隐藏任何匹配行；清空查询
@@ -988,10 +1016,17 @@ impl ResumePicker {
     fn tree_slots(&self) -> Vec<TreeSlot> {
         let mut slots: Vec<TreeSlot> = Vec::with_capacity(self.sessions.len());
         let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(self.sessions.len());
-        let flat = self.search_flat();
+        let query = self.query.text().trim().to_lowercase();
+        let flat = !query.is_empty();
         for (i, row) in self.sessions.iter().enumerate() {
-            let passes = self.filters_pass(row)
-                && (self.row_matches(row) || self.remote_contains(&row.session_id));
+            let in_scope = self.filters_pass(row);
+            let local = in_scope && Self::local_match(row, &query);
+            let arrival = if in_scope && !local {
+                self.row_hit(row).map(|hit| hit.order)
+            } else {
+                None
+            };
+            let passes = local || arrival.is_some();
             let parent = row
                 .tree_parent_id
                 .as_deref()
@@ -1007,6 +1042,7 @@ impl ResumePicker {
                 depth: 0,
                 parent,
                 has_children: false,
+                arrival,
             };
             if let Some(p) = parent {
                 slots[p].has_children = true;
@@ -1023,38 +1059,56 @@ impl ResumePicker {
         slots
     }
 
-    /// 该行当前渲染的有效片段（远端结果优先 —— 它是当前查询的命中证据；
-    /// 回退载荷自带的 `snippet`）。
     pub fn row_snippet<'a>(&'a self, row: &'a ResumeSessionRow) -> Option<&'a str> {
-        if self.remote_contains(&row.session_id) {
-            if let Some(snippet) = self.remote_hits.get(&row.session_id) {
-                return Some(snippet);
-            }
+        if self.search_flat() {
+            self.row_hit(row).map(|hit| hit.snippet.as_str())
+        } else {
+            row.snippet.as_deref()
         }
-        row.snippet.as_deref()
     }
 
     /// 该行是否真的渲染一条片段行（空白片段不占行 —— 渲染与光标几何共用
     /// 这一判据，否则视口会凭空漂移一行）。远端命中即使没有片段文本也仍然算
-    /// 命中（见 `remote_contains`），只是不占行。
+    /// 命中（见 `row_hit`），只是不占行。
     fn row_shows_snippet(&self, row: &ResumeSessionRow) -> bool {
         self.row_snippet(row)
             .is_some_and(|snippet| !snippet.trim().is_empty())
     }
 
-    /// 行是否可见：通过三组滤镜 **且**（本地匹配 **或** 远端命中）**且** 未被
-    /// 折叠隐藏。三者取交集，顺序不动（载荷序 = 展示序 —— 过滤/折叠都是裁剪）。
+    // Local title and ID hits are already on screen. Append body-only hits
+    // in the order in which the provider first returned them.
+    fn visible_order(slots: &[TreeSlot]) -> Vec<usize> {
+        let mut order = Vec::new();
+        let mut appended = Vec::new();
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.state != SlotState::Shown {
+                continue;
+            }
+            if let Some(rank) = slot.arrival {
+                if appended.len() <= rank {
+                    appended.resize(rank + 1, None);
+                }
+                appended[rank] = Some(idx);
+            } else {
+                order.push(idx);
+            }
+        }
+        order.extend(appended.into_iter().flatten());
+        order
+    }
+
     pub fn visible_rows(&self) -> impl Iterator<Item = &ResumeSessionRow> {
-        let slots = self.tree_slots();
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter_map(move |(i, row)| (slots[i].state == SlotState::Shown).then_some(row))
+        Self::visible_order(&self.tree_slots())
+            .into_iter()
+            .map(|idx| &self.sessions[idx])
     }
 
     /// 可见行数（滤镜后的行表；`row_count()` 与渲染共用的单一事实源）。
     pub fn row_count(&self) -> usize {
-        self.visible_rows().count()
+        self.tree_slots()
+            .iter()
+            .filter(|slot| slot.state == SlotState::Shown)
+            .count()
     }
 
     /// 光标行对应的选择（滤镜后第 `cursor` 行）。空可见列表 → `None`。
@@ -1064,12 +1118,25 @@ impl ResumePicker {
 
     /// 光标行的完整行（底栏按它写 `r` 的实际含义等上下文提示）。
     fn selected_row(&self) -> Option<&ResumeSessionRow> {
+        if self.more_focused {
+            return None;
+        }
         self.visible_rows()
             .nth(self.cursor)
             .filter(|row| self.search_selection.accepts(&row.session_id))
     }
 
+    fn remember_search_target(&mut self) {
+        if self.search_flat()
+            && matches!(self.search_selection, SearchSelection::Automatic)
+            && let Some(id) = self.selected_session_id()
+        {
+            self.search_selection = SearchSelection::Chosen(id);
+        }
+    }
+
     fn choose_row(&mut self, index: usize) {
+        self.more_focused = false;
         self.search_anchor = None;
         self.cursor = index;
         if self.search_flat() {
@@ -1097,11 +1164,14 @@ impl ResumePicker {
         } else {
             self.archive_confirm = None;
             self.last_click = None;
-            if self
+            let retired = self
                 .settled_search_frame
                 .is_some_and(|frame| frame >= self.search_from_frame)
-                && !(self.location == ResumeLocation::All && self.remaining.is_some())
-            {
+                || !self
+                    .sessions
+                    .iter()
+                    .any(|row| &row.session_id == id && self.filters_pass(row));
+            if retired && !self.pending_scope() {
                 self.search_selection = SearchSelection::NeedsChoice;
             }
         }
@@ -1402,6 +1472,12 @@ impl ResumePicker {
         self.view_following = true;
     }
 
+    fn focus_more(&mut self) {
+        self.remember_search_target();
+        self.more_focused = true;
+        self.last_click = None;
+    }
+
     fn selection_visible(&self) -> bool {
         if self.view_following {
             return true;
@@ -1418,6 +1494,9 @@ impl ResumePicker {
     ///   去重载同一会话；
     /// - 其余行 → `resume-apply` 切换并关闭。
     fn execute_selected(&mut self) -> Option<TuiAction> {
+        if self.more_focused {
+            return self.load_more();
+        }
         if self.row_count() == 0 {
             return None;
         }
@@ -1470,7 +1549,6 @@ impl ResumePicker {
         if !self.can_switch_scope() || index == self.active_scope() || index > 3 {
             return None;
         }
-        self.last_click = None;
         if index >= 2 && self.remaining.is_some() && self.waiting_selection.is_none() {
             self.waiting_selection = self.selected_session_id();
         }
@@ -1544,8 +1622,17 @@ impl ResumePicker {
             }
             return None;
         }
+        if key.code == KeyCode::F(5) && self.search_flat() && key.kind == KeyEventKind::Press {
+            self.remember_search_target();
+            self.search_anchor = self.anchor_session_id();
+            self.query_revision += 1;
+            self.start_search();
+            self.last_click = None;
+            return Some(self.search_request());
+        }
         if control {
             match key.code {
+                KeyCode::Char('n') if key.kind == KeyEventKind::Press => return self.load_more(),
                 KeyCode::Char('t') => return self.handle_toggle_pin(),
                 KeyCode::Char('o') => self.details = self.selected_session_id(),
                 KeyCode::Char('u' | 'd') => {
@@ -1585,6 +1672,7 @@ impl ResumePicker {
                     }
                 }
                 KeyCode::Home => self.jump_to(ListEdge::First),
+                KeyCode::End if self.more_available() => self.focus_more(),
                 KeyCode::End => self.jump_to(ListEdge::Last),
                 _ => {}
             }
@@ -1604,6 +1692,21 @@ impl ResumePicker {
             ListSheetAction::Back => return self.clear_query(),
             ListSheetAction::Move(direction) => {
                 let rows = self.row_count();
+                if self.more_focused {
+                    if direction < 0 {
+                        self.more_focused = false;
+                        self.jump_to(ListEdge::Last);
+                    }
+                    return None;
+                }
+                if direction > 0
+                    && self.more_available()
+                    && self.selected_row().is_some()
+                    && self.cursor + 1 == rows
+                {
+                    self.focus_more();
+                    return None;
+                }
                 if rows > 0 {
                     let index = if self.selected_row().is_some() {
                         step_selection(self.cursor, direction, rows, |_| true)
@@ -1711,7 +1814,9 @@ impl ResumePicker {
         }
         match row? {
             ResumeHitRow::None => None,
+            ResumeHitRow::More => self.load_more(),
             ResumeHitRow::Search => {
+                self.more_focused = false;
                 self.last_click = None;
                 self.query.end();
                 None
@@ -1821,15 +1926,9 @@ impl ResumePicker {
                 Line::from(Span::styled(format!("  {text}"), secondary_style())),
             ));
         } else {
-            // 可见序 = 载荷序的过滤投影（`tree_slots`，与 `visible_rows()` /
-            // `row_count()` 同一事实源）；每行前缀由有效深度/祖先链派生。
+            // 树序与搜索命中顺序均和 `visible_rows()` 共用。
             let slots = self.tree_slots();
-            let order: Vec<usize> = slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.state == SlotState::Shown)
-                .map(|(i, _)| i)
-                .collect();
+            let order = Self::visible_order(&slots);
             let depths: Vec<usize> = order.iter().map(|&i| slots[i].depth).collect();
             // One shared visible-order lookup: every tree prefix resolves its
             // ancestors in O(1) instead of scanning `order` per segment (the
@@ -1854,7 +1953,9 @@ impl ResumePicker {
             );
             for (pos, &idx) in order.iter().enumerate() {
                 let session = &self.sessions[idx];
-                let here = self.cursor == pos && self.search_selection.accepts(&session.session_id);
+                let here = !self.more_focused
+                    && self.cursor == pos
+                    && self.search_selection.accepts(&session.session_id);
                 // 折叠标记（`+` 折叠 / `-` 展开 / 空白）：有子行的父行自曝
                 // 「这里有东西」。不用 `▎`/`▾`：`▎` 已是本模态的光标标记。
                 let fold = if flat {
@@ -1897,7 +1998,15 @@ impl ResumePicker {
                 // 命中片段紧贴行下（dim 缩进一行；空白片段不占行）。
                 if self.row_shows_snippet(session) {
                     if let Some(snippet) = self.row_snippet(session) {
-                        out.push((ResumeHitRow::Row(pos), snippet_line(snippet)));
+                        out.push((
+                            ResumeHitRow::Row(pos),
+                            snippet_line(
+                                snippet,
+                                self.row_hit(session),
+                                width,
+                                self.tz_offset_minutes,
+                            ),
+                        ));
                     }
                 }
             }
@@ -1939,10 +2048,15 @@ impl ResumePicker {
             }
         }
         if !self.query.text().trim().is_empty() {
-            if self.search_status.is_some() {
-                return String::new();
-            }
-            return tw!(k::RESUME_EMPTY_SEARCH, "query" => self.query.text().trim());
+            return if self.progress.complete
+                && !self.progress.has_more
+                && !self.pending_scope()
+                && self.search_status.is_none()
+            {
+                tr(k::RESUME_EMPTY_SEARCH).to_owned()
+            } else {
+                String::new()
+            };
         }
         if self.filters_active() {
             return tr(k::RESUME_EMPTY_FILTERED).to_string();
@@ -1959,8 +2073,7 @@ impl ResumePicker {
     /// 页头是**钉住**的（不随列表滚动）；维度定义、归属判定这类实现说明不进
     /// 页头（用户），档位不可用原因则保留 —— 它说明为什么
     /// 少了一个选项，不是诊断噪声。
-    /// 搜索状态槽**恒占一行**（无状态时画空行）：检索的 building/error 状态来去
-    /// 不再让候选区跳一行。
+    /// 普通布局在没有搜索提示时也保留一行。
     fn header_with(&self, compact: bool) -> Vec<(ResumeHitRow, Line<'static>)> {
         if self.details.is_some() {
             return vec![(
@@ -1974,51 +2087,37 @@ impl ResumePicker {
         let mut out = Vec::new();
         // 档位不可用的原因：它解释「为什么少了这个选项」，不是内部诊断，
         // compact 下也保留。
-        for note in self.scope_unavailable_notes() {
+        for note in self.scope_unavailable_notes(usize::MAX) {
             out.push((ResumeHitRow::None, note));
         }
         // 搜索独立一行（列表导航与搜索输入是两层，键位指导集中在底栏）。
         out.push((ResumeHitRow::Search, self.search_line()));
-        if compact {
-            // 小屏：状态槽只在真的有话时说（省下常驻空行给候选区）；
-            // 这一档本来就把所有键位提示留在底栏，行数优先级高于留白。
-            if let Some(status) = self.status_line() {
-                out.push((ResumeHitRow::None, status));
-            }
-        } else {
-            // 正常尺寸：搜索状态槽**恒占一行**（无状态时画空行）——检索的
-            // building/error 来去不再让候选区跳一行。用小屏降级省下的空间
-            // 换「打开期间列表顶部不动」。
-            out.push((ResumeHitRow::None, self.status_line().unwrap_or_default()));
+        let notes = self.search_notes(usize::MAX);
+        if !compact && notes.is_empty() {
+            out.push((ResumeHitRow::None, Line::default()));
         }
+        out.extend(notes.into_iter().map(|line| (ResumeHitRow::None, line)));
         out
     }
 
     /// 位置维度不可用的说明行（只有档位真的不可用时才出现）。
-    pub(crate) fn scope_unavailable_notes(&self) -> Vec<Line<'static>> {
-        let style = secondary_style();
+    pub(crate) fn scope_unavailable_notes(&self, width: usize) -> Vec<Line<'static>> {
         let mut notes: Vec<Line<'static>> = Vec::new();
         if !self.project_scope_available
             && let Some(reason) = self.project_scope_reason
         {
-            notes.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    tw!(k::RESUME_PROJECT_SCOPE_UNAVAILABLE, "reason" => reason.label())
-                ),
-                style,
-            )));
+            notes.push(picker_note(
+                tw!(k::RESUME_PROJECT_SCOPE_UNAVAILABLE, "reason" => reason.label()),
+                width,
+            ));
         }
         if !self.worktree_scope_available
             && let Some(reason) = self.worktree_scope_reason
         {
-            notes.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    tw!(k::RESUME_WORKTREE_SCOPE_UNAVAILABLE, "reason" => reason.label())
-                ),
-                style,
-            )));
+            notes.push(picker_note(
+                tw!(k::RESUME_WORKTREE_SCOPE_UNAVAILABLE, "reason" => reason.label()),
+                width,
+            ));
         }
         notes
     }
@@ -2124,6 +2223,9 @@ impl ResumePicker {
 
     fn footer(&self) -> Vec<(ResumeHitRow, Line<'static>)> {
         let mut footer = Vec::new();
+        if let Some(line) = self.more_line() {
+            footer.push((ResumeHitRow::More, line));
+        }
         if self.archive_confirm.is_some() {
             footer.push((
                 ResumeHitRow::None,
@@ -2154,16 +2256,6 @@ impl ResumePicker {
             Span::styled(after.to_owned(), style)
         });
         Line::from(spans)
-    }
-
-    /// 状态行：`building` = 加载提示；`error` = 宿主的中性说明。两者共用
-    /// 一条辅助色行（后到的帧覆盖前者；无状态不占行）。
-    pub(crate) fn status_line(&self) -> Option<Line<'static>> {
-        let text = match self.search_status.as_ref()? {
-            ResumeSearchStatus::Building => tr(k::RESUME_SEARCH_BUILDING).to_string(),
-            ResumeSearchStatus::Error(error) => error.clone(),
-        };
-        Some(crate::render::primitives::muted_line(format!("  {text}")))
     }
 
     fn scoped_lineage_rows(&self) -> HashMap<&str, &ResumeSessionRow> {
@@ -2216,10 +2308,6 @@ fn short_lineage_id(parent: &str) -> String {
         .collect()
 }
 
-/// 片段渲染预算（与官方 `session-query-sqlite` 的 `snippetChars` 缺省
-/// 240 同源）—— 只作畸形/超长宿主串的兜底，正常片段原样上屏。
-const SNIPPET_MAX_CHARS: usize = 240;
-
 /// 面板辅助文字（页头说明 / 图例 / 键位指导 / 片段 / 状态行）的统一色：中等
 /// 亮度的辅助色。旧实现用 `DarkGray + DIM`，在深色底上几乎读不出来
 /// （用户：「这些字和背景颜色太像看不清」）。
@@ -2227,19 +2315,13 @@ fn secondary_style() -> Style {
     crate::theme::muted()
 }
 
-/// 片段行（行下紧贴一条辅助色缩进行）。官方片段是纯文本但可能带换行/
-/// 制表（日志正文原样）—— 先折成单行再截断：行结构（片段紧跟其行）才是
-/// 用户与 PTY 探针读的契约。
-fn snippet_line(raw: &str) -> Line<'static> {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = if collapsed.chars().count() > SNIPPET_MAX_CHARS {
-        let mut truncated: String = collapsed.chars().take(SNIPPET_MAX_CHARS).collect();
-        truncated.push('…');
-        truncated
+fn picker_note(text: String, width: usize) -> Line<'static> {
+    let text = if text.width() + 2 <= width {
+        format!("  {text}")
     } else {
-        collapsed
+        truncate_to_width(&text, width)
     };
-    Line::from(Span::styled(format!("    {text}"), secondary_style()))
+    crate::render::primitives::muted_line(text)
 }
 
 /// 可见序里 `pos` 行之后是否还有同层可见兄弟（DFS 先序里先遇到更浅
@@ -2554,7 +2636,11 @@ fn session_row_line_at(
         (false, 1) => " ",
         _ => "",
     };
-    let mut spans = vec![Span::styled(cursor, base.fg(palette.accent_info))];
+    // The focus gutter must stay legible when the row uses inverse video.
+    let marker = base
+        .fg(palette.accent_info)
+        .remove_modifier(Modifier::REVERSED);
+    let mut spans = vec![Span::styled(cursor, marker)];
     if layout.gutter && available > FOLD_WIDTH {
         let detached = indent.is_empty() && lineage_tail.is_some();
         let gutter = match (fold, detached) {
@@ -2875,6 +2961,10 @@ mod tests {
 
     fn push_search(picker: &mut ResumePicker, payload: &Value) -> bool {
         let mut frame = payload.clone();
+        if frame["building"] != true && frame["error"].is_null() && frame["complete"].is_null() {
+            frame["complete"] = json!(true);
+            frame["hasMore"] = json!(false);
+        }
         frame["snapshotId"] = json!(picker.snapshot_id);
         frame["queryRevision"] = json!(picker.query_revision);
         frame["scopeRevision"] = json!(picker.scope_revision);
@@ -4627,7 +4717,7 @@ mod tests {
             if mouse {
                 assert!(picker.click_session("b").is_none());
             } else {
-                picker.handle_key(&key(KeyCode::Down));
+                picker.handle_key(&KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
             }
             assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
             assert!(push_search(&mut picker, &building));
@@ -5293,7 +5383,7 @@ mod tests {
         picker.viewport_anchor = 0; // 窗口顶端 = a
         assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
 
-        // 同一查询的远端结果到达：x 也命中（片段注解），可见行整体下移一行。
+        // 同一查询的远端结果到达：x 追加在已有本地命中之后。
         let results = json!({
             "query": "needle",
             "revision": picker.revision,
@@ -5307,7 +5397,8 @@ mod tests {
             Some("b"),
             "异步补充结果不改选中 ID"
         );
-        assert_eq!(picker.cursor, 2);
+        assert_eq!(ids(&picker), ["a", "b", "x"]);
+        assert_eq!(picker.cursor, 1);
         assert_eq!(
             picker
                 .visible_rows()

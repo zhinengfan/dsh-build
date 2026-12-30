@@ -505,6 +505,10 @@ pub fn handle_resume_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Ve
     };
     finish_resume_input(model);
     if let Some(action) = confirmed {
+        // A held Enter can outlive the button when the last batch arrives.
+        if key.code == KeyCode::Enter && action.r#type == "resume-search" {
+            model.sheet.runtime.guard_transition(key.code);
+        }
         actions.push(action);
     }
     actions
@@ -622,6 +626,10 @@ pub fn handle_resume_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel)
         UiIntent::Search => model
             .resume_picker_mut()
             .and_then(|picker| picker.handle_click(Some(ResumeHitRow::Search))),
+        UiIntent::ResumeMore(stamp) => model
+            .resume_picker_mut()
+            .filter(|picker| picker.search_stamp() == stamp)
+            .and_then(|picker| picker.handle_click(Some(ResumeHitRow::More))),
         UiIntent::ResumeRow(id) => model
             .resume_picker_mut()
             .and_then(|picker| picker.click_session(&id)),

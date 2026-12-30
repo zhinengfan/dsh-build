@@ -365,14 +365,8 @@ export type PresentationKind =
   | 'settings_picker'
   | 'config_save_result'
   /**
-   * Control-only kind: `/resume` full-text search
-   * results for one query. Payload `{ query, revision, items: [{ sessionId,
-   * snippet }], building?, error? }` — `items` only ANNOTATES rows the picker
-   * already holds (unknown ids are dropped); the local title/id filter stays
-   * authoritative for which rows are visible. `building: true` is pushed
-   * immediately (the first search opens/builds the index) and must render as a
-   * loading line; `error` carries a neutral one-liner when search is
-   * unavailable (the picker then falls back to local title matching only).
+   * A complete, versioned replacement for this picker's search annotations.
+   * See SearchSnapshot. Only in-scope IDs already held by the picker can match.
    */
   | 'resume_search_results'
   /** Admission/transition has settled; Rust releases its modal input latch. */
@@ -862,6 +856,9 @@ type PaneAction =
         sourceFrameRevision: number;
         includeSessionIds: string[];
         waitingForScope: boolean;
+        scopeIncomplete?: boolean;
+        followUp?: 'more' | 'retry';
+        resultFrameRevision?: number;
       };
     }
   /**
@@ -1157,10 +1154,7 @@ export interface PickerSession {
    * 每个会话都给一个值；未知就用 `unknown`，绝不冒充成正常或非 Git。
    */
   gitStatus?: ResumeGitStatus;
-  /**
-   * 全文搜索命中片段：仅当该行命中当前查询时由
-   * `resume-search-results` 补上，供 Rust 在行下渲染一行 dim 摘要。
-   */
+  /** 可选的行摘要。查询中的片段只取自当前的 resume_search_results。 */
   snippet?: string;
   /** Parent fork lineage identity, when present in the immutable header. */
   parentSession?: string;

@@ -227,6 +227,7 @@ impl TimelineModel {
         self.retire_resume_snapshot_tombstone();
         self.resume_picker = None;
         self.resume_picker_hit = None;
+        self.pending_resume_search = false;
         self.pending_picker_query = None;
         self.pending_resume_load_all = false;
         self.command_hint = None;
@@ -292,13 +293,25 @@ impl TimelineModel {
     /// `apply()` 只改模型、没有 action 出口，所以这里落一个一次性待办）。
     /// 面板已关闭 / 未排定 → None。
     pub fn take_pending_resume_search(&mut self) -> Option<TuiAction> {
-        if !self.pending_resume_search {
+        if self.pending_resume_search {
+            self.pending_resume_search = false;
+            return self
+                .resume_picker
+                .as_ref()
+                .map(ResumePicker::search_request);
+        }
+        if self.resume_picker_hit.is_none()
+            || self.sheet_to_render() != Some(crate::tui::modal_sheet::ModalLayer::Resume)
+            || self.sheet.help.is_some()
+            || self.selection_modal_hidden()
+            || self.side_chat.is_open()
+            || self.shortcuts_open()
+        {
             return None;
         }
-        self.pending_resume_search = false;
-        self.resume_picker
-            .as_ref()
-            .map(ResumePicker::search_request)
+        let action = self.resume_picker.as_mut()?.index_recheck(Instant::now())?;
+        self.dirty = true;
+        Some(action)
     }
 
     /// On-demand `/resume` full-corpus load parked by a control-open that
@@ -556,6 +569,44 @@ mod tests {
 
     fn control(payload: serde_json::Value) -> PresentationEvent {
         PresentationEvent::new(u32::MAX, kind::RESUME_PICKER, payload).with_control(true)
+    }
+
+    #[test]
+    fn a_held_enter_on_load_more_cannot_activate_a_session_when_the_button_disappears() {
+        use crate::tui::handle_resume_picker_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut model = TimelineModel::new();
+        model.apply(&control(
+            json!({"sessions":[{"sessionId":"a"}], "revision":1}),
+        ));
+        let picker = model.resume_picker_mut().unwrap();
+        let scope = picker.handle_paste("a").unwrap().search_scope.unwrap();
+        let frame = |revision, more| {
+            json!({
+                "query":"a", "revision":1, "queryRevision":scope.query_revision,
+                "scopeRevision":scope.scope_revision, "sourceFrameRevision":scope.source_frame_revision,
+                "resultFrameRevision":revision, "complete":true, "hasMore":more, "items":[{"sessionId":"a"}]
+            })
+        };
+        assert!(picker.apply_search_results(&frame(1, true)));
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_resume_picker_key(&down, &mut model);
+        let action = handle_resume_picker_key(&enter, &mut model).pop().unwrap();
+        assert_eq!(
+            action.search_scope.unwrap().follow_up.as_deref(),
+            Some("more")
+        );
+        assert!(
+            model
+                .resume_picker_mut()
+                .unwrap()
+                .apply_search_results(&frame(2, false))
+        );
+        assert!(model.sheet.runtime.transition_tail(&enter));
+        assert!(!model.sheet.runtime.transition_tail(&down));
+        assert!(!model.sheet.runtime.transition_tail(&enter));
     }
 
     #[test]

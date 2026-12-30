@@ -273,9 +273,10 @@ pub fn render_resume_picker_overlay(
             &[
                 ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
                 ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
-                ("Ctrl+U · Ctrl+D", tr(k::SHEET_SCROLL_HALF)),
+                ("Ctrl+U · Ctrl+D", tr(k::SHEET_RESUME_FILTER_ACTION)),
                 ("Tab", tr(k::SHEET_CHANGE_TAB)),
-                ("/", tr(k::MODEL_HELP_SEARCH)),
+                ("Ctrl+N", tr(k::RESUME_LOAD_MORE)),
+                ("F5", tr(k::RESUME_REFRESH_HELP)),
                 ("←/→", tr(k::SHEET_RESUME_TREE)),
                 ("Ctrl+T", tr(k::SHEET_RESUME_PIN)),
                 ("Ctrl+X ×2", tr(k::SHEET_RESUME_ARCHIVE_ACTION)),
@@ -341,7 +342,8 @@ pub fn render_resume_picker_overlay(
             UnicodeWidthStr::width(title).max(UnicodeWidthStr::width(snippet)) + 24
         })
         .max()
-        .unwrap_or(42);
+        .unwrap_or_default()
+        .max(42);
     let mut spec = SheetFrameSpec {
         title: tr(k::RESUME_TITLE).into(),
         tabs,
@@ -357,7 +359,7 @@ pub fn render_resume_picker_overlay(
         } else {
             format!("{} · {}", tr(k::SHEET_RESUME_COMPACT), tr(k::SHEET_HELP))
         }),
-        preferred_rows: picker.sessions.len().max(1) + 2,
+        preferred_rows: (picker.sessions.len() + 2).max(8),
         preferred_width,
         row_count: picker.row_count(),
         ..SheetFrameSpec::default()
@@ -375,10 +377,22 @@ pub fn render_resume_picker_overlay(
             *footer = with_tab;
         }
     }
-    let mut notes = picker.scope_unavailable_notes();
-    notes.extend(picker.status_line());
-    let note_area = layout.reserve_body_tail(notes.len() as u16, picker.row_count());
+    let mut notes = picker.search_notes(layout.body.width.into());
+    notes.extend(picker.scope_unavailable_notes(layout.body.width.into()));
+    let more_line = picker.more_line();
+    let stamp = picker.search_stamp();
+    let mut note_area = layout.reserve_body_tail(
+        notes.len() as u16 + u16::from(more_line.is_some()),
+        picker.row_count(),
+    );
     paint_sheet_frame(frame, &layout, &spec);
+    let more_area = more_line.filter(|_| note_area.height > 0).map(|line| {
+        let area = Rect::new(note_area.x, note_area.y, note_area.width, 1);
+        frame.render_widget(Paragraph::new(line), area);
+        note_area.y += 1;
+        note_area.height -= 1;
+        area
+    });
     frame.render_widget(Paragraph::new(notes), note_area);
     if layout.body.is_empty() {
         return;
@@ -399,6 +413,9 @@ pub fn render_resume_picker_overlay(
             .push(line.clone());
     }
     let heights: Vec<_> = entries.iter().map(Vec::len).collect();
+    // Each excerpt uses a second row. Account for it even if the session
+    // count alone would fit without a scroll thumb.
+    layout.set_row_count(heights.iter().sum());
     let ids: Vec<_> = picker
         .visible_rows()
         .map(|row| row.session_id.clone())
@@ -446,7 +463,11 @@ pub fn render_resume_picker_overlay(
     let inner = layout
         .search
         .map_or(layout.body, |search| search.union(layout.body));
+    let inner = more_area.map_or(inner, |button| inner.union(button));
     let mut reported_hits = vec![ResumeHitRow::None; usize::from(inner.height)];
+    if let Some(button) = more_area {
+        reported_hits[usize::from(button.y - inner.y)] = ResumeHitRow::More;
+    }
     if let Some(search) = layout.search {
         reported_hits[usize::from(search.y - inner.y)] = ResumeHitRow::Search;
     }
@@ -483,6 +504,12 @@ pub fn render_resume_picker_overlay(
                 UiLeaf::click(UiIntent::Search)
                     .scrolling()
                     .declare(ctx, "search", search_rect);
+            }
+            if let Some(button) = more_area {
+                UiLeaf::click(UiIntent::ResumeMore(stamp))
+                    .hover(button)
+                    .scrolling()
+                    .declare(ctx, "load-more", button);
             }
             for (offset, (&area, hit)) in layout.row_rects.iter().zip(&hit_rows).enumerate() {
                 let ResumeHitRow::Row(row_idx) = *hit else {
