@@ -25,11 +25,14 @@ export interface ProfileResult<T extends object> {
     status: 'missing' | 'denied' | 'conflict' | 'unknown' | 'saved';
     current: ProfileEntry<T>;
     fields: string[];
+    /** Machine-readable host rejection, independent of the localized detail. */
+    code?: string;
     reason?: string;
     saved: boolean;
     effective: boolean;
 }
 export declare function settingsFailure(error: unknown): {
+    code: string;
     access: "unknown" | "missing" | "denied";
     reason: string;
 };

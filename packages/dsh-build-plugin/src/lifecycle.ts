@@ -528,20 +528,12 @@ export async function enterChat(
             control: true,
           };
         },
-        // `/tasks` 打开 Tasks 工作面（Minimal 只读浮层 / Fullscreen
-        // 与 Ctrl+G 同义；快照由 WorkSurfaceBridge 按订阅推送，事件只带开关）。
         tasksEvent: () => ({
           seq: RESYNC_CONTROL_SEQ,
           kind: 'tasks_pane_open',
           payload: {} as JsonValue,
           control: true,
         }),
-        enableTeam: async () => {
-          await entry.workSurfaces?.memberAction({
-            type: 'team-mode', scope: 'enable', sessionId: String(agent.id),
-            generation: state.transitionCoordinator.generation,
-          });
-        },
         // `/copy` 复制最近 Assistant：带 N 时复制
         // 第 N 回合全文（scope/turn 经 copy_request 载荷交 Rust 投影折取）。
         copyEvent: (turn?: number) => ({

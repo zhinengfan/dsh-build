@@ -36,6 +36,18 @@ struct MemberView {
     revision: u64,
 }
 
+impl MemberView {
+    fn note_pending(&mut self, id: String, attempt: u32, draft: Option<DraftStash>) {
+        if self.pending.as_ref() == Some(&id) {
+            self.pending_attempt = self.pending_attempt.max(attempt);
+        } else {
+            self.pending = Some(id);
+            self.pending_attempt = attempt;
+            self.submitted_draft = draft;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TeamWorkspace {
     members: HashMap<MemberKey, MemberView>,
@@ -180,6 +192,23 @@ impl TeamWorkspace {
         }
     }
 
+    fn sync_stop(model: &mut TimelineModel, allowed: bool) {
+        let exists = model.commands.iter().any(|command| command.name == "stop");
+        if allowed && !exists {
+            model.commands.push(CommandDesc {
+                name: "stop".into(),
+                description: label("Stop this member's current turn", "停止当前成员本轮").into(),
+                input_hint: None,
+                submit_bare: true,
+                requires_input: false,
+                aliases: Vec::new(),
+                takes_over_input: false,
+            });
+        } else if !allowed && exists {
+            model.commands.retain(|command| command.name != "stop");
+        }
+    }
+
     fn update_model_label(model: &mut TimelineModel, events: &[PresentationEvent]) {
         if let Some(label) = transcript_model_label(events) {
             let snapshot = model.status_snapshot.get_or_insert_with(|| StatusSnapshot {
@@ -217,9 +246,20 @@ impl TeamWorkspace {
                     .team_panel
                     .as_ref()
                     .map(|panel| Arc::clone(&panel.board))
-                    && let Some((model, _)) = self.current()
+                    && let Some(key) = &self.active
                 {
-                    TeamPanel::sync(model, board);
+                    if let Some(member) = board.interactive(&key.child) {
+                        if let Some((model, _)) = self.current() {
+                            Self::sync_stop(model, member.can_stop);
+                            TeamPanel::sync(model, board);
+                        }
+                    } else {
+                        // Keep the draft with its parent instance, but revoke the editor immediately.
+                        self.active = None;
+                        if let Some(panel) = &mut root.team_panel {
+                            panel.open();
+                        }
+                    }
                 }
                 return true;
             }
@@ -238,12 +278,14 @@ impl TeamWorkspace {
                 }
                 let (_, opener) = self.opening.take().unwrap();
                 panel.open = false;
-                if ev
-                    .payload
-                    .get("interactive")
-                    .and_then(|value| value.as_bool())
-                    != Some(true)
-                {
+                let member = panel
+                    .board
+                    .interactive(&snapshot.child_session_id)
+                    .filter(|_| {
+                        snapshot.mode == "continuable"
+                            && ev.payload.get("interactive").and_then(|v| v.as_bool()) == Some(true)
+                    });
+                let Some(member) = member else {
                     self.active = None;
                     let previous = root.transcript.as_ref().map(|t| t.opening);
                     root.apply(ev);
@@ -253,7 +295,8 @@ impl TeamWorkspace {
                         transcript.opener = opener;
                     }
                     return true;
-                }
+                };
+                let can_stop = member.can_stop;
                 let id = snapshot.child_session_id;
                 let board = panel.board.clone();
                 let key = MemberKey::new(root, id.clone());
@@ -294,16 +337,7 @@ impl TeamWorkspace {
                     .filter(|command| matches!(command.name.as_str(), "rename" | "team"))
                     .cloned()
                     .collect();
-                child_model.commands.push(CommandDesc {
-                    name: "stop".into(),
-                    description: label("Stop this member's current turn", "停止当前成员本轮")
-                        .into(),
-                    input_hint: None,
-                    submit_bare: true,
-                    requires_input: false,
-                    aliases: Vec::new(),
-                    takes_over_input: false,
-                });
+                Self::sync_stop(child_model, can_stop);
                 child_model.apply_resync_snapshot(&snapshot.events);
                 if let Some(theme) = snapshot
                     .theme
@@ -504,11 +538,17 @@ impl TeamWorkspace {
         let actions = shared.sink.lock().unwrap().take_durable_since(count);
         let panel = model.team_panel.as_mut().expect("member Team panel");
         let leave = std::mem::take(&mut panel.leave_requested);
+        let mut pending = None;
         for mut action in actions {
             let command = action.line.as_deref().unwrap_or_default().trim();
             match (action.r#type.as_str(), command) {
                 ("submit", _) => action.r#type = "member-submit".into(),
-                ("command-submit", "/stop") | ("cancel", _) => {
+                ("command-submit", "/stop") | ("cancel", _)
+                    if panel
+                        .board
+                        .interactive(&id)
+                        .is_some_and(|member| member.can_stop) =>
+                {
                     let mut cancel = TuiAction::subagent_interrupt(&id);
                     cancel.r#type = "member-cancel".into();
                     shared.sink.lock().unwrap().push(panel.stamp(cancel));
@@ -544,12 +584,17 @@ impl TeamWorkspace {
                 break;
             };
             action.child_session_id = Some(id.clone());
-            view.pending = Some(submission_id.clone());
-            view.pending_attempt = action.attempt.unwrap_or(crate::dto::INITIAL_ATTEMPT);
-            view.submitted_draft = backup.clone();
+            pending = Some((
+                submission_id.clone(),
+                action.attempt.unwrap_or(crate::dto::INITIAL_ATTEMPT),
+                backup.clone(),
+            ));
             shared.sink.lock().unwrap().push(panel.stamp(action));
         }
         model.dirty = true;
+        if let Some((id, attempt, draft)) = pending {
+            view.note_pending(id, attempt, draft);
+        }
         if leave {
             self.navigate(Navigation::Root, root, shared);
         }
@@ -705,7 +750,8 @@ mod tests {
                 "sessionId": "root", "generation": 3, "revision": 1, "initial": false, "jobs": [],
                 "subagents": [{
                     "kind":"child","id":"member","parentId":"root","depth":1,
-                    "label":"Scoped member","mode":mode,"activity":status
+                    "label":"Scoped member","mode":mode,"activity":status,
+                    "canSend":mode == "continuable", "canStop":mode == "continuable" && status == "running"
                 }],
                 "team":{"enabled":true,"available":true,"saving":false,"tasks":[]}
             }),
@@ -735,7 +781,8 @@ mod tests {
         let projected = if mode == "external" {
             json!({
                 "seq":0,"kind":"user_message","payload":{"content":"receipt body"},
-                "display":{"item":"user","label":"receipt summary","body":"receipt body"}
+                "display":{"item":"user","label":"receipt summary","body":"receipt body",
+                    "raw":{"source":{"kind":"subagent-settled","stopReason":"completed","senderSessionId":"member"}}}
             })
         } else {
             json!({"seq":0,"kind":"user_message","payload":{"content":"historical message"}})
@@ -802,6 +849,86 @@ mod tests {
             assert_eq!(actions[0].r#type, "subagent-transcript-close");
             assert_eq!(editor.text(), "root draft");
         }
+    }
+
+    #[test]
+    fn active_editor_and_stop_follow_the_current_member_authority() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        root.session_id = Some("root".into());
+        root.generation = Some(3);
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        let stop_count = |workspace: &mut TeamWorkspace| {
+            workspace
+                .current()
+                .unwrap()
+                .0
+                .commands
+                .iter()
+                .filter(|cmd| cmd.name == "stop")
+                .count()
+        };
+        assert_eq!(stop_count(&mut workspace), 0);
+        let mut running = member_board("continuable", "running");
+        for revision in [2, 3] {
+            running.payload["revision"] = json!(revision);
+            workspace.apply(&running, &mut root);
+            assert_eq!(stop_count(&mut workspace), 1);
+        }
+        let mut idle = member_board("continuable", "idle");
+        idle.payload["revision"] = json!(4);
+        workspace.apply(&idle, &mut root);
+        assert_eq!(stop_count(&mut workspace), 0);
+        let key = workspace.active.clone().unwrap();
+        workspace
+            .current()
+            .unwrap()
+            .1
+            .set_text("retain member draft");
+        idle.payload["revision"] = json!(5);
+        idle.payload["subagents"][0]["canSend"] = json!(false);
+        workspace.apply(&idle, &mut root);
+        assert!(workspace.current().is_none());
+        assert!(root.team_panel.as_ref().unwrap().is_open());
+        assert_eq!(
+            workspace.members[&key].textarea.text(),
+            "retain member draft"
+        );
+        assert!(shared.sink.lock().unwrap().is_empty());
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        assert!(
+            workspace.current().is_none(),
+            "stale transcript cannot restore permission"
+        );
+        assert!(root.transcript_open());
+    }
+
+    #[test]
+    fn fork_seed_closes_the_inherited_turn_without_a_failure_or_success_notice() {
+        let reason = json!({"kind":"forked"});
+        assert_eq!(
+            crate::fullscreen::turn_outcome(&reason),
+            crate::fullscreen::TurnOutcome::Neutral
+        );
+        assert!(crate::fullscreen::failure_block(&reason).is_none());
+        assert!(crate::fullscreen::failure_block(&json!({"kind":"future-unknown"})).is_some());
     }
 
     #[test]
@@ -936,8 +1063,10 @@ mod tests {
         workspace.apply(&receipt("source", 1), &mut root);
         assert!(workspace.members[&pending].pending.is_none());
         let view = workspace.members.get_mut(&pending).unwrap();
-        view.pending = action.submission_id.clone();
-        view.pending_attempt = 2;
+        for attempt in [1, 2, 1] {
+            view.note_pending(action.submission_id.clone().unwrap(), attempt, None);
+        }
+        assert_eq!(view.pending_attempt, 2);
         for attempt in [0, 1, 3] {
             workspace.apply(&receipt("source", attempt), &mut root);
             assert!(workspace.members[&pending].pending.is_some());

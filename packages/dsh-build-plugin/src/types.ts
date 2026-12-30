@@ -1036,13 +1036,13 @@ type PaneAction =
   | { type: 'user-terminal-input'; sessionId: string; terminalId: string; attachmentId: string; data: string }
   | { type: 'user-terminal-resize'; sessionId: string; terminalId: string; attachmentId: string; cols: number; rows: number }
   | { type: 'user-terminal-detach'; sessionId: string; terminalId: string; attachmentId: string }
-  | ({ type: 'team-mode'; scope: 'enable' | 'disable' } & DisplayWindow)
+  | ({ type: 'team-mode'; scope: 'enable' | 'disable' | 'retry-default' | 'confirm-default'; revision: number } & DisplayWindow)
   | ({ type: 'member-submit'; childSessionId: string; submissionId: string; text: string; images?: SubmitImagePayload[]; scope?: 'queue' | 'steer' } & DisplayWindow)
   | ({ type: 'member-cancel'; childSessionId: string } & DisplayWindow)
   | ({ type: 'member-rename'; childSessionId: string; submissionId: string; text: string } & DisplayWindow)
   | ({ type: 'job-kill'; jobId: string } & DisplayWindow)
   | ({ type: 'job-follow'; requestId: string; jobId?: string } & DisplayWindow)
-  | { type: 'subagent-interrupt'; childSessionId: string }
+  | ({ type: 'subagent-interrupt'; childSessionId: string } & DisplayWindow)
   | ({ type: 'subagent-transcript-open'; childSessionId: string } & Partial<DisplayWindow>)
   | { type: 'subagent-transcript-close'; childSessionId: string }
   | { type: 'queue-cancel'; submissionId: string }

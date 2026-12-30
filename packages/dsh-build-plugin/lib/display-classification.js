@@ -138,9 +138,10 @@ function noticeLabel(kind, source, projected) {
         case 'subagent-settled': {
             const sender = str(source.senderSessionId);
             const id = sender === undefined ? '?' : sender.slice(0, 8);
-            return summary === undefined
-                ? t('display.notice.subagent', { id })
-                : t('display.notice.subagent_summary', { id, summary });
+            const outcome = [str(source.stopReason), summary].filter(Boolean).join(' · ');
+            return outcome
+                ? t('display.notice.subagent_summary', { id, summary: outcome })
+                : t('display.notice.subagent', { id });
         }
         case 'user-approval':
             return t('display.notice.approval');

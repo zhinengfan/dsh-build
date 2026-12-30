@@ -4,7 +4,9 @@ import type { ReceiptSink } from './submission-receipt.js';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { ToolPresenter } from '../tools.js';
-import { renameSession, type TeamProjection, type TeamSurface } from './team-session.js';
+import { memberDescriptor, MemberRuns, renameSession, teamRoster, type MemberEdge,
+  type SubagentSurfaceEntry, type TeamProjection, type TeamSurface } from './team-session.js';
+import { TeamMode } from './team-mode.js';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { JobEvent, JobRegistry, JobView } from '@deepseek-ai/dsh-jobs';
@@ -21,39 +23,6 @@ import { JobOutput } from './job-output.js';
 /** The observer cannot consume the model's cursor or the producer's final result. */
 export type JobsSurface = Pick<JobRegistry, 'list' | 'get' | 'readAt' | 'kill' | 'events' | 'attachController'>;
 
-/**
- * One `listDescendants` row, mirroring the 0.2.1-rc.5 host shape
- * (`SubagentDescendantListEntry`). The host catalog vocabulary has three
- * reachable child modes: local `'one-shot'`/`'continuable'` entries and
- * `'external'` executions. An external entry is a leaf with no local child
- * Session (`packages/subagent/subagent/src/list-children.ts` skips
- * `readChildren` for it), so it is shown as a child row but cannot offer a
- * local transcript and is not interruptible. The `{ mode: 'unknown' }` catalog
- * arm never reaches this seam: `listDescendants` resolves it into a
- * `{ kind: 'diagnostic', reason: 'unsupported' }` row before the plugin sees
- * it, so the diagnostic union still carries `'unsupported'` (pinned in
- * tests/r6-work-surfaces.test.ts).
- */
-export type SubagentSurfaceEntry =
-  | {
-      readonly kind: 'child';
-      readonly id: string;
-      readonly activity: 'running' | 'inactive';
-      readonly hasChildren: boolean;
-      readonly mode: 'one-shot' | 'continuable' | 'external';
-      readonly label?: string;
-      readonly name?: string;
-      readonly parentId: string;
-      readonly depth: number;
-    }
-  | {
-      readonly kind: 'diagnostic';
-      readonly id: string;
-      readonly reason: 'corrupt' | 'unsupported' | 'unavailable';
-      readonly parentId: string;
-      readonly depth: number;
-    };
-
 type MemberAction = Extract<TuiAction, { type: 'member-submit' | 'member-cancel' | 'member-rename' | 'team-mode' }>;
 type PromptPart =
   | { type: 'text'; text: string }
@@ -68,13 +37,13 @@ export interface SubagentSurface {
     delivery: 'queue' | 'steer';
     content: readonly PromptPart[];
   }, signal: AbortSignal): Promise<{ messageId: string }>;
-  interruptByUser?(childSessionId: ReturnType<typeof SessionId>): { accepted: true };
   listDescendants(rootSessionId: ReturnType<typeof SessionId>, signal?: AbortSignal): Promise<readonly SubagentSurfaceEntry[]>;
   interrupt(targetSessionId: ReturnType<typeof SessionId>, authority: SubagentInterruptAuthority): void;
 }
 
 export interface SessionObservationLike {
-  readonly header: { id: string; origin?: string; cwd?: string };
+  readonly header: { id: string; origin?: string; cwd?: string; parentSession?: string };
+  readonly inheritedEventCount?: number;
   readonly events: readonly import('@deepseek-ai/dsh-session').SessionEvent[];
   /** Last observed durable seq, or -1 for an empty log (host `cursor`). */
   readonly cursor?: number;
@@ -103,6 +72,7 @@ export interface WorkSurfaceBridgeOptions {
   jobs?: JobsSurface;
   subagents?: SubagentSurface;
   team?: TeamSurface;
+  teamMode?: TeamMode;
   teamProjection?: () => TeamProjection | undefined;
   sessionQuery?: SessionQuerySurface;
   observeMemberTheme?: (childSessionId: string, cwd?: string) => (() => ThemeSetting | undefined) | undefined;
@@ -118,20 +88,6 @@ export interface WorkSurfaceBridgeOptions {
    * `ingestSessionEvent`/`reseed`.
    */
   initialSessionEvents?: readonly OriginEventLike[];
-  /**
-   * Optional subscription to process-live subagent changes (DSH emits
-   * `subagent/start` and `subagent/end` as parent-scoped lifecycle edges). The
-   * bridge re-enumerates descendants on each change so a foreground one-shot
-   * child (which does not register a `kind: 'subagent'` job and therefore
-   * never fires a jobs event) still appears in the Tasks pane. Returns a
-   * disposer that the bridge calls on dispose/swap to keep the host listener
-   * balanced.
-   *
-   * RC4 dispatches all runs in this tree to the root context.
-   */
-  subscribeSubagents?: (
-    onChange: (childSessionId: string, kind?: 'start' | 'end', runId?: string) => void,
-  ) => () => void;
   /**
    * Live registry for per-agent status and nested catalog changes.
    */
@@ -205,7 +161,8 @@ function describeMemberFailure(error: unknown): string {
   if (error.cause instanceof Error && 'code' in error.cause) {
     switch (error.cause.code) {
       case 'ACTIVATION_LIMIT_REACHED':
-      case 'INPUT_CLOSED':
+      case 'NOT_RESUMABLE':
+      case 'CONTINUATION_UNAVAILABLE':
         return error.cause.message;
     }
   }
@@ -253,35 +210,10 @@ interface OpenTranscript {
   readTheme?: () => ThemeSetting | undefined;
   theme?: ThemeSetting;
   tools?: ToolPresenter;
-  readonly interactive: boolean;
+  interactive: boolean;
   activity: string;
   mode: string;
   label?: string;
-}
-
-type MemberRun = { runId: string; residency: 'resident' | 'exited' };
-// The root agent can keep running while its Team window is closed.
-export class MemberRuns {
-  private readonly runs = new Map<string, MemberRun>();
-  private readonly retired = new Set<string>();
-
-  get(id: string): MemberRun | undefined {
-    return this.runs.get(id);
-  }
-
-  record(id: string, kind: 'start' | 'end', runId: string): boolean {
-    const current = this.runs.get(id);
-    const key = JSON.stringify([id, runId]);
-    if (this.retired.has(key)) return false;
-    if (kind === 'end') {
-      this.retired.add(key);
-      if (current && current.runId !== runId && current.residency === 'resident') return false;
-    } else if (current && current.runId !== runId) {
-      this.retired.add(JSON.stringify([id, current.runId]));
-    }
-    this.runs.set(id, { runId, residency: kind === 'start' ? 'resident' : 'exited' });
-    return true;
-  }
 }
 
 /**
@@ -294,26 +226,28 @@ export class WorkSurfaceBridge {
   private disposed = false;
   private refreshing = false;
   private readonly memberQueue = new SubmissionQueueProjection();
-  private teamSaving = false;
-  private teamSaveError: string | undefined;
+  private readonly mode?: TeamMode;
   private refreshOwed = false;
   private readonly abort = new AbortController();
   private readonly disposers: Array<() => void> = [];
   private jobs = new Map<string, JobView>();
   private readonly runs: MemberRuns;
   private readonly streams = new Map<string, string>();
-  private subagents = new Map<string, SubagentSurfaceEntry>();
+  private roster = teamRoster('', []);
+  private catalogReady = false;
+  private readonly providers = new Map<string, string>();
+  private readonly readOnly = new Set<string>();
+  private readonly settlements = new Map<string, string>();
+  private get subagents() { return this.roster.entries; }
   private readonly origins = new TaskOriginTracker();
   private readonly output?: JobOutput;
   private readonly stops: Map<string, number>;
-  /** Known descendant ids (start edge or a recursive catalog). Only used to
-   * route lifecycle refresh; never a task state authority. */
-  private readonly descendants = new Set<string>();
   /** Per-live-descendant disposers for its own edge/catalog watchers. */
   private readonly descendantWatchers = new Map<string, () => void>();
   /** The currently open read-only child transcript, if any. */
   private transcript: OpenTranscript | undefined;
   constructor(private readonly options: WorkSurfaceBridgeOptions) {
+    if (options.team) this.mode = options.teamMode ?? new TeamMode(options.agent.ctx);
     this.runs = options.memberRuns ?? new MemberRuns();
     this.stops = options.jobStops ?? new Map();
     if (options.jobs) {
@@ -340,6 +274,7 @@ export class WorkSurfaceBridge {
 
   async start(): Promise<void> {
     const { jobs } = this.options;
+    if (this.mode) this.disposers.push(this.mode.bind(() => this.publish(false)));
     if (jobs) {
       this.disposers.push(jobs.attachController('dsh-build-tui'));
       this.disposers.push(jobs.events.subscribe({ owner: this.caller() }, event => {
@@ -365,28 +300,26 @@ export class WorkSurfaceBridge {
         }),
       );
     }
-    // a foreground one-shot subagent does not register a `kind: 'subagent'`
-    // job, so the jobs event stream never announces it. Subscribe to DSH's
-    // parent-scoped lifecycle edges and re-enumerate descendants so the child /
-    // diagnostic row reaches the Tasks pane. The disposer is balanced on
-    // dispose/swap alongside the job disposers.
-    if (this.options.subscribeSubagents !== undefined) {
-      this.disposers.push(
-        this.options.subscribeSubagents((childSessionId, kind, runId) => {
-          this.noteEdge(childSessionId, kind ?? 'start', runId);
-        }),
-      );
-    }
     // Seed origin from the authoritative durable replay only AFTER the live
     // listener above is attached: an event appended in the seed window is then
     // delivered live as well (idempotent), never lost between snapshot and
     // subscription.
     this.origins.seed(this.options.initialSessionEvents ?? [], this.options.historyEnd);
+    for (const event of this.options.initialSessionEvents ?? []) this.recordSettlement(event);
     await this.refresh(true);
+  }
+
+  private recordSettlement(event: OriginEventLike): boolean {
+    if (event.type !== 'user/message' || (event.seq ?? -1) < (this.options.agent.session.inheritedEventCount ?? 0)) return false;
+    const { source } = (event.data ?? {}) as { source?: { kind?: string; senderSessionId?: string; stopReason?: string } };
+    if (source?.kind !== 'subagent-settled' || !source.senderSessionId || typeof source.stopReason !== 'string') return false;
+    this.settlements.set(source.senderSessionId, source.stopReason);
+    return true;
   }
 
   ingestSessionEvent(event: OriginEventLike): void {
     if (this.disposed) return;
+    if (this.recordSettlement(event)) return this.publish(false);
     if (event.type === 'subagent/catalog' || event.type.startsWith('team/')) {
       void this.refresh(false);
       return;
@@ -399,18 +332,17 @@ export class WorkSurfaceBridge {
     }
   }
 
-  noteEdge(childSessionId: string, kind: 'start' | 'end', runId?: string): void {
+  noteEdge(edge: MemberEdge): void {
     if (this.disposed) return;
+    const { id: childSessionId, runId } = edge;
     const previous = this.runs.get(childSessionId);
-    if (runId && !this.runs.record(childSessionId, kind, runId)) return;
+    if (!this.runs.record(edge)) return;
     if (!this.options.live()) return;
     if (previous && previous.runId !== runId) this.unwatchDescendant(childSessionId);
-    if (kind === 'start') {
-      this.descendants.add(childSessionId);
+    if (!('stopReason' in edge)) {
       this.watchDescendant(childSessionId);
       if (this.transcript?.childSessionId === childSessionId) this.bindTranscriptTail(this.transcript);
     } else {
-      this.descendants.delete(childSessionId);
       this.unwatchDescendant(childSessionId);
       if (this.transcript?.childSessionId === childSessionId && this.transcript.mode !== 'external') {
         this.transcript.disposeTail?.();
@@ -422,26 +354,28 @@ export class WorkSurfaceBridge {
     void this.refresh(false);
   }
 
-  /**
-   * Child catalogs can become durable after the root receives the start.
-   */
+  private ownedAgent(id: string): Agent | undefined {
+    const { agent, agents, subagents } = this.options;
+    try {
+      const resident = agents?.get(SessionId(id));
+      if (resident?.session.id === id && subagents?.rootOf?.(resident) === agent) return resident;
+    } catch {
+      // A stopping agent may already have lost its runtime owner.
+    }
+  }
+
+  /** Child catalogs can become durable after the root receives the start. */
   private watchDescendant(childSessionId: string): void {
     if (this.disposed || this.descendantWatchers.has(childSessionId)) return;
     const registry = this.options.agents;
     if (typeof registry?.get !== 'function') return;
-    const agent = registry.get(SessionId(childSessionId));
+    const agent = this.ownedAgent(childSessionId);
     if (agent?.ctx?.on === undefined) return;
     const disposers: Array<() => void> = [];
     const ctx = agent.ctx as unknown as {
       on(name: string, listener: (...args: never[]) => void): () => void;
     };
     disposers.push(
-      ctx.on('subagent/start', (info: { id: string; runId?: string }) => {
-        this.noteEdge(String(info.id), 'start', info.runId);
-      }),
-      ctx.on('subagent/end', (info: { id: string; runId?: string }) => {
-        this.noteEdge(String(info.id), 'end', info.runId);
-      }),
       agent.ctx.on('agent/status', ({ agent: source }) => {
         if (source !== agent || registry.get(SessionId(childSessionId)) !== agent) return;
         if (agent.status === 'idle') this.streams.delete(childSessionId);
@@ -463,7 +397,6 @@ export class WorkSurfaceBridge {
         if (event.type !== 'subagent/catalog') return;
         const childId = (event.data as { childId?: unknown } | undefined)?.childId;
         if (typeof childId !== 'string' || childId.length === 0) return;
-        this.descendants.add(childId);
         this.watchDescendant(childId);
         void this.refresh(false);
       }),
@@ -489,6 +422,8 @@ export class WorkSurfaceBridge {
   reseed(sessionId: string, events: readonly OriginEventLike[]): boolean {
     if (this.disposed || sessionId !== this.options.sessionId) return false;
     this.origins.seed(events, this.options.historyEnd);
+    this.settlements.clear();
+    for (const event of events) this.recordSettlement(event);
     void this.refresh(false);
     return true;
   }
@@ -516,21 +451,45 @@ export class WorkSurfaceBridge {
     }
   }
 
+  private controls(entry: SubagentSurfaceEntry | undefined) {
+    if (!this.catalogReady || entry?.kind !== 'child' || entry.mode !== 'continuable'
+        || this.readOnly.has(entry.id) || !this.exactRoot()) return;
+    const run = this.runs.get(entry.id);
+    if (run && run.parentId !== entry.parentId) return;
+    const { agent, agents, subagents, sessionQuery } = this.options;
+    try {
+      const child = agents?.get(SessionId(entry.id));
+      if (child && (child.session.id !== entry.id || subagents?.rootOf?.(child) !== agent)) return;
+      return {
+        child,
+        send: !!sessionQuery && typeof subagents?.prompt === 'function',
+        stop: child?.status === 'running' && run?.residency !== 'exited'
+          && typeof subagents?.interrupt === 'function',
+      };
+    } catch {
+      return;
+    }
+  }
+
   private member(entry: SubagentSurfaceEntry) {
     const row = subagentToJson(entry);
     if (entry.kind !== 'child') return row;
     const run = this.runs.get(entry.id);
-    if (run) row.residency = run.residency;
-    const child = this.options.agents?.get?.(SessionId(entry.id));
+    if (run && run.parentId !== entry.parentId) return row;
+    if (run?.residency) row.residency = run.residency;
+    const provider = run?.provider ?? this.providers.get(entry.id);
+    if (provider) row.provider = provider;
+    const controls = this.controls(entry);
+    if (controls?.send) row.canSend = true;
+    if (controls?.stop) row.canStop = true;
+    if (run?.result) row.result = run.result;
+    else if (!run && entry.activity === 'inactive' && this.settlements.has(entry.id)) {
+      row.result = { stopReason: this.settlements.get(entry.id)! };
+    }
+    const child = this.ownedAgent(entry.id);
     if (child && run?.residency !== 'exited') {
-      try {
-        if (this.options.subagents?.rootOf?.(child) === this.options.agent) {
-          row.residency = 'resident';
-          row.turn = child.status === 'running' && this.streams.has(entry.id) ? 'output' : child.status;
-        }
-      } catch {
-        // A stopping agent may already have lost its runtime owner.
-      }
+      row.residency = 'resident';
+      row.turn = child.status === 'running' && this.streams.has(entry.id) ? 'output' : child.status;
     }
     return row;
   }
@@ -558,24 +517,25 @@ export class WorkSurfaceBridge {
             this.abort.signal,
           ).catch(error => {
             // A failed descendant lookup must not hide the independent jobs roster.
+            this.catalogReady = false;
             this.publish(initial);
+            this.syncTranscriptFromCatalog();
             throw error;
           });
       if (this.disposed || !this.options.live()) return;
-      this.subagents = new Map(subagents.map((entry) => [entry.id, entry]));
-      // Seed the lifecycle-routing set from the recursive catalog: a child
-      // that settles while this window was elsewhere must still trigger a
-      // refresh on its root-level end edge (the start edge may predate us).
-      for (const entry of subagents) {
+      this.roster = teamRoster(this.options.sessionId, subagents);
+      this.catalogReady = true;
+      // Root-scoped start/end events are already bound for this live entry.
+      // Each resident descendant owns status, stream and nested catalog events.
+      for (const entry of this.subagents.values()) {
         if (entry.kind !== 'child') continue;
-        this.descendants.add(entry.id);
         this.watchDescendant(entry.id);
       }
       // A child that is no longer resident needs no edge watcher; on resume
       // its parent's start edge re-attaches one.
       for (const id of [...this.descendantWatchers.keys()]) {
         const entry = this.subagents.get(id);
-        if (entry?.kind === 'child' && this.options.agents?.get?.(SessionId(id))) continue;
+        if (entry?.kind === 'child' && this.ownedAgent(id)) continue;
         this.unwatchDescendant(id);
       }
       this.publish(initial);
@@ -606,7 +566,7 @@ export class WorkSurfaceBridge {
     // `available: false` so the TUI always has one workbench entry (its
     // Commands tab keeps hosting background jobs) instead of falling back to
     // the retired Tasks pane.
-    const teamAvailable = this.options.team !== undefined && teamProjection !== undefined;
+    const teamAvailable = this.mode !== undefined && teamProjection !== undefined && this.exactRoot();
     this.options.push({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'work_surface_snapshot',
@@ -617,14 +577,15 @@ export class WorkSurfaceBridge {
         initial,
         jobs: this.jobRows(),
         subagents: [...this.subagents.values()].map(entry => this.member(entry)),
+        counts: this.roster.counts,
         team: {
           ...(capacity && { capacity }),
           enabled: teamAvailable && (teamProjection?.enabled ?? false),
           available: teamAvailable,
-          saving: teamAvailable && this.teamSaving,
-          ...(teamAvailable && this.teamSaveError !== undefined ? { saveError: this.teamSaveError } : {}),
+          saving: this.mode?.saving ?? false,
+          ...(this.mode && teamProjection && { mode: this.mode.snapshot(teamProjection.enabled) }),
           ...(teamAvailable && teamProjection?.failure !== undefined ? { failure: teamProjection.failure } : {}),
-          tasks: (teamAvailable ? (teamProjection?.tasks ?? []) : []).map(task => ({
+          tasks: (teamProjection?.tasks ?? []).map(task => ({
             id: task.id,
             subject: task.subject,
             description: task.description,
@@ -782,15 +743,21 @@ export class WorkSurfaceBridge {
   }
 
   private exactRoot(): boolean {
-    const { agent, agents, live, subagents } = this.options;
-    return live() && agents?.get(agent.session.id) === agent && subagents?.rootOf?.(agent) === agent;
+    const { agent, agents, sessionId, subagents } = this.options;
+    try {
+      return this.isLive() && agent.session.id === sessionId && agents?.get(agent.session.id) === agent
+        && subagents?.rootOf?.(agent) === agent;
+    } catch {
+      return false;
+    }
   }
 
   async memberQuoteEvent(child: string, seq: number): Promise<SessionEvent | undefined> {
     const selected = this.transcript;
     const { sessionQuery, agents, subagents, agent } = this.options;
     if (this.disposed || !selected?.interactive || !selected.ready || selected.childSessionId !== child
-      || selected.mode !== 'continuable' || seq > selected.cursor || !this.exactRoot() || !sessionQuery) return;
+      || selected.mode !== 'continuable' || seq > selected.cursor
+      || !this.controls(this.subagents.get(child))?.send || !sessionQuery) return;
     const resident = agents?.get(SessionId(child));
     if (resident) {
       if (subagents?.rootOf?.(resident) !== agent || resident.session.id !== child) return;
@@ -799,7 +766,7 @@ export class WorkSurfaceBridge {
     const cut = await sessionQuery.observeSession(SessionId(child), { signal: this.abort.signal, projectionMode: 'none' });
     try {
       if (cut.header.id !== child || selected.closed || selected !== this.transcript
-        || selected.mode !== 'continuable' || !this.exactRoot()) return;
+        || selected.mode !== 'continuable' || !this.controls(this.subagents.get(child))?.send) return;
       return cut.events.find(event => event.seq === seq);
     } finally {
       cut[Symbol.dispose]();
@@ -815,43 +782,24 @@ export class WorkSurfaceBridge {
       return;
     }
     if (action.type === 'team-mode') {
-      if (this.transcript?.interactive || team === undefined || this.teamSaving) return;
-      this.teamSaving = true;
-      this.teamSaveError = undefined;
-      void this.refresh(false);
-      try {
-        if (!this.exactRoot()) throw new Error(t('ws.error.root_required'));
-        await team.setEnabled(agent, action.scope === 'enable', this.abort.signal);
-        this.notice(t(action.scope === 'enable' ? 'team.enabled' : 'team.disabled'));
-      } catch (error) {
-        this.teamSaveError = error instanceof Error ? error.message : String(error);
-        this.error('team', error);
-      } finally {
-        this.teamSaving = false;
-        void this.refresh(false);
-      }
-      return;
+      if (this.transcript || !team || !this.mode || !this.exactRoot()) return;
+      return this.mode.apply(action, {
+        read: () => this.exactRoot() ? this.options.teamProjection?.()?.enabled : undefined,
+        set: enabled => team.setEnabled(agent, enabled, this.abort.signal),
+      });
     }
 
     const child = SessionId(action.childSessionId);
     const selected = this.transcript;
     try {
-      const catalog = this.subagents.get(child);
-      if (!this.exactRoot() || selected?.childSessionId !== child || !selected.interactive || !selected.ready
-        || catalog?.kind !== 'child' || catalog.mode !== 'continuable') {
+      if (selected?.childSessionId !== child || !selected.interactive || !selected.ready) {
         throw new Error(t('ws.error.member_not_open'));
       }
-      const resident = this.options.agents?.get(child);
-      if (resident !== undefined && subagents?.rootOf?.(resident) !== agent) {
-        throw new Error(t('ws.error.member_not_owned'));
-      }
-      if (action.type === 'member-cancel') {
-        if (subagents?.interruptByUser === undefined) throw new Error(t('ws.error.interrupt_unavailable'));
-        subagents.interruptByUser(child);
-        this.notice(t('team.interrupt_requested'));
-        return;
-      }
+      if (action.type === 'member-cancel') return this.interrupt(child);
+      const controls = this.controls(this.subagents.get(child));
+      if (!controls?.send) throw new Error(t('ws.error.member_not_owned'));
       if (action.type === 'member-rename') {
+        const resident = controls.child;
         if (resident === undefined) throw new Error(t('ws.error.member_active_required'));
         await renameSession(resident.ctx, resident.session, action.text);
       } else {
@@ -929,13 +877,16 @@ export class WorkSurfaceBridge {
     const entry = this.subagents.get(state.childSessionId);
     const sourceId = external ? entry?.parentId : state.childSessionId;
     if (sourceId === undefined) return;
-    const agent = this.options.agents?.get(SessionId(sourceId));
-    if (agent === undefined || state.observedAgent === agent) return;
+    const agent = this.ownedAgent(sourceId);
+    if (state.observedAgent === agent) return;
     state.disposeTail?.();
+    state.disposeTail = undefined;
     state.observedAgent = agent;
+    if (!agent) return;
     if (state.interactive) state.tools = new ToolPresenter(agent.ctx.get('tools'), agent);
     const feed = (event: SessionEvent): void => {
-      if (!external || this.isExternalReceipt(event, state.childSessionId)) this.ingestTranscriptEvent(state, event);
+      if (!external || (event.seq >= (agent.session.inheritedEventCount ?? 0)
+          && this.isExternalReceipt(event, state.childSessionId))) this.ingestTranscriptEvent(state, event);
     };
     const disposeLog = agent.ctx.on('session/event', (session, event) => {
       if (session === agent.session) feed(event);
@@ -963,20 +914,9 @@ export class WorkSurfaceBridge {
 
   interrupt(childSessionId: string): void {
     const current = this.subagents.get(childSessionId);
-    if (
-      current === undefined ||
-      current.kind !== 'child' ||
-      // Only a continuable local child exposes an interruptible activation;
-      // one-shot and external rows are not controllable here.
-      current.mode !== 'continuable' ||
-      current.activity !== 'running' ||
-      !this.options.live()
-    ) return this.error('interrupt', t('ws.error.member_unavailable'));
+    if (!this.controls(current)?.stop) return this.error('interrupt', t('ws.error.member_unavailable'));
     try {
-      // Interrupt admission requires a SubagentInterruptAuthority (shape
-      // unchanged 0.1.2-rc.1 → 0.1.5-rc.1): the
-      // exact live parent Agent (`ancestor`) is the strongest identity the
-      // bridge holds, and the runtime verifies the target sits in its lineage.
+      // The host rechecks the exact live ancestor at admission.
       if (this.options.subagents === undefined) return this.error('interrupt', t('ws.error.interrupt_unavailable'));
       this.options.subagents.interrupt(SessionId(childSessionId), {
         kind: 'ancestor',
@@ -1012,7 +952,7 @@ export class WorkSurfaceBridge {
       buffered: [],
       ready: false,
       closed: false,
-      interactive: current.mode === 'continuable' && this.options.subagents?.prompt !== undefined,
+      interactive: this.controls(current)?.send === true,
       activity: current.activity,
       mode: current.mode,
       ...(current.label === undefined ? {} : { label: current.label }),
@@ -1028,6 +968,20 @@ export class WorkSurfaceBridge {
       );
       if (this.disposed || state.closed || this.transcript !== state || !this.options.live()) return;
       if (observation.header.id !== sourceSession) throw new Error(t('ws.error.session_mismatch'));
+      const latest = this.subagents.get(childSessionId);
+      if (latest?.kind !== 'child' || latest.parentId !== current.parentId || latest.mode !== current.mode) {
+        throw new Error(t('ws.error.transcript_unavailable'));
+      }
+      if (current.mode !== 'external') {
+        const descriptor = memberDescriptor(observation, current.parentId);
+        if (descriptor) this.providers.set(childSessionId, descriptor.provider);
+        if (current.mode === 'continuable' && descriptor?.mode !== 'continuable') {
+          this.readOnly.add(childSessionId);
+        }
+        state.interactive &&= this.controls(latest)?.send === true;
+        if (descriptor || this.readOnly.has(childSessionId)) this.publish(false);
+      }
+      state.activity = latest.activity;
       state.cursor = transcriptCursor(observation, observation.events);
       if (state.interactive) {
         state.readTheme = this.options.observeMemberTheme?.(
@@ -1037,7 +991,7 @@ export class WorkSurfaceBridge {
       }
       const events = state.projector.fold(
         current.mode === 'external'
-          ? observation.events.filter(event => this.isExternalReceipt(event, childSessionId))
+          ? observation.events.slice(observation.inheritedEventCount ?? 0).filter(event => this.isExternalReceipt(event, childSessionId))
           : observation.events,
         state.tools,
       );
@@ -1134,6 +1088,10 @@ export class WorkSurfaceBridge {
     const state = this.transcript;
     if (!state?.ready) return;
     const entry = this.subagents.get(state.childSessionId);
+    if (state.interactive && !this.controls(entry)?.send) {
+      this.closeTranscript();
+      return;
+    }
     if (entry === undefined || entry.kind !== 'child') return;
     const changed =
       entry.activity !== state.activity
@@ -1159,7 +1117,6 @@ export class WorkSurfaceBridge {
     }
     this.jobs.clear();
     this.subagents.clear();
-    this.descendants.clear();
     for (const dispose of [...this.descendantWatchers.values()]) dispose();
     this.descendantWatchers.clear();
   }

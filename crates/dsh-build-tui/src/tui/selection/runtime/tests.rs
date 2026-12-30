@@ -240,7 +240,7 @@ impl Harness {
         } else {
             "one-shot"
         };
-        team.apply(&control(kind::WORK_SURFACE_SNAPSHOT,json!({"sessionId":parent,"generation":generation,"revision":1,"initial":false,"jobs":[],"subagents":[{"kind":"child","id":"member","parentId":parent,"depth":1,"mode":mode,"activity":"idle"}],"team":{"enabled":true,"available":true,"saving":false,"tasks":[]}})),m);
+        team.apply(&control(kind::WORK_SURFACE_SNAPSHOT,json!({"sessionId":parent,"generation":generation,"revision":1,"initial":false,"jobs":[],"subagents":[{"kind":"child","id":"member","parentId":parent,"depth":1,"mode":mode,"canSend":interactive,"activity":"idle"}],"team":{"enabled":true,"available":true,"saving":false,"tasks":[]}})),m);
         team.note_opening(&mut TuiAction::subagent_transcript_open("member"), m);
         let ev = control(
             kind::SUBAGENT_TRANSCRIPT,

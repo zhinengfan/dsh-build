@@ -198,6 +198,7 @@ fn snapshot(
             "sessionId": "parent", "generation": 1, "revision": rev, "initial": false,
             "jobs": jobs, "subagents": members,
             "team": { "available": true, "enabled": true, "saving": false,
+                      "mode": {"revision": rev, "profile": "demo", "access": "available", "stage": "idle"},
                       "tasks": tasks, "capacity": capacity }
         }),
     )
@@ -326,7 +327,8 @@ fn member_groups_activity_mapping_and_singular_footer() {
     let screen = copy_text(&rendered(&mut model, 130, 40).rows());
     for expected in [
         "驻留中(3)",
-        "驻留未知(5)",
+        "驻留未知(3)",
+        "只读委派(2)",
         "已退出(1)",
         "驻留空闲空闲",
         "驻留运行运行中",
@@ -369,18 +371,23 @@ fn member_groups_activity_mapping_and_singular_footer() {
     );
     // Footer counts use the same member/running wording and English singulars;
     // exited rows never contribute to the live running count.
-    assert!(screen.contains("3成员运行中"), "{screen}");
+    assert!(
+        screen.contains("2成员运行中") && screen.contains("1外部委派运行中"),
+        "{screen}"
+    );
     i18n::set_locale(Locale::En);
     let en = copy_text(&rendered(&mut model, 130, 40).rows());
     for expected in [
         "Resident(3)",
-        "Residencyunknown(5)",
+        "Residencyunknown(3)",
+        "Read-onlydelegations(2)",
         "Exited(1)",
         "Streaming",
         "Running",
         "Noactivity",
         "Idle",
-        "3membersrunning",
+        "2membersrunning",
+        "Externalrunning·1",
     ] {
         assert!(en.contains(expected), "missing {expected}: {en}");
     }
@@ -412,11 +419,11 @@ fn member_groups_activity_mapping_and_singular_footer() {
 fn transcript_header_maps_activity_and_localizes_mode() {
     i18n::set_locale(Locale::Zh);
     let cases = [
-        ("running", "continuable", "可继续", "运行中"),
-        ("inactive", "one-shot", "一次性", "暂无活动"),
-        ("idle", "external", "外部", "空闲"),
+        ("running", "continuable", "成员 · 只读", "运行中"),
+        ("inactive", "one-shot", "一次性 · 只读", "暂无活动"),
+        ("idle", "external", "外部 · 只读", "空闲"),
         ("", "mysterious", "未知", "未知"),
-        ("new-state", "continuable", "可继续", "未知"),
+        ("new-state", "continuable", "成员 · 只读", "未知"),
     ];
     for (activity, mode, mode_label, activity_label) in cases {
         let mut model = TimelineModel::new();
@@ -487,7 +494,7 @@ fn transcript_header_maps_activity_and_localizes_mode() {
     );
     let header = model.transcript_lines(100, 10)[0].to_string();
     assert!(
-        header.contains("resumable") && header.contains("Idle"),
+        header.contains("Read only") && header.contains("Idle"),
         "{header}"
     );
     i18n::set_locale(Locale::Zh);
@@ -1288,10 +1295,10 @@ fn observer_reader_selection_survives_locale_switch() {
 }
 
 #[test]
-fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
+fn team_interrupt_requires_live_authority_and_job_stop_is_distinct() {
     i18n::set_locale(Locale::Zh);
     let members = json!([
-        { "id": "run", "kind": "child", "label": "Runner", "mode": "continuable",
+        { "id": "run", "kind": "child", "label": "Runner", "mode": "continuable", "canSend": true, "canStop": true,
           "residency": "resident", "activity": "running", "turn": "output" },
         { "id": "idle", "kind": "child", "label": "Idle", "mode": "continuable",
           "residency": "resident", "activity": "inactive", "turn": "idle" },
@@ -1317,6 +1324,10 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
     open_team(&mut model);
     let screen = copy_text(&rendered(&mut model, 120, 40).rows());
     assert!(screen.contains("3成员运行中"), "{screen}");
+    for width in [44, 80] {
+        let running = copy_text(&rendered(&mut model, width, 24).rows());
+        assert!(running.contains("Ctrl+X打断"), "{running}");
+    }
     // Help names member interrupt without calling it a job stop.
     press(&mut model, &mut editor, key(KeyCode::Char('?')));
     let help = copy_text(&rendered(&mut model, 120, 40).rows());
@@ -1325,7 +1336,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         "{help}"
     );
     press(&mut model, &mut editor, key(KeyCode::Esc));
-    // Runner: raw activity running + turn output -> interruptible.
+    // Only Runner has a verified live ancestor and an interruptible turn.
     assert_eq!(
         press(
             &mut model,
@@ -1336,6 +1347,10 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
     );
     // Idle resident: raw activity inactive + turn idle -> no interrupt.
     press(&mut model, &mut editor, key(KeyCode::Down));
+    for width in [44, 80] {
+        let idle = copy_text(&rendered(&mut model, width, 24).rows());
+        assert!(!idle.contains("Ctrl+X"), "{idle}");
+    }
     assert!(
         press(
             &mut model,
@@ -1364,7 +1379,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         .is_empty(),
         "display from turn=output must not grant Ctrl+X"
     );
-    // Non-display raw admission remains: activity running still interrupts.
+    // A loaded session alone never grants interrupt access.
     press(&mut model, &mut editor, key(KeyCode::Down));
     let raw_only_row = rendered(&mut model, 120, 40)
         .rows()
@@ -1380,9 +1395,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         &mut editor,
         KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
     );
-    assert_eq!(raw_actions.len(), 1, "{raw_actions:?}");
-    assert_eq!(raw_actions[0].r#type, "subagent-interrupt");
-    assert_eq!(raw_actions[0].child_session_id.as_deref(), Some("raw-only"));
+    assert!(raw_actions.is_empty(), "{raw_actions:?}");
     // One-shot rows stay excluded.
     press(&mut model, &mut editor, key(KeyCode::Down));
     assert!(
@@ -2903,7 +2916,7 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
 }
 
 #[test]
-fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
+fn tab_switch_from_detail_to_disabled_empty_members_previews_before_enable() {
     i18n::set_locale(Locale::Zh);
     let make = |enabled: bool| {
         control(
@@ -2914,6 +2927,7 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
                 "subagents": [],
                 "team": {
                     "available": true, "enabled": enabled, "saving": false,
+                    "mode": {"revision": 1, "profile": "demo", "access": "available", "stage": "idle"},
                     "tasks": [], "capacity": {"running": 1, "limit": 8}
                 }
             }),
@@ -2933,6 +2947,7 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
         !control_screen.contains(back_hint(false)),
         "{control_screen}"
     );
+    assert!(press_raw(&mut control, &mut control_editor, key(KeyCode::Enter)).is_empty());
     let actions = press_raw(&mut control, &mut control_editor, key(KeyCode::Enter));
     assert_eq!(actions.len(), 1, "{actions:?}");
     assert_eq!(actions[0].r#type, "team-mode");
@@ -2956,8 +2971,13 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
             && !empty.contains("DETAIL_A"),
         "disabled members target is a direct list state: {empty}"
     );
+    assert!(press_raw(&mut model, &mut editor, key(KeyCode::Enter)).is_empty());
     let actions = press_raw(&mut model, &mut editor, key(KeyCode::Enter));
-    assert_eq!(actions.len(), 1, "one Enter emits one enable: {actions:?}");
+    assert_eq!(
+        actions.len(),
+        1,
+        "confirmation emits one enable: {actions:?}"
+    );
     assert_eq!(actions[0].r#type, "team-mode");
     assert_eq!(actions[0].scope.as_deref(), Some("enable"));
     i18n::set_locale(Locale::Zh);
@@ -3513,4 +3533,198 @@ fn shell_and_todo_and_copy_wording_are_consistent() {
         dsh_build_tui::permission_picker::preset_zh_label("danger-full-access", "Danger"),
         "完全访问"
     );
+}
+
+fn team_mode_snapshot(
+    revision: u32,
+    stage: &str,
+    access: &str,
+    enabled: bool,
+) -> PresentationEvent {
+    control(
+        kind::WORK_SURFACE_SNAPSHOT,
+        json!({
+            "sessionId":"parent", "generation":1, "revision":revision, "jobs":[], "subagents":[],
+            "team":{"available":true, "enabled":enabled, "saving":matches!(stage, "changing"|"saving"), "tasks":[],
+                "mode":{"revision":revision, "profile":"test-profile", "stage":stage, "access":access,
+                    "defaultEnabled":stage == "saved", "target":true,
+                    "reason":(access != "available").then_some("readonly-field")}}
+        }),
+    )
+}
+
+#[test]
+fn root_mode_preview_receipts_and_default_retry_are_separate_on_both_widths() {
+    i18n::set_locale(Locale::Zh);
+    for width in [80, 44] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        model.apply(&team_mode_snapshot(1, "idle", "available", false));
+        open_team(&mut model);
+        let m = key(KeyCode::Char('m'));
+        let r = key(KeyCode::Char('r'));
+        let enter = key(KeyCode::Enter);
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        let preview = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "test-profile",
+            "当前树关闭→开启",
+            "新根默认关闭→开启",
+            "恢复旧会话",
+            "Enter确认",
+        ] {
+            assert!(preview.contains(text), "{text} at {width}: {preview}");
+        }
+        for kind in [
+            crossterm::event::KeyEventKind::Repeat,
+            crossterm::event::KeyEventKind::Release,
+        ] {
+            assert!(press(&mut model, &mut editor, KeyEvent { kind, ..enter }).is_empty());
+        }
+        let sent = press_raw(&mut model, &mut editor, enter);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].scope.as_deref(), Some("enable"));
+        assert_eq!(sent[0].revision, Some(1));
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        assert!(press(&mut model, &mut editor, enter).is_empty());
+        model.apply(&team_mode_snapshot(2, "saving", "available", true));
+        for k in [r, m, enter] {
+            assert!(press(&mut model, &mut editor, k).is_empty());
+        }
+        model.apply(&team_mode_snapshot(3, "failed", "available", true));
+        let partial = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "当前会话已生效，新会话默认值未保存",
+            "r仅重试新根默认值",
+            "当前树保持不变",
+        ] {
+            assert!(partial.contains(text), "{text} at {width}: {partial}");
+        }
+        let retry = press_raw(&mut model, &mut editor, r);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].scope.as_deref(), Some("retry-default"));
+        assert_eq!(retry[0].revision, Some(3));
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        model.apply(&team_mode_snapshot(4, "conflict", "available", true));
+        let review = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in ["设置已变化", "已保留选择", "保持不变", "新根默认关闭→开启"]
+        {
+            assert!(review.contains(text), "{text} at {width}: {review}");
+        }
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        let confirmed = press_raw(&mut model, &mut editor, enter);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].scope.as_deref(), Some("confirm-default"));
+        assert_eq!(confirmed[0].revision, Some(4));
+        model.apply(&team_mode_snapshot(5, "saved", "available", true));
+        let done = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(done.contains("新根默认值已保存"), "{done}");
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        let off = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(
+            off.contains("当前树开启→关闭") && off.contains("保留已有成员和任务"),
+            "{off}"
+        );
+        assert!(press(&mut model, &mut editor, key(KeyCode::Esc)).is_empty());
+    }
+}
+
+#[test]
+fn read_only_unknown_and_unflushed_results_never_offer_retry_or_repeat_on_enter() {
+    i18n::set_locale(Locale::Zh);
+    for (stage, access, enabled, notice) in [
+        ("current-only", "denied", true, "readonly-field"),
+        ("current-only", "missing", true, "readonly-field"),
+        ("unconfirmed", "available", true, "持久化未确认"),
+        ("root-failed", "available", false, "当前树修改失败"),
+        ("unknown", "available", true, "写入未确认"),
+        ("overridden", "available", true, "其他设置覆盖"),
+        ("stale", "available", false, "无法核实当前树"),
+    ] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        model.apply(&team_mode_snapshot(1, "idle", access, false));
+        open_team(&mut model);
+        assert!(press(&mut model, &mut editor, key(KeyCode::Char('m'))).is_empty());
+        let preview = plain_screen(&rendered(&mut model, 44, 24).rows());
+        assert_eq!(
+            preview.contains("仅修改当前树"),
+            access != "available",
+            "{preview}"
+        );
+        assert_eq!(
+            press(&mut model, &mut editor, key(KeyCode::Enter)),
+            ["team-mode"]
+        );
+        model.apply(&team_mode_snapshot(2, stage, access, enabled));
+        let receipt = plain_screen(&rendered(&mut model, 44, 24).rows());
+        assert!(
+            receipt.contains(notice) && !receipt.contains("重试默认"),
+            "{stage}: {receipt}"
+        );
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('r'),
+            KeyCode::Esc,
+            KeyCode::Char('r'),
+        ] {
+            assert!(press(&mut model, &mut editor, key(code)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn member_rows_separate_source_outcome_and_authority_from_residency() {
+    i18n::set_locale(Locale::Zh);
+    for width in [44, 80] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let mut board = snapshot(
+            1,
+            json!([
+                {"id":"a","kind":"child","label":"Alpha","mode":"continuable","provider":"fork","canSend":true,
+                    "residency":"resident","turn":"idle","activity":"running"},
+                {"id":"b","kind":"child","label":"Beta","mode":"continuable","provider":"spawn","canSend":true,
+                    "residency":"exited","result":{"stopReason":"completed","hasOutput":true,"text":"实际输出"}},
+                {"id":"c","kind":"child","label":"Log","mode":"one-shot","residency":"exited",
+                    "result":{"stopReason":"aborted","hasOutput":false}}
+            ]),
+            json!([]),
+            json!([]),
+            json!({"running":0, "limit":4}),
+        );
+        board.payload["counts"] = json!({"members":3,"oneShot":1,"external":0});
+        model.apply(&board);
+        open_team(&mut model);
+        let list = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "根1·成员3·任务0·含一次性1",
+            "Alpha",
+            "fork·可续聊",
+            "spawn·可续聊",
+            "一次性·只读",
+            "父待发",
+        ] {
+            assert!(list.contains(text), "{text} at {width}: {list}");
+        }
+        assert!(
+            press(
+                &mut model,
+                &mut editor,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            )
+            .is_empty()
+        );
+        for text in ["结果·completed·实际输出", "结果·aborted·无输出"] {
+            press(&mut model, &mut editor, key(KeyCode::Down));
+            let row = plain_screen(&rendered(&mut model, width, 24).rows());
+            assert!(row.contains(text), "{text} at {width}: {row}");
+        }
+        i18n::set_locale(Locale::En);
+        let counts = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(counts.contains("Members3·Tasks0·One-shot1"), "{counts}");
+        i18n::set_locale(Locale::Zh);
+    }
 }

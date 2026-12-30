@@ -23,7 +23,7 @@ import type { PresentationEvent } from '../src/types.js';
 const agent = { id: 'agent-1' } as unknown as Agent;
 
 function fakeRuntime(overrides: Partial<CommandRuntimeLike> = {}): CommandRuntimeLike {
-  const registry = new Map<string, { name: string; description: string; handler: () => { kind: 'success' | 'error'; text?: string } | Promise<{ kind: 'success' | 'error'; text?: string }> }>();
+  const registry = new Map<string, Parameters<CommandRuntimeLike['register']>[0]>();
   return {
     list(a) {
       assert.equal(a, agent, 'list scoped to the exact agent');
@@ -39,7 +39,7 @@ function fakeRuntime(overrides: Partial<CommandRuntimeLike> = {}): CommandRuntim
       const name = line.trim().split(' ')[0]!.slice(1);
       const def = registry.get(name);
       if (def === undefined) return undefined;
-      const result = await def.handler();
+      const result = await def.handler({ agent: a, rawInput: line.trim().slice(name.length + 1).trim() });
       return { commandId: `cmd-${name}`, result };
     },
     ...overrides,
@@ -383,6 +383,13 @@ test('/team registers into the registry and pushes tasks_pane_open', async () =>
 
   const tasks = runtime.list(agent).find((d) => d.name === 'team');
   assert.ok(tasks, '/team registered in the shared registry');
+  assert.equal(tasks.input, undefined);
+  for (const text of ['/team on', '/team off']) {
+    const result = await bridge.execute({ commands: runtime }, agent, text);
+    assert.equal(result.kind, 'executed');
+    assert.equal(result.outcome, 'error');
+  }
+  assert.equal(pushed.filter(event => event.kind === 'tasks_pane_open').length, 0);
 
   assert.deepEqual(await bridge.execute({ commands: runtime }, agent, '/team'), {
     kind: 'executed',

@@ -550,9 +550,9 @@ strings! {
     (MEMBER_GROUP_RESIDENT, "member.group_resident", "驻留中", "Resident"),
     (MEMBER_GROUP_UNKNOWN, "member.group_unknown", "驻留未知", "Residency unknown"),
     (MEMBER_GROUP_EXITED, "member.group_exited", "已退出", "Exited"),
-    (MEMBER_MODE_CONTINUABLE, "member.mode_continuable", "可继续", "resumable"),
-    (MEMBER_MODE_EXTERNAL, "member.mode_external", "外部", "external"),
-    (MEMBER_MODE_ONE_SHOT, "member.mode_one_shot", "一次性", "one-shot"),
+    (MEMBER_MODE_CONTINUABLE, "member.mode_continuable", "成员 · 只读", "Member · Read only"),
+    (MEMBER_MODE_EXTERNAL, "member.mode_external", "外部 · 只读", "External · Read only"),
+    (MEMBER_MODE_ONE_SHOT, "member.mode_one_shot", "一次性 · 只读", "One-shot · Read only"),
     (MEMBER_MODE_UNKNOWN, "member.mode_unknown", "未知", "unknown"),
     // Stage 4 the status/border line names a concise state plus what the
     // elapsed number measures. The raw provider cause is NOT crammed here; it
@@ -613,6 +613,7 @@ strings! {
     (USER_TERMINAL_SCROLL, "user_terminal.scroll", " · 历史 ↑{n} 行", " · History ↑{n} rows"),
     (WORK_ACTIVE_MEMBERS_ONE, "work.active_members_one", "{n} 成员运行中", "1 member running"),
     (WORK_ACTIVE_MEMBERS, "work.active_members", "{n} 成员运行中", "{n} members running"),
+    (WORK_ACTIVE_EXTERNAL, "work.active_external", "{n} 外部委派运行中", "External running · {n}"),
     (WORK_ACTIVE_COMMANDS_ONE, "work.active_commands_one", "{n} 命令运行中", "1 command running"),
     (WORK_ACTIVE_COMMANDS, "work.active_commands", "{n} 命令运行中", "{n} commands running"),
     (USER_TERMINAL_BACKGROUND, "user_terminal.background", "Terminal（/shell 切回）", "Terminal (/shell to return)"),
@@ -1095,7 +1096,6 @@ strings! {
     (SHEET_TEAM_OWNER, "sheet.team_owner", "跳转到负责成员", "Jump to assignee"),
     (SHEET_TEAM_STOP, "sheet.team_stop", "终止作业", "Stop job"),
     (SHEET_TEAM_INTERRUPT, "sheet.team_interrupt", "打断回合", "Interrupt turn"),
-    (SHEET_TEAM_CONFIRM, "sheet.team_confirm", "确认", "Confirm"),
     (SHEET_TEAM_DETAIL_SCROLL, "sheet.team_detail_scroll", "滚动正文", "Scroll detail"),
     (SHEET_TEAM_DETAIL_SCROLL_PAGE, "sheet.team_detail_scroll_page", "正文翻页", "Scroll detail page"),
     (SHEET_TEAM_DETAIL_SCROLL_ENDS, "sheet.team_detail_scroll_ends", "正文首尾", "Detail top/bottom"),
@@ -1314,7 +1314,7 @@ strings! {
     (TOOLS_MERGED_OTHER, "tools.merged_other", "浏览 {n} 项", "Browse {n} items"),
     (THINKING_COLLAPSED, "thinking.collapsed", "▸ Thinking · {n} 行", "▸ Thinking · {n} lines"),
     (MEMBER_TRANSCRIPT_TITLE, "member_transcript.title", "成员记录", "Member transcript"),
-    (TRANSCRIPT_HINT, "transcript.hint", "Esc 返回 Team 工作台 · ↑↓/PageUp/PageDown 阅读", "Esc back to Team · ↑↓/PageUp/PageDown read"),
+    (TRANSCRIPT_HINT, "transcript.hint", "Esc 返回 Team 工作台 · ↑↓/PgUp/PgDn", "Esc back to Team · ↑↓/PgUp/PgDn"),
     // transcript 全量转写逃逸面（Minimal；Grok 形态是
     // $PAGER 悬停，dsh 以 print-once + 回滚提示等价实现）。
     (MINIMAL_RESUMED, "resume.minimal_separator", "── 已切换会话 ──", "── Switched session ──"),

@@ -18,7 +18,9 @@ import type { ApprovalAnswerer } from '../approval.js';
 import type { QuestionBridge } from '../questions.js';
 import type { CommandBridge, ModelSwitchOutcome, ThinkingCommandOutcome } from '../commands.js';
 import type { RuntimeSnapshotBuilder } from '../runtime/snapshot.js';
-import type { MemberRuns, WorkSurfaceBridge } from '../runtime/work-surfaces.js';
+import type { MemberRuns } from './team-session.js';
+import type { TeamMode } from './team-mode.js';
+import type { WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { ConsoleCapture } from './console-capture.js';
 import type { ResumeSearch } from './resume-search.js';
 import type { PersistedSessionRecord } from '../session-picker.js';
@@ -91,6 +93,7 @@ export interface LiveSessionEntry extends EntryAddress {
     disposeListener: (() => boolean) | null;
     disposeStreamWatch: (() => boolean) | null;
     memberRuns?: MemberRuns;
+    teamMode?: TeamMode;
     /** Local stop-request times survive a rebind, never a new agent instance. */
     jobStops?: Map<string, number>;
     disposeMemberRuns?: () => void;

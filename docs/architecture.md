@@ -190,7 +190,8 @@ TypeScript 生产者与 Rust 消费者用同一组实际样例核对控制事件
 | 界面 | 状态来源和操作归属 |
 |---|---|
 | Todo | 从 Session Log 的 `todo/write` 与回合边界恢复。[todo.rs](../crates/dsh-build-tui/src/work_surfaces/todo.rs) 管交互，[render.rs](../crates/dsh-build-tui/src/work_surfaces/todo/render.rs) 管绘制。 |
-| Team 工作台 | 宿主提供当前会话的 Team、后台命令和子代理快照。[snapshot.rs](../crates/dsh-build-tui/src/work_surfaces/snapshot.rs) 校验会话、代次和修订号。通过后，后台命令进入执行列表，子代理 ID 用来核对转写归属。 |
+| Team 工作台 | [team-session.ts](../packages/dsh-build-plugin/src/runtime/team-session.ts) 按根会话的后代目录和子会话 ID 统计成员，用运行 ID 区分续聊结果。共享任务来自 Team 投影。[snapshot.rs](../crates/dsh-build-tui/src/work_surfaces/snapshot.rs) 校验会话、代次和修订号，子会话 ID 用来核对转写归属。 |
+| Team 开关 | 打开和预览不写入。[team-mode.ts](../packages/dsh-build-plugin/src/runtime/team-mode.ts) 先调用根会话的 `agentTeams.setEnabled` 并回读，再通过[共用设置读写](../packages/dsh-build-plugin/src/config/profile-settings.ts) 带版本保存 `agent-team.defaultEnabled`。默认值重试只写第二步。 |
 | 成员会话 | 子会话有独立日志、消息 ID 和工具调用 ID。宿主处理可继续成员的用户输入和停止。 |
 | 队列 | 已交付条目属于 DSH Inbox，尚未提交的条目保留在本地。编辑按原 ID 替换宿主条目或更新本地条目。只按最新动作序号处理反馈。失败保留原草稿，消费后的退出由宿主状态决定。 |
 | 状态与用量 | 读取活会话、宿主状态和宿主提供的用量。 |

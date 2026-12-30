@@ -2714,7 +2714,8 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
     let glyph = outcome_glyph(turn_outcome(reason));
     let recover = tr(k::FS_TURN_ERROR_RECOVER).to_string();
     match kind {
-        "completed" => None,
+        // RC.2 seals a fork seed's open turn without a failure or a completed result.
+        "completed" | "forked" => None,
         "error" => {
             // host-facts: IMAGE_OFFLOAD_REQUIRED is a turn-level terminal
             // failure (`reason.error` carries `code` + `offloadImages` — how

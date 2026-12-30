@@ -295,3 +295,96 @@ test('host peer check rejects mismatched pins, out-of-tree profiles and duplicat
   assert.equal(realpathSync(peer), original);
   check('--check-profile');
 });
+
+test('RC.2 Team service applies startup defaults only to unselected new roots and changes the shared tool registry once', async t => {
+  const host = await hostInstall();
+  type ModeEvent = { type: string; data: { enabled: boolean }; seq: number };
+  type Projection = { init(header: object, inherited: number): unknown; apply(state: unknown, event: ModeEvent): unknown };
+  type Registry = { getAll(agent: object): { name: string }[] };
+  type Team = { setEnabled(agent: object, enabled: boolean): Promise<void>; isEnabled(agent: object): boolean };
+  interface Harness {
+    provide(name: string, value: object): void;
+    plugin(plugin: unknown, config?: object): Promise<unknown>;
+    emit(name: string, session: object, event: ModeEvent): void;
+    parallel(name: string, payload: object): Promise<unknown>;
+    agentTeams: Team;
+    fiber: { dispose(): Promise<void> };
+  }
+  const { Context } = await importHost<{ Context: new () => Harness }>(host, '@deepseek-ai/cordis');
+  const service = await importHost<{ default: unknown }>(host, '@deepseek-ai/dsh-agent-team');
+  const plugin = await importHost<unknown>(host, '@deepseek-ai/dsh-tool-agent-team');
+  const { PtcToolRegistry } = await importHost<{
+    PtcToolRegistry: new (ctx: Harness, options: { name: string }) => {
+      include(registry: Registry): () => void;
+      getAll(): { name: string }[];
+      bindings(agent: object): { name: string }[];
+    };
+  }>(host, '@deepseek-ai/dsh-tool-registry-ptc');
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const make = (id: string, origin?: 'subagent') => {
+    const events: ModeEvent[] = [];
+    return { session: { id, header: { id, origin }, events,
+      append(type: string, data: ModeEvent['data']) {
+        const event = { type, data, seq: events.length };
+        events.push(event);
+        ctx.emit('session/event', this, event);
+      },
+    } };
+  };
+  const root = make('fresh'), child = make('child', 'subagent');
+  const off = make('selected-off'), on = make('selected-on'), old = make('legacy');
+  off.session.append('team/mode', { enabled: false });
+  on.session.append('team/mode', { enabled: true });
+  const agents = [root, child, off, on, old];
+  const registries: Registry[] = [];
+  const flushes: string[] = [];
+  ctx.provide('agents', { list: () => agents });
+  ctx.provide('subagents', { rootOf: (agent: object) => agent === child ? root : agent });
+  ctx.provide('sessionPersistence', {});
+  ctx.provide('sessions', { flush: async (session: { id: string }) => { flushes.push(session.id); } });
+  ctx.provide('sessionProjections', {
+    register: (projection: Projection) => ({
+      stateOf: (session: typeof root.session) => session.events.reduce<unknown>(
+        (state, event) => projection.apply(state, event), projection.init(session.header, 0)),
+    }),
+  });
+  ctx.provide('tools', { include: (registry: Registry) => registries.push(registry) });
+  ctx.provide('systemPrompt', { getSectionOrder: () => 1, section() {} });
+  await ctx.plugin(service.default, { defaultEnabled: true });
+  await ctx.plugin(plugin);
+  assert.equal(registries.length, 1);
+  const ptc = new PtcToolRegistry(ctx, { name: 'run_code' });
+  t.after(ptc.include(registries[0]!));
+  const names = (agent: object) => {
+    const direct = registries[0]!.getAll(agent).map(row => row.name).sort();
+    assert.deepEqual(ptc.getAll().map(row => row.name), ['run_code']);
+    assert.deepEqual(ptc.bindings(agent).map(row => row.name).sort(), direct);
+    return direct;
+  };
+  const tools = ['team_task_create', 'team_task_get', 'team_task_list', 'team_task_update'];
+  assert.deepEqual(names(root), []);
+  for (const agent of agents) {
+    await ctx.parallel('agent/created', { agent, source: agent === old ? 'resume' : 'startup' });
+  }
+  assert.deepEqual(flushes, ['fresh']);
+  assert.deepEqual(child.session.events, []);
+  assert.deepEqual(old.session.events, []);
+  assert.deepEqual(names(off), []);
+  assert.deepEqual(names(old), []);
+  assert.deepEqual(names(on), tools);
+  assert.deepEqual(names(root), tools);
+  assert.deepEqual(names(child), tools);
+  await assert.rejects(ctx.agentTeams.setEnabled(child, false), /root Session/);
+  for (const enabled of [false, false, true]) {
+    await ctx.agentTeams.setEnabled(root, enabled);
+    assert.equal(ctx.agentTeams.isEnabled(root), enabled);
+    assert.deepEqual(names(root), enabled ? tools : []);
+    assert.deepEqual(names(child), names(root));
+    assert.deepEqual(names(on), tools);
+    assert.deepEqual(names(old), []);
+  }
+  assert.deepEqual(root.session.events.map(event => event.data.enabled), [true, false, true]);
+  assert.deepEqual(flushes, ['fresh', 'fresh', 'fresh', 'fresh']);
+  assert.equal(registries.length, 1);
+});

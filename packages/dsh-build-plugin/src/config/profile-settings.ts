@@ -28,6 +28,8 @@ export interface ProfileResult<T extends object> {
   status: 'missing' | 'denied' | 'conflict' | 'unknown' | 'saved';
   current: ProfileEntry<T>;
   fields: string[];
+  /** Machine-readable host rejection, independent of the localized detail. */
+  code?: string;
   reason?: string;
   saved: boolean;
   effective: boolean;
@@ -43,6 +45,7 @@ export function settingsFailure(error: unknown) {
   // Do not display stack traces, document excerpts or unbounded error objects.
   const detail = message.split(/[\r\n]/, 1)[0]?.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
   return {
+    code,
     access: denied ? 'denied' as const : missing ? 'missing' as const : 'unknown' as const,
     reason: [code, detail].filter(Boolean).join(' ') || t('profile.unknown'),
   };

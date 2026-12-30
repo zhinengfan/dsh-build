@@ -404,7 +404,8 @@ fn available_but_disabled_team_still_offers_the_real_enable_hint() {
         json!({
             "sessionId": "parent", "generation": 1, "revision": 1, "initial": false,
             "jobs": [], "subagents": [],
-            "team": { "available": true, "enabled": false, "saving": false, "tasks": [] }
+            "team": { "available": true, "enabled": false, "saving": false, "tasks": [],
+                      "mode": { "revision": 1, "profile": "demo", "access": "available", "stage": "idle" } }
         }),
     ));
     model.apply(&control(kind::TASKS_PANE_OPEN, json!({})));

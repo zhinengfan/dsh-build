@@ -61,7 +61,7 @@ export async function saveProfileSettings<T extends object>(
     const current = read();
     if (isSettingsConflict(error)) return result(current, 'conflict', 'SettingsConflictError');
     const failure = settingsFailure(error);
-    return result(current, failure.access, failure.reason);
+    return { ...result(current, failure.access, failure.reason), ...(failure.code && { code: failure.code }) };
   } finally {
     clearTimeout(timer);
     if (admitted !== undefined) pendingProfileWrites.delete(admitted);

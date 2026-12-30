@@ -205,13 +205,8 @@ export interface CommandBridgeOptions {
      * ModalSheet / Minimal inline block).
      */
     todoEvent?: () => PresentationEvent;
-    /**
-     * open the Tasks surface (`/tasks`). Minimal has no Ctrl+G —
-     * the slash command is the discoverable entry (Rust renders the read-only
-     * list overlay there; Fullscreen behaves like Ctrl+G).
-     */
+    /** Open the workbench without changing the root's Team selection. */
     tasksEvent?: () => PresentationEvent;
-    enableTeam?: () => Promise<void>;
     /** ask Rust to copy the latest Assistant block.
      * `turn` ≠ undefined copies that completed turn in
      * full (`/copy <N>`); the Rust projection owns the turn text fold. */

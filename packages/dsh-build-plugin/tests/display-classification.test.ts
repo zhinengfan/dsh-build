@@ -169,18 +169,18 @@ test('S2: relay/recall content is visible as labelled content, not a human bubbl
 });
 
 test('S2: a notice is an account of an event, not ambient context or human speech', () => {
-  // The pinned 0.2.1-rc.5 notice producers carry kind + form:'notice' +
+  // RC.2 notice producers carry kind + form:'notice' +
   // summary + real content. Unknown notice producers remain reachable too.
   const subagent = hintOf(
     'user/message',
     message(
-      { kind: 'subagent-settled', form: 'notice', summary: 'child finished', senderSessionId: 'child-abcdef123456' },
-      'CHILD CLOSING OUTPUT\nStructured result: {"ok":true}',
+      { kind: 'subagent-settled', form: 'notice', summary: 'child finished', stopReason: 'completed', senderSessionId: 'child-abcdef123456' },
+      'CHILD CLOSING OUTPUT',
     ),
   );
   assert.equal(subagent?.item, 'user', 'subagent notice is reachable, never hidden as a duplicate diagnostic');
   assert.match(subagent?.label ?? '', /child-ab/);
-  assert.match(subagent?.label ?? '', /child finished/);
+  assert.match(subagent?.label ?? '', /completed · child finished/);
   assert.match(subagent?.body ?? '', /CHILD CLOSING OUTPUT/);
 
   const webhook = hintOf(

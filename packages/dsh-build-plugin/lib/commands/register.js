@@ -316,16 +316,12 @@ export function registerTuiCommands(registerCommand, agent, options, cwd, onExit
             registerCommand({
                 name: 'team',
                 description: t('cmd.tasks.desc'),
-                input: { hint: 'on' },
                 submitBare: true,
                 takesOverInput: true,
-                handler: async (invocation) => {
-                    const input = invocation?.rawInput.trim() ?? '';
-                    if (input !== '' && input !== 'on')
+                handler: invocation => {
+                    if (invocation?.rawInput.trim())
                         return { kind: 'error', text: t('team.usage') };
                     pushControl(options.tasksEvent());
-                    if (input === 'on')
-                        await options.enableTeam?.();
                     return { kind: 'success' };
                 },
             });

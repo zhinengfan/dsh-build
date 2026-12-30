@@ -1134,7 +1134,8 @@ type PaneAction = {
     attachmentId: string;
 } | ({
     type: 'team-mode';
-    scope: 'enable' | 'disable';
+    scope: 'enable' | 'disable' | 'retry-default' | 'confirm-default';
+    revision: number;
 } & DisplayWindow) | ({
     type: 'member-submit';
     childSessionId: string;
@@ -1157,10 +1158,10 @@ type PaneAction = {
     type: 'job-follow';
     requestId: string;
     jobId?: string;
-} & DisplayWindow) | {
+} & DisplayWindow) | ({
     type: 'subagent-interrupt';
     childSessionId: string;
-} | ({
+} & DisplayWindow) | ({
     type: 'subagent-transcript-open';
     childSessionId: string;
 } & Partial<DisplayWindow>) | {

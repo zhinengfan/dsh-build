@@ -472,8 +472,10 @@ fn s2_ts_projected_wire_json_is_consumed_and_gated_by_preset() {
         "notice summary reachable: {text}"
     );
     assert!(
-        text.contains("child finished"),
-        "subagent closing account reachable: {text}"
+        text.contains("aborted")
+            && text.contains("child was stopped")
+            && !text.contains("CHILD-OUTPUT"),
+        "interrupted delegations show their outcome and keep partial output in the detail: {text}"
     );
     assert!(
         !text.contains("JOB-NOTICE-BODY"),

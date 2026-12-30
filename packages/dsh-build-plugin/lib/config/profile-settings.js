@@ -11,6 +11,7 @@ export function settingsFailure(error) {
     // Do not display stack traces, document excerpts or unbounded error objects.
     const detail = message.split(/[\r\n]/, 1)[0]?.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
     return {
+        code,
         access: denied ? 'denied' : missing ? 'missing' : 'unknown',
         reason: [code, detail].filter(Boolean).join(' ') || t('profile.unknown'),
     };

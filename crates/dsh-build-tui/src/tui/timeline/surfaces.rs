@@ -746,10 +746,10 @@ impl TimelineModel {
     }
 
     pub fn work_running_line(&self, width: usize) -> Option<Line<'static>> {
-        let (members, commands) = self
+        let (members, commands, external) = self
             .team_panel
             .as_ref()
-            .map_or((0, 0), |panel| panel.background_counts());
+            .map_or((0, 0, 0), |panel| panel.background_counts());
         let shell = self
             .user_terminal
             .has_background(self.session_id.as_deref());
@@ -761,6 +761,9 @@ impl TimelineModel {
                 k::WORK_ACTIVE_MEMBERS
             };
             parts.push(tw!(key, "n" => members.to_string()));
+        }
+        if external > 0 {
+            parts.push(tw!(k::WORK_ACTIVE_EXTERNAL, "n" => external.to_string()));
         }
         if commands > 0 {
             let key = if commands == 1 {
@@ -781,7 +784,7 @@ impl TimelineModel {
         }
         let mut text = format!("◎ {}", parts.join(" · "));
         if UnicodeWidthStr::width(text.as_str()) > width {
-            text = match (members + commands > 0, shell) {
+            text = match (members + commands + external > 0, shell) {
                 (true, true) => "◎ /team · /shell",
                 (true, false) => "◎ /team",
                 _ => "◎ /shell",
