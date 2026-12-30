@@ -264,7 +264,7 @@ function logSwitchCleanupFailures(logger, label, failures) {
  * 观察上限不变：任一时刻至多一个会话被投影（active_view 语义）；generation
  * delivery guard 沿用 ——旧 generation 的异步交付在窗口内全部被拒。
  */
-export async function switchIntoSession(ctx, config, state, logger, targetSessionId) {
+export async function switchIntoSession(ctx, config, state, logger, targetSessionId, createNew) {
     const sourceEntry = currentLiveEntryOf(state);
     const sourceHandle = sourceEntry?.handle ?? null;
     const source = sourceEntry?.session ?? null;
@@ -488,7 +488,9 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 }
                 else {
                     try {
-                        coldTargetHandle = await createOrResumeAgent(ctx, config, logger, targetSessionId);
+                        coldTargetHandle = targetSessionId === undefined && createNew
+                            ? await createNew()
+                            : await createOrResumeAgent(ctx, config, logger, targetSessionId);
                     }
                     catch (error) {
                         // The host refused the open (`agents.resume`/migration/write

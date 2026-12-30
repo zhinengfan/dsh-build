@@ -396,7 +396,12 @@ fn render_selection_modal_content(
         if sheet == ModalLayer::Workspace && area.width >= 8 && area.height >= 2 {
             frame.render_widget(PanelClear, area);
             frame.render_widget(
-                Paragraph::new("≥ 24×7").style(crate::theme::panel_surface()),
+                Paragraph::new(tr(if crate::terminal_env::TerminalEnv::current().unicode {
+                    k::WS_RESIZE
+                } else {
+                    k::WS_RESIZE_ASCII
+                }))
+                .style(crate::theme::panel_surface()),
                 area,
             );
             let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);

@@ -356,6 +356,8 @@ export type PresentationKind =
    * stay visible. The picker sends the selected id and open-life tokens.
    */
   | 'resume_picker'
+  | 'workspace_panel'
+  | 'resume_workspace'
   /**
    * Control-only kind: open the `/settings` overlay.
    * Payload `{ fields: [{ id, label, kind: 'bool'|'enum', value, options? }],
@@ -719,6 +721,23 @@ export type MessageQuote = {
 };
 
 type PaneAction =
+  | {
+      type: 'workspace';
+      scope: 'read' | 'stage' | 'preview' | 'save' | 'create' | 'close';
+      snapshotId: number;
+      revision: number;
+      rowId: string;
+      values: { scopeRevision: number; paths?: string[]; previewRevision?: number };
+    }
+  | {
+      type: 'resume-workspace';
+      scope: 'describe' | 'open';
+      snapshotId: number;
+      revision: number;
+      sessionId: string;
+      requestId: string;
+      values: { scopeRevision: number };
+    }
   | { type: 'mcp'; scope: 'open' | 'close' | 'probe' | 'restart'; text?: string; revision?: number }
   /**
    * Composer submit: `images` is present only when the draft carried

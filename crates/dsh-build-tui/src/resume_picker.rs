@@ -28,6 +28,16 @@ use crate::list_input::{ListEdge, QUERY_CURSOR, QueryEditor, edge_selection, ste
 use crate::tui::sheet_controller::{
     DocDialogAction, DocDialogController, ListSheetAction, ListSheetController,
 };
+use crate::tui::workspace::SessionLocation;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceOrigin {
+    snapshot_id: u32,
+    revision: u32,
+    scope_revision: u32,
+    request_id: String,
+}
 
 /// 一行候选会话，对应 TypeScript 的 `PickerSession`。
 #[derive(Debug, Clone, PartialEq)]
@@ -407,6 +417,11 @@ pub struct ResumePicker {
     pub worktree_scope_reason: Option<ScopeReason>,
     /// 详情视图目标（session id）；`None` = 列表视图。`v` 打开、Esc 返回。
     pub details: Option<String>,
+    workspace_request: Option<String>,
+    location_detail: Option<SessionLocation>,
+    pub(crate) detail_scroll: usize,
+    pub(crate) detail_last: usize,
+    pub(crate) detail_page: usize,
     /// Unit 5A：本次打开的悬停预读状态。帧循环每帧调用 [`Self::poll_hover`]：
     /// 光标停在某行满 `HOVER_DWELL` 后取走一次该行 id（宿主只读打开日志），
     /// 光标移动/关闭时取到 `None`（取消宿主侧在飞预读）。
@@ -476,6 +491,11 @@ impl ResumePicker {
                 obj.get("worktreeScopeReason").and_then(|v| v.as_str()),
             ),
             details: None,
+            workspace_request: None,
+            location_detail: None,
+            detail_scroll: 0,
+            detail_last: 0,
+            detail_page: 0,
             hovered: None,
             hover_since: None,
             hover_emitted: None,
@@ -1537,17 +1557,39 @@ impl ResumePicker {
                 .map(|id| TuiAction::copy_scoped(id, "Session ID"));
         }
         if self.details.is_some() {
-            if DocDialogController::handle_key(key, false) == DocDialogAction::Back
-                || (control && key.code == KeyCode::Char('o'))
-            {
+            let action = DocDialogController::handle_key(key, false);
+            if action == DocDialogAction::Back || (control && key.code == KeyCode::Char('o')) {
                 self.details = None;
+                self.workspace_request = None;
+                self.location_detail = None;
+            } else if key.code == KeyCode::Char('w')
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                return self.workspace_action("open");
+            } else if action == DocDialogAction::Home {
+                self.detail_scroll = 0;
+            } else if action == DocDialogAction::End {
+                self.detail_scroll = self.detail_last;
+            } else if let Some(delta) = action.scroll_delta(self.detail_page) {
+                self.detail_scroll = self
+                    .detail_scroll
+                    .saturating_add_signed(delta)
+                    .min(self.detail_last);
             }
             return None;
         }
         if control {
             match key.code {
                 KeyCode::Char('t') => return self.handle_toggle_pin(),
-                KeyCode::Char('o') => self.details = self.selected_session_id(),
+                KeyCode::Char('o') => {
+                    self.details = self.selected_session_id();
+                    self.detail_scroll = 0;
+                    self.location_detail = None;
+                    self.workspace_request =
+                        Some(crate::dto::next_submission_id("workspace-detail"));
+                    return self.workspace_action("describe");
+                }
                 KeyCode::Char('u' | 'd') => {
                     let condition = if key.code == KeyCode::Char('u') {
                         ResumeCondition::Unread
@@ -1737,6 +1779,13 @@ impl ResumePicker {
     /// 选中行原样留在原处；选中因此可以停在屏外，第一次 Enter 只把它显露
     /// 出来。滚轮夹取，不环回（连续手势在边界处突然跳回另一端不合理）。
     pub fn handle_wheel(&mut self, delta: isize) {
+        if self.details.is_some() {
+            self.detail_scroll = self
+                .detail_scroll
+                .saturating_add_signed(delta)
+                .min(self.detail_last);
+            return;
+        }
         if !self.can_switch_scope() {
             return;
         }
@@ -2023,6 +2072,40 @@ impl ResumePicker {
         notes
     }
 
+    fn workspace_action(&self, scope: &str) -> Option<TuiAction> {
+        Some(TuiAction {
+            r#type: "resume-workspace".into(),
+            scope: Some(scope.into()),
+            request_id: Some(self.workspace_request.clone()?),
+            snapshot_id: Some(self.snapshot_id?),
+            revision: Some(self.revision?),
+            session_id: Some(self.details.clone()?),
+            values: Some(HashMap::from([(
+                "scopeRevision".to_owned(),
+                self.scope_revision.into(),
+            )])),
+            ..TuiAction::cancel()
+        })
+    }
+
+    pub(crate) fn owns_workspace_request(&self, origin: &WorkspaceOrigin, session: &str) -> bool {
+        self.details.as_deref() == Some(session)
+            && self.snapshot_id == Some(origin.snapshot_id)
+            && self.revision == Some(origin.revision)
+            && self.scope_revision == origin.scope_revision
+            && self.workspace_request.as_deref() == Some(&origin.request_id)
+    }
+
+    pub(crate) fn apply_workspace(&mut self, payload: &Value) {
+        if let Ok(origin) = serde_json::from_value::<WorkspaceOrigin>(payload.clone())
+            && let Ok(location) =
+                serde_json::from_value::<SessionLocation>(payload["session"].clone())
+            && self.owns_workspace_request(&origin, &location.session_id)
+        {
+            self.location_detail = Some(location);
+        }
+    }
+
     pub(crate) fn open_details_lines(&self) -> Option<Vec<Line<'static>>> {
         let id = self.details.as_deref()?;
         Some(
@@ -2103,6 +2186,11 @@ impl ResumePicker {
             (_, Some(GitState::Detached)) => tr(k::RESUME_GIT_DETACHED).to_string(),
             _ => unknown,
         };
+        let location = self
+            .location_detail
+            .as_ref()
+            .filter(|s| s.session_id == row.session_id);
+        let unknown = || tr(k::PAGE_UNKNOWN).to_owned();
         vec![
             (
                 tr(k::RESUME_DETAIL_TITLE),
@@ -2110,8 +2198,27 @@ impl ResumePicker {
             ),
             (tr(k::RESUME_DETAIL_ID), row.session_id.clone()),
             (
-                tr(k::RESUME_DETAIL_CWD),
-                row.cwd.clone().unwrap_or_else(|| none.clone()),
+                tr(k::WS_OWNER),
+                location.map(SessionLocation::owner).unwrap_or_else(unknown),
+            ),
+            (
+                tr(k::WS_MAIN),
+                location
+                    .and_then(|s| s.main_directory.clone())
+                    .unwrap_or_else(unknown),
+            ),
+            (
+                tr(k::WS_START),
+                location
+                    .and_then(|s| s.start_directory.clone())
+                    .or_else(|| row.cwd.clone())
+                    .unwrap_or_else(unknown),
+            ),
+            (
+                tr(k::WS_WORKING),
+                location
+                    .and_then(|s| s.working_directory.clone())
+                    .unwrap_or_else(unknown),
             ),
             (tr(k::RESUME_DETAIL_WORKTREE), worktree),
             (tr(k::RESUME_DETAIL_BRANCH), branch),
@@ -4303,6 +4410,48 @@ mod tests {
         assert_eq!(picker.cursor, 1);
     }
 
+
+    #[test]
+    fn workspace_details_require_the_live_row_scope_and_open_request() {
+        let mut picker = open(json!({
+            "sessions": [{"sessionId": "target", "cwd": "/header"}],
+            "snapshotId": 4, "revision": 7
+        }));
+        let request = picker.handle_key(&ctrl('o')).unwrap();
+        assert_eq!(request.r#type, "resume-workspace");
+        assert_eq!(request.scope.as_deref(), Some("describe"));
+        let reply = json!({
+            "requestId": request.request_id, "snapshotId": 4, "revision": 7, "scopeRevision": 0,
+            "session": {
+                "sessionId": "target", "binding": "bound", "workspaceId": "ws-42",
+                "workspaceName": "Shop", "mainDirectory": "/main",
+                "startDirectory": "/header", "workingDirectory": "/current"
+            }
+        });
+        for key in ["snapshotId", "revision", "scopeRevision", "requestId"] {
+            let mut stale = reply.clone();
+            stale[key] = json!(88);
+            picker.apply_workspace(&stale);
+            assert!(picker.location_detail.is_none());
+        }
+        let mut wrong = reply.clone();
+        wrong["session"]["sessionId"] = json!("other");
+        picker.apply_workspace(&wrong);
+        assert!(picker.location_detail.is_none());
+        picker.apply_workspace(&reply);
+        let text = text_of(&picker);
+        for value in ["ws-42", "Shop", "/main", "/header", "/current"] {
+            assert!(text.contains(value), "{text}");
+        }
+        let action = picker.handle_key(&key(KeyCode::Char('w'))).unwrap();
+        assert_eq!(action.scope.as_deref(), Some("open"));
+        assert_eq!(action.request_id, request.request_id);
+        assert_eq!(action.session_id.as_deref(), Some("target"));
+        picker.handle_key(&key(KeyCode::Esc));
+        picker.handle_key(&ctrl('o'));
+        picker.apply_workspace(&reply);
+        assert!(picker.location_detail.is_none());
+    }
 
     #[test]
     fn details_view_shows_full_fields_and_copies_them() {

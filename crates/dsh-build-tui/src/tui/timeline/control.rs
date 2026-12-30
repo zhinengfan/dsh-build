@@ -727,6 +727,16 @@ impl TimelineModel {
                 self.dirty = true;
                 true
             }
+            None if ev.kind == kind::WORKSPACE_PANEL => {
+                self.apply_workspace_frame(&ev.payload);
+                true
+            }
+            None if ev.kind == kind::RESUME_WORKSPACE => {
+                if let Some(picker) = self.resume_picker.as_mut() {
+                    picker.apply_workspace(&ev.payload);
+                }
+                true
+            }
             None if ev.kind == kind::RESUME_PICKER => {
                 // TS 解析 `/resume`（守卫通过）后回推的候选会话
                 // 行 —— 打开就地浮层（阻塞弹层环同层）。守卫失败 TS 只发中性

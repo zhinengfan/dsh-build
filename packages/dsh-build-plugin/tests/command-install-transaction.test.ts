@@ -1,7 +1,7 @@
 /**
  * transactional command installation.
  *
- * `CommandBridge.install` registers up to 36 commands (full option set). If
+ * `CommandBridge.install` registers up to 37 commands (full option set). If
  * the host `commands.register` throws at ANY position, every resource already
  * acquired by THIS attempt must be owned and released immediately — including
  * positions inside multi-argument evaluation groups — while unrelated/foreign
@@ -76,7 +76,7 @@ function event(kind: string): PresentationEvent {
   return { seq: 0xffffffff, kind, payload: {}, control: true };
 }
 
-/** Every optional trigger is wired so the install reaches all 36 positions. */
+/** Every optional trigger is wired so the install reaches all 37 positions. */
 function fullOptions(): CommandBridgeOptions {
   return {
     displayPickerEvent: () => event('display_picker'),
@@ -101,6 +101,7 @@ function fullOptions(): CommandBridgeOptions {
     copyEvent: () => event('copy_request'),
     copyTurn: () => {},
     canSteer: true,
+    openWorkspace: async () => {},
     resumeGuardHint: () => null,
     resumePickerEvent: async () => event('resume_picker'),
     newSession: () => {},
@@ -132,7 +133,7 @@ test('F1: full-option positional sweep — a throw at every registration leaks n
   const disposeProbe = probeBridge.install(makeCtx(probe), agent);
   const order = [...probe.order];
   disposeProbe();
-  assert.equal(order.length, 36, `full option set must reach 36 registrations (actual ${order.length})`);
+  assert.equal(order.length, 37, `full option set must reach 37 registrations (actual ${order.length})`);
 
   for (let position = 1; position <= order.length; position += 1) {
     const registry = makeRegistry({ throwOn: position });
@@ -162,12 +163,20 @@ test('F1: a foreign name collision fails without releasing the foreign registrat
   assert.deepEqual([...registry.names], ['exit'], 'foreign registration preserved and no attempt-owned name leaked');
 });
 
+test('a /workspace name collision preserves the host command and rolls back this bridge', () => {
+  const registry = makeRegistry({ duplicateRefusing: true });
+  registry.names.add('workspace');
+  assert.throws(() => bridge().install(makeCtx(registry), agent), /already registered/);
+  assert.deepEqual([...registry.names], ['workspace']);
+});
+
 test('F1: successful install/dispose releases every registration exactly once', () => {
   const registry = makeRegistry({});
   registry.names.add('foreign-command');
   const dispose = bridge().install(makeCtx(registry), agent);
-  assert.equal(registry.order.length, 36);
-  assert.equal(registry.names.size, 37);
+  assert.equal(registry.order.length, 37);
+  assert.equal(registry.order.filter(name => name === 'workspace').length, 1);
+  assert.equal(registry.names.size, 38);
   dispose();
   assert.deepEqual([...registry.names], ['foreign-command'], 'dispose releases only this bridge registrations');
   for (const name of registry.order) {

@@ -392,6 +392,7 @@ export async function createOrResumeAgent(
   config: PluginConfig,
   logger: Logger,
   resumeSessionId: string | undefined,
+  cwd?: string,
 ): Promise<AgentHandle> {
   const agents = ctx.get('agents') as AgentRegistry | undefined;
   if (agents === undefined) {
@@ -410,7 +411,7 @@ export async function createOrResumeAgent(
   const preset = agentSetup(ctx, 'new');
   return agents.create({
     sessionId: SessionId(`session-${randomUUID()}`),
-    meta: { cwd: process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
+    meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
     agentOptions,
     setup: preset.setup,
   });

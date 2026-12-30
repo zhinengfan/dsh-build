@@ -15,6 +15,7 @@ export const SIDE_OPERATIONS = ['close', 'new'] as const;
 export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
   'diff',
   'resume',
+  'workspace',
   // `/sessions` 与 `/resume` 同一个 handler（同一 picker 寿命），
   // 因此同样接管输入。
   'sessions',
@@ -276,6 +277,7 @@ export interface CommandBridgeOptions {
    */
   resumeGuardHint?: () => string | null;
   resumePickerEvent?: () => Promise<PresentationEvent>;
+  openWorkspace?: () => Promise<void>;
   /** /new and /clear keep an already clean draft. */
   newSession?: () => void | Promise<void>;
   /**

@@ -256,6 +256,9 @@ pub(crate) enum PageCommand {
     Remove,
     Preview,
     TrySave,
+    NextWorkspace,
+    RefreshWorkspace,
+    CreateInWorkspace,
     Discard,
     Back,
 }
@@ -266,7 +269,7 @@ impl PageCommand {
         match (self, key.code, key.modifiers) {
             (Self::Details, KeyCode::Char('o'), KeyModifiers::CONTROL)
             | (
-                Self::Scope,
+                Self::Scope | Self::NextWorkspace,
                 KeyCode::Tab | KeyCode::BackTab,
                 KeyModifiers::NONE | KeyModifiers::SHIFT,
             ) => true,
@@ -284,6 +287,9 @@ impl PageCommand {
             Add => ("a", k::WS_ADD),
             Stage => ("Enter", k::WS_STAGE),
             TrySave => ("Enter", k::WS_TRY_SAVE),
+            NextWorkspace => ("Tab", k::WS_SWITCH),
+            RefreshWorkspace => ("r", k::WS_REFRESH),
+            CreateInWorkspace => ("n", k::WS_CREATE),
             MakePrimary => ("p", k::WS_PRIMARY),
             Remove => ("d", k::WS_REMOVE),
             Preview => ("v", k::WS_PREVIEW),

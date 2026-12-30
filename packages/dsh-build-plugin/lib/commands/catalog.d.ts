@@ -9,7 +9,7 @@ import type { PresentationEvent } from '../types.js';
  * 加 `sessions`（`/resume` 的别名，同一 handler、同一面板寿命）。 */
 export type SideCommandScope = 'session' | 'queue' | 'steer' | 'tool' | 'lifecycle';
 export declare const SIDE_OPERATIONS: readonly ["close", "new"];
-export declare const OVERLAY_TAKES_OVER_INPUT_COMMANDS: readonly ["diff", "resume", "sessions", "new", "clear", "rewind", "undo", "jump", "model", "preset", "effort", "settings", "config", "preferences", "prefs", "display", "statusline", "status", "usage", "login", "logout"];
+export declare const OVERLAY_TAKES_OVER_INPUT_COMMANDS: readonly ["diff", "resume", "workspace", "sessions", "new", "clear", "rewind", "undo", "jump", "model", "preset", "effort", "settings", "config", "preferences", "prefs", "display", "statusline", "status", "usage", "login", "logout"];
 /** The DSH CommandRuntime surface (duck-typed seam). */
 export interface CommandRuntimeLike {
     list(agent: Agent): readonly CommandDescriptor[];
@@ -237,6 +237,7 @@ export interface CommandBridgeOptions {
      */
     resumeGuardHint?: () => string | null;
     resumePickerEvent?: () => Promise<PresentationEvent>;
+    openWorkspace?: () => Promise<void>;
     /** /new and /clear keep an already clean draft. */
     newSession?: () => void | Promise<void>;
     /**

@@ -1,6 +1,7 @@
 import type { ReceiptSink } from './submission-receipt.js';
 import { type LiveSessionEntry, type OpenCommittedReceipt } from './state.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig } from '../types.js';
 import type { ForkTurnPayload } from '../fork.js';
 import type { RuntimeState } from '../runtime/state.js';
@@ -68,7 +69,7 @@ export declare function logTransitionRollback(logger: Logger, outcome: {
  * 观察上限不变：任一时刻至多一个会话被投影（active_view 语义）；generation
  * delivery guard 沿用 ——旧 generation 的异步交付在窗口内全部被拒。
  */
-export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined): Promise<OpenCommittedReceipt | undefined>;
+export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined, createNew?: () => Promise<AgentHandle>): Promise<OpenCommittedReceipt | undefined>;
 /** A presentation token never owns the outcome of a host submission. */
 export declare function deliveryToken(state: RuntimeState): {
     generation: number;

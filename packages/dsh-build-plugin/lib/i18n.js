@@ -297,6 +297,7 @@ const STRINGS = {
     'cmd.copy.usage': ['用法：/copy [N]（N = 回合号；无参复制最近的助手回复）', 'Usage: /copy [N] (N = turn number; no argument copies the latest Assistant reply)'],
     'cmd.steer.desc': ['插话发送文本，在当前回合的下一步生效', "Explicitly deliver text to the running turn's next step"],
     'cmd.steer.usage': ['用法：/steer <text>', 'Usage: /steer <text>'],
+    'cmd.workspace.desc': ['查看工作区归属、编辑目录或在所选工作区新建会话', 'Inspect workspace membership, edit directories or start a session'],
     'cmd.resume.desc': ['恢复历史会话：打开会话选择器（空闲且无待处理输入时可用）', 'Resume a session: open the session picker (available when idle with no pending input)'],
     // transcript 全量转写逃逸面（Minimal；Grok 形态是
     //  悬停，dsh 以 print-once + 回滚提示等价实现）

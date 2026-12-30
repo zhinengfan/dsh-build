@@ -154,6 +154,8 @@ pub mod kind {
     /// Keep the current query and selection across revisions. Search results
     /// belong to a single revision. A missing draft flag means unknown.
     pub const RESUME_PICKER: &str = "resume_picker";
+    pub const WORKSPACE_PANEL: &str = "workspace_panel";
+    pub const RESUME_WORKSPACE: &str = "resume_workspace";
     /// Control-only kind (`/resume` 全文搜索): one query's search results.
     /// Payload `{ query, revision, items: [{ sessionId, snippet }], building?,
     /// error? }` — `items` only ANNOTATES rows the picker already holds

@@ -188,6 +188,8 @@ impl TimelineModel {
                 // seq watermark, even if a payload omitted the control flag.
                 | kind::JOB_OUTPUT
                 | kind::RESUME_PICKER
+                | kind::RESUME_WORKSPACE
+                | kind::WORKSPACE_PANEL
                 | kind::RESUME_SEARCH_RESULTS
                 | kind::CONFIG_SAVE_RESULT
                 | kind::SETTINGS_PICKER
