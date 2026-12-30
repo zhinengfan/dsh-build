@@ -17,6 +17,8 @@ export declare class PresentationProjector {
     private readonly sessionAddress?;
     private readonly session?;
     private readonly assemblers;
+    private readOnlyHistory?;
+    private readonly failedHistoryPrograms;
     constructor(sessionAddress?: string | undefined, session?: object | undefined);
     /** 出口盖章（幂等 —— 已带址不覆盖，单一事实）。 */
     private stamp;
@@ -128,6 +130,7 @@ export declare class PresentationProjector {
     private attachTurnDetails;
     private projectUnstamped;
     private projectPayload;
+    private projectToolResult;
     /** Drop per-block assemblers that settled (their chunks are committed). */
     private releaseAssemblers;
     /**

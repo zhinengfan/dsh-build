@@ -1159,6 +1159,10 @@ impl PresentationModel {
         if !self.entry_is_visible(node) || node.kind != FullscreenNodeKind::Tool {
             return false;
         }
+        // Keep coverage warnings and search outcomes visible outside folded runs.
+        if crate::render::tool::session_history(node.view.as_ref()).is_some() {
+            return false;
+        }
         let stopped = node.stopped();
         let abnormal =
             crate::render::tool::tool_status_is_abnormal(node.view.as_ref(), node.failed);
@@ -1939,6 +1943,10 @@ impl PresentationModel {
                 return 1 + chrome + summary.len();
             }
             if node.collapsed {
+                if let Some(history) = crate::render::tool::session_history(source.view.as_ref()) {
+                    chrome +=
+                        crate::render::tool::history_summary(history, card_width, indent).len();
+                }
                 return 1 + chrome;
             }
             // A Tool card that was folded collapsed has no body metrics yet
