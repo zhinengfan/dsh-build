@@ -676,7 +676,7 @@ impl TimelineModel {
                         // turn/start → turn/end elapsed, the official turn
                         // total and the local end clock ride the same Worked
                         // label in both modes. `turnTiming` gates the whole
-                        // summary; any missing piece is omitted, never `0`.
+                        // summary; no missing usage is substituted with a zero.
                         let elapsed = turn_elapsed_ms(self.turn_clock.event_started_at, ev.time)
                             .map(format_duration_turn);
                         let ended =

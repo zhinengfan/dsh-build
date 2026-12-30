@@ -13,12 +13,12 @@
  * permissionSandbox：live 生效权限；sessionName：live 会话标题
  *   （sessionTitle.get）；
  * - contextPct / contextUsed / contextMax：`contextPressure` 官方投影
- *   （projectedTokens / contextWindow，分母缺失时整项隐藏）；
+ *   （projectedTokens / contextWindow，缺少任一值就不算比例）；
  * - contextSystemTokens / contextToolsTokens / contextMessageTokens：
  *   `contextBreakdown` 官方投影（heuristic 组成近似，不等于 projectedTokens）；
  * - turns / steps / llmTimeMs / toolTimeMs / avgTTFT / tokPerSec：
  *   `sessionStats` 官方投影（turns/steps 累计计数；llmMs/toolMs 累计墙钟；
- *   avgTTFT = ttftMs / ttftSteps；tokPerSec = decodeTokens / decodeMs，取自
+ *   avgTTFT = ttftMs / ttftSteps；tokPerSec = 1000 × decodeTokens / decodeMs，取自
  *   底座的 decode 统计而非另算输出）；
  * - inputTokens / outputTokens / cacheReadTokens / cacheWriteTokens /
  *   cacheHitPct：`tokenUsage` 官方投影（input = uncachedInputTokens 官方桶名；
@@ -30,8 +30,8 @@
  *   窗口内 durable 事件仍按事件自身会话折入（输入冻结不是投影停止，投屏由
  *   条目窗口门决定），restore 不读日志。某字段有任一样本缺报即该字段缺省
  *   = 未知，绝不假报 0；另一字段仍可独立上报。
- * - 路由/窗口 fallback：生产宿主优先读 `session.requestHeader()` /
- *   `session.requestContext()` 的增量缓存折（O(1)）；`snapshotEvents()` 只在
+ * - 路由 fallback：生产宿主优先读 `session.requestHeader()` 的增量缓存折；
+ *   `snapshotEvents()` 只在
  *   旧/测试 duck 面缺方法时回退，1s tick 不扫描真实会话日志。
  * - turnElapsedMs：turn/start 的 durable `event.time` → 本地单调时钟差值，
  *   turn/end 清空（仅运行时出现；resume 的历史 orphan turn/start 不计）；
@@ -135,8 +135,6 @@ export interface SessionLike {
   snapshotEvents(): readonly SessionEventLike[];
   /** 宿主缓存的最新 request header 折（生产 refresh 的 O(1) 路由来源）。 */
   requestHeader?(): { config?: { provider?: string; model?: string; reasoningEffort?: string } } | undefined;
-  /** 宿主缓存的最新 route metadata 折（生产 refresh 的 O(1) 窗口来源）。 */
-  requestContext?(): { contextWindow?: number } | undefined;
 }
 
 /**
@@ -241,6 +239,10 @@ function statusProjectionReader(session: SessionLike | null, projections: Projec
   };
 }
 
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -310,53 +312,6 @@ function requestHeaderConfigOf(
   }
   try {
     return headerConfigOf(session.requestHeader()?.config);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Validate one route metadata object's positive contextWindow. */
-function contextWindowOf(value: unknown): number | undefined {
-  if (!isRecord(value)) return undefined;
-  const contextWindow = value.contextWindow;
-  return isFiniteNumber(contextWindow) && contextWindow > 0 ? contextWindow : undefined;
-}
-
-/**
- * 从会话日志的 LATEST `request/context` 事件解析 contextWindow（旧/测试面）。
- * `request/context` 数据直接是 `{ provider, model, contextWindow? }`（非
- * `data.header` 嵌套）；malformed 事件安全忽略。contextWindow 必须为正数
- * 才作为分母（非正数视为缺失）。
- */
-export function latestRequestContextWindow(
-  events: readonly SessionEventLike[] | undefined,
-): number | undefined {
-  if (events === undefined) return undefined;
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index];
-    if (event?.type !== 'request/context') continue;
-    const contextWindow = contextWindowOf(event.data);
-    if (contextWindow !== undefined) return contextWindow;
-  }
-  return undefined;
-}
-
-/**
- * 生产 refresh 的窗口 fallback：优先读宿主 `session.requestContext()` 的增量
- * 缓存折（O(1)），只有旧/测试 duck 面没有该方法时才回退到一次性日志折。
- *
- * 契约差异（有意）：缓存折是 last-wins —— 最新 route metadata 没带
- * contextWindow 时该项隐藏，不再像旧日志扫描那样向更早事件借一个旧路由的
- * 容量。旧扫描会把过期容量和当前压力配对，官方 token-meter 也按最新
- * request/context 的缺失即无窗口处理；字段协议不变。
- */
-function requestContextWindowOf(session: SessionLike | null): number | undefined {
-  if (session === null) return undefined;
-  if (typeof session.requestContext !== 'function') {
-    return latestRequestContextWindow(session.snapshotEvents());
-  }
-  try {
-    return contextWindowOf(session.requestContext());
   } catch {
     return undefined;
   }
@@ -607,21 +562,23 @@ export class RuntimeSnapshotBuilder {
     const breakdown = read('contextBreakdown');
     Object.assign(values, this.deps.planGoal?.());
     if (stats !== null) {
-      if (isFiniteNumber(stats.turns)) values.turns = stats.turns;
-      if (isFiniteNumber(stats.steps)) values.steps = stats.steps;
+      if (isCount(stats.turns)) values.turns = stats.turns;
+      if (isCount(stats.steps)) values.steps = stats.steps;
       // 累计墙钟：llmMs / toolMs 是整段 durable log 的和；UI 以毫秒整数
       // 格式化。avgTTFT 必须除以携带首 token 的 step 数（0 分母隐藏）；
       // tokPerSec 只取底座 decode 统计（首 token → 组装消息且上报 output
       // 的 step），不是另行按总输出/总时长估算。
-      if (isFiniteNumber(stats.llmMs)) values.llmTimeMs = Math.round(stats.llmMs);
-      if (isFiniteNumber(stats.toolMs)) values.toolTimeMs = Math.round(stats.toolMs);
-      if (isFiniteNumber(stats.ttftMs) && isFiniteNumber(stats.ttftSteps) && stats.ttftSteps > 0) {
+      if (isFiniteNumber(stats.llmMs) && stats.llmMs >= 0) values.llmTimeMs = Math.round(stats.llmMs);
+      if (isFiniteNumber(stats.toolMs) && stats.toolMs >= 0) values.toolTimeMs = Math.round(stats.toolMs);
+      if (isFiniteNumber(stats.ttftMs) && stats.ttftMs >= 0 && isCount(stats.ttftSteps) && stats.ttftSteps > 0) {
         const average = stats.ttftMs / stats.ttftSteps;
         if (Number.isFinite(average)) values.avgTTFT = Math.round(average);
       }
-      if (isFiniteNumber(stats.decodeMs) && isFiniteNumber(stats.decodeTokens) && stats.decodeMs > 0) {
-        const perSecond = stats.decodeTokens / (stats.decodeMs / 1000);
-        if (Number.isFinite(perSecond)) values.tokPerSec = Math.round(perSecond);
+      // The host can settle a message just before it closes the first step.
+      if (isCount(stats.steps) && stats.steps > 0 && isCount(stats.decodeTokens)
+        && isFiniteNumber(stats.decodeMs) && stats.decodeMs > 0) {
+        const perSecond = 1000 * stats.decodeTokens / stats.decodeMs;
+        if (Number.isFinite(perSecond)) values.tokPerSec = perSecond;
       }
     }
     if (usage !== null) {
@@ -629,49 +586,39 @@ export class RuntimeSnapshotBuilder {
       const output = usage.outputTokens;
       const cacheRead = usage.cacheReadTokens;
       const cacheWrite = usage.cacheWriteTokens;
-      if (isFiniteNumber(uncached)) values.inputTokens = uncached;
-      if (isFiniteNumber(output)) values.outputTokens = output;
+      if (isCount(uncached)) values.inputTokens = uncached;
+      if (isCount(output)) values.outputTokens = output;
       // 官方 wire 对缺省的 provider 缓存字段填 0；只有 provenance 证明每个
       // 已计入样本都上报了该字段时，累计值才是真实读数（显式 0 合法）。
       const coverage = this.cacheUsageCoverage();
-      if (coverage.cacheRead && isFiniteNumber(cacheRead)) values.cacheReadTokens = cacheRead;
-      if (coverage.cacheWrite && isFiniteNumber(cacheWrite)) values.cacheWriteTokens = cacheWrite;
+      if (coverage.cacheRead && isCount(cacheRead)) values.cacheReadTokens = cacheRead;
+      if (coverage.cacheWrite && isCount(cacheWrite)) values.cacheWriteTokens = cacheWrite;
       if (
-        isFiniteNumber(uncached) &&
+        isCount(uncached) &&
         coverage.cacheRead &&
         coverage.cacheWrite &&
-        isFiniteNumber(cacheRead) &&
-        isFiniteNumber(cacheWrite)
+        isCount(cacheRead) &&
+        isCount(cacheWrite)
       ) {
         // 输入侧缓存比例：分母是全部输入桶（未缓存 + 读 + 写），不含 output。
         const inputSide = uncached + cacheRead + cacheWrite;
-        if (inputSide > 0) values.cacheHitPct = roundedPercent(cacheRead / inputSide);
+        if (isCount(inputSide) && inputSide > 0) values.cacheHitPct = roundedPercent(cacheRead / inputSide);
       }
     }
     if (breakdown !== null) {
       // heuristic 组成（近似值，三项之和不等于 projectedTokens）。缺 field 即
       // 隐藏该项；显式 0 是真实「没有该组成」，照常上报。
-      if (isFiniteNumber(breakdown.systemTokens)) values.contextSystemTokens = breakdown.systemTokens;
-      if (isFiniteNumber(breakdown.toolsTokens)) values.contextToolsTokens = breakdown.toolsTokens;
-      if (isFiniteNumber(breakdown.messageTokens)) values.contextMessageTokens = breakdown.messageTokens;
+      if (isCount(breakdown.systemTokens)) values.contextSystemTokens = breakdown.systemTokens;
+      if (isCount(breakdown.toolsTokens)) values.contextToolsTokens = breakdown.toolsTokens;
+      if (isCount(breakdown.messageTokens)) values.contextMessageTokens = breakdown.messageTokens;
     }
     if (pressure !== null) {
       const projected = pressure.projectedTokens;
       const contextWindow = pressure.contextWindow;
-      // 分母缺失（contextWindow 无）→ 整项隐藏（Reference 08 §3）。
-      // 官方 `contextPressure.contextWindow` 缺失时，分母回退到日志最新
-      // `request/context.contextWindow`（durable fallback）；仍取不到 → 隐藏。
-      if (isFiniteNumber(projected) && isFiniteNumber(contextWindow) && contextWindow > 0) {
-        values.contextUsed = projected;
+      if (isCount(projected)) values.contextUsed = projected;
+      if (isCount(contextWindow) && contextWindow > 0) {
         values.contextMax = contextWindow;
-        values.contextPct = roundedPercent(projected / contextWindow);
-      } else if (isFiniteNumber(projected)) {
-        const fallbackWindow = requestContextWindowOf(session);
-        if (fallbackWindow !== undefined && fallbackWindow > 0) {
-          values.contextUsed = projected;
-          values.contextMax = fallbackWindow;
-          values.contextPct = roundedPercent(projected / fallbackWindow);
-        }
+        if (isCount(projected)) values.contextPct = roundedPercent(projected / contextWindow);
       }
     }
 

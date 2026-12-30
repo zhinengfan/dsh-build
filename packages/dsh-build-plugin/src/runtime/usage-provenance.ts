@@ -29,6 +29,8 @@
  * durable events the projection fold reads.
  */
 
+import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm';
+
 /** One usage sample that the cumulative `tokenUsage` totals replace or add. */
 interface CountedUsageSample {
   readonly turn: number;
@@ -91,7 +93,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** A provider-reported non-negative integer bucket (omitted / malformed = unknown). */
 function isReportedCount(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 /** Turn/step identity of one usage sample; malformed samples are not counted. */
@@ -102,35 +104,32 @@ function sampleIdentity(data: Record<string, unknown>): { turn: number; step: nu
   return { turn, step };
 }
 
-/**
- * The usage one durable assistant settlement reports, mirroring the
- * token-meter fold: an explicit `assistant/message.data.usage` wins, otherwise
- * the last `usage` chunk embedded in the attempt's stream.
- */
-function usageOf(event: UsageProvenanceEventLike): Record<string, unknown> | null {
-  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return null;
-  if (!isRecord(event.data)) return null;
-  const direct = event.data.usage;
-  if (event.type === 'assistant/message' && direct !== undefined) {
-    return isRecord(direct) ? direct : null;
+/** The host checks for a sampled finish even when its buckets are unchanged. */
+function reportedSample(event: UsageProvenanceEventLike) {
+  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return;
+  if (!isRecord(event.data)) return;
+  const identity = sampleIdentity(event.data);
+  if (!identity) return;
+  const { stream, usage: direct } = event.data;
+  const records = Array.isArray(stream) ? stream : [];
+  try {
+    const usage = event.type === 'assistant/message' && direct !== undefined
+      ? direct : lastAssistantStreamChunk(records, 'usage')?.usage;
+    if (!isRecord(usage)) return;
+    const closed = event.type === 'assistant/attempt' && lastAssistantStreamChunk(records, 'finish') !== undefined;
+    return { identity, usage, closed };
+  } catch {
+    // A malformed archived record is not a reported sample.
+    return;
   }
-  const stream = event.data.stream;
-  if (!Array.isArray(stream)) return null;
-  for (let index = stream.length - 1; index >= 0; index -= 1) {
-    const record = stream[index];
-    if (!isRecord(record) || record.type !== 'chunk') continue;
-    const chunk = record.chunk;
-    if (!isRecord(chunk) || chunk.type !== 'usage') continue;
-    return isRecord(chunk.usage) ? chunk.usage : null;
-  }
-  return null;
 }
 
 /**
  * Feed one durable event into the provenance fold.
  *
  * Replacement semantics mirror the official fold: one last-wins sample per
- * attempt, and `llm/retry-started` closes that slot so the retried attempt's
+ * attempt. A sampled attempt with a finish or `llm/retry-started` closes the
+ * slot so the retried attempt's
  * sample adds instead of replacing. A replacement rewrites the previous
  * sample's omission counts even when the official numeric buckets are equal
  * (for example, an omitted cache field and an explicit zero both wire as 0):
@@ -150,10 +149,9 @@ export function foldUsageCacheProvenance(
     return { ...state, last: null };
   }
 
-  const usage = usageOf(event);
-  if (usage === null || !isRecord(event.data)) return state;
-  const identity = sampleIdentity(event.data);
-  if (identity === null) return state;
+  const sample = reportedSample(event);
+  if (!sample) return state;
+  const { identity, usage, closed } = sample;
 
   const flags: CountedUsageSample = {
     turn: identity.turn,
@@ -162,9 +160,12 @@ export function foldUsageCacheProvenance(
     cacheWrite: isReportedCount(usage.cacheWriteTokens),
   };
 
+  const last = closed ? null : flags;
   const previous = state.last;
   if (previous !== null && previous.turn === identity.turn && previous.step === identity.step) {
-    if (previous.cacheRead === flags.cacheRead && previous.cacheWrite === flags.cacheWrite) return state;
+    if (previous.cacheRead === flags.cacheRead && previous.cacheWrite === flags.cacheWrite) {
+      return closed ? { ...state, last } : state;
+    }
     return {
       samples: state.samples,
       missingCacheRead: Math.max(
@@ -175,7 +176,7 @@ export function foldUsageCacheProvenance(
         0,
         state.missingCacheWrite - (previous.cacheWrite ? 0 : 1) + (flags.cacheWrite ? 0 : 1),
       ),
-      last: flags,
+      last,
     };
   }
 
@@ -183,7 +184,7 @@ export function foldUsageCacheProvenance(
     samples: state.samples + 1,
     missingCacheRead: state.missingCacheRead + (flags.cacheRead ? 0 : 1),
     missingCacheWrite: state.missingCacheWrite + (flags.cacheWrite ? 0 : 1),
-    last: flags,
+    last,
   };
 }
 
@@ -224,13 +225,11 @@ export class UsageCacheProvenanceTracker {
   /** Replace the fold from a complete replay array (new session / re-entry / resync). */
   seed(session: unknown, events: readonly UsageProvenanceEventLike[]): void {
     this.session = session;
-    this.state = foldUsageCacheProvenanceEvents(events);
-    this.stale = false;
-    let expected: number | null = events.length === 0 ? 0 : null;
-    for (const event of events) {
-      if (typeof event.seq === 'number' && Number.isFinite(event.seq)) expected = event.seq + 1;
-    }
-    this.expectedSeq = expected;
+    // Only complete replay proves field coverage. A paged suffix can omit
+    // an earlier unreported bucket even when the latest samples are exact.
+    this.stale = events.some((event, index) => event.seq !== undefined && event.seq !== index);
+    this.state = this.stale ? EMPTY_USAGE_CACHE_PROVENANCE : foldUsageCacheProvenanceEvents(events);
+    this.expectedSeq = events.length && events[0]?.seq === undefined ? null : events.length;
   }
 
   /** Fold one live event; a different session or an unprovable gap marks unknown. */

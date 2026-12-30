@@ -150,7 +150,11 @@ pub(super) fn handle_sheet_key(
             emit_resume_actions(actions, model, textarea, shared);
             Vec::new()
         }
-        Usage if key.code == KeyCode::Char('r') && key.modifiers.is_empty() => {
+        Usage
+            if key.code == KeyCode::Char('r')
+                && key.modifiers.is_empty()
+                && crate::usage_view::has_balance(model.status_snapshot()) =>
+        {
             vec![TuiAction::account_balance_refresh()]
         }
         Usage => {

@@ -152,8 +152,8 @@ fn completed_turn_lays_the_dim_completion_marker_without_error_block() {
     let text = commits[0].lines[0].to_string();
     assert!(text.starts_with("● 回合完成"), "marker text: {text}");
     assert!(
-        !text.contains('·'),
-        "no envelope time → no elapsed number: {text}"
+        text == "● 回合完成 · 本轮用量不可用",
+        "missing time and usage supply no number: {text}"
     );
 }
 

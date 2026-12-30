@@ -443,12 +443,10 @@ fn fullscreen_turn_usage_folds_into_marker_and_e_expands_it() {
     assert!(model.toggle_completion_usage(), "相邻标记可展开");
     let rows = model.viewport(80, 20).rows;
     let texts: Vec<String> = rows.iter().map(|l| l.to_string()).collect();
-    assert!(
-        texts
-            .iter()
-            .any(|t| t.contains("总用量 3.3K tok") && t.contains("输出 609 tok")),
-        "展开出完整明细行: {texts:?}"
-    );
+    let detail = texts.join("\n");
+    for field in ["总用量 3.3K tok", "输出 609 tok", "缓存读 暂无数据", "缓存写 暂无数据"] {
+        assert!(detail.contains(field), "展开后明细允许换行: {texts:?}");
+    }
     assert!(model.toggle_completion_usage(), "再按收起");
     let rows = model.viewport(80, 10).rows;
     assert!(

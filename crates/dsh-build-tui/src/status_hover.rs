@@ -191,8 +191,11 @@ pub(crate) fn summary_for_target(
         }
         StatusHoverKind::Group(StatusGroup::Progress) => {
             let mut row1 = Vec::new();
-            if let Some(tps) = number("tokPerSec") {
-                row1.push(format!("{tps} tok/s"));
+            if let Some(speed) = values
+                .and_then(|m| m.get("tokPerSec"))
+                .and_then(|v| crate::status::format_status_value("tokPerSec", v))
+            {
+                row1.push(speed);
             }
             if let Some(turns) = number("turns") {
                 row1.push(tr(k::STATUS_TURNS).replace("{n}", &turns.to_string()));

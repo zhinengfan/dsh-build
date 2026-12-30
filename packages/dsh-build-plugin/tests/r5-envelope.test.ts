@@ -8,9 +8,7 @@
  * - (b) KIND_MAP：`compaction/start|summary|end|prune` → 专用 presentation
  *   kind（snake_case，沿用 llm_retry 风格）；unknown 插件事件（如
  *   `memory/recall`）继续原样透传为 generic，绝不丢失；
- * - (c) `request/header` + `request/context` durable fallback 逻辑：live
- *   selection / 官方投影缺失时，从日志最新事件解析 model/provider/
- *   reasoningEffort 与 contextWindow 分母；absent 时隐藏（不伪造）。
+ * - (c) 路由允许从 request/header 取值，窗口分子和分母只看 contextPressure。
  */
 import { projectionRead } from './helpers/projections.js';
 import { test } from 'node:test';
@@ -22,7 +20,6 @@ import {
   toPresentationEvent,
 } from '../src/event-fold.js';
 import {
-  latestRequestContextWindow,
   latestRequestHeaderConfig,
   RuntimeSnapshotBuilder,
 } from '../src/runtime/snapshot.js';
@@ -282,7 +279,7 @@ test('envelopeSurfaceOp：0.1.2 的 replace 键名（start/end）不再被识别
   );
 });
 
-// (c) request/header + request/context durable fallback
+// (c) 路由与上下文来源
 
 /** 最小 SessionEventLike fixture（type / time / data）。 */
 interface RawEvent extends SessionEventLike {
@@ -333,25 +330,6 @@ test('fallback：无 request/header 时返回 undefined（隐藏，不伪造）'
   ];
   assert.equal(latestRequestHeaderConfig(events), undefined);
   assert.equal(latestRequestHeaderConfig(undefined), undefined, 'events 缺失 → undefined');
-});
-
-test('fallback：latestRequestContextWindow 取最新正数分母', () => {
-  const events: RawEvent[] = [
-    { type: 'request/context', time: 1, data: { provider: 'p', model: 'm', contextWindow: 100000 } },
-    // malformed：contextWindow 非正数
-    { type: 'request/context', time: 2, data: { provider: 'p', model: 'm', contextWindow: 0 } },
-    { type: 'request/context', time: 3, data: { provider: 'p', model: 'm', contextWindow: 200000 } },
-  ];
-  assert.equal(latestRequestContextWindow(events), 200000, '最新合法 contextWindow');
-});
-
-test('fallback：latestRequestContextWindow 忽略 malformed（无 contextWindow / 非正数）', () => {
-  const events: RawEvent[] = [
-    // 无 contextWindow（仅路由信息）
-    { type: 'request/context', time: 1, data: { provider: 'p', model: 'm' } },
-  ];
-  assert.equal(latestRequestContextWindow(events), undefined);
-  assert.equal(latestRequestContextWindow(undefined), undefined);
 });
 
 /** 可变 projection 快照 mock。 */
@@ -458,7 +436,7 @@ test('status_snapshot：无 request/header 且无 live selection → 隐藏（�
   assert.equal(values.reasoningEffort, undefined, 'reasoningEffort 隐藏');
 });
 
-test('status_snapshot：contextPressure 分母缺失时回退到最新 request/context.contextWindow', async () => {
+test('status_snapshot：contextPressure 不向旧路由借分母', async () => {
   const session: SessionLike = {
     seq: 10,
     header: { id: 's1', cwd: '/work' },
@@ -466,15 +444,15 @@ test('status_snapshot：contextPressure 分母缺失时回退到最新 request/c
       { type: 'request/context', time: 1, data: { provider: 'deepseek', model: 'deepseek-chat', contextWindow: 500000 } },
     ],
   };
-  // 官方投影只提供 projectedTokens，不提供 contextWindow → 触发 fallback。
+  // 官方投影只提供 projectedTokens，不提供 contextWindow。
   const { builder, pushed } = makeR5Builder(session, null, {
     contextPressure: { projectedTokens: 100000 },
   });
   await builder.onEvent({ type: 'turn/start', time: Date.now() });
   const values = (pushed.at(-1)?.payload as StatusSnapshotPayload).values;
-  assert.equal(values.contextMax, 500000, '分母来自最新 request/context');
+  assert.equal(values.contextMax, undefined);
   assert.equal(values.contextUsed, 100000);
-  assert.equal(values.contextPct, 20, '100000 / 500000 = 20%');
+  assert.equal(values.contextPct, undefined);
 });
 
 test('status_snapshot：官方 contextWindow 存在时优先（不触发 fallback）', async () => {
@@ -495,14 +473,14 @@ test('status_snapshot：官方 contextWindow 存在时优先（不触发 fallbac
   assert.equal(values.contextPct, 10);
 });
 
-test('status_snapshot：无 request/context 且无官方分母 → context 整项隐藏（不伪造）', async () => {
+test('status_snapshot：无官方分母 → 保留已报告的占用量，隐藏比例', async () => {
   const session: SessionLike = { seq: 10, header: { id: 's1', cwd: '/work' }, snapshotEvents: () => [] };
   const { builder, pushed } = makeR5Builder(session, null, {
     contextPressure: { projectedTokens: 100000 },
   });
   await builder.onEvent({ type: 'turn/start', time: Date.now() });
   const values = (pushed.at(-1)?.payload as StatusSnapshotPayload).values;
-  assert.equal(values.contextMax, undefined, '无分母 → 整项隐藏');
-  assert.equal(values.contextUsed, undefined);
+  assert.equal(values.contextMax, undefined, '无分母');
+  assert.equal(values.contextUsed, 100000);
   assert.equal(values.contextPct, undefined);
 });

@@ -2063,10 +2063,22 @@ fn turn_usage_cache_hit_pct(usage: &TurnTokenUsage) -> Option<u32> {
     Some(pct)
 }
 
+fn turn_cache_details(usage: &TurnTokenUsage, format: fn(u64) -> String) -> [String; 2] {
+    let bucket = |value: Option<u64>| {
+        value
+            .map(format)
+            .unwrap_or_else(|| tr(k::USAGE_NO_DATA).to_owned())
+    };
+    [
+        tw!(k::HOVER_USAGE_CACHE_READ, "n" => bucket(usage.cache_read_tokens)),
+        tw!(k::HOVER_USAGE_CACHE_WRITE, "n" => bucket(usage.cache_write_tokens)),
+    ]
+}
+
 /// The short detail appended to the completion row while the pointer rests on
 /// its total-usage segment: cache hit rate (only when exact), uncached input,
-/// cache read and output, plus cache write/reasoning when the provider
-/// reported them. Moving away restores the plain row.
+/// cache read/write and output, plus reasoning when reported. Missing cache
+/// buckets are labelled separately. Moving away restores the plain row.
 fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
     let mut segments = Vec::new();
     if let Some(pct) = turn_usage_cache_hit_pct(usage) {
@@ -2076,18 +2088,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
         k::HOVER_USAGE_UNCACHED_INPUT,
         "n" => crate::tui::format_tokens_total(usage.uncached_input_tokens)
     ));
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_total(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_total(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_total));
     segments.push(tw!(
         k::HOVER_USAGE_OUTPUT,
         "n" => crate::tui::format_tokens_total(usage.output_tokens)
@@ -2103,7 +2104,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
 
 /// Full per-turn detail opened by `e` on the completion marker: the official
 /// total, every available bucket, a reportable cache-hit rate, the durable
-/// elapsed, local end time and contributing routes. Missing fields are omitted.
+/// elapsed, local end time and contributing routes.
 fn turn_usage_expanded_detail(
     usage: &TurnTokenUsage,
     elapsed: Option<&str>,
@@ -2134,9 +2135,8 @@ fn turn_usage_expanded_detail(
 }
 
 /// The turn-aggregate detail line used by the existing Error-block Viewer:
-/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」. Optional
-/// buckets appear only when the official aggregate carried them; no zero is
-/// fabricated. Built from the same `turnUsage` facts the completed marker uses.
+/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」.
+/// Built from the same `turnUsage` facts the completed marker uses.
 fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<String> {
     let mut segments = vec![
         format!(
@@ -2145,18 +2145,7 @@ fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<
         ),
         format!("↓ {}", crate::tui::format_tokens_short(usage.output_tokens)),
     ];
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_short(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_short(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_short));
     if let Some(reasoning) = usage.reasoning_tokens {
         segments.push(tw!(
             k::HOVER_USAGE_REASONING,
@@ -3316,6 +3305,12 @@ fn turn_completion_layout(
     }
     let mut timing_row = None;
     let mut usage_span = None;
+    if show_turn_usage_footer && turn_usage.is_none() {
+        if segs.is_empty() {
+            segs.push(format!("● {title}"));
+        }
+        segs.push(tr(k::TL_TURN_USAGE_UNAVAILABLE).to_owned());
+    }
     if show_turn_usage_footer && let Some(usage) = turn_usage {
         if separate_usage && !segs.is_empty() {
             timing_row = Some(segs.join("    "));

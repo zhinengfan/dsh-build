@@ -1180,7 +1180,7 @@ fn turn_usage_summary_never_counts_across_turns() {
         .expect("aborted turn 2 error block");
     assert_eq!(
         error.usage_meta.as_deref(),
-        Some("↑ 7 · ↓ 3"),
+        Some("↑ 7 · ↓ 3 · 缓存读 暂无数据 · 缓存写 暂无数据"),
         "turn 2 aggregate never inherits turn 1 usage"
     );
     assert!(

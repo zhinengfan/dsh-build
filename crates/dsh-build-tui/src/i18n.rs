@@ -239,7 +239,7 @@ strings! {
     (USAGE_TURN_VALUE, "usage.turn_value", "{n}", "{n}"),
     (USAGE_STEP_VALUE, "usage.step_value", "{n}", "{n}"),
     (USAGE_ACCOUNT_BALANCE, "usage.account_balance", "DeepSeek 账号余额", "DeepSeek account balance"),
-    (USAGE_FOOTER, "usage.footer", "↑↓ 滚动 · r 刷新余额 · Esc 关闭", "↑↓ scroll · r refresh balance · Esc close"),
+    (USAGE_FOOTER, "usage.footer", "↑↓ 滚动 · Esc 关闭", "↑↓ scroll · Esc close"),
     (SHEET_USAGE_KEYS, "sheet.usage_keys", "↑↓ 滚动 · r 刷新余额 · Esc 关闭", "↑↓ scroll · r refresh · Esc close"),
     (SHEET_SCROLL_ROWS, "sheet.scroll_rows", "逐行滚动", "Scroll by row"),
     (SHEET_SCROLL_PAGE, "sheet.scroll_page", "翻页", "Page up/down"),
@@ -412,7 +412,7 @@ strings! {
     (MODEL_HELP_SEARCH, "model.help_search", "输入以搜索", "Type to search"),
     (MODEL_HELP_DETAILS, "model.help_details", "查看全文", "View full description"),
     (MODEL_HELP_APPLY, "model.help_apply", "确认选中项", "Confirm selection"),
-    (USAGE_FOOTER_COMPACT, "usage.footer_compact", "↑↓ 滚动 · r 刷余额 · Esc 关闭", "↑↓ scroll · r refresh · Esc close"),
+    (USAGE_FOOTER_COMPACT, "usage.footer_compact", "↑↓ · Esc 关闭", "↑↓ · Esc close"),
     (USAGE_FOOTER_MIN, "usage.footer_min", "Esc 关闭", "Esc close"),
 
     // Fullscreen 状态项悬停摘要（底部常驻提示栏）
@@ -1368,6 +1368,7 @@ strings! {
     (TL_BLOCKED_OTHER, "tl.blocked_other", "{n} 项受阻", "{n} blocked"),
     (TL_CREATED, "tl.created", "已创建", "Created"),
     (TL_TURN_SPEED, "tl.turn_speed", "输出 {v} tok/s", "output {v} tok/s"),
+    (TL_TURN_USAGE_UNAVAILABLE, "tl.turn_usage_unavailable", "本轮用量不可用", "Turn usage unavailable"),
     (TL_TURN_USAGE_TOGGLE, "tl.turn_usage_toggle", "{n} Tokens · 本轮用量", "{n} tokens · turn usage"),
     (TL_STEP_OPEN, "tl.step_open", "未结束", "open"),
     (TL_DEBUG_TRACE, "tl.debug_trace", "链路", "trace"),
