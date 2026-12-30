@@ -349,7 +349,6 @@ export interface RuntimeState {
    * (DSH queues followups in call order).
    */
   submitLane: SubmitLane;
-  pendingQueueWake?: Agent;
   /** presentation metadata + Inbox/local-staging merge (never durable authority). */
   queueProjection: SubmissionQueueProjection;
 

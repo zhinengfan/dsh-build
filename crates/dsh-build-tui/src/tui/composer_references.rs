@@ -801,9 +801,7 @@ mod tests {
                     model.queue_editing = Some(QueueEditState {
                         id: "a".into(),
                         original: String::new(),
-                        last_synced: String::new(),
-                        last_seq: 0,
-                        unavailable_frames: 0,
+                        revision: None,
                     })
                 }
                 "sequence" => event.payload["fromSeq"] = 9.into(),

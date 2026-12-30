@@ -101,7 +101,9 @@ pub(super) fn handle_composer_control_keys(
             kind: KeyEventKind::Press,
             ..
         } => {
-            if composer_owns_text_input(model) || model.queue_editing().is_some() {
+            if model.queue_editing().is_some() {
+                model.park_queue_edit(textarea);
+            } else if composer_owns_text_input(model) {
                 clear_composer_draft(textarea, model);
             }
         }
@@ -174,17 +176,9 @@ pub(super) fn handle_composer_submit_keys(
             model.restore_draft_stash(textarea);
             model.dirty = true;
         }
-        // queue live edit：编辑态的所有 Enter 变体在
-        // 这里统一截留，绝不让通用 composer 发送臂把编辑中的队列文本当作
-        // 新消息/steer 发出（文本以 `!` 开头时更不会执行 shell）。
-        // - 裸 Enter：结束编辑（修改已实时写回；host 用最终写回的真实结果
-        //   反馈成功/失败），还原编辑前草稿。
-        // - Shift/Alt+Enter：换行（与 multiline 开关无关；契约固定）。
-        // - Ctrl+Enter：忽略，既不发送也不执行 shell。
-        // 裸 Enter 的优先级：paste chip 展开 > 行尾 `\` 续行 > 结束编辑 —
-        // 与通用 composer 的 / 语义保持一致，经典终端把
-        // Shift+Enter 折叠成裸 Enter 时 `\` 续行仍可用。
-        // 守卫按编辑态本身判定，不叠 `composer_owns_text_input`。
+        // The queue editor never submits a new message or executes a shell.
+        // A plain Enter expands a paste chip, handles a backslash newline,
+        // or writes the original row once. Shift/Alt+Enter insert newlines.
         KeyEvent {
             code: KeyCode::Enter,
             modifiers,
@@ -306,8 +300,7 @@ pub(super) fn handle_composer_escape_ladders(
             model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
             model.dirty = true;
         }
-        // queue live edit：Esc 结束编辑并保留修改（修改已逐键写回
-        // 队列），随后还原编辑前草稿；它绝不取消整条队列消息（那是 x）。
+        // Esc requests one versioned save and restores the pre-edit draft.
         // 拦截位于 busy-Esc 取消之前。守卫不叠焦点判定。
         KeyEvent {
             code: KeyCode::Esc,
@@ -320,9 +313,6 @@ pub(super) fn handle_composer_escape_ladders(
             model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
             if let Some(action) = model.finish_queue_edit(textarea) {
                 shared.sink.lock().unwrap().push(action);
-            }
-            if !model.queue().items().is_empty() {
-                model.open_queue();
             }
             model.dirty = true;
         }

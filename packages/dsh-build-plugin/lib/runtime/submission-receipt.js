@@ -147,27 +147,41 @@ function status(state, entry, submissionId, attempt, data) {
 }
 /** Look up the original message only. Never infer a refusal from an empty
  * Inbox: the host may already have claimed or withdrawn the message. */
-function deliveryEvidence(agent, id) {
+export function deliveryEvidence(agent, id, from = 0) {
     const queues = { 'next-step': [], 'next-turn': [] };
     let evidence;
+    let turn;
+    let recordedTurn;
     try {
         for (const event of agent.session.snapshotEvents()) {
-            if (event.type === 'user/message' && messageId(event.data) === id)
-                return 'user';
+            if (event.type === 'turn/start')
+                turn = event.data.turn;
+            if (event.type === 'turn/end' && turn === event.data.turn) {
+                if (recordedTurn !== undefined && recordedTurn === turn)
+                    evidence = 'ended';
+                turn = undefined;
+            }
+            if (event.type === 'user/message' && messageId(event.data) === id && event.seq >= from) {
+                evidence = 'user';
+                recordedTurn = turn;
+            }
             if (event.type !== 'agent/inbox/spliced')
                 continue;
             const { target, start, removedCount, inserted, outcome } = event.data;
-            const added = inserted.map(item => messageId(item) === id);
+            const added = inserted.map(item => messageId(item) === id && event.seq >= from);
             const removed = queues[target].splice(start, removedCount ?? 0, ...added);
-            if (removed.includes(true) && outcome === 'canceled')
-                evidence = 'withdrawn';
+            if (removed.includes(true))
+                evidence = outcome === 'canceled' ? 'withdrawn' : 'claimed';
             if (added.includes(true))
                 evidence = 'queued';
         }
+    }
+    catch { /* An incomplete log cannot prove a refusal. */ }
+    try {
         if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(item => messageId(item) === id))
             return 'queued';
     }
-    catch { /* an unavailable record cannot prove non-delivery */ }
+    catch { /* Preserve a positive log result. */ }
     return evidence;
 }
 export function checkSubmission(state, action) {
@@ -196,9 +210,10 @@ export function checkSubmission(state, action) {
 }
 /** Return false before handing off an expired steer so the composer keeps its original draft. */
 export function deliverSubmission(state, agent, admitted, mode, message) {
-    const stopped = state.submitLane.stopEpoch(agent) !== admitted;
+    const current = state.submitLane.admission(agent);
+    const stopped = current.stopEpoch !== admitted.stopEpoch;
     if (mode === 'steer') {
-        if (stopped || agent.status !== 'running')
+        if (stopped || current.turn !== admitted.turn || !state.submitLane.canSteer(agent))
             return false;
         agent.steer(message);
     }
@@ -207,43 +222,87 @@ export function deliverSubmission(state, agent, admitted, mode, message) {
     }
     else {
         agent.followup(message);
+        // followup itself carries a wake, even when maintenance still looks idle.
+        if (current.wake?.phase === 'pending')
+            current.wake = { phase: 'requested' };
     }
     return true;
 }
-/** Observe the official post-commit append boundary for one synchronous
- * handoff. A receipt fact only; no message copy, log rewrite, or retry.
- * Session.append invokes these observers synchronously after its log push.
- * The observer remains decisive even if the Inbox has already been claimed.
- */
+/** A synchronous RC2 send appends its splice before waking the driver.
+ * On a throw, refusal requires an unchanged, readable log length across that
+ * exact call. A silent listener, timer or missing row is never enough. */
 export function observeSubmissionAcceptance(agent, id) {
-    let committed = false;
+    const { ctx, session } = agent;
+    const disposers = [];
     let observing = false;
-    let dispose;
-    const ctx = agent.ctx;
-    if (ctx?.on !== undefined) {
-        dispose = ctx.on('session/event', (session, event) => {
-            if (session === agent.session && event.type === 'agent/inbox/spliced'
-                && event.data.inserted.some((message) => messageId(message) === id))
-                committed = true;
-        });
-        observing = true;
+    let before;
+    let committed = false;
+    let inserted = false;
+    let claimed = false;
+    let discarded = false;
+    let location;
+    try {
+        before = session?.seq;
+        if (ctx?.on) {
+            disposers.push(ctx.on('session/event', (source, event) => {
+                if (!session || source !== session)
+                    return;
+                if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(row => messageId(row) === id)) {
+                    location = event.data.target;
+                    committed = inserted = true;
+                    claimed = discarded = false;
+                }
+                if (event.type === 'user/message' && messageId(event.data) === id)
+                    inserted = committed = claimed = true;
+            }));
+            for (const name of ['agent/inbox/inserted', 'agent/inbox/claimed', 'agent/inbox/discarded']) {
+                disposers.push(ctx.on(name, ({ agent: source, message }) => {
+                    if (source !== agent || messageId(message) !== id)
+                        return;
+                    if (name !== 'agent/inbox/discarded')
+                        inserted = committed = true;
+                    claimed = name === 'agent/inbox/claimed';
+                    discarded = name === 'agent/inbox/discarded';
+                }));
+            }
+            observing = true;
+        }
     }
+    catch { /* A closed event scope has no reliable negative signal. */ }
     return {
+        before,
+        get inserted() { return inserted; },
+        get claimed() { return claimed; },
+        get discarded() { return discarded; },
+        get location() { return location; },
         accepted: () => { committed = true; },
-        acceptance: () => {
+        acceptance: (threw = false) => {
             if (committed)
                 return 'accepted';
-            // The public Inbox is a second authoritative positive signal, useful
-            // when an observer surface is unavailable. Absence alone proves nothing.
             try {
-                if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some((message) => messageId(message) === id)) {
+                if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(row => messageId(row) === id)) {
                     return 'accepted';
                 }
+                if (threw && session && session === agent.session && Number.isSafeInteger(before)) {
+                    if (observing && session.seq === before)
+                        return 'not-accepted';
+                    // A listener may have thrown between a durable write and its
+                    // notification. Earlier insertions of this ID are not evidence.
+                    if (deliveryEvidence(agent, id, before))
+                        return 'accepted';
+                }
             }
-            catch { /* unavailable seam: report unknown below */ }
-            return observing ? 'not-accepted' : 'unknown';
+            catch { /* Unknown is safer than an automatic second submission. */ }
+            return 'unknown';
         },
-        dispose: () => dispose?.(),
+        dispose: () => {
+            for (const off of disposers) {
+                try {
+                    off();
+                }
+                catch { /* The agent scope may already have closed. */ }
+            }
+        },
     };
 }
 //# sourceMappingURL=submission-receipt.js.map

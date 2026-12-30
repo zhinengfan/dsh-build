@@ -751,16 +751,8 @@ pub struct TimelineModel {
     pub(crate) brand_cwd: Option<String>,
     /// non-durable DSH Inbox/local-admission projection and panel.
     pub(crate) submission_queue: SubmissionQueue,
-    /// （Grok PromptMode:EditingQueued 同构）：队列行级编辑
-    /// 态 —— composer 正在编辑某条队列条目（id + 原文）。Enter 保存为
-    /// `queue-edit-sync` 逐键写回；Enter/Esc 结束并保留修改；会话重置/
-    /// 条目消失即退出。
+    /// A queue edit owns the composer until saved, parked or taken by the host.
     pub(crate) queue_editing: Option<QueueEditState>,
-    /// Identity + sequence of the last finished live edit. The host's write
-    /// receipt may arrive after Esc/Enter already restored the composer;
-    /// keeping the final sequence lets Rust accept that one result and ignore
-    /// late `gone` controls from older keystrokes.
-    pub(crate) queue_edit_receipt: Option<QueueEditReceipt>,
     /// Process-wide monotonic write sequence for queue edits. Starting each
     /// edit above the previous one prevents a late result from an earlier edit
     /// of the same row from colliding with a fresh edit's sequence.
@@ -771,7 +763,7 @@ pub struct TimelineModel {
     /// TS `queue_edit_load` 控制事件落地的待回装编辑（帧循环顶部
     /// 消费，textarea 只在 run loop 可达）。Bounded newest-last: if the latest
     /// target is no longer editable, the last still-valid user intent wins.
-    pub(crate) pending_queue_edit_load: Vec<(String, String)>,
+    pub(crate) pending_queue_edit_load: Vec<QueueEditState>,
     /// 编辑中条目已从队列消失（快照不含该 id）→ 帧循环顶部退出
     /// 编辑并还原 stash（Grok cancel_editing_queued_for_lost_row 同语义）。
     pub(crate) pending_queue_edit_exit: bool,
@@ -1001,39 +993,12 @@ pub struct ImageChip {
     pub name: Option<String>,
 }
 
-/// 队列行级编辑态（Grok `PromptMode:EditingQueued`
-/// 同构的最小投影：行 id + 原文快照；保存/取消的落点判定只依赖这两项）。
+/// Host version at entry, independent of the local write sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEditState {
-    /// The queue row being edited (TS `submissionId` namespace).
     pub id: String,
-    /// Row text when editing started. The final write is marked
-    /// `final-changed` only when the user's net text differs from it, so an
-    /// untouched edit gets a host receipt but no false "updated" toast.
     pub original: String,
-    /// Last text already written back to the real queue row. The frame loop
-    /// emits one `queue-edit-sync` per change; this prevents a duplicate
-    /// durable splice for an unchanged composer.
-    pub last_synced: String,
-    /// Monotonic sequence of this edit's writes. The host echoes it in
-    /// `queue_edit_sync_result`; a late result from an older keystroke must not
-    /// overwrite a newer success or error.
-    pub last_seq: u32,
-    /// Consecutive frame-top checks that the row was present but not editable.
-    /// A staged handoff briefly publishes `preparing` before the same row is
-    /// re-inserted as an editable Inbox `next-turn`; one frame of grace avoids
-    /// cancelling that edit while still exiting on a persistent claim.
-    pub unavailable_frames: u8,
-}
-
-/// Identity + sequence of the last finished live edit, retained until its final
-/// host receipt arrives (the composer is already restored by then). Only a real
-/// write error is worth a notice; a consumed row (`taken`/`gone`) is the normal
-/// send the user already saw, so the receipt only fences late results.
-#[derive(Debug, Clone)]
-pub struct QueueEditReceipt {
-    pub id: String,
-    pub seq: u32,
+    pub revision: Option<u32>,
 }
 
 /// What a live-tail entry is (the renderer styles per kind).

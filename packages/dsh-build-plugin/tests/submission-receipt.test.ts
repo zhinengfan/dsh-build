@@ -9,7 +9,7 @@ import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { composeRuntimeCallbacks, handleAction } from '../src/index.js';
 import { handleTerminalAction } from '../src/actions/surfaces.js';
 import { pushCommandResult } from '../src/lifecycle.js';
-import { claimSubmission, flushSubmissionReceipts, SubmissionLedger } from '../src/runtime/submission-receipt.js';
+import { claimSubmission, deliveryEvidence, flushSubmissionReceipts, observeSubmissionAcceptance, SubmissionLedger } from '../src/runtime/submission-receipt.js';
 import { dropLiveEntry, ensureLiveEntry } from '../src/runtime/live-entry.js';
 import { acceptsNativeAction, matchesRequest } from '../src/runtime/window-control.js';
 import { deliveryAllowed, deliveryToken } from '../src/runtime/session-transition.js';
@@ -535,4 +535,76 @@ test('cross-window unknown looks only in the original child instance and settles
   assert.equal(main.calls.length, 0);
   assert.equal(side.calls.length, 1);
   assert.deepEqual(side.receipts(), []);
+});
+
+test('a claim can return before the step, and only the matching user record links a turn end', () => {
+  const log: unknown[] = [];
+  const agent = {
+    session: { snapshotEvents: () => log },
+    inbox: { nextStep: [], nextTurn: [] },
+  } as unknown as Agent;
+  const add = (type: string, data: unknown) => log.push({ seq: log.length, type, data });
+  const splice = (inserted: unknown[], removedCount = 0) => {
+    add('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount, inserted });
+  };
+  add('turn/start', { turn: 1 });
+  add('step/start', { step: 1 });
+  add('user/message', { id: 'wrong' });
+  assert.equal(deliveryEvidence(agent, 'B'), undefined);
+  splice([{ id: 'B' }]);
+  assert.equal(deliveryEvidence(agent, 'B'), 'queued');
+  splice([], 1);
+  assert.equal(deliveryEvidence(agent, 'B'), 'claimed');
+  splice([{ id: 'B' }]);
+  add('turn/end', { turn: 1 });
+  assert.equal(deliveryEvidence(agent, 'B'), 'queued');
+  add('turn/start', { turn: 2 });
+  splice([], 1);
+  add('step/start', { step: 2 });
+  assert.equal(deliveryEvidence(agent, 'B'), 'claimed');
+  add('user/message', { id: 'B' });
+  add('turn/end', { turn: 1 });
+  assert.equal(deliveryEvidence(agent, 'B'), 'user');
+  add('turn/end', { turn: 2 });
+  assert.equal(deliveryEvidence(agent, 'B'), 'ended');
+});
+
+test('step starts, a foreign session and a different message never settle the probe', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const agent = { ...h.agent, ctx } as Agent;
+  const probe = observeSubmissionAcceptance(agent, 'B');
+  t.after(() => probe.dispose());
+  h.agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'other' }] } as never);
+  ctx.emit('session/event', {} as never, { type: 'user/message', data: { id: 'B' } } as never);
+  ctx.emit('session/event', h.agent.session, { type: 'step/start', data: { step: 1 } } as never);
+  ctx.emit('agent/inbox/claimed', { agent: {}, message: { id: 'B' } } as never);
+  assert.equal(probe.acceptance(true), 'unknown');
+  ctx.emit('agent/inbox/claimed', { agent, message: { id: 'B' } } as never);
+  assert.equal(probe.acceptance(), 'accepted');
+  assert.equal(probe.claimed, true);
+  ctx.emit('agent/inbox/inserted', { agent, message: { id: 'B' } } as never);
+  assert.equal(probe.claimed, false);
+});
+
+test('a thrown send can be verified by its exact durable splice even after an immediate claim', () => {
+  const splice = (seq: number, inserted: unknown[]) => ({
+    seq, type: 'agent/inbox/spliced',
+    data: { target: 'next-turn', start: 0, removedCount: inserted.length ? 0 : 1, inserted },
+  });
+  const log = [splice(0, [{ id: 'B' }]), splice(1, [])];
+  const agent = {
+    session: { get seq() { return log.length; }, snapshotEvents: () => log },
+    inbox: { nextStep: [], nextTurn: [] },
+  } as unknown as Agent;
+  const probe = observeSubmissionAcceptance(agent, 'B');
+  try {
+    assert.equal(probe.acceptance(true), 'unknown', 'do not credit an earlier handoff');
+    log.push(splice(2, [{ id: 'B' }]), splice(3, []));
+    assert.equal(probe.acceptance(true), 'accepted');
+  } finally {
+    probe.dispose();
+  }
 });

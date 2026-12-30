@@ -295,20 +295,11 @@ pub mod kind {
     /// Team panel in both screen modes. The retired Tasks dock no longer has
     /// an open event of its own (stage 3).
     pub const TASKS_PANE_OPEN: &str = "tasks_pane_open";
-    /// （Grok queue_edit.rs:276-314 锚点）：TS 已解析出待编
-    /// 辑队列条目的全文，请求 Rust 回装 composer 进入编辑态。控制事件（永不
-    /// 入 Session Log fold）；payload `{ id, text }`。
+    /// Control-only, addressed to the live instance and immutable row version.
     pub const QUEUE_EDIT_LOAD: &str = "queue_edit_load";
-    /// TS answered one `queue-edit-sync` attempt with the
-    /// authoritative outcome. Control-only; payload `{ id, status }` where
-    /// `status` is `gone` when the row can no longer be written. Rust marks the
-    /// edit's last write as failed and shows an honest warning instead of
-    /// claiming success.
     pub const QUEUE_EDIT_SYNC_RESULT: &str = "queue_edit_sync_result";
-    /// the full text of a large queued message is
-    /// fetched only when the user opens the viewer. Control-only; payload
-    /// `{ id, text }`; never enters the durable fold.
     pub const QUEUE_VIEW_LOAD: &str = "queue_view_load";
+    pub const QUEUE_CLEAR_RESULT: &str = "queue_clear_result";
     pub const DIFF_PICKER: &str = "diff_picker";
     pub const DIFF_PREVIEW: &str = "diff_preview";
     /// cancellable `@` completion results guarded by revision.
@@ -1004,41 +995,27 @@ impl TuiAction {
         action
     }
 
-    /// queue live edit：把 composer 当前文本写回同一条真实队列
-    /// 行（staged lane 草稿原位更新 / Inbox `next-turn` 同 id `replace`）。
-    /// 编辑期间每次变化发送；不新建第二队列、不改变队列位置。空文本由
-    /// Rust 侧跳过，不会写进队列。`seq` 是该编辑内单调递增的写回序号，host
-    /// 在 `queue_edit_sync_result` 中原样回传，供 Rust 丢弃迟到的旧结果。
-    pub fn queue_edit_sync(
-        submission_id: impl Into<String>,
-        text: impl Into<String>,
-        seq: u32,
-    ) -> Self {
+    /// A single explicit save. The host checks the version and echoes the
+    /// write sequence, including if the row was taken during the edit.
+    pub fn queue_edit_sync(edit: &crate::tui::QueueEditState, text: String, seq: u32) -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-edit-sync".into();
-        action.submission_id = Some(submission_id.into());
-        action.text = Some(text.into());
+        action.submission_id = Some(edit.id.clone());
+        action.snapshot_id = edit.revision;
+        action.scope = Some(
+            if text == edit.original {
+                "final"
+            } else {
+                "final-changed"
+            }
+            .into(),
+        );
+        action.text = Some(text);
         action.revision = Some(seq);
         action
     }
 
-    /// Final live-edit write when the user finishes with Esc/Enter. The host
-    /// deduplicates identical text, then answers success/failure from the real
-    /// `Inbox.replace`/lane result; only this final write is toasted. Carrying
-    /// it as a scope keeps the action shape stable and makes the receipt honest
-    /// (Rust never assumes the last per-keystroke write succeeded).
-    pub fn queue_edit_sync_final(
-        submission_id: impl Into<String>,
-        text: impl Into<String>,
-        seq: u32,
-    ) -> Self {
-        let mut action = Self::queue_edit_sync(submission_id, text, seq);
-        action.scope = Some("final".into());
-        action
-    }
-
-    /// `[Send now]` —— TS 侧提升该条立即派发（官方 seam
-    /// 组合：remove + steer 运行中 / remove + followup 空闲）。
+    /// Promote a next-turn row only while the Agent can accept a steer.
     pub fn queue_send_now(submission_id: impl Into<String>) -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-send-now".into();

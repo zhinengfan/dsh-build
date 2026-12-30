@@ -148,7 +148,7 @@ fn n1_esc_after_focus_drift_still_abandons_edit_only() {
 }
 
 
-/// 编辑态裸 Enter（非空）= 结束编辑并补发最后一笔修改（实时写回）；
+/// 编辑态裸 Enter（非空）= 结束编辑并写回一次，
 /// 守卫加宽后焦点漂移态同样成立，否则「Enter 完成」提示在漂移态哑火、
 /// Enter 落入 Timeline 查看臂。
 #[test]
@@ -172,10 +172,10 @@ fn n1_enter_saves_from_drifted_focus() {
     assert_eq!(textarea.text(), "前置草稿", "编辑前草稿还原（D1 无条件）");
 }
 
-/// 编辑态空文本 Ctrl+C = 结束编辑（修改已实时写回，没有取消语义）；加宽后
+/// 编辑态空文本 Ctrl+C 保留本次编辑并回列表。
 /// 漂移态不得落入 busy 取消臂误杀回合。
 #[test]
-fn n1_ctrl_c_empty_draft_leaves_queue_edit_active() {
+fn n1_ctrl_c_empty_edit_returns_to_list_without_cancelling() {
     let mut model = busy_with_queued_row();
     let mut textarea = TextArea::new();
     let shared = SharedState::new();
@@ -195,7 +195,10 @@ fn n1_ctrl_c_empty_draft_leaves_queue_edit_active() {
         !actions.iter().any(|a| a.r#type == "cancel"),
         "空编辑框 Ctrl+C 不取消回合，实际 {actions:?}"
     );
-    assert!(model.queue_editing().is_some(), "编辑态保持");
+    assert!(actions.is_empty(), "Ctrl+C does not write a partial edit");
+    assert!(model.queue_editing().is_none() && model.queue_has_keyboard());
+    enter_edit(&mut model, &mut textarea);
+    assert!(textarea.text().is_empty(), "本次未交的清空也可找回");
     assert!(textarea.text().is_empty(), "空前置草稿还原为空（D1）");
     assert!(
         model.queue().items().iter().any(|item| item.id == "p1"),

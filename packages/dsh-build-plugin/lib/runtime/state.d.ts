@@ -1,7 +1,7 @@
 import type { ThemeSetting } from "../config/theme.js";
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
-import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
+import type { AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { EventBatcher } from '../batcher.js';
 import type { SubmitLane } from '../runtime/submit-lane.js';
 import type { AgentTransitionCoordinator } from '../runtime/agent-transition.js';
@@ -344,7 +344,6 @@ export interface RuntimeState {
      * (DSH queues followups in call order).
      */
     submitLane: SubmitLane;
-    pendingQueueWake?: Agent;
     /** presentation metadata + Inbox/local-staging merge (never durable authority). */
     queueProjection: SubmissionQueueProjection;
     accountBalance?: import('./account-balance.js').AccountBalance;

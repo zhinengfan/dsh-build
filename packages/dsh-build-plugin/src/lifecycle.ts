@@ -4,7 +4,7 @@ import { explicitResume, verifyExplicitResume } from './runtime/team-session.js'
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
-import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, startWorkSurfaces } from './runtime/queue-actions.js';
+import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
 //! Moved out of `index.ts` (lifecycle.ts).
 
 import { buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, liveSessionsStatusOf, newSessionFromCommand, noteResumePickerActivity, planStartupSession, pushControlNew, recordSessionSeen, releaseResumeSnapshot, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
@@ -521,7 +521,7 @@ export async function enterChat(
           return {
             seq: RESYNC_CONTROL_SEQ,
             kind: 'submission_queue_open',
-            payload: { items } as unknown as JsonValue,
+            payload: queuePayload(state, entry, items),
             control: true,
           };
         },
@@ -963,18 +963,27 @@ export async function enterChat(
   const queueDisposers: Array<() => void | boolean> = [
     ctx.on('agent/inbox/inserted', (payload) => {
       if (!observing(payload.agent)) return;
+      projection.inserted(agent, payload.message.id);
       pushQueueSnapshot(state);
     }),
     ctx.on('agent/inbox/claimed', (payload) => {
       if (!observing(payload.agent)) return;
       const id = messageId(payload.message);
-      if (id !== undefined) projection.noteClaim(id, payload.message);
+      if (id !== undefined) {
+        projection.settledDispatch(agent, id);
+        projection.noteClaim(id, payload.message);
+      }
       pushQueueSnapshot(state);
     }),
     ctx.on('agent/inbox/discarded', (payload) => {
       if (!observing(payload.agent)) return;
       const id = messageId(payload.message);
-      if (id !== undefined) projection.discard(id);
+      if (id !== undefined) {
+        projection.discard(id, payload.message);
+        // replace() has already committed both sides of the splice. Publish
+        // only the subsequent insertion when it preserves the identity.
+        if (agent.inbox?.nextTurn.some(row => row.id === id) || agent.inbox?.nextStep.some(row => row.id === id)) return;
+      }
       pushQueueSnapshot(state);
     }),
     ctx.on('agent/status', (payload) => {
@@ -1000,6 +1009,15 @@ export async function enterChat(
   // still folded/accounted during a transition window.
   const handleLiveSessionEvent = (session: Session, event: SessionEvent): void => {
     if (liveTableOf(state).get(chatSessionId) !== entry) return;
+    if (event.type === 'turn/start') {
+      state.submitLane.turnStarted(agent);
+      if (isWindowEntry(state, entry)) pushQueueSnapshot(state);
+    }
+    const recordedId = event.type === 'user/message' ? messageId(event.data) : undefined;
+    if (recordedId && projection.uncertainDispatch(agent, recordedId)) {
+      projection.settledDispatch(agent, recordedId);
+      if (isWindowEntry(state, entry)) pushQueueSnapshot(state);
+    }
     // the catalog identity is (composed preset, effective cwd), so
     // both axes invalidate through the existing public session-event
     // consumption (no disk watcher): a same-Agent cwd change, and the

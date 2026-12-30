@@ -1,5 +1,14 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 export type SubmitLaneState = 'queued' | 'running';
+interface AdmissionState {
+    stopEpoch: number;
+    turn: number;
+    stop?: 'stopping' | 'stopped';
+    wake?: {
+        phase: 'pending' | 'requested' | 'unknown';
+        started?: boolean;
+    };
+}
 export interface SubmitLaneTrackedItem {
     id: string;
     state: SubmitLaneState;
@@ -17,15 +26,13 @@ export interface SubmitLaneTracking {
     /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
     onSettled?: () => void;
     /**
-     * Mutable text of a staged prompt. Queue-row live editing updates this value
+     * The staged prompt occupies a fixed slot. Saving a queue edit updates it
      * in place: the staged task reads it when its lane turn arrives, so the row
      * and the delivered message cannot diverge and the FIFO position is kept.
      */
     text?: string;
     /**
-     * Receives every in-place text update. The owner uses it to update the task
-     * closure AND refresh the queue snapshot, so a text edit produces exactly one
-     * presentation refresh (no separate `onChange` churn per keystroke).
+     * Keep the pending payload and its presentation in sync.
      */
     onTextEdit?: (text: string) => void;
 }
@@ -36,9 +43,18 @@ export interface SubmitLaneTracking {
  */
 export declare class SubmitLane {
     private tail;
-    private readonly stops;
+    private readonly admissions;
+    /** Stop and wake intent belong to one live driver, never to a session ID. */
+    admission(agent: Agent): AdmissionState;
+    stamp(agent: Agent): {
+        stopEpoch: number;
+        turn: number;
+    };
     stopEpoch(agent: Agent): number;
     markStopped(agent: Agent): void;
+    /** A subsequent turn may start without an intermediate idle notification. */
+    turnStarted(agent: Agent): void;
+    canSteer(agent: Agent): boolean;
     private readonly tracked;
     /**
      * Schedule `task` after every previously-enqueued task settled.
@@ -75,3 +91,4 @@ export declare class SubmitLane {
     /** Read-only live staging projection. DSH Inbox owns work after handoff. */
     snapshot(): SubmitLaneTrackedItem[];
 }
+export {};

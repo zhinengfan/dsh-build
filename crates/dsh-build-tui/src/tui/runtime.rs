@@ -360,7 +360,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // 等待 notice，composer 清空后再按原顺序恢复。失败不丢 pending：
         // apply 已把 reason 写入 paste_notice（可见）。
         if let TuiMode::Chat(model) = &mut mode {
-            reconcile_editor(model, &mut textarea, shared);
+            reconcile_editor(model, &mut textarea);
         }
 
         // 1. Drain JS → Rust ingress (control → durable → delta order)
@@ -1646,11 +1646,7 @@ pub(crate) fn clipboard_backend_label() -> String {
     }
 }
 
-pub(super) fn reconcile_editor(
-    model: &mut TimelineModel,
-    textarea: &mut TextArea,
-    shared: &SharedState,
-) {
+pub(super) fn reconcile_editor(model: &mut TimelineModel, textarea: &mut TextArea) {
     // 会话内切换的草稿换装（session_reset(sessionSwitch)
     // 落地）最先消费 —— 权威覆盖（含清空），先于一切恢复路径。
     model.consume_switch_draft_restore(textarea);
@@ -1671,12 +1667,6 @@ pub(super) fn reconcile_editor(
     // 在换装**之后**消费 —— `/new` 窗口期键入的文本要落进切换后新
     // 会话的 composer，不得被换装清场吞掉。
     model.consume_pending_input_ownership(textarea);
-    // queue live edit: the composer change happened in the
-    // previous key/paste dispatch; write it back to the same real queue
-    // row before this iteration's action drain. Empty text is skipped.
-    if let Some(action) = model.take_queue_edit_sync(textarea) {
-        shared.sink.lock().unwrap().push(action);
-    }
 }
 
 pub(super) fn flush_control_actions(

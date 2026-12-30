@@ -1,29 +1,17 @@
 /** live queue projection. DSH Inbox remains authoritative after handoff. */
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { UserMessage } from '@deepseek-ai/dsh-session';
 import type { RuntimeState } from './state.js';
 import type { SubmitLane } from './submit-lane.js';
 export declare function projectionFor(state: RuntimeState): SubmissionQueueProjection;
-export type QueueItemKind = 'prompt' | 'image' | 'steer';
+export type QueueItemKind = 'prompt' | 'image' | 'steer' | 'context' | 'reply';
 export type QueueItemState = 'preparing' | 'queued' | 'running';
-/**
- * Queue authority phase (stage 4 ). The pinned host's `ReactLoopInbox.claim`
- * REMOVES an identity from both `next-turn` and `next-step` before it emits
- * `agent/inbox/claimed`, so the four user-visible states are projected as:
- * - `staged`: local admission lane only, the host has not accepted it yet;
- * - `host-queued`: durable Inbox `next-turn` row, not claimed by a turn;
- * - `host-stepped`: Inbox `next-step` row already attached to the current step
- *   (in production a steer; a non-steer here is presented defensively, never
- *   as proof that production creates one);
- * - `host-claimed`: the host's PUBLIC `agent/inbox/claimed` notification for
- *   this identity just arrived. The row is a short-lived receipt of a real
- *   delivery (the identity already left the Inbox), never actionable.
- * Clear can remove only staged and unclaimed next-turn rows. Continue wakes
- * the Agent with its Inbox intact, including pending next-step input.
- */
-export type QueueItemPhase = 'staged' | 'host-queued' | 'host-stepped' | 'host-claimed';
+export type QueueItemPhase = 'staged' | 'host-queued' | 'host-stepped' | 'host-claimed' | 'dispatch-unknown';
+export declare function isOrdinaryRow(row: QueueProjectionItem): boolean;
+export declare function clearableRows(items: QueueProjectionItem[]): QueueProjectionItem[];
 /**
  * How long a claimed identity stays visible as a receipt. Short on purpose: the
- * user must see that the row really went to the model, and no ghost action row
+ * claim can still return to the queue before the step opens. No ghost action row
  * may linger. 0 disables the receipt entirely (tests that pin snapshots).
  */
 export declare const CLAIM_RECEIPT_MS = 1200;
@@ -37,9 +25,10 @@ export declare const CLAIM_RECEIPT_MS = 1200;
 export declare const QUEUE_SNAPSHOT_TEXT_MAX: number;
 export interface QueueProjectionItem {
     id: string;
+    revision: number;
     kind: QueueItemKind;
     state: QueueItemState;
-    /** Owning authority plus claim state; absent on older snapshots. */
+    /** Actual ownership and position. */
     phase: QueueItemPhase;
     summary: string;
     cancellable: boolean;
@@ -58,8 +47,26 @@ export interface QueueProjectionItem {
 }
 export declare class SubmissionQueueProjection {
     private readonly metadata;
+    private readonly versions;
+    private revision;
+    private readonly mutations;
+    private readonly uncertain;
+    /** Host messages are immutable. The boundary bit also invalidates a
+     * selection when the same message moves between the two queues. */
+    private version;
+    matches(row: QueueProjectionItem, message: object): boolean;
+    changing(agent: Agent): boolean;
+    /** Fold the synchronous discard/insert pair before publishing a snapshot. */
+    mutate<T>(agent: Agent, work: () => T): T;
+    retainDispatch(agent: Agent, message: UserMessage, from?: number): void;
+    uncertainDispatch(agent: Agent, id: string): {
+        message: UserMessage;
+        from?: number;
+    } | undefined;
+    settledDispatch(agent: Agent, id: string): void;
+    inserted(agent: Agent, id: string): void;
     /**
-     * Real claim receipts: identity → what the host proved it delivered. Kept
+     * Real claim receipts: identity → what the host has taken, possibly temporarily. Kept
      * separately from `metadata` because the host removes the identity before
      * announcing the claim; the receipt is dropped on the next snapshot after
      * `CLAIM_RECEIPT_MS` (and immediately on discard).
@@ -91,12 +98,12 @@ export declare class SubmissionQueueProjection {
      */
     retype(id: string, kind: QueueItemKind, fallbackSummary: string): void;
     forget(id: string): void;
-    discard(id: string): void;
+    discard(id: string, message?: UserMessage): void;
     /**
      * Record a REAL `agent/inbox/claimed` notification for one identity. Called
      * from the lifecycle listener (and from our own dispatch when the claim
      * arrives while `followup`/`steer` throws). The row becomes a read-only
-     * 认领中 / 已插话 receipt for `CLAIM_RECEIPT_MS`.
+     * 已取走 receipt for `CLAIM_RECEIPT_MS`.
      */
     noteClaim(id: string, message: unknown, at?: number): void;
     /** Drop an expired receipt (or all of them). */
@@ -128,17 +135,8 @@ export declare function messageTextParts(message: unknown): {
  * must not advertise `e` (edit).
  */
 export declare function isPlainTextMessage(message: unknown): boolean;
-/** Producer-injected message (the manual-shell carrier, host context
- * injections): queued model-facing context, never a user submission for queue
- * presentation. 0.1.7-rc.2 replaced the shared `kind: 'plugin'` catch-all with
- * per-producer kinds in the merge-extensible `MessageSourceMap`, so the
- * predicate is the same one the presentation fold uses for human text: only
- * `kind: 'user'` is a user submission. */
-/**
- * A real user submission: present non-user `source.kind` values are host
- * context injections (the manual-shell carrier, host context), and older human
- * messages without a `source` field are still user rows.
- */
+/** Explicit producer sources, including continued question replies, are
+ * read-only. Only historical messages can omit the source entirely. */
 export declare function isUserQueueRow(message: unknown): boolean;
 export declare function isContextInjection(message: unknown): boolean;
 export declare function messageSummary(message: unknown): string;

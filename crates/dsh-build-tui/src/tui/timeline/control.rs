@@ -927,7 +927,24 @@ impl TimelineModel {
         ev: &PresentationEvent,
         mutation: Option<&PresentationMutation>,
     ) -> bool {
-        let _ = ev;
+        if matches!(
+            ev.kind.as_str(),
+            kind::SUBMISSION_QUEUE
+                | kind::SUBMISSION_QUEUE_OPEN
+                | kind::QUEUE_EDIT_LOAD
+                | kind::QUEUE_EDIT_SYNC_RESULT
+                | kind::QUEUE_VIEW_LOAD
+                | kind::QUEUE_CLEAR_RESULT
+        ) && ev.payload.get("instance").and_then(Value::as_str) != self.instance.as_deref()
+        {
+            return true;
+        }
+        let revision = || {
+            ev.payload
+                .get("revision")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+        };
         match mutation {
             None if ev.kind == kind::TASKS_PANE_OPEN => {
                 self.resolve_pending_to_composer();
@@ -946,70 +963,31 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::SUBMISSION_QUEUE || ev.kind == kind::SUBMISSION_QUEUE_OPEN => {
-                // （队列可见性三反馈之面板自动弹出）：0→N 边沿触发
-                // 自动 open —— visible-only，不抢焦点不夺键（键盘所有权由
-                // `queue_has_keyboard` 在分发时判定； Tasks auto-open 同款
-                // 模式）。手动开过的面板不打扰。
-                // Claim receipts are presentation receipts, not new queue work:
-                // the auto-open edge counts real rows only.
                 let before = self.submission_queue.active_len();
-                self.submission_queue
-                    .apply_payload(&ev.payload, ev.kind == kind::SUBMISSION_QUEUE_OPEN);
+                self.submission_queue.apply_payload(
+                    &ev.payload,
+                    ev.kind == kind::SUBMISSION_QUEUE_OPEN && self.queue_editing.is_none(),
+                );
                 self.submission_queue.auto_open_edge(before);
-                // 编辑中的条目已从队列消失或在快照里不再
-                // 可编辑（已被 claim、变 preparing/steer）→ 退出编辑并还原
-                // stash（Grok cancel_editing_queued_for_lost_row 同语义；
-                // restore 在帧循环顶部执行，textarea 只在那里可达）。
-                // the latch is only a hint that the
-                // snapshot was unavailable, not proof the edit is over. A
-                // staged handoff briefly publishes `preparing` and then
-                // re-inserts the SAME row as an editable Inbox next-turn; if
-                // that later snapshot is editable, drop the stale latch.
-                if let Some(edit) = &self.queue_editing {
-                    let editable = self
-                        .submission_queue
-                        .items()
-                        .iter()
-                        .find(|item| item.id == edit.id)
-                        .is_some_and(|item| item.editable);
-                    if editable {
-                        self.pending_queue_edit_exit = false;
-                        if let Some(edit) = self.queue_editing.as_mut() {
-                            edit.unavailable_frames = 0;
-                        }
-                    } else {
-                        self.pending_queue_edit_exit = true;
-                    }
-                }
+                self.pending_queue_edit_exit = self
+                    .queue_editing
+                    .as_ref()
+                    .is_some_and(|edit| !self.queue_edit_current(edit));
                 self.dirty = true;
                 true
             }
             None if ev.kind == kind::QUEUE_EDIT_LOAD => {
-                // TS 已解析待编辑条目全文，请求回装
-                // composer（帧循环顶部消费 —— textarea 只在 run loop 可达）。
-                // before the first load is consumed the
-                // composer has not been captured/overwritten yet, so the user's
-                // LAST `e` intent wins (first-load-wins used to silently drop
-                // it). While an edit is already active, a second target is
-                // refused with visible feedback instead of switching rows.
-                let parsed = match (ev.payload.get("id"), ev.payload.get("text")) {
-                    (Some(id), Some(text)) => match (id.as_str(), text.as_str()) {
-                        (Some(id), Some(text)) => Some((id.to_string(), text.to_string())),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(load) = parsed {
+                if let (Some(id), Some(text)) =
+                    (ev.payload["id"].as_str(), ev.payload["text"].as_str())
+                {
                     if self.queue_editing.is_some() {
-                        // a transient notice cannot mask a real write
-                        // warning; it expires on its own and is never a
-                        // persistent edit-state hint.
                         self.set_transient_notice(tr(k::INFO_QUEUE_EDIT_BUSY));
                     } else {
-                        // keep a small newest-last history so a final
-                        // target that became invalid at consume time does not
-                        // silently discard the previous valid `e` intent.
-                        self.pending_queue_edit_load.push(load);
+                        self.pending_queue_edit_load.push(QueueEditState {
+                            id: id.to_string(),
+                            original: text.to_string(),
+                            revision: revision(),
+                        });
                         if self.pending_queue_edit_load.len() > 4 {
                             self.pending_queue_edit_load.remove(0);
                         }
@@ -1019,81 +997,42 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::QUEUE_EDIT_SYNC_RESULT => {
-                // (real acceptance screenshot): a
-                // queued row consumed by a normal turn boundary is the send the
-                // user already saw. It is not a write failure and must stay
-                // quiet — no internal-state recap and no claim about delivery.
-                // Only a real write error on the current edit, or on a finished
-                // edit, earns a concise notice. Results carry a write sequence;
-                // older results are fenced by the current edit or receipt.
-                let id = ev.payload.get("id").and_then(|value| value.as_str());
-                let status = ev.payload.get("status").and_then(|value| value.as_str());
-                let seq = ev
-                    .payload
-                    .get("seq")
-                    .and_then(|value| value.as_u64())
-                    .map(|value| value as u32);
-                if let Some(id) = id {
-                    let current = self.queue_editing.as_ref().is_some_and(|edit| {
-                        edit.id == id && seq.is_none_or(|seq| seq == edit.last_seq)
-                    });
-                    let finished = self.queue_edit_receipt.as_ref().is_some_and(|receipt| {
-                        receipt.id == id && seq.is_none_or(|seq| seq == receipt.seq)
-                    });
-                    if current {
-                        match status {
-                            Some(status @ ("failed" | "unavailable" | "invalid")) => {
-                                self.show_queue_edit_warning(status);
-                            }
-                            Some("updated" | "unchanged") => self.clear_queue_edit_warnings(),
-                            // `taken` / `gone` is the normal consumption the
-                            // user already saw. Clear any stale real-error
-                            // warning from this edit and stay quiet.
-                            Some("taken" | "gone") => self.clear_queue_edit_warnings(),
-                            _ => {}
-                        }
-                    } else if finished {
-                        // The edit already ended and the composer is restored.
-                        // A consumed row stays silent; a real write error is
-                        // reported instead of a false success.
-                        self.queue_edit_receipt = None;
-                        match status {
-                            Some("failed" | "unavailable" | "invalid") => {
-                                self.show_queue_edit_final_failure();
-                            }
-                            Some("updated" | "unchanged") => self.clear_queue_edit_warnings(),
-                            _ => {}
-                        }
-                    }
+                if let (Some(id), Some(status), Some(seq)) = (
+                    ev.payload["id"].as_str(),
+                    ev.payload["status"].as_str(),
+                    ev.payload["seq"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok()),
+                ) {
+                    self.settle_queue_edit(id, seq, status);
                 }
                 self.dirty = true;
                 true
             }
             None if ev.kind == kind::QUEUE_VIEW_LOAD => {
-                // the host resolved the full text for a
-                // large queued message on demand. Only open it if the same row
-                // is still in the current snapshot; a vanished row never opens
-                // a stale viewer.
-                let parsed = match (ev.payload.get("id"), ev.payload.get("text")) {
-                    (Some(id), Some(text)) => match (id.as_str(), text.as_str()) {
-                        (Some(id), Some(text)) if !text.is_empty() => {
-                            Some((id.to_string(), text.to_string()))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some((id, text)) = parsed
+                if let (Some(id), Some(text)) =
+                    (ev.payload["id"].as_str(), ev.payload["text"].as_str())
+                    && !text.is_empty()
                     && self
                         .submission_queue
                         .items()
                         .iter()
-                        .any(|item| item.id == id)
+                        .any(|item| item.id == id && item.viewable && item.revision == revision())
                 {
                     self.presentation
-                        .open_text_viewer(tr(k::QUEUE_VIEW_TITLE), text);
+                        .open_text_viewer(tr(k::QUEUE_VIEW_TITLE), text.to_owned());
                 }
                 self.dirty = true;
+                true
+            }
+            None if ev.kind == kind::QUEUE_CLEAR_RESULT => {
+                if let (Some(title), Some(text)) =
+                    (ev.payload["title"].as_str(), ev.payload["text"].as_str())
+                {
+                    self.presentation
+                        .open_text_viewer(title.to_owned(), text.to_owned());
+                    self.dirty = true;
+                }
                 true
             }
             None if ev.kind == kind::DIFF_PICKER => {

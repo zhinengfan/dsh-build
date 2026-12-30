@@ -417,7 +417,7 @@ impl SideDrawer {
             return;
         };
         view.model.expire_toast(Instant::now());
-        super::runtime::reconcile_editor(&mut view.model, &mut view.editor, &view.input);
+        super::runtime::reconcile_editor(&mut view.model, &mut view.editor);
         super::runtime::flush_control_actions(&mut view.model, &mut view.editor, &view.input);
         super::runtime::flush_picker_actions(&mut view.model, &view.input);
         {

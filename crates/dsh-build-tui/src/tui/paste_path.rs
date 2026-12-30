@@ -997,9 +997,7 @@ mod tests {
         model.queue_editing = Some(QueueEditState {
             id: "q1".into(),
             original: "queued".into(),
-            last_synced: "queued".into(),
-            last_seq: 0,
-            unavailable_frames: 0,
+            revision: None,
         });
         let mut textarea = TextArea::new();
         assert!(!try_apply_path_paste_with(

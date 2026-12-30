@@ -1140,52 +1140,20 @@ type PaneAction = {
 } & Partial<DisplayWindow>) | {
     type: 'subagent-transcript-close';
     childSessionId: string;
-} | {
-    type: 'queue-cancel';
-    submissionId: string;
-} | {
-    type: 'queue-steer';
-    submissionId: string;
 }
-/**
- * 队列行级 `[edit]` — 请求解析该条全文（staged 提交
- * 或持久 Inbox 条目）并回推 `queue_edit_load` 控制事件供 Rust 回装
- * composer（Grok EditSelected 同语义）。
- */
+/** The version is issued for a particular immutable Inbox message or staged draft. */
  | {
-    type: 'queue-edit';
+    type: 'queue-cancel' | 'queue-steer' | 'queue-edit' | 'queue-view' | 'queue-send-now';
     submissionId: string;
+    snapshotId: number;
 } | {
-    type: 'queue-view';
-    submissionId: string;
-}
-/**
- * queue live edit: write the composer's current text back to the
- * same queue row IN PLACE (staged lane draft / Inbox `next-turn` via
- * `Inbox.replace` with the same id). Sent on every composer change while
- * editing; it never creates a second queue and never reorders the row.
- * Empty text is ignored (the row keeps its last non-empty content).
- * `scope: 'final'` marks the write emitted when the user finished editing:
- * the host reports `unchanged` when the row already holds the text (no
- * success toast), `updated` after a real replace/lane edit, and answers
- * every result through `queue_edit_sync_result` with `revision` (the Rust
- * write sequence) so stale results can be dropped.
- */
- | {
     type: 'queue-edit-sync';
     submissionId: string;
+    snapshotId: number;
     text: string;
     scope?: 'final' | 'final-changed';
-    /** Rust edit write sequence; echoed in `queue_edit_sync_result.seq`. */
-    revision?: number;
-}
-/**
- * 队列行级 `[Send now]` — 官方 seam 组合立即派发该条
- * （运行中：remove + steer；空闲：remove + followup）。
- */
- | {
-    type: 'queue-send-now';
-    submissionId: string;
+    /** Write sequence, independent of the version read on entry. */
+    revision: number;
 }
 /** Ask the stamped Agent to wake its Inbox. The host alone claims and delivers rows. */
  | {
@@ -1193,11 +1161,17 @@ type PaneAction = {
     sessionId?: string;
     generation?: number;
 }
-/** Stage 4：clear only unclaimed rows (staged drafts + Inbox next-turn). */
+/** The exact ordered scope the user confirmed on the second press. */
  | {
     type: 'queue-clear-unclaimed';
     sessionId?: string;
     generation?: number;
+    values?: {
+        rows: {
+            id: string;
+            revision: number;
+        }[];
+    };
 } | {
     type: 'diff-picker';
     scope: 'refresh' | 'close' | 'cancel';

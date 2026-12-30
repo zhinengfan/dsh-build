@@ -642,6 +642,8 @@ strings! {
     (INPUT_PREPARING, "input.preparing", "本地准备中", "Preparing locally"),
     (INPUT_WITHDRAWN, "input.withdrawn", "已接收，后已撤回", "Received and later withdrawn"),
     (INPUT_QUEUED, "input.queued", "已接收，有入队记录", "Received, queue entry found"),
+    (INPUT_CLAIMED, "input.claimed", "宿主已取走，仍可能退回队列", "Taken by host, may return to the queue"),
+    (INPUT_RECORDED_TURN, "input.recorded_turn", "用户消息已记入，该回合已结束", "User message recorded and turn ended"),
     (INPUT_DELIVERED, "input.delivered", "已接收，有用户消息记录", "Received, user message found"),
     (SUBMIT_NOT_ACCEPTED, "submit.not_accepted", "本次未接受", "Submission not accepted"),
     (SUBMIT_ACCEPTANCE_UNKNOWN, "submit.acceptance_unknown", "送达状态未知，按 Ctrl+L 核对原记录", "Delivery unknown. Ctrl+L checks the original."),
@@ -695,20 +697,17 @@ strings! {
     // 当前状态下不可用的键写进通用段。
     (KEYS_TODO_MATCHED, "keys.todo_matched", "↑↓ 选择 · gg/G 首尾 · n/N 匹配 · / 搜索 · f 过滤 · Esc 清除 · Esc 收起", "↑↓ select · gg/G first/last · n/N match · / search · f filter · Esc clear"),
     (KEYS_LIST_INPUT, "keys.list_input", "Enter 确定 · Esc 取消 · Ctrl+C 清空 · Backspace 退格", "Enter accept · Esc cancel · Ctrl+C clear · Backspace delete"),
-    // 普通聚焦态 Esc 收起队列、Tab 把键盘还给输入框
-    // 但保留队列可见，是两个不同动作，不能合并成「Esc/Tab 返回」。两者放在
-    // 段首，窄屏从尾部裁切时仍先保住这个区别。菜单态另有 queue.footer_menu：
-    // 菜单里 Esc/Tab 都只关菜单并归还键盘，两者同义是准确的。
     (KEYS_QUEUE_FOCUSED, "keys.queue_focused", "Esc 退出聚焦 · Tab 消息列表 · Ctrl+G 隐藏 · ↑↓ 选择", "Esc unfocus · Tab timeline · Ctrl+G hide · ↑↓ select"),
     // 队列聚焦提示按当前选中行的真实能力拼接，以下片段只在
     // 对应动作可用时出现（提示即契约）。
     (KEYS_QUEUE_VIEW, "keys.queue_view", "v 全文", "v full text"),
+    (KEYS_QUEUE_CHECK, "keys.queue_check", "v 核对", "v check"),
     (KEYS_QUEUE_EDIT, "keys.queue_edit", "e 编辑", "e edit"),
     (KEYS_QUEUE_STEER, "keys.queue_steer", "Enter 插话", "Enter send now"),
     (KEYS_QUEUE_CANCEL, "keys.queue_cancel", "x 撤回", "x withdraw"),
     (KEYS_QUEUE_MENU, "keys.queue_menu", "点击行菜单", "click row for menu"),
     // 编辑态底栏：Enter 只结束编辑，组合 Enter 不会发送/执行 shell。
-    (KEYS_QUEUE_EDITING, "keys.queue_editing", "编辑队列 · Enter/Esc 完成 · Shift+Enter 换行", "editing queue · Enter/Esc done · Shift+Enter newline"),
+    (KEYS_QUEUE_EDITING, "keys.queue_editing", "Enter/Esc 写回 · Ctrl+C 保留修改 · Shift+Enter 换行", "Enter/Esc save · Ctrl+C keep edit · Shift+Enter newline"),
     // 队列存在而输入框/Timeline 持有键盘时的底部入口。`/queue` 始终作为
     // Stage 4：队列入口 chord 已退役，底栏只留 `/queue` 这一条可靠入口。
     (KEYS_QUEUE_ENTRY, "keys.queue_entry", " · 队列 {n} · Ctrl+G 开关", " · queue {n} · Ctrl+G toggle"),
@@ -1076,23 +1075,25 @@ strings! {
     (SETTINGS_JOB_OUTPUT_EFFECT, "settings.job_output_effect", "仅控制后台输出提示，后台任务和日志照常", "Controls background output notices. Background tasks and logs continue as usual."),
 
     // 提交队列
-    (QUEUE_PREPARING, "queue.preparing", "准备 {n}", "preparing {n}"),
-    (QUEUE_QUEUED, "queue.queued", "排队 {n}", "queued {n}"),
-    (QUEUE_RUNNING, "queue.running", "执行 {n}", "running {n}"),
     (QUEUE_SUMMARY, "queue.summary", "队列 {parts} · /queue", "Queue {parts} · /queue"),
-    (QUEUE_STATE_PREPARING, "queue.state_preparing", "准备中", "Preparing"),
-    (QUEUE_STATE_RUNNING, "queue.state_running", "执行中", "Running"),
-    (QUEUE_STATE_QUEUED, "queue.state_queued", "已排队", "Queued"),
-    // Stage 4 four authority states, readable on the row itself.
-    (QUEUE_STATE_STAGED, "queue.state_staged", "待发送", "Waiting to send"),
-    (QUEUE_STATE_STAGED_RUNNING, "queue.state_staged_running", "发送中", "Sending"),
-    (QUEUE_STATE_CLAIMED, "queue.state_claimed", "已送达", "Delivered"),
-    (QUEUE_STATE_STEERED, "queue.state_steered", "已插话", "Steered"),
-    // Pause strip: concise reason + the two safe, keyboard-reachable
-    // actions. `{n}` is the number of rows still unclaimed on the host.
-    (QUEUE_PAUSED, "queue.paused", "队列已暂停 · {reason} · {n} 项未发送 · {keys}", "Queue paused · {reason} · {n} unsent · {keys}"),
-    (QUEUE_PAUSE_KEYS, "queue.pause_keys", "r 继续发送 · Ctrl+X 清空未发项", "r resume · Ctrl+X clear unsent"),
-    (QUEUE_PAUSE_KEYS_PASSIVE, "queue.pause_keys_passive", "/queue 处理", "/queue to act"),
+    (QUEUE_STATE_STAGED, "queue.state_staged", "待准入", "Preparing"),
+    (QUEUE_STATE_QUEUED, "queue.state_queued", "下一回合", "Next turn"),
+    (QUEUE_STATE_STEERED, "queue.state_steered", "下一步", "Next step"),
+    (QUEUE_STATE_CLAIMED, "queue.state_claimed", "已取走", "Taken"),
+    (QUEUE_STOPPING, "queue.stopping", "停止收尾中", "Stopping"),
+    (QUEUE_WAITING, "queue.waiting", "等待继续", "Paused"),
+    (QUEUE_WAITING_TO_WAKE, "queue.waiting_to_wake", "继续待处理", "Resume pending"),
+    (QUEUE_REQUESTED, "queue.requested", "已请求继续", "Resume requested"),
+    (QUEUE_WAKE_UNKNOWN, "queue.wake_unknown", "继续结果未知", "Resume unconfirmed"),
+    (QUEUE_UNKNOWN, "queue.unknown", "送达未知", "Delivery unknown"),
+    (QUEUE_CONTEXT_ORDER, "queue.context_order", "含宿主上下文，按原序", "Host context in original order"),
+    (QUEUE_IN_ORDER, "queue.in_order", "按原序", "Original order"),
+    (QUEUE_RESUME, "queue.resume", "r 继续", "r resume"),
+    (QUEUE_FOCUS, "queue.focus", "Tab 聚焦", "Tab focus"),
+    (QUEUE_CLEAR, "queue.clear", "Ctrl+X 清空", "Ctrl+X clear"),
+    (QUEUE_CLEAR_CONFIRM, "queue.clear_confirm", "再按 Ctrl+X 撤回 × 标记的 {n} 项", "Ctrl+X again to withdraw {n} marked ×"),
+    (QUEUE_CLEAR_EXCLUDES, "queue.clear_excludes", "保留上下文、补答和已取走项", "Keeps context, replies and taken items"),
+    (QUEUE_UNSENT, "queue.unsent", "{n} 项未发送", "{n} unsent"),
     (QUEUE_PAUSE_REASON_MODEL, "queue.pause_reason_model", "模型错误结束回合", "turn failed on a model error"),
     // queue/steer interaction: the row itself distinguishes a
     // pending queue message from a message already attached to the current
@@ -1103,12 +1104,13 @@ strings! {
     (QUEUE_KIND_IMAGE, "queue.kind_image", "图片", "image"),
     (QUEUE_KIND_SHELL, "queue.kind_shell", "Shell", "shell"),
     (QUEUE_TITLE, "queue.title", "提交队列", "Submission queue"),
-    (QUEUE_COUNT_ONE, "queue.count_one", "  {n} 项", "  1 item"),
-    (QUEUE_COUNT_OTHER, "queue.count_other", "  {n} 项", "  {n} items"),
+    (QUEUE_KIND_CONTEXT, "queue.kind_context", "宿主上下文", "Context"),
+    (QUEUE_KIND_REPLY, "queue.kind_reply", "问题回复", "Reply"),
     (QUEUE_EMPTY, "queue.empty", "  当前没有待处理输入", "  No pending input"),
-    (QUEUE_FOOTER, "queue.footer", "↑↓ 选择 · Esc 关闭", "↑↓ select · Esc close"),
-    (QUEUE_FOOTER_PASSIVE, "queue.footer_passive", "待处理输入 · 输入 /queue 操作", "Pending input · type /queue to act"),
-    (QUEUE_FOOTER_MENU, "queue.footer_menu", "↑↓ 选择 · Enter 执行 · Esc/Tab 返回输入", "↑↓ select · Enter run · Esc/Tab back to input"),
+    (QUEUE_FOOTER, "queue.footer", "↑↓ 选择 · Esc 返回", "↑↓ select · Esc back"),
+    (QUEUE_FOOTER_PASSIVE, "queue.footer_passive", "Tab 聚焦队列 · Ctrl+G 隐藏", "Tab focus queue · Ctrl+G hide"),
+    (QUEUE_FOOTER_RECEIPT, "queue.footer_receipt", "Ctrl+G 隐藏", "Ctrl+G hide"),
+    (QUEUE_FOOTER_MENU, "queue.footer_menu", "↑↓ 选择 · Enter 执行 · Esc 退出聚焦", "↑↓ select · Enter run · Esc unfocus"),
     (QUEUE_MENU_VIEW, "queue.menu_view", "查看全文", "View full text"),
     (QUEUE_MENU_EDIT, "queue.menu_edit", "编辑", "Edit"),
     (QUEUE_MENU_SEND, "queue.menu_send", "插话发送", "Send now"),
@@ -1119,15 +1121,16 @@ strings! {
     (QUEUE_VIEW_TITLE, "queue.view_title", "队列消息", "Queued message"),
     (QUEUE_PENDING_FALLBACK, "queue.pending_fallback", "待处理输入", "Pending input"),
     (INFO_MULTILINE, "info.multiline", "多行 · 行尾 \\ 换行", "multiline · trailing \\ wraps"),
-    (INFO_QUEUE_EDITING, "info.queue_editing", "编辑队列条目 · 修改实时保存 · Enter/Esc 完成 · Shift+Enter 换行", "Editing queue entry · changes save live · Enter/Esc done · Shift+Enter newline"),
+    (INFO_QUEUE_EDITING, "info.queue_editing", "编辑队列 · Enter/Esc 写回 · Ctrl+C 保留修改", "Queue edit · Enter/Esc save · Ctrl+C keep edit"),
     (INFO_QUEUE_EDIT_UNAVAILABLE, "info.queue_edit_unavailable", "条目已开始或不可编辑，未进入编辑", "The entry started or is not editable; editing did not start"),
+    (INFO_QUEUE_EDIT_PARKED, "info.queue_edit_parked", "修改已保留 · e 继续编辑", "Changes kept · e to resume editing"),
     (INFO_QUEUE_EDIT_BUSY, "info.queue_edit_busy", "正在编辑另一条队列条目，先完成当前编辑", "Another queue entry is being edited; finish it first"),
     // 写回被取走（taken/gone）是用户已经看到的正常发送/消费，不再用内部
     // 状态文案打扰；只有真实写回错误才给简洁的用户可见提示。
-    (INFO_QUEUE_EDIT_WRITE_FAILED, "info.queue_edit_write_failed", "队列条目未保存；继续输入会再次写入", "The queued entry was not saved; typing again writes it again"),
-    (INFO_QUEUE_EDIT_WRITE_UNAVAILABLE, "info.queue_edit_write_unavailable", "队列暂不可写，本次修改未保存；继续输入会再次写入", "The queue is temporarily unavailable; this change was not saved; typing again writes it again"),
-    (INFO_QUEUE_EDIT_WRITE_INVALID, "info.queue_edit_write_invalid", "条目内容已变化，本次修改未保存", "The entry content changed; this edit was not saved"),
-    (INFO_QUEUE_EDIT_FINAL_FAILED, "info.queue_edit_final_failed", "队列条目未保存；编辑前草稿已还原", "The queued entry was not saved; your pre-edit draft was restored"),
+    (INPUT_QUEUE, "input.queue", "聚焦队列", "Focus queue"),
+    (INPUT_QUEUE_SAVING, "input.queue_saving", "队列修改待确认", "Queue edit unconfirmed"),
+    (INPUT_QUEUE_EDIT, "input.queue_edit", "队列修改未写入", "Unsaved queue edit"),
+    (INFO_QUEUE_EDIT_FINAL_FAILED, "info.queue_edit_final_failed", "条目未保存，Ctrl+L 找回修改", "Entry not saved. Ctrl+L to recover the edit."),
     (INFO_QUEUE_EDIT_EMPTY, "info.queue_edit_empty", "内容为空未写入队列，条目保留原内容", "Empty text was not written; the entry keeps its previous content"),
 
     // Todo 与工作区控制事件
@@ -1621,7 +1624,7 @@ strings! {
     (SC_WORK_TEAM, "sc.work_team", "打开或收起 Team 工作台", "Open or close the Team workbench"),
     (SC_WORK_TODO, "sc.work_todo", "Todo 面板", "Todo panel"),
     (SC_WORK_TASKS, "sc.work_tasks", "Team 工作台", "Team board"),
-    (SC_WORK_QUEUE, "sc.work_queue", "打开提交队列（编辑 / 发送 / 撤回）", "Open the submission queue (edit / send / withdraw)"),
+    (SC_WORK_QUEUE, "sc.work_queue", "打开队列，Tab 聚焦，r 继续，Ctrl+X 两次清空", "Open queue · Tab focus · r resume · Ctrl+X twice to clear"),
     // Stage 4: `/todo` as the shared ModalSheet. The footer keeps at most four
     // core operations + `? 更多`; the rest of the real features live in the
     // expanded help (`SHEET_TODO_*`).

@@ -86,7 +86,10 @@ impl TimelineModel {
         }
         let Some(i) = self.recovery.text_submit_restore.iter().position(|draft| {
             draft.attachments == attachments
-                && !matches!(draft.phase, Delivery::Unknown | Delivery::Shell)
+                && !matches!(
+                    draft.phase,
+                    Delivery::Unknown | Delivery::Shell | Delivery::QueueEdit { .. }
+                )
                 && self.restore_owner_is_current(
                     draft.session_id.as_deref(),
                     draft.instance.as_deref(),
