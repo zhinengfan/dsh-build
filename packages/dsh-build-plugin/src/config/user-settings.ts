@@ -311,7 +311,7 @@ export class UserSettingsLayer {
   }
 
   commitSnapshot(): { revision: number; section?: Record<string, unknown>; base?: Record<string, unknown> } {
-    const view = this.settings.describe().find((descriptor) => String(descriptor.ns) === SETTINGS_NS);
+    const view = this.settings.describe({ redactSecrets: true }).find((descriptor) => String(descriptor.ns) === SETTINGS_NS);
     if (view === undefined) throw new Error(`Settings entry "${SETTINGS_NS}" is unavailable`);
     return {
       revision: view.revision,
@@ -320,17 +320,9 @@ export class UserSettingsLayer {
     };
   }
 
-  /**
-   * Merge a patch into the user layer of the `dsh-build` profile entry.
-   *
-   * 宿主 `SettingsNamespaceView.revision` 的合同明确邀请
-   * 客户端「Send it back as `expectedRevision` on a write」——现在接上：
-   * describe 现读本条目 revision 作 expectedRevision 传入，并行修改活跃
-   * profile patch 时宿主抛 `SETTINGS_CONFLICT`（actions.ts → 「修订冲突」
-   * 措辞 + 面板重推）。该分支由此生产可达（此前不传 expected，守卫从未
-   * 激活）。条目缺失时 update 本就会抛（无守卫可言），不传 expected。
-   */
+  /** A missing descriptor cannot authorize a profile update. */
   async update(patch: object, revision = this.settingsRevision()): Promise<void> {
+    if (revision === undefined) throw new Error('User settings revision is unavailable');
     await this.settings.update(SETTINGS_NS, patch, revision);
   }
 
@@ -343,7 +335,7 @@ export class UserSettingsLayer {
    */
   private settingsRevision(): number | undefined {
     return this.settings
-      .describe()
+      .describe({ redactSecrets: true })
       .find((descriptor) => String(descriptor.ns) === SETTINGS_NS)
       ?.revision;
   }

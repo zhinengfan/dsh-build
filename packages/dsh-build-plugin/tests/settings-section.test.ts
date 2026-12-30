@@ -42,6 +42,8 @@ import type { SettingsDescriptor, SettingsPathOp } from '@deepseek-ai/dsh-settin
 import z from '@deepseek-ai/schemastery';
 
 import { Config } from '../src/index.js';
+import { describeProfile, type ProfileForm } from '../src/config/profile-settings.js';
+import { saveProfileSettings } from '../src/actions/config.js';
 import { ThinkingSetting } from '../src/config/thinking-setting.js';
 import {
   SETTINGS_NS,
@@ -275,6 +277,25 @@ function dshDescriptor(harness: Harness): SettingsDescriptor {
   assert.equal(own.length, 1, 'exactly one dsh-build settings descriptor');
   return own[0]!;
 }
+
+test('public profile fields use the host form revision, reject stale edits and unset just the named field', async () => {
+  const { forms, patch } = makeHarness({ withForeignEntry: true });
+  const ctx = { get: (name: string) => name === 'settings' ? forms : { name: 'other-test' } } as unknown as Context;
+  const form: ProfileForm<{ flag: boolean }> = { ns: 'other-plugin', fields: { flag: v => typeof v === 'boolean' } };
+  const initial = describeProfile(ctx).entry(form);
+  assert.equal(initial.revision, 0);
+  const saved = await saveProfileSettings(ctx, form, initial, { flag: true });
+  assert.equal(saved.status, 'saved');
+  assert.equal(saved.effective, true);
+  assert.deepEqual(patch(form.ns), { flag: true });
+  const stale = await saveProfileSettings(ctx, form, initial, { flag: false });
+  assert.equal(stale.status, 'conflict');
+  assert.deepEqual(stale.current.user, { flag: true });
+  const reset = await saveProfileSettings(ctx, form, saved.current, { flag: null });
+  assert.equal(reset.status, 'saved');
+  assert.deepEqual(patch(form.ns), {});
+  assert.deepEqual(patch(), {});
+});
 
 function formKeys(descriptor: SettingsDescriptor): string[] {
   // 描述符 schema 是 schemastery 的 interred-refs JSON（{uid, refs}）：

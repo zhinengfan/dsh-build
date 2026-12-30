@@ -13,6 +13,7 @@ export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
     'undo',
     'jump',
     'model',
+    'aux-model',
     'preset',
     'effort',
     'settings',

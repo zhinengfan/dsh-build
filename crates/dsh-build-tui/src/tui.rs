@@ -305,6 +305,7 @@ pub use crate::tui::widgets::*;
 
 pub(crate) use crate::tui::prelude::*;
 
+pub(crate) mod auxiliary;
 pub(crate) mod diagnostics;
 pub mod history_cache;
 pub(crate) mod modal_sheet;

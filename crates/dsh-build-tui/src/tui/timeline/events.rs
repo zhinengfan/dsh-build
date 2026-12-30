@@ -196,6 +196,7 @@ impl TimelineModel {
                 | kind::CONFIG_SAVE_RESULT
                 | kind::SETTINGS_PICKER
                 | kind::MODEL_PICKER
+                | kind::AUXILIARY_PICKER
                 // `/login`：登录模态全量快照——
                 // 控制事件，永不入 durable fold 或 seq 水位（防御旧 fixture
                 // 漏 control 旗标）。

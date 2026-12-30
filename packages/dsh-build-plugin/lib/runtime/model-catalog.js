@@ -46,6 +46,7 @@ export async function resolveRouteInfo(ctx, provider, model, signal) {
         return {
             capability: modes === undefined ? 'unknown' : modes.includes('image') ? 'supported' : 'unsupported',
             efforts: (info.reasoning?.efforts ?? []).map(({ id, name, description }) => ({ id, name: name || id, ...(description === undefined ? {} : { description }) })),
+            ...(info.reasoning?.defaultEffort !== undefined && { defaultEffort: info.reasoning.defaultEffort }),
         };
     }
     catch (error) {
@@ -62,7 +63,7 @@ async function credentialMissing(ctx, provider, route, empty) {
     const settings = ctx.get('settings');
     const credentials = ctx.get('credentials');
     if (empty && provider === 'deepseek-official' && settings && credentials) {
-        const { ref } = readOfficialKeyRef(settings, DEEPSEEK_OFFICIAL_NS);
+        const { ref } = readOfficialKeyRef({ describe: () => settings.describe({ redactSecrets: true }) }, DEEPSEEK_OFFICIAL_NS);
         if (ref)
             return !(await credentials.describe(credentialRef(ref))).configured;
     }
@@ -95,20 +96,24 @@ export function modelDirectory(ctx) {
     return llm.listProviders().map(({ id }) => ({ id, route: routes.get(id) }));
 }
 export async function listProviderModels(ctx, { id: provider, route }) {
+    // Automatic follows listModels, including a successful empty list. Auth diagnostics
+    // can restrict the picker without changing what the host saw in that directory.
+    let listed = null;
     try {
         const llm = ctx.get('llm');
         if (!llm)
-            return { provider, models: [], issue: 'unavailable' };
+            return { provider, models: [], listed, issue: 'unavailable' };
         const models = await llm.listModels(provider);
+        listed = models;
         if (await credentialMissing(ctx, provider, route, models.length === 0)) {
-            return { provider, models: [], issue: 'unauthorized' };
+            return { provider, models: [], listed, issue: 'unauthorized' };
         }
         if (models.length === 0 && route?.error)
-            return { provider, models, issue: 'unavailable' };
-        return { provider, models };
+            return { provider, models, listed, issue: 'unavailable' };
+        return { provider, models, listed };
     }
     catch (error) {
-        return { provider, models: [], issue: modelIssue(error) };
+        return { provider, models: [], listed, issue: modelIssue(error) };
     }
 }
 /**
@@ -146,16 +151,14 @@ export async function readSelectableRoute(ctx, provider, model, signal) {
     }
 }
 async function loadProvider(ctx, entry, signal) {
-    if (signal.aborted)
-        return { provider: entry.id, models: [], issue: undefined };
-    const { provider, models, issue } = await listProviderModels(ctx, entry);
-    if (signal.aborted)
-        return { provider, issue, models: [] };
+    signal.throwIfAborted();
+    const { provider, models, issue, listed } = await listProviderModels(ctx, entry);
+    signal.throwIfAborted();
     const rows = await Promise.all(models.map(async ({ id, name, description }) => ({
         provider, id, name, ...(description === undefined ? {} : { description }),
         ...await resolveRouteInfo(ctx, provider, id, signal),
     })));
-    return { provider, issue, models: rows };
+    return { provider, issue, listed, models: rows };
 }
 /** A provider notification replaces only that provider's work. Concurrent changes to other
  * providers remain part of the next complete frame, even if their reads are still pending. */
@@ -174,7 +177,7 @@ export class ModelCatalog {
                 // A listing may synchronously notify its observers. Install the whole frame before loading it.
                 const work = Promise.resolve().then(() => loadProvider(ctx, entry, controller.signal));
                 const result = waitForModelRead(work, controller.signal)
-                    .catch(error => ({ provider: entry.id, issue: modelIssue(error), models: [] }));
+                    .catch(error => ({ provider: entry.id, issue: modelIssue(error), listed: null, models: [] }));
                 next.set(entry.id, { controller, result });
             }
         }

@@ -106,7 +106,7 @@ export function buildSettingsPickerControlEvent(state, notice, projection = fals
         ...(notice === undefined ? {} : { notice }),
     });
     payload.fields.push({ id: 'presetDefault', label: t('preset.settings'), labels: settingsLabels('preset.settings'), kind: 'action', value: '', saveScope: 'user' });
-    payload.fields.push({ id: 'model', label: t('model.settings'), labels: settingsLabels('model.settings'), kind: 'action', value: '', saveScope: 'user' }, { id: 'display', label: t('settings.display'), labels: settingsLabels('settings.display'), kind: 'action', value: '' }, { id: 'status', label: t('settings.status'), labels: settingsLabels('settings.status'), kind: 'action', value: '' });
+    payload.fields.push({ id: 'model', label: t('model.settings'), labels: settingsLabels('model.settings'), kind: 'action', value: '', saveScope: 'user' }, { id: 'aux-model', label: t('aux.settings'), labels: settingsLabels('aux.settings'), kind: 'action', value: '', saveScope: 'user' }, { id: 'display', label: t('settings.display'), labels: settingsLabels('settings.display'), kind: 'action', value: '' }, { id: 'status', label: t('settings.status'), labels: settingsLabels('settings.status'), kind: 'action', value: '' });
     return { seq: RESYNC_CONTROL_SEQ, kind: 'settings_picker', payload: { ...payload, systemLocale: localeForSetting('system'), ...(projection ? { projection: true } : {}) }, control: true };
 }
 export function pushConfigSettlement(state, origin, settlement) {

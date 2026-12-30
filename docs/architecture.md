@@ -158,7 +158,13 @@ Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行
 
 当前会话用 `agent.model.current/select` 读写，影响之后准备的步骤。只有选择**已保存默认**并确认后，才调用 `agentDefaultModel.saveSelection`。插件核对 `currentSelection()` 及配置编辑器中该条目的完整值。宿主省去与继承值相同的覆盖时，核对该条目的继承值。写入结果无法确认时，单独报告当前选择和保存状态。
 
+### 辅助任务
+
+[`/aux-model`](../packages/dsh-build-plugin/src/runtime/auxiliary-panel.ts) 复用模型目录，用宿主的 `auxiliaryModel.list()` 读取已注册任务，用 `previewAutomatic()` 解析生效候选表。目录查询失败与成功返回空列表分开处理。[任务投影](../packages/dsh-build-plugin/src/config/auxiliary-model.ts)分别计算偏好、启用条件、路由和档位。任务声明、目录、配置、权限预设或主模型变化时更新打开的面板。[Rust 面板](../crates/dsh-build-tui/src/tui/auxiliary.rs)保留筛选词和草稿。确认只携带已预览请求的编号和版本，执行前还要核对最新目录与实值。
+
 ## 设置编辑
+
+[配置档表单](../packages/dsh-build-plugin/src/config/profile-settings.ts)从 `settings.describe({ redactSecrets: true })` 提取明确开放的非秘密字段。调用方固定命名空间、字段名和校验函数。[保存入口](../packages/dsh-build-plugin/src/actions/config.ts)把已确认的差异转换为单次 `mutate`，传入读取的版本号，用 `unset` 恢复继承。写后分别检查 `user` 和 `value`。冲突要重新确认，回执未知时先回读，同一配置档条目的写入尚未结束时禁止重发。
 
 **设置**、**消息显示**和**状态栏**面板共用保存流程。TypeScript 给出各层显示值、显式设置的比较基线、宿主版本和中英文标签。Rust 负责预览，插件负责确认实际写入。
 

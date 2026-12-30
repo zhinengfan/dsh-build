@@ -10,6 +10,7 @@ use crate::tui::DeleteDecision;
 use crate::tui::modal_sheet::ModalLayer;
 use crate::tui::ui_runtime::{UiIntent, UiLeaf};
 
+pub(super) mod auxiliary;
 pub(super) mod model_image;
 mod workspace;
 pub(super) use workspace::render as workspace;

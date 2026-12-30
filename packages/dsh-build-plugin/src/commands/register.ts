@@ -191,6 +191,10 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
+    if (options.openAuxiliary) registerCommand({
+      name: 'aux-model', description: t('cmd.aux-model.desc'), submitBare: true,
+      handler: () => { options.openAuxiliary?.(); return { kind: 'success' }; },
+    });
     // `/model [name] [effort]` —— 无参推扁平列表
       // picker（全目录条目 + provider 行元数据）；带参在 execute 拦截臂
       // 直切（与 /jump /fork 同款， registry 语义不变：解析/补全仍

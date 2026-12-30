@@ -25,6 +25,7 @@ export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
   'undo',
   'jump',
   'model',
+  'aux-model',
   'preset',
   'effort',
   'settings',
@@ -212,6 +213,7 @@ export interface CommandBridgeOptions {
    * 异步读目录可为 Promise（已有的同步构造方保持兼容——union 类型）。
    */
   modelPickerEvent: () => PresentationEvent | Promise<PresentationEvent | undefined>;
+  openAuxiliary?: () => void;
   /**
    * `/model <name> [effort]` 直切。两词参数的解析在 bridge（本文件
    * execute 拦截臂）。目录成员、精确档位与实际调用配置由动作侧统一校验。结算

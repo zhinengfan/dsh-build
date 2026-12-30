@@ -6,6 +6,7 @@ import type { ThemeSetting } from "./config/theme.js";
  */
 
 import type { SelectedFile } from './runtime/command-attachments.js';
+import type { AuxiliaryDraft } from './config/auxiliary-model.js';
 import type { Volatile } from '@deepseek-ai/cordis';
 import type { LanguageSetting } from './config/language.js';
 import type { DisplayItemId, DisplayPresetId } from './config/display-catalog.js';
@@ -257,6 +258,7 @@ export type PresentationKind =
   | 'status_snapshot'
   /** Model catalog, effort choices and results of a catalog row lookup. */
   | 'model_picker'
+  | 'auxiliary_picker'
   /**
    * Control-only kind: the current exact-route model capability for the
    * composer gate + status line. Payload `{ provider: string, model: string,
@@ -1015,6 +1017,9 @@ type PaneAction =
       projectionRevision?: number;
     }
   | { type: 'model-close'; snapshotId: number }
+  | { type: 'auxiliary-close' | 'auxiliary-refresh'; snapshotId: number }
+  | { type: 'auxiliary-preview'; snapshotId: number; revision: number; requestId: string; rowId: string; values: AuxiliaryDraft }
+  | { type: 'auxiliary-apply'; snapshotId: number; revision: number; requestId: string }
   /** Resolve a catalog row. The response echoes the request and catalog revision. */
   | { type: 'model-pick-model'; snapshotId: number; requestId: string; provider: string; model: string; revision: number; scope?: ModelPickerScope }
   /**

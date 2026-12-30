@@ -165,6 +165,7 @@ pub(super) fn handle_sheet_key(
         Preset => handle_preset_picker_key(key, model).into_iter().collect(),
         Settings => handle_settings_picker_key(key, model),
         Model => handle_model_picker_key(key, model),
+        Auxiliary => model.auxiliary_key(key),
         Workspace => {
             model.handle_workspace_key(key);
             Vec::new()

@@ -7,6 +7,7 @@ pub(crate) enum ModalLayer {
     Config,
     Settings,
     Model,
+    Auxiliary,
     Workspace,
     DeleteSession,
     Diff,
@@ -37,6 +38,8 @@ pub(crate) struct SheetState {
     pub(crate) action_index: usize,
     pub(super) page_click: crate::list_input::ClickTracker<PageClick>,
     pub(crate) workspace: Option<super::workspace::WorkspacePanel>,
+    pub(crate) auxiliary: Option<super::auxiliary::Panel>,
+    pub(super) auxiliary_snapshot: u32,
     pub(super) workspace_snapshot: u32,
     pub(super) workspace_close: Option<TuiAction>,
     pub(crate) delete: Option<super::session_delete::DeletePrompt>,
@@ -91,6 +94,8 @@ impl TimelineModel {
             Some(Preset)
         } else if self.is_model_picker_open() {
             Some(Model)
+        } else if self.sheet.auxiliary.is_some() {
+            Some(Auxiliary)
         } else if self.settings_picker_open() {
             Some(Settings)
         } else if self.is_permission_picker_open() {
@@ -191,6 +196,11 @@ impl TimelineModel {
                 .as_ref()
                 .is_some_and(|panel| panel.can_open_help()),
             ModalLayer::DeleteSession => true,
+            ModalLayer::Auxiliary => self
+                .sheet
+                .auxiliary
+                .as_ref()
+                .is_some_and(|panel| panel.can_open_help()),
             ModalLayer::Model => self.model_picker().is_some_and(|picker| {
                 picker.pending_pick.is_none()
                     && (picker.details.is_some() || picker.filter.is_empty())
@@ -363,6 +373,7 @@ impl TimelineModel {
                 ModalLayer::Preset => handle_preset_picker_key(&key, self).into_iter().collect(),
                 ModalLayer::Settings => handle_settings_picker_key(&key, self),
                 ModalLayer::Model => handle_model_picker_key(&key, self),
+                ModalLayer::Auxiliary => self.auxiliary_key(&key),
                 ModalLayer::Permission => handle_permission_picker_key(&key, self),
                 ModalLayer::Workspace
                 | ModalLayer::DeleteSession
@@ -387,6 +398,7 @@ impl TimelineModel {
             ModalLayer::Settings => handle_settings_picker_mouse(mouse, self),
             ModalLayer::Resume => handle_resume_picker_mouse(mouse, self),
             ModalLayer::Model => handle_model_picker_mouse(mouse, self),
+            ModalLayer::Auxiliary => self.auxiliary_mouse(mouse),
             ModalLayer::Login => handle_login_picker_mouse(mouse, self),
             ModalLayer::Rewind => handle_rewind_picker_mouse(mouse, self),
             ModalLayer::Diff => {

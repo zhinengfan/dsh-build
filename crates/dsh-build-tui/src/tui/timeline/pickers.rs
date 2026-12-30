@@ -76,6 +76,7 @@ impl TimelineModel {
             && self.preset_picker.is_none()
             && !self.jump_picker_open()
             && !self.is_model_picker_open()
+            && self.sheet.auxiliary.is_none()
             && !self.is_permission_picker_open()
             && !self.shortcuts_open()
             && self.approvals.is_empty()

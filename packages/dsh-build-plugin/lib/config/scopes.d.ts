@@ -259,7 +259,7 @@ export type DisplayPickerPayload = {
 export declare function buildDisplayPickerPayload(effective: DisplayEffective, scopes?: readonly ScopeId[]): DisplayPickerPayload;
 /** `/settings` 浮层的稳定字段 id。
  * thinking 默认态是用户级 `/thinking on|off`，不再是本面板字段。 */
-export type SettingsFieldId = 'model' | 'display' | 'status' | 'language' | "theme" | 'startupMode' | 'sessionStartup' | 'jobOutputThrottle' | 'presentEnabled' | 'presetDefault';
+export type SettingsFieldId = 'model' | 'aux-model' | 'display' | 'status' | 'language' | "theme" | 'startupMode' | 'sessionStartup' | 'jobOutputThrottle' | 'presentEnabled' | 'presetDefault';
 /** 字段类型： 只有 Bool 与 Enum（`string`/`int` 留给将来的 EditingValue）。 */
 export type SettingsFieldKind = 'bool' | 'enum' | 'action';
 /** 一个字段的呈现描述（label 已本地化；Rust 只渲染，不推导）。type alias 而非

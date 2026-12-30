@@ -428,6 +428,7 @@ fn render_selection_modal_content(
         ModalLayer::Diff => model.render_diff_picker(frame, area),
         ModalLayer::Jump => render_jump_picker_overlay(frame, model, area),
         ModalLayer::Model => render_model_picker_overlay(frame, model, area),
+        ModalLayer::Auxiliary => super::pages::auxiliary::render(frame, model, area),
         ModalLayer::Workspace => super::pages::workspace(frame, model, area),
         ModalLayer::DeleteSession => super::pages::delete_session(frame, model, area),
         ModalLayer::Permission => render_permission_picker_overlay(frame, model, area),

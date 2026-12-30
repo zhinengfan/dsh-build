@@ -20,6 +20,12 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
     if (!Number.isSafeInteger(action.snapshotId) || action.snapshotId < 1) return false;
     if (action.type !== 'model-close' && (!action.requestId || !Number.isSafeInteger(action.revision))) return false;
   }
+  if (action.type === 'auxiliary-close' || action.type === 'auxiliary-refresh'
+      || action.type === 'auxiliary-preview' || action.type === 'auxiliary-apply') {
+    if (sideWindow || state.sideParent || !Number.isSafeInteger(action.snapshotId) || action.snapshotId < 1) return false;
+    if ((action.type === 'auxiliary-apply' || action.type === 'auxiliary-preview')
+        && (typeof action.requestId !== 'string' || !action.requestId.trim() || !Number.isSafeInteger(action.revision) || action.revision < 1)) return false;
+  }
   const member = action.type === 'member-submit' || action.type === 'member-rename' || action.type === 'member-cancel';
   if (origin.pane !== (member ? 'member' : sideWindow || state.sideParent ? 'side' : 'main')) return false;
   if (sideWindow && !state.sideChats?.accepts(entry.handle.agent, sideWindow)) return false;

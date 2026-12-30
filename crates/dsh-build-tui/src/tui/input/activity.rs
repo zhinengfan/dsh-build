@@ -26,6 +26,9 @@ fn observe_surface(model: &TimelineModel, surface: UiSurface) -> Change {
         UiSurface::Sheet(DeleteSession) => {
             observe(model, |m| m.sheet.delete.as_ref().map(|p| p.focus))
         }
+        UiSurface::Sheet(Auxiliary) => {
+            observe(model, |m| m.sheet.auxiliary.as_ref().map(|p| p.position()))
+        }
         UiSurface::Sheet(Model) => observe(model, |m| {
             m.model_picker().map(|p| {
                 (

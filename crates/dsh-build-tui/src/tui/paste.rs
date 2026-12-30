@@ -94,6 +94,11 @@ fn apply_sheet_paste(
         ModalLayer::Model => model
             .model_picker_mut()
             .is_some_and(|p| p.handle_paste(text)),
+        ModalLayer::Auxiliary => model
+            .sheet
+            .auxiliary
+            .as_mut()
+            .is_some_and(|panel| panel.paste(text)),
         ModalLayer::Login => model.login_mut().is_some_and(|p| p.handle_paste(text)),
         ModalLayer::Resume => {
             let applied = model

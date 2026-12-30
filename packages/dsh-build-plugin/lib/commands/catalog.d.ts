@@ -9,7 +9,7 @@ import type { PresentationEvent } from '../types.js';
  * 加 `sessions`（`/resume` 的别名，同一 handler、同一面板寿命）。 */
 export type SideCommandScope = 'session' | 'queue' | 'steer' | 'tool' | 'lifecycle';
 export declare const SIDE_OPERATIONS: readonly ["close", "new"];
-export declare const OVERLAY_TAKES_OVER_INPUT_COMMANDS: readonly ["diff", "resume", "workspace", "sessions", "new", "clear", "rewind", "undo", "jump", "model", "preset", "effort", "settings", "config", "preferences", "prefs", "display", "statusline", "status", "usage", "login", "logout"];
+export declare const OVERLAY_TAKES_OVER_INPUT_COMMANDS: readonly ["diff", "resume", "workspace", "sessions", "new", "clear", "rewind", "undo", "jump", "model", "aux-model", "preset", "effort", "settings", "config", "preferences", "prefs", "display", "statusline", "status", "usage", "login", "logout"];
 /** The DSH CommandRuntime surface (duck-typed seam). */
 export interface CommandRuntimeLike {
     list(agent: Agent): readonly CommandDescriptor[];
@@ -172,6 +172,7 @@ export interface CommandBridgeOptions {
      * 异步读目录可为 Promise（已有的同步构造方保持兼容——union 类型）。
      */
     modelPickerEvent: () => PresentationEvent | Promise<PresentationEvent | undefined>;
+    openAuxiliary?: () => void;
     /**
      * `/model <name> [effort]` 直切。两词参数的解析在 bridge（本文件
      * execute 拦截臂）。目录成员、精确档位与实际调用配置由动作侧统一校验。结算
