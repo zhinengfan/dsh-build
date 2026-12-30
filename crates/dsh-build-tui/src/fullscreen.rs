@@ -1266,6 +1266,9 @@ pub enum PresentationMutation {
         text: Option<String>,
         thinking: Option<String>,
     },
+    AssistantAttempt {
+        title: Option<String>,
+    },
     AssistantMessage {
         text: Option<String>,
         thinking: Option<String>,
@@ -1499,6 +1502,19 @@ impl AppliedPresentation {
                 // `◆` row, or an empty Thinking row. Real text/thinking keeps
                 // its exact bytes; the step's usage remains in the turn
                 // aggregate. The Session Log is untouched.
+                kind::ASSISTANT_CHUNK if event.payload["abandoned"] == true => {
+                    PresentationMutation::AssistantAttempt { title: None }
+                }
+                kind::ASSISTANT_ATTEMPT => {
+                    let key = match event.payload["finish"]["kind"].as_str() {
+                        Some("max-tokens") => k::FS_ATTEMPT_LIMIT,
+                        Some("error") => k::FS_ATTEMPT_FAILURE,
+                        _ => k::FS_ATTEMPT,
+                    };
+                    PresentationMutation::AssistantAttempt {
+                        title: Some(tw!(key, "seq" => event.seq)),
+                    }
+                }
                 kind::ASSISTANT_CHUNK => PresentationMutation::AssistantChunk {
                     text: payload_text(&event.payload).filter(|text| !text.trim().is_empty()),
                     thinking: payload_thinking(&event.payload)
@@ -2704,6 +2720,28 @@ pub(crate) fn missing_image_rows(
     rows
 }
 
+/// IDs belong to a single request. The provider can report either one alone.
+fn model_diagnostics(facts: &serde_json::Value) -> String {
+    let mut rows = Vec::new();
+    if let Some(code) = facts["code"].as_str().filter(|s| !s.is_empty()) {
+        rows.push(code.to_owned());
+    }
+    if let Some(status) = facts["status"].as_u64() {
+        rows.push(format!("HTTP {status}"));
+    }
+    if facts["kind"] == "max-tokens"
+        && let Some(cap) = facts["maxTokens"].as_u64().filter(|n| *n > 0)
+    {
+        rows.push(tw!(k::FS_LOWERED_LIMIT, "n" => cap));
+    }
+    for key in ["requestId", "traceId"] {
+        if let Some(id) = facts[key].as_str().filter(|s| !s.is_empty()) {
+            rows.push(format!("{key}  {id}"));
+        }
+    }
+    rows.join("\n")
+}
+
 pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> {
     // A missing `kind` must NOT be mistaken for a successful completion (red
     // line 3: unknown outcomes stay visible). Fall back to a generic outcome.
@@ -2776,7 +2814,11 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
                 code: code.map(str::to_owned),
                 glyph,
                 head: tr(k::FS_TURN_ERROR_MODEL_HEAD).to_string(),
-                detail: tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message),
+                detail: if matches!(code, Some("MISSING_CREDENTIAL" | "INVALID_CREDENTIAL")) {
+                    tr(k::FS_CREDENTIAL_HINT).to_owned()
+                } else {
+                    tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message)
+                },
             })
         }
         "aborted" => Some(FailureBlock {
@@ -2789,7 +2831,7 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
             code: None,
             glyph,
             head: tr(k::FS_TURN_ERROR_MAX_TOKENS_HEAD).to_string(),
-            detail: recover,
+            detail: tr(k::FS_LIMIT_HINT).to_string(),
         }),
         "interrupted" => Some(FailureBlock {
             code: None,
@@ -4617,7 +4659,8 @@ fn render_node_inner(
     }
     let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
     if node.kind == FullscreenNodeKind::Error
-        && (!missing_image || title_text.width() + "[ERROR] ".width() <= width)
+        && node.failed
+        && title_text.width() + "[ERROR] ".width() <= width
         && crate::theme::color_support() == crate::theme::ColorSupport::Mono
         && let Some(first) = rows.first_mut()
     {

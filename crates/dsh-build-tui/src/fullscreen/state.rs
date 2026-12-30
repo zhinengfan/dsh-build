@@ -869,6 +869,16 @@ impl PresentationModel {
                         content: node.body.clone(),
                     });
                 }
+                FullscreenNodeKind::Marker if !respect_visibility && node.foldable => {
+                    let body = match &node.summary {
+                        SummaryDocument::Text(text) => text,
+                        _ => &node.body,
+                    };
+                    push(MinimalReplayBlock::Generic {
+                        title: node.title.to_string(),
+                        body: Some(body.clone()),
+                    });
+                }
                 FullscreenNodeKind::Marker => {
                     // 「压缩中…」是 in-flight 生命周期行，不是历史（live 路径
                     // 同样不打印 pending 行）；其余标记（压缩完成/失败/中断）
@@ -924,10 +934,15 @@ impl PresentationModel {
                     // body is the detail. Replay composes the same one-line
                     // form Minimal printed live.
                     let missing_image = missing_image(node.error_code.as_deref());
-                    let text = if node.body.is_empty() || (respect_visibility && missing_image) {
+                    let detail = if respect_visibility {
+                        node.failure_reason.as_ref().unwrap_or(&node.body)
+                    } else {
+                        &node.body
+                    };
+                    let text = if detail.is_empty() || (respect_visibility && missing_image) {
                         node.title.to_string()
                     } else {
-                        format!("{} · {}", node.title, node.body)
+                        format!("{} · {}", node.title, detail)
                     };
                     push(MinimalReplayBlock::Error {
                         missing_image,

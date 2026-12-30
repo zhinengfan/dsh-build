@@ -47,7 +47,7 @@ const CHECKPOINT_VERSION = 2;
  * changes shape for the same log, so checkpoints written under the old
  * contract cannot paint the new build's cards.
  */
-const PRESENTER_CONTRACT_VERSION = 1;
+const PRESENTER_CONTRACT_VERSION = 2;
 /** Bounded store: at most this many sessions, and at most this many bytes. */
 const MAX_ENTRIES = 24;
 const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -99,7 +99,7 @@ export function presenterFingerprint(names) {
  */
 const PREVIEW_KINDS = new Set([
     'user_message',
-    'assistant_chunk',
+    'assistant_attempt',
     'assistant_message',
     'tool_call',
     'tool_result',

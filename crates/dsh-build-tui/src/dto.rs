@@ -18,6 +18,7 @@
 //! |---|---|
 //! | `user_message` | `{ "content": string }` or `"string"` (raw text) |
 //! | `assistant_chunk` | `{ "text": string, "thinking"?: string }` or `"string"` (full projection, replace semantics) |
+//! | `assistant_attempt` | Durable settlement with turn, step, optional finish and uncommitted text. |
 //! | `assistant_message` | `{ "content": string, "thinking"?: string }` or `"string"` (final text; settles the frontier) |
 //! | `tool_call` | `{ "name": string, "callId"?: string, "arguments"?: string, "view": object, "turn"?: number, "step"?: number }` — `arguments` is the model-produced raw JSON string verbatim (complete detail source) |
 //! | `tool_result` | `{ "name": string, "callId"?: string, "view": object, "error"?: true, "isError"?: boolean, "reason"?: string, "rawContent"?: ContentBlock, "rawMeta"?: object, "errorName"?: string, "errorCode"?: string, "arguments"?: string }` — host-facts: `reason` is the raw user-facing deny reason, present only when the host sent one (never an empty string): `isError`/`rawContent`/`rawMeta` preserve the durable result facts beside the presenter view, and each field is absent when the host sent none (never a fabricated exit code, duration or success) |
@@ -57,6 +58,7 @@ pub const ORCA_HOOKS_ACTIVE: &str = "orcaHooksActive";
 pub mod kind {
     pub const USER_MESSAGE: &str = "user_message";
     pub const ASSISTANT_CHUNK: &str = "assistant_chunk";
+    pub const ASSISTANT_ATTEMPT: &str = "assistant_attempt";
     pub const ASSISTANT_MESSAGE: &str = "assistant_message";
     pub const TOOL_CALL: &str = "tool_call";
     pub const TOOL_RESULT: &str = "tool_result";

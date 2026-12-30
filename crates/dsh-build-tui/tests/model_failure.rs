@@ -10,10 +10,10 @@
 
 use serde_json::json;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 
 use dsh_build_tui::dto::PresentationEvent;
-use dsh_build_tui::theme::palette;
+use dsh_build_tui::theme::{ColorSupport, color_support, palette};
 use dsh_build_tui::tui::{CommittedBlock, CommittedKind, LiveTailKind, TimelineModel};
 
 fn ev(seq: u32, kind: &str, payload: serde_json::Value) -> PresentationEvent {
@@ -26,12 +26,29 @@ fn minimal_model() -> TimelineModel {
     model
 }
 
-fn fg_of(block: &CommittedBlock) -> Option<Color> {
-    block
-        .lines
-        .first()
-        .and_then(|line| line.spans.first())
-        .and_then(|span| span.style.fg)
+fn outcome_line(block: &CommittedBlock, failed: bool) -> String {
+    let row = &block.lines[0];
+    let mono_badge = failed && color_support() == ColorSupport::Mono;
+    if mono_badge {
+        let badge = &row.spans[0];
+        assert_eq!(badge.content, "[ERROR] ");
+        assert!(
+            badge
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::REVERSED)
+        );
+    }
+    let expected: Color = if failed {
+        palette().accent_error
+    } else {
+        palette().warning
+    };
+    assert_eq!(row.spans[usize::from(mono_badge)].style.fg, Some(expected));
+    row.spans[usize::from(mono_badge)..]
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
 }
 
 #[test]
@@ -55,7 +72,7 @@ fn turn_end_error_renders_low_key_error_block() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .expect("error block committed");
-    let text = error.lines[0].to_string();
+    let text = outcome_line(error, true);
     assert!(text.starts_with("✗ 模型错误"), "reason text: {text}");
     assert!(
         !text.contains("✗ ✗"),
@@ -68,11 +85,6 @@ fn turn_end_error_renders_low_key_error_block() {
     assert!(
         text.contains("再次输入"),
         "steer hint pointing at DSH capability: {text}"
-    );
-    assert_eq!(
-        fg_of(error),
-        Some(palette().accent_error),
-        "failure title and reason use the error accent"
     );
     let (status, _) = model.status_line();
     assert!(
@@ -95,16 +107,11 @@ fn turn_end_cancel_and_max_tokens_render_blocks() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .unwrap();
-    let text = cancel.lines[0].to_string();
+    let text = outcome_line(cancel, false);
     assert!(text.starts_with("⊘ 已取消"), "{text}");
     assert!(
         !text.starts_with('✗'),
         "a cancellation is never mislabelled with the failure glyph: {text}"
-    );
-    assert_eq!(
-        fg_of(cancel),
-        Some(palette().warning),
-        "cancellation keeps the warning tone, not the error accent"
     );
 
     let mut model = minimal_model();
@@ -119,13 +126,8 @@ fn turn_end_cancel_and_max_tokens_render_blocks() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .unwrap();
-    let text = max_tokens.lines[0].to_string();
+    let text = outcome_line(max_tokens, true);
     assert!(text.contains("token 上限"), "{text}");
-    assert_eq!(
-        fg_of(max_tokens),
-        Some(palette().accent_error),
-        "max-tokens is a failed endpoint (red)"
-    );
 }
 
 #[test]
@@ -408,19 +410,9 @@ fn minimal_replay_keeps_failure_red_and_cancel_warning_toned() {
         .collect();
     assert_eq!(errors.len(), 2, "both turn-end blocks replay");
 
-    let failure = errors[0].lines[0].to_string();
+    let failure = outcome_line(errors[0], true);
     assert!(failure.starts_with("✗ 模型错误"), "failure row: {failure}");
-    assert_eq!(
-        fg_of(errors[0]),
-        Some(palette().accent_error),
-        "replayed failure stays red"
-    );
 
-    let cancel = errors[1].lines[0].to_string();
+    let cancel = outcome_line(errors[1], false);
     assert!(cancel.starts_with("⊘ 已取消"), "cancel row: {cancel}");
-    assert_eq!(
-        fg_of(errors[1]),
-        Some(palette().warning),
-        "replayed cancellation stays warning-toned"
-    );
 }

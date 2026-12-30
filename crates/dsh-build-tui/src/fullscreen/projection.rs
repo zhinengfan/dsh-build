@@ -1795,7 +1795,9 @@ impl PresentationModel {
         let body = if projected.group_header {
             String::new()
         } else if let Some(node) = self.source_node(projected.first_id()) {
-            if full {
+            if node.kind == FullscreenNodeKind::Error {
+                node.failure_reason.as_ref().unwrap_or(&node.body).clone()
+            } else if full {
                 node.body.clone()
             } else if projected.collapsed && projected.kind != FullscreenNodeKind::User {
                 // Collapsed Tool/Thinking rows withhold their body; a collapsed
@@ -2166,6 +2168,21 @@ impl PresentationModel {
                 rows.push(Line::default());
             }
             rows.push(node.compaction_line(width.into(), false, self.tz_offset_minutes));
+            if !node.collapsed
+                && let SummaryDocument::Text(text) = &node.summary
+            {
+                let width = usize::from(width).saturating_sub(2).max(1);
+                for line in text.split('\n') {
+                    rows.extend(
+                        wrap_plain(line, width, crate::theme::primary_text())
+                            .into_iter()
+                            .map(|mut line| {
+                                line.spans.insert(0, Span::raw("  "));
+                                line
+                            }),
+                    );
+                }
+            }
             self.cache
                 .insert(key, read.finish(rows.clone(), &self.entries[entry_idx]));
             rows
@@ -2428,7 +2445,7 @@ impl PresentationModel {
         match node.summary {
             SummaryDocument::Unavailable => Some(tr(k::FS_SUMMARY_UNAVAILABLE)),
             SummaryDocument::Missing => Some(tr(k::FS_SUMMARY_RECORD)),
-            SummaryDocument::Text(_) => Some(tr(k::FS_SUMMARY_HINT)),
+            SummaryDocument::Text(_) => Some(tr(k::FS_CHECKPOINT_TOGGLE)),
             SummaryDocument::Other => None,
         }
     }

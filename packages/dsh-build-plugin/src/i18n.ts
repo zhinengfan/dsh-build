@@ -66,6 +66,8 @@ const STRINGS: Record<string, [string, string]> = {
   'history.search_failed': ['未能完成检索', 'Could not complete the search'],
   'presetStandardDescription': ['处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。', 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.'],
   'presetCordisDescription': ['用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。', 'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.'],
+  'model.startup_credentials': ['启动失败{context}。凭据缺失或不可用，请检查当前配置档的提供方、启动环境变量和凭据服务，然后重新启动。', 'Startup failed{context}. Credentials are missing or unusable. Check the provider in this profile, the launch environment and the credentials service, then restart.'],
+  'model.diagnostic_hidden': ['诊断内容可能包含凭据，已隐藏', 'Diagnostic hidden because it may contain credentials'],
   'presetMinimalDescription': ['Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。', 'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.'],
   'presetPtcDescription': ['通过 run_code 批量调用工具，筛选和汇总结果。此预设不提供 Cordis 检查器。', 'Use run_code to call tools in batches and process the results. The Cordis inspector is unavailable in this preset.'],
   'preset.summary.standard': ['处理代码、文件和资料，适合日常任务。', 'Work with code, files, and information.'],

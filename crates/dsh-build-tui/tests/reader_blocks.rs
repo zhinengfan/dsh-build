@@ -1073,7 +1073,7 @@ fn live_update_keeps_open_query_and_leaves_cancelled_query_cold() {
         !rows.iter().any(|line| line
             .spans
             .iter()
-            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))),
+            .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))),
         "cancelled query leaves no phantom highlight"
     );
     assert!(model.presentation().viewer_search_input_text().is_none());
@@ -1497,7 +1497,7 @@ fn cancelled_and_empty_open_queries_do_not_resurrect_or_close() {
         !rows.iter().any(|line| line
             .spans
             .iter()
-            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))),
+            .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))),
         "cancelled query stays cold even when the appended text contains it"
     );
 
@@ -1534,6 +1534,8 @@ fn cancelled_and_empty_open_queries_do_not_resurrect_or_close() {
         "printables remain query-owned after the append"
     );
 
+    // Selection also uses reverse video in monochrome. Search underlines
+    // every hit and inverts only the current hit against that selection.
     // Accepted query + Esc clear must also stay cold when the word returns.
     let mut accepted = TimelineModel::new();
     assistant(&mut accepted, "alpha beta");
@@ -1542,6 +1544,16 @@ fn cancelled_and_empty_open_queries_do_not_resurrect_or_close() {
     type_query(&mut accepted, "beta");
     press_reader(&mut accepted, KeyCode::Enter);
     assert_eq!(accepted.presentation().viewer_search_status().unwrap().1, 1);
+    assert!(
+        accepted
+            .fullscreen_mut()
+            .viewer_lines(60, 20)
+            .iter()
+            .any(|line| line.spans.iter().any(|span| {
+                span.content.contains("beta")
+                    && span.style.add_modifier.contains(Modifier::UNDERLINED)
+            }))
+    );
     press_reader(&mut accepted, KeyCode::Esc);
     accepted.apply(&ev(
         2,
@@ -1554,7 +1566,7 @@ fn cancelled_and_empty_open_queries_do_not_resurrect_or_close() {
         !rows.iter().any(|line| line
             .spans
             .iter()
-            .any(|span| span.style.add_modifier.contains(Modifier::REVERSED))),
+            .any(|span| span.style.add_modifier.contains(Modifier::UNDERLINED))),
         "cleared accepted search must not resurrect"
     );
 }

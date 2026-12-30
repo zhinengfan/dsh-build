@@ -18,7 +18,7 @@ fn is_preview_kind(kind: &str) -> bool {
     matches!(
         kind,
         kind::USER_MESSAGE
-            | kind::ASSISTANT_CHUNK
+            | kind::ASSISTANT_ATTEMPT
             | kind::ASSISTANT_MESSAGE
             | kind::TOOL_CALL
             | kind::TOOL_RESULT

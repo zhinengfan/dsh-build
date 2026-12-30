@@ -330,3 +330,178 @@ fn surface_replace_shadows_exactly_the_named_seqs() {
         "the replacement never shadows its own event"
     );
 }
+
+#[test]
+fn retried_attempts_replace_live_text_but_keep_diagnostics_after_replay() {
+    use dsh_build_tui::bridge::{EventClass, classify_event};
+    let events = [
+        ev(1, "turn", json!({"turn":1})),
+        ev(2, "step", json!({"turn":1,"step":1,"boundary":"start"})),
+        ev(
+            3,
+            "assistant_attempt",
+            json!({"turn":1,"step":1,"text":"discarded draft","finish":{"kind":"error","message":"Busy","traceId":"t1"}}),
+        ),
+        ev(
+            4,
+            "llm_retry",
+            json!({"turn":1,"step":1,"attemptSeq":3,"retry":1,"failure":{"message":"Busy","traceId":"t1"}}),
+        ),
+        ev(
+            5,
+            "llm_retry_started",
+            json!({"turn":1,"step":1,"attemptSeq":3,"retry":1}),
+        ),
+        ev(
+            6,
+            "assistant_attempt",
+            json!({"turn":1,"step":1,"text":"truncated","finish":{"kind":"max-tokens","maxTokens":1234,"requestId":"r2"}}),
+        ),
+        ev(
+            7,
+            "assistant_attempt",
+            json!({"turn":1,"step":1,"text":"ordinary cutoff","finish":{"kind":"max-tokens"}}),
+        ),
+        ev(
+            8,
+            "assistant_message",
+            json!({"turn":1,"step":1,"content":"final-only"}),
+        ),
+        ev(9, "step", json!({"turn":1,"step":1,"boundary":"end"})),
+        ev(10, "turn", json!({"turn":1,"reason":{"kind":"completed"}})),
+    ];
+    assert_eq!(classify_event(&events[2]), EventClass::Durable);
+    let mut live = TimelineModel::new();
+    let mut replay = TimelineModel::new();
+    replay.begin_history_batch_fold();
+    for event in &events {
+        if matches!(
+            event.kind.as_str(),
+            "assistant_attempt" | "assistant_message"
+        ) {
+            live.apply(
+                &ev(
+                    event.seq - 1,
+                    "assistant_chunk",
+                    json!({"text":"live draft","thinking":"stale reasoning"}),
+                )
+                .with_transient(true),
+            );
+        }
+        live.apply(event);
+        replay.apply(event);
+    }
+    replay.end_history_batch_fold();
+    let observed = observable(&mut live);
+    assert_eq!(observed, observable(&mut replay));
+    let text = observed.1;
+    assert_eq!(text.matches("final-only").count(), 1, "{text}");
+    assert!(
+        !text.contains("discarded draft") && !text.contains("stale reasoning"),
+        "{text}"
+    );
+    let nodes = live.fullscreen().nodes();
+    let record = |seq| nodes.iter().find(|n| n.seq == seq).unwrap();
+    assert!(record(3).body.contains("t1"));
+    assert!(record(6).body.contains("r2") && record(6).body.contains("1234"));
+    assert!(!record(7).body.contains("1234") && !record(7).body.contains("r2"));
+}
+
+#[test]
+fn checkpoint_has_one_foldable_summary_and_one_reader_in_both_modes() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use dsh_build_tui::fullscreen::{FullscreenFocus, FullscreenNodeKind};
+    use dsh_build_tui::{SharedState, tui::handle_key};
+    use xai_ratatui_textarea::TextArea;
+
+    for turn in [json!(1), json!(null)] {
+        let mut replacement = ev(
+            4,
+            "user_message",
+            json!({
+                "source":{"kind":"compact-checkpoint","compactionId":"c1"},
+                "recent":"  recent bytes\n\nsecond paragraph"
+            }),
+        );
+        replacement.surface_op = Some(json!({"op":"replace","startSeq":1,"endSeq":1}));
+        replacement.source_event_seqs = Some(vec![2, 3, 1]);
+        replacement.display = Some(serde_json::from_value(json!({"node":false})).unwrap());
+        let events = [
+            ev(1, "assistant_message", json!({"content":"old reply"})),
+            ev(
+                2,
+                "compaction_start",
+                json!({"compactionId":"c1","turn":turn}),
+            ),
+            ev(
+                3,
+                "compaction_summary",
+                json!({"compactionId":"c1","summary":[{"type":"text","text":"only summary"}]}),
+            ),
+            replacement,
+            ev(5, "compaction_end", json!({"compactionId":"c1"})),
+        ];
+        let mut model = folded(&events);
+        let nodes = model.fullscreen().nodes();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == FullscreenNodeKind::Marker)
+                .count(),
+            1
+        );
+        assert!(nodes[0].shadowed);
+        assert_eq!(nodes.len(), 2);
+        model.fullscreen_mut().jump_end();
+        model.fullscreen_mut().set_focus(FullscreenFocus::Timeline);
+        assert!(!observable(&mut model).1.contains("recent bytes"));
+        for (code, count) in [(KeyCode::Right, 1), (KeyCode::Left, 0)] {
+            assert!(
+                model
+                    .fullscreen_mut()
+                    .handle_key(&KeyEvent::new(code, KeyModifiers::NONE))
+            );
+            let text = observable(&mut model).1;
+            assert_eq!(text.matches("recent bytes").count(), count, "{text}");
+            assert_eq!(text.matches("only summary").count(), count, "{text}");
+        }
+        model.fullscreen_mut().open_viewer();
+        let document = model
+            .fullscreen()
+            .viewer()
+            .unwrap()
+            .full_document_text()
+            .unwrap();
+        assert!(
+            document.starts_with("only summary")
+                && document.ends_with("  recent bytes\n\nsecond paragraph")
+        );
+        let mut minimal = TimelineModel::new();
+        minimal.apply(&ev(u32::MAX, "screen_mode", json!({"mode":"minimal"})).with_control(true));
+        for event in &events {
+            minimal.apply(event);
+        }
+        let rows = minimal.take_commits(80);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.kind == dsh_build_tui::tui::CommittedKind::Marker)
+                .count(),
+            1
+        );
+        handle_key(
+            &KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+            &SharedState::new(),
+            &mut TextArea::new(),
+            &mut minimal,
+        );
+        assert_eq!(
+            minimal
+                .fullscreen()
+                .viewer()
+                .unwrap()
+                .full_document_text()
+                .unwrap(),
+            document
+        );
+    }
+}

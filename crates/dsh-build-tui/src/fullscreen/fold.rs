@@ -159,6 +159,7 @@ impl PresentationModel {
                 }
                 PresentationMutation::Turn { .. }
                 | PresentationMutation::RoleMessage { .. }
+                | PresentationMutation::AssistantAttempt { .. }
                 | PresentationMutation::CompactionStart { .. }
                 | PresentationMutation::CompactionEnd { .. }
                 | PresentationMutation::CompactionPrune { .. }
@@ -207,6 +208,15 @@ impl PresentationModel {
                 if let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) {
                     node.title = Arc::from(tr(k::FS_COMPACTED_TITLE));
                     node.body = tr(k::FS_COMPACTED_BODY).into();
+                    if checkpoint == Some(pending.id.as_str())
+                        && let SummaryDocument::Text(summary) = &mut pending.document
+                        && let Some(recent) =
+                            event.payload["recent"].as_str().filter(|s| !s.is_empty())
+                    {
+                        let label = tr(k::FS_RECENT_MESSAGES);
+                        node.title = Arc::from(format!("{} · {label}", node.title));
+                        summary.push_str(&format!("\n\n{label}\n\n{recent}"));
+                    }
                     (node.body_lines, node.body_cells) = body_metrics(&node.body);
                     if let Some(annotation) = pending.annotation.take() {
                         node.compaction_meta = Some(annotation);
@@ -436,7 +446,38 @@ impl PresentationModel {
                     );
                 }
             }
+            PresentationMutation::AssistantAttempt { title } => {
+                self.discard_unsettled_stream(true, true);
+                if let Some(title) = title {
+                    let finish = &event.payload["finish"];
+                    let diagnostics = model_diagnostics(finish);
+                    let body = [
+                        finish["message"].as_str(),
+                        Some(diagnostics.as_str()),
+                        event.payload["thinking"].as_str(),
+                        event.payload["text"].as_str(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                    self.push_node(
+                        event.seq,
+                        FullscreenNodeKind::Marker,
+                        title,
+                        &body,
+                        true,
+                        !body.is_empty(),
+                        true,
+                        false,
+                        false,
+                        None,
+                    );
+                }
+            }
             PresentationMutation::AssistantMessage { text, thinking } => {
+                self.discard_unsettled_stream(text.is_none(), thinking.is_none());
                 if let Some(thinking) = thinking {
                     self.upsert_stream_node(
                         event.seq,
@@ -959,11 +1000,22 @@ impl PresentationModel {
                         // official cause (glyph + phrase) and the body is only
                         // the provider detail / recovery hint, so the row can
                         // never show two `✗` headers for the same failure.
+                        let facts = if reason["kind"] == "error" {
+                            &reason["error"]
+                        } else {
+                            &reason["finish"]
+                        };
+                        let diagnostics = model_diagnostics(facts);
+                        let body = if diagnostics.is_empty() {
+                            block.detail.clone()
+                        } else {
+                            format!("{}\n\n{diagnostics}", block.detail)
+                        };
                         let node_id = self.push_node(
                             event.seq,
                             FullscreenNodeKind::Error,
                             &block.title(),
-                            &block.detail,
+                            &body,
                             false,
                             false,
                             true,
@@ -978,6 +1030,9 @@ impl PresentationModel {
                         // 时 `turn_meta` 返回 None，不造占位。Session Log 原文不变。
                         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) {
                             node.error_code = block.code;
+                            if !diagnostics.is_empty() {
+                                node.failure_reason = Some(block.detail);
+                            }
                             node.outcome = outcome;
                             node.usage_meta = turn_usage_meta;
                         }
@@ -1555,6 +1610,8 @@ impl PresentationModel {
                 if annotation.is_some() {
                     node.compaction_meta = annotation;
                 }
+                node.foldable = true;
+                node.collapsed = true;
                 node.body.clear();
                 (node.body_lines, node.body_cells) = body_metrics(&node.body);
             } else if let Some(annotation) = annotation {
@@ -2153,9 +2210,25 @@ impl PresentationModel {
         self.refresh_execution_node(into_id);
     }
 
-    /// remove one presentation node and rebuild the derived indexes. Only
-    /// used to collapse a duplicate standalone task node after a late exact
-    /// relation; never deletes retained raw facts (they move first).
+    /// The live text and reasoning can disappear independently at settlement.
+    /// A committed earlier step is never part of this replacement.
+    fn discard_unsettled_stream(&mut self, text: bool, thinking: bool) {
+        for (discard, id) in [(text, self.assistant_id), (thinking, self.thinking_id)] {
+            if discard
+                && let Some(id) = id
+                && self.node_by_id(id).is_some_and(|n| !n.settled)
+            {
+                self.remove_node(id);
+            }
+        }
+        if text {
+            self.assistant_id = None;
+        }
+        if thinking {
+            self.thinking_id = None;
+        }
+    }
+
     fn remove_node(&mut self, id: u64) {
         let Some(index) = self.node_index.get(&id).copied() else {
             return;
@@ -2170,8 +2243,7 @@ impl PresentationModel {
         self.rebuild_projection();
     }
 
-    /// Rebuild every id-keyed index from the node list. Only node removal (a
-    /// job-merge collapse) shifts positions; ordinary appends stay O(1).
+    /// Node removal shifts positions. Ordinary appends stay O(1).
     pub(crate) fn rebuild_node_indexes(&mut self) {
         self.node_index.clear();
         self.call_candidates.clear();

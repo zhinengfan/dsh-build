@@ -993,6 +993,7 @@ impl PresentationModel {
                                 }
                                 (_, Some(node))
                                     if row_selected
+                                        && offset == gap_rows
                                         && !entry.shadowed
                                         && matches!(
                                             node.summary,

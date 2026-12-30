@@ -54,38 +54,23 @@ impl PresentationModel {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Minimal's reader entry (Alt+R): open the latest READABLE content.
-    ///
-    /// Primary meaning is still 「the latest assistant reply」. When the latest
-    /// turn ended in failure and nothing newer was produced, the failure detail
-    /// is the latest readable content, so the same reader opens it (title = the
-    /// specific cause, body = the provider detail). That gives Minimal the same
-    /// raw-detail reading path Fullscreen has on its error row, through existing
-    /// navigation rather than a new key or a layout switch.
+    /// Minimal opens the latest readable settlement without claiming terminal scrollback.
     pub(crate) fn open_latest_message_reader(&mut self) {
-        let assistant = self.nodes.iter().rev().find(|node| {
-            node.kind == FullscreenNodeKind::Assistant
-                && node.settled
-                && !node.body.trim().is_empty()
-        });
-        let failure = self
-            .nodes
-            .iter()
-            .rev()
-            .find(|node| node.kind == FullscreenNodeKind::Error);
-        let latest_is_failure = match (assistant, failure) {
-            (Some(assistant), Some(failure)) => failure.id > assistant.id,
-            (None, Some(_)) => true,
-            _ => false,
+        let Some(node) = self.nodes.iter().rev().find(|node| {
+            node.settled
+                && !node.shadowed
+                && (node.kind == FullscreenNodeKind::Error
+                    || (node.kind == FullscreenNodeKind::Assistant && !node.body.trim().is_empty())
+                    || (node.kind == FullscreenNodeKind::Marker && node.foldable))
+        }) else {
+            return;
         };
-        if let Some(node) = failure.filter(|_| latest_is_failure) {
+        if node.kind == FullscreenNodeKind::Error {
             let reader = error_reader(node);
             self.last_rail_hover = None;
             self.hover_preview = None;
             self.open_reader(reader);
-            return;
-        }
-        if let Some(node) = assistant {
+        } else {
             self.selected_id = Some(node.id);
             self.open_viewer();
         }

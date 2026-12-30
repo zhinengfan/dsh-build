@@ -1317,6 +1317,14 @@ strings! {
     (TOOLS_PROMOTED_HINT, "tools.promoted_hint", "已转后台（job {job}）", "moved to background (job {job})"),
 
     // Fullscreen 折叠期标记（时代文案收编）
+    (FS_RECENT_MESSAGES, "fs.recent_messages", "近期引用", "Recent messages"),
+    (FS_CHECKPOINT_TOGGLE, "fs.checkpoint_toggle", "→ 展开 · ← 收起 · Enter 阅读", "→ Expand · ← Collapse · Enter Read"),
+    (FS_ATTEMPT, "fs.attempt", "请求尝试 #{seq} · 未生成最终答复", "Attempt #{seq} · No final reply"),
+    (FS_ATTEMPT_LIMIT, "fs.attempt_limit", "请求尝试 #{seq} · 达到输出上限", "Attempt #{seq} · Output limit reached"),
+    (FS_ATTEMPT_FAILURE, "fs.attempt_failure", "请求尝试 #{seq} · 请求失败", "Attempt #{seq} · Request failed"),
+    (FS_LOWERED_LIMIT, "fs.lowered_limit", "输出上限已下调至 {n} tokens", "Output limit lowered to {n} tokens"),
+    (FS_CREDENTIAL_HINT, "fs.credential_hint", "请核对当前提供方的凭据与启动环境，再重新请求。", "Check the provider credentials and launch environment before retrying."),
+    (FS_LIMIT_HINT, "fs.limit_hint", "可再次输入继续，或让模型分段回答。", "Ask for a shorter reply or continue from the cutoff."),
     (FS_SUMMARY_OPEN, "fs.summary_open", "Enter 看摘要", "Enter Summary"),
     (FS_SURFACE_UPDATE, "fs.surface_update", "上下文已更新", "Context updated"),
     (FS_SUMMARY_BLOCK_CLICK, "fs.summary_block_click", "  复制区块  ", "  Copy block  "),
@@ -1330,7 +1338,6 @@ strings! {
     (FS_SUMMARY_PARKED, "fs.summary_parked", "Tab 返回卡片", "Tab to card"),
     (FS_SUMMARY_UNAVAILABLE, "fs.summary_unavailable", "无可用摘要", "No summary available"),
     (FS_SUMMARY_RECORD, "fs.summary_record", "Enter 查看说明 · Tab 输入框", "Enter Details · Tab composer"),
-    (FS_SUMMARY_HINT, "fs.summary_hint", "↑↓ 移动 · Tab 输入框", "↑↓ Move · Tab composer"),
     (FS_SUMMARY_EMPTY, "fs.summary_empty", "该历史记录不包含摘要文本。", "This record has no summary text."),
     (FS_SUMMARY_BACK, "fs.summary_back", " ← Esc 回对话 ", " ← Esc Back "),
     (FS_SUMMARY_FIND, "fs.summary_find", "字面搜索", "Literal search"),

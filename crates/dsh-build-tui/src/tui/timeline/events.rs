@@ -392,6 +392,16 @@ impl TimelineModel {
                 }
                 true
             }
+            Some(PresentationMutation::AssistantAttempt { title }) => {
+                self.live.reset();
+                self.live_thinking.reset();
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                if render_minimal && let Some(title) = title {
+                    self.queue_commit(PendingCommit::Marker(title.clone()));
+                }
+                true
+            }
             Some(PresentationMutation::AssistantMessage { text, thinking }) => {
                 // Settle-commit (Grok minimal): the settled Thinking (FULL
                 // text — history is static and always open) and the answer
@@ -407,13 +417,9 @@ impl TimelineModel {
                     // same message must still reach native scrollback: gating
                     // the batch on `text` silently dropped it. Settle
                     // commits whichever real content arrived, in one batch.
-                    let thinking_lines = if self.live_thinking.active {
-                        Some(self.live_thinking.view_lines())
-                    } else {
-                        thinking
-                            .as_deref()
-                            .map(|value| render_full_markdown(value, theme()))
-                    };
+                    let thinking_lines = thinking
+                        .as_deref()
+                        .map(|value| render_full_markdown(value, theme()));
                     if self.visibility.thinking
                         && let Some(lines) = thinking_lines
                     {

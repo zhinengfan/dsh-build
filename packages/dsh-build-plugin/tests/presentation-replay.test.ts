@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { loadRawAddon } from './helpers/native.js';
-import { PresentationProjector } from '../src/projection.js';
+import { PresentationProjector, foldTurnCopyText } from '../src/projection.js';
 import { toPresentationEvent } from '../src/event-fold.js';
 import type { JsonValue, PresentationEvent } from '../src/types.js';
 
@@ -177,6 +177,7 @@ test('fold 与增量 apply 产生相同节点（identity/order/content）', () =
   // the authoritative `message.content`).
   const settle = incremental.find((e) => e.kind === 'assistant_message');
   assert.deepEqual(settle?.payload, {
+    turn: 1, step: 1,
     content: '这个仓库是 Rust + TS 项目。',
     thinking: '先看目录结构，再读关键文件',
   });
@@ -321,10 +322,11 @@ test('DSH 0.1.5：assistant/attempt 折回完整文本投影（失败/重试/取
       },
     }),
   );
-  assert.equal(projected.kind, 'assistant_chunk', 'attempt folds into the live-block kind');
+  assert.equal(projected.kind, 'assistant_attempt', 'a settled attempt must survive delta coalescing');
   assert.equal(projected.seq, 9, 'the durable attempt keeps its log seq (not transient)');
   assert.equal(projected.transient, undefined, 'a durable attempt is never transient');
   assert.deepEqual(projected.payload, {
+    turn: 1, step: 1,
     text: '这个仓库是 Rust + TS 项目。',
     thinking: '先看目录结构，再读关键文件',
   });
@@ -344,9 +346,9 @@ test('DSH 0.1.5：assistant/attempt 折回完整文本投影（失败/重试/取
       },
     }),
   );
-  assert.deepEqual(compact.payload, { text: '第一段第二段' });
+  assert.deepEqual(compact.payload, { turn: 1, step: 2, text: '第一段第二段' });
 
-  // A malformed record list degrades to the generic payload, never a throw.
+  // Keep identity, without forwarding an unverifiable provider stream.
   const broken = projector.project(
     sessionEvent({
       type: 'assistant/attempt',
@@ -355,8 +357,8 @@ test('DSH 0.1.5：assistant/attempt 折回完整文本投影（失败/重试/取
       data: { turn: 1, step: 3, stream: [{ type: 'nope' }] },
     }),
   );
-  assert.equal(broken.kind, 'assistant_chunk');
-  assert.deepEqual(broken.payload, { turn: 1, step: 3, stream: [{ type: 'nope' }] }, 'verbatim fallback');
+  assert.equal(broken.kind, 'assistant_attempt');
+  assert.deepEqual(broken.payload, { turn: 1, step: 3 }, 'malformed stream is not exported');
 });
 
 test('DSH 0.1.5：agent/assistant-stream 实时帧投影为 transient 全量文本', () => {
@@ -422,7 +424,7 @@ test('DSH 0.1.5：durable assistant/attempt 覆盖实时帧投影，不叠加文
     },
   };
   const durable = projector.project(sessionEvent(attempt));
-  assert.deepEqual(durable.payload, { text: 'Hello world' });
+  assert.deepEqual(durable.payload, { turn: 1, step: 1, text: 'Hello world' });
   assert.deepEqual(
     new PresentationProjector().project(sessionEvent(attempt)).payload,
     durable.payload,
@@ -450,14 +452,9 @@ test('DSH 0.1.5：durable assistant/attempt 覆盖实时帧投影，不叠加文
     time: seq,
     data: { turn: 2, step: 1, stream: [{ type: 'text-chunks', time0: seq, index: 0, dt: [], texts: [text] }] },
   });
-  assert.deepEqual(projector.project(sessionEvent(retried(6, 'first'))).payload, { text: 'first' });
-  assert.deepEqual(projector.project(sessionEvent(retried(7, 'second'))).payload, { text: 'second' });
+  assert.deepEqual(projector.project(sessionEvent(retried(6, 'first'))).payload, { turn: 2, step: 1, text: 'first' });
+  assert.deepEqual(projector.project(sessionEvent(retried(7, 'second'))).payload, { turn: 2, step: 1, text: 'second' });
 
-  // A MALFORMED durable attempt drops the live projection it replaces and falls
-  // back to the verbatim generic payload — deliberate: the durable record owns
-  // that `${turn}:${step}`, and a stream the official reader rejects must not
-  // leave unverifiable live text on screen. The event itself is never dropped
-  // (red line: generic presentation is the floor).
   const live2 = new PresentationProjector();
   live2.projectAssistantStreamFrame({ type: 'start', turn: 3, step: 1, attemptId: 'a3', revision: 1 }, 8);
   assert.deepEqual(
@@ -473,7 +470,7 @@ test('DSH 0.1.5：durable assistant/attempt 覆盖实时帧投影，不叠加文
       data: { turn: 3, step: 1, stream: [{ type: 'nope' }] },
     }),
   );
-  assert.deepEqual(malformed.payload, { turn: 3, step: 1, stream: [{ type: 'nope' }] }, 'verbatim generic fallback');
+  assert.deepEqual(malformed.payload, { turn: 3, step: 1 }, 'no stale live text or raw stream');
 });
 
 test('R5 §4：assistant_message 投影保留官方 usage/interrupted 字段供 Rust fold 渲染', () => {
@@ -630,7 +627,7 @@ test('foldTurnCopyText：只取回合内 user+assistant 正文，技术节点与
   assert.equal(foldTurnCopyText([], 1), null);
 });
 
-test('foldTurnCopyText：cancelled attempt 文本参与回合正文（assistant_chunk 投影）', async () => {
+test('foldTurnCopyText：仅保留未被替换的末次尝试', async () => {
   const { foldTurnCopyText } = await import('../src/projection.js');
   const events = [
     sessionEvent({ type: 'turn/start', seq: 1, time: 1, data: { turn: 1 } }),
@@ -734,4 +731,113 @@ test('RC2 turn end facts survive TS live replay, N-API, serde and a Rust warm hi
   check('error', [start, step, { ...final, type: 'assistant/attempt' }], false, 'no-assistant-text');
   check('error', [step, final], null, 'incomplete-projection');
   assert.deepEqual(native.testTurnEnds(new PresentationProjector().fold([start, step, final].map(sessionEvent)), true), []);
+});
+
+test('重试前后编号、截断上限与最终回答只属于各自的尝试', () => {
+  const events: FixtureEvent[] = [];
+  function add(type: string, data: JsonValue) {
+    events.push({ type, data, seq: events.length, time: events.length });
+  }
+  function settle(type: string, text: string, finish: Record<string, JsonValue>) {
+    add(type, {
+      turn: 1, step: 2,
+      ...(type === 'assistant/message' ? { message: { content: [{ type: 'text', text }] } } : {}),
+      stream: [
+        { type: 'text-chunks', time0: 1, index: 0, dt: [], texts: [text] },
+        { type: 'chunk', time: 2, chunk: { type: 'finish', ...finish } },
+      ],
+    });
+  }
+  const sample = 'private-example';
+  const failure = { code: 'RATE_LIMIT', message: `Authorization: Bearer ${sample}`, traceId: 'trace-1' };
+  const retry = { turn: 1, step: 2, retryId: 'chain', retry: 1 };
+  add('turn/start', { turn: 1 });
+  add('step/start', { turn: 1, step: 2 });
+  settle('assistant/attempt', 'draft', { reason: { kind: 'error', failure }, requestId: 'wrong' });
+  add('llm/retry', { ...retry, failure });
+  add('llm/retry-started', retry);
+  settle('assistant/attempt', 'retry A', { reason: { kind: 'max-tokens', maxTokens: 321 }, requestId: 'r-2' });
+  settle('assistant/attempt', 'retry B', { reason: { kind: 'max-tokens' }, traceId: 't-3' });
+  settle('assistant/message', 'final', { reason: { kind: 'max-tokens' }, requestId: 'r-4' });
+  add('step/end', { turn: 1, step: 2 });
+  add('turn/end', { turn: 1, reason: { kind: 'max-tokens' } });
+  const source = events.map(sessionEvent);
+  const replay = new PresentationProjector().fold(source);
+  const live = new PresentationProjector();
+  assert.deepEqual(replay, source.map(e => live.project(e)));
+  assert.ok(!JSON.stringify(replay).includes(sample));
+  assert.doesNotMatch(JSON.stringify(replay), /wrong/);
+  assert.partialDeepStrictEqual(replay[2]!.payload, { finish: { traceId: 'trace-1', code: 'RATE_LIMIT' } });
+  assert.partialDeepStrictEqual(replay[3]!.payload, { attemptSeq: 2, failure: { traceId: 'trace-1' } });
+  assert.partialDeepStrictEqual(replay[4]!.payload, { attemptSeq: 2 });
+  assert.partialDeepStrictEqual(replay[5]!.payload, { finish: { requestId: 'r-2', maxTokens: 321 } });
+  assert.deepEqual((replay[6]!.payload as Record<string, JsonValue>).finish, { kind: 'max-tokens', traceId: 't-3' });
+  assert.deepEqual((replay.at(-1)!.payload as Record<string, JsonValue>).reason,
+    { kind: 'max-tokens', finish: { kind: 'max-tokens', requestId: 'r-4' } });
+  assert.equal(foldTurnCopyText(source, 1), 'final');
+});
+
+test('重试后无新结算、跨步或不同失败不能借用旧的编号', () => {
+  const projector = new PresentationProjector();
+  const project = (seq: number, type: string, data: JsonValue) => projector.project(sessionEvent({ type, seq, time: seq, data }));
+  const position = { turn: 1, step: 1 };
+  const fail = () => project(1, 'assistant/attempt', {
+    ...position, stream: [{ type: 'chunk', time: 1, chunk: { type: 'finish', reason: {
+      kind: 'error', failure: { code: 'X', message: 'bad', requestId: 'req-one' },
+    } } }],
+  });
+  const end = (code: string) => project(5, 'turn/end', {
+    turn: 1, reason: { kind: 'error', error: { code, traceId: 'trace-only', message: 'bad' } },
+  });
+  fail();
+  assert.partialDeepStrictEqual(end('X').payload, { reason: { error: { traceId: 'trace-only', requestId: 'req-one' } } });
+  fail();
+  assert.doesNotMatch(JSON.stringify(end('Y')), /req-one/);
+  fail();
+  const different = project(5, 'turn/end', {
+    turn: 1, reason: { kind: 'error', error: { code: 'X', requestId: 'req-two' } },
+  });
+  assert.deepEqual(different.payload, { turn: 1, reason: { kind: 'error', error: { code: 'X', requestId: 'req-two' } } });
+  fail();
+  project(2, 'llm/retry-started', position);
+  assert.doesNotMatch(JSON.stringify(end('X')), /req-one/);
+  fail();
+  project(3, 'step/start', { turn: 1, step: 2 });
+  assert.doesNotMatch(JSON.stringify(end('X')), /req-one/);
+});
+
+test('流事件按 attemptId 和 revision 隔离，放弃时清除临时流', () => {
+  const projector = new PresentationProjector();
+  const push = (attemptId: string, revision: number, type: string) => projector.projectAssistantStreamFrame({
+    attemptId, revision, type, turn: 1, step: 1, outcome: { kind: 'abandoned' },
+    chunk: { type: 'text-delta', index: 0, text: attemptId },
+  }, 2);
+  push('A', 1, 'start');
+  push('A', 2, 'chunk');
+  push('B', 3, 'start');
+  assert.equal(push('A', 4, 'end'), null);
+  assert.equal(push('A', 5, 'chunk'), null);
+  assert.deepEqual(push('B', 6, 'chunk')?.payload, { text: 'B' });
+  assert.equal(push('B', 6, 'chunk'), null);
+  assert.deepEqual(push('B', 7, 'end')?.payload, { abandoned: true });
+  assert.equal(push('B', 8, 'chunk'), null);
+});
+
+test('自动和手动压缩只保留一个摘要，近期引用前置、后置均取外层框架', () => {
+  for (const before of [false, true]) {
+    const quote = '\n\n<recent-messages>\n  recent\n\nend\n</recent-messages>';
+    const content = [
+      { type: 'text', text: 'preamble' + (before ? quote : '') + '\n\n<compacted-summary>' },
+      { type: 'text', text: 'summary\n\n<recent-messages>\nnot the frame\n</recent-messages>' },
+      { type: 'text', text: '</compacted-summary>' + (before ? '' : quote) },
+    ];
+    const source = { kind: 'compact-checkpoint', compactionId: 'c1' };
+    const checkpoint = new PresentationProjector().project(sessionEvent({
+      type: 'user/message', seq: 10, time: 10, data: { content, source },
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 6 }, sourceEventSeqs: [8, 9, 1, 6],
+    }));
+    assert.deepEqual(checkpoint.display, { node: false });
+    assert.deepEqual(checkpoint.payload, { source, recent: '  recent\n\nend' });
+    assert.deepEqual(checkpoint.sourceEventSeqs, [8, 9, 1, 6]);
+  }
 });
