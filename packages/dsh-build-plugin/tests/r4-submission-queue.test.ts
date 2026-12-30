@@ -15,7 +15,8 @@ import {
 } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t } from '../src/i18n.js';
-import { clearUnclaimedQueue, currentQueueItems, pushQueueSnapshot, queueItemViewText } from '../src/runtime/queue-actions.js';
+import { reconcileDispatches } from '../src/runtime/submission-receipt.js';
+import { submitTextViaLane, clearUnclaimedQueue, currentQueueItems, pushQueueSnapshot, queueItemViewText } from '../src/runtime/queue-actions.js';
 import { CLAIM_RECEIPT_MS, clearableRows, isContextInjection } from '../src/runtime/submission-queue.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { QUEUE_SNAPSHOT_TEXT_MAX, SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
@@ -805,6 +806,45 @@ test('send-now never duplicates a message the host accepted before throwing', ()
   assert.deepEqual(nextTurn, [], 'the removed row is not copied back');
   assert.deepEqual(nextStep.map((value) => (value as { id: string }).id), ['m1']);
   assert.deepEqual(spliced, [], 'a pending identity is never re-inserted');
+});
+
+test('a switch during removal retains the original and the removal boundary without claiming a steer', () => {
+  const original = message('queue-switch', 'original');
+  const nextTurn = [original];
+  const agent = {
+    status: 'running', ctx: quietCtx, session: { seq: 11, snapshotEvents: () => [] },
+    inbox: {
+      nextTurn, nextStep: [],
+      remove() {
+        nextTurn.pop();
+        state.activeSessionId = null;
+        return true;
+      },
+    },
+    steer() { assert.fail('steer must not run after losing the owner'); },
+  } as unknown as Agent;
+  const { state } = stateWith(agent);
+  const entry = windowOf(state)!;
+  const result = sendNowQueueItem(state, 'queue-switch');
+  assert.partialDeepStrictEqual(result, { status: 'failed', outcome: 'lost', beforeSteer: true });
+  state.activeSessionId = entry.sessionId;
+  assert.equal(entry.queueProjection.uncertainDispatch(agent, 'queue-switch')?.from, 11);
+  assert.ok(queueItemViewText(state, 'queue-switch')?.includes(t('queue.steer_not_called')));
+  reconcileDispatches(state, agent, [{ type: 'user/message', seq: 10, data: original }] as never);
+  assert.deepEqual(entry.queueProjection.uncertainIds(agent), ['queue-switch']);
+  reconcileDispatches(state, agent, [{ type: 'user/message', seq: 11, data: original }] as never);
+  assert.deepEqual(entry.queueProjection.uncertainIds(agent), []);
+});
+
+test('cancelling a staged main draft reports cancellation and does not restore it', async () => {
+  const agent = { status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent;
+  const { state, events } = stateWith(agent);
+  submitTextViaLane(state, agent, queueEditLogger, 'draft', 'queue', 'draft-id');
+  assert.equal(clearUnclaimedQueue(state).staged, 1);
+  await windowOf(state)!.submitLane.whenIdle();
+  assert.partialDeepStrictEqual(events.find(e => e.kind === 'submission-receipt')?.payload, {
+    submissionId: 'draft-id', acceptance: 'not-accepted', reason: t('queue.cancelled'), restore: false,
+  });
 });
 
 test('send-now reports an unrecoverable failure instead of silently losing the row', () => {

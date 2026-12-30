@@ -23,7 +23,7 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import { SettingsConflictError, type SettingsNamespace, type SettingsPathOp } from '@deepseek-ai/dsh-settings';
 import z from '@deepseek-ai/schemastery';
 import { saveProfileSettings } from '../src/actions/config.js';
-import { describeProfile, type ProfileForm } from '../src/config/profile-settings.js';
+import { describeProfile, settingsFailure, type ProfileForm } from '../src/config/profile-settings.js';
 
 import { buildSettingsPickerPayload, ConfigStore } from '../src/config/scopes.js';
 import { UserSettingsLayer } from '../src/config/user-settings.js';
@@ -81,6 +81,14 @@ function publicSettings() {
   const save = (color: string | null = 'red') => saveProfileSettings(ctx, form, base, { color });
   return { form, row, calls, service, services, ctx, read, base, save };
 }
+
+test('profile errors hide secrets before shortening and strip terminal and direction controls', () => {
+  const failure = settingsFailure(new Error('x'.repeat(205) + ' Authorization: Bearer <sample>'));
+  assert.doesNotMatch(failure.reason, /xxx|sample/);
+  const display = settingsFailure(new Error('\x1b[31mDenied\x1b[0m\u202e\u0085oops\nignored'));
+  assert.equal(display.reason, 'Denied  oops');
+  assert.equal(settingsFailure('a'.repeat(501)).reason.length, 200);
+});
 
 test('redacted profile edits exclude secrets, unrelated fields, missing entries and missing services', async () => {
   const h = publicSettings();
@@ -719,6 +727,24 @@ test('an external conflict retains that field while unrelated edits are confirme
     assert.deepEqual(result.saved, { user: { presentEnabled: false }, project: { language: 'system' } });
     assert.deepEqual(h.liveModel, { language: 'zh', presentEnabled: false });
     assert.equal(loadWorkspaceSettings(h.dir)?.language, 'system');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('setting recompute errors cannot echo a private value in the full or short receipt', async () => {
+  const h = makeHarness();
+  try {
+    bindTestWindow(h.state, { recomputeConfigs: () => { throw new Error('authorization: Bearer <synthetic-value>'); } });
+    const id = String(++requestId);
+    handleAction(h.ctx, config, h.state, h.logger, {
+      type: 'config-save', scope: 'settings', requestId: id, sessionId: 'session-1',
+      generation: h.state.transitionCoordinator.generation,
+      values: { session: { fields: { theme: { base: null, desired: 'gruvbox' } } } },
+    });
+    const result = await waitForSettingsSave(h, id);
+    assert.notEqual(result.outcome, 'success');
+    assert.doesNotMatch(JSON.stringify(result), /authorization|synthetic-value/i);
   } finally {
     h.dispose();
   }

@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { SettingsDescriptor, SettingsPathOp } from '@deepseek-ai/dsh-settings';
 import z from '@deepseek-ai/schemastery';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 
 /** The caller supplies a fixed namespace and its public, top-level fields. Never accept a form from the UI. */
 export interface ProfileForm<T extends object> {
@@ -43,7 +44,8 @@ export function settingsFailure(error: unknown) {
     || /\bread[- ]only\b|\bpermission denied\b|\bwrite (?:denied|forbidden)\b|^Config field .* is not volatile$|^Configuration for .* is overridden by a home patch or command-line overlay$/i.test(message);
   const missing = /^No configurable plugin entry |^Plugin entry .* (?:has no volatile fields|is no longer configurable)$|^Configuration (?:entry is no longer available|plugin is no longer active)$/.test(message);
   // Do not display stack traces, document excerpts or unbounded error objects.
-  const detail = message.split(/[\r\n]/, 1)[0]?.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+  const firstLine = message.split(/[\r\n]/, 1)[0] ?? '';
+  const detail = diagnosticText(firstLine).slice(0, 200);
   return {
     code,
     access: denied ? 'denied' as const : missing ? 'missing' as const : 'unknown' as const,

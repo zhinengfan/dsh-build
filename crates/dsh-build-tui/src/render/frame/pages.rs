@@ -482,7 +482,7 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             true,
         )
     };
-    layout.paint_page(frame, heading, badge, &footer, true);
+    let full_badge = layout.paint_page(frame, heading, badge, &footer, true);
     if compact {
         // The only visible copy of the session ID shares this row.
         layout.header = Rect::new(layout.panel.x, layout.panel.y, layout.panel.width, 1);
@@ -490,6 +490,18 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
     let danger = theme::destructive_styles();
     let mut lines = Vec::new();
     let primary = theme::primary_text().add_modifier(Modifier::BOLD);
+    let mut id_visible = compact && full_badge;
+    let mut id_lines = |label: &str, indent: usize| {
+        let style = theme::panel_caption();
+        let mut rows = crate::fullscreen::wrap_plain(&id, width.saturating_sub(indent), style);
+        id_visible = rows.iter().all(|row| indent + row.width() <= width);
+        for (index, row) in rows.iter_mut().enumerate() {
+            let label = if index == 0 { label } else { "" };
+            row.spans
+                .insert(0, Span::styled(pad_cell(label, indent), style));
+        }
+        rows
+    };
     if compact || narrow {
         if !compact && space >= 8 {
             lines.push(Line::styled(tr(k::DELETE_COMPACT), theme::page_warning()));
@@ -499,7 +511,7 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             lines.push(Line::styled(shorten_middle(title, width), primary));
         }
         if !compact {
-            lines.push(field_line("ID", 4, &id, theme::panel_caption(), width));
+            lines.extend(id_lines("ID", 4));
         }
         lines.push(Line::styled(tr(k::DELETE_TINY_RULE), theme::primary_text()));
         if space >= 3 {
@@ -514,13 +526,7 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
             primary,
             width,
         ));
-        lines.push(field_line(
-            tr(k::DELETE_ID),
-            indent,
-            &id,
-            theme::panel_caption(),
-            width,
-        ));
+        lines.extend(id_lines(tr(k::DELETE_ID), indent));
         if space >= 6 {
             lines.push(rule(width));
         }
@@ -569,10 +575,11 @@ pub(super) fn delete_session(frame: &mut Frame<'_>, model: &mut TimelineModel, a
         width,
         danger.0.add_modifier(Modifier::BOLD),
     ));
-    if !work.is_empty() && lines.len() + work.len() > space {
-        // An actionable choice must never hide part of the local work warning.
+    if !id_visible || id.is_empty() || id != prompt.id || lines.len() + work.len() > space {
+        // Confirmation requires the complete ID and the entire local work warning.
         prompt.reset();
-        layout.paint_page(frame, heading, badge, tr(k::HINT_BACK), true);
+        layout = SheetFrameLayout::page(area, model.screen_mode);
+        layout.paint_page(frame, heading, "", tr(k::HINT_BACK), true);
         let notice = wrap_line(
             &Line::styled(tr(k::DELETE_RESIZE), theme::page_warning()),
             width,

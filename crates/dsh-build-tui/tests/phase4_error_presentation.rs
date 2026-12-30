@@ -173,6 +173,50 @@ fn replay_and_display_switch_keep_the_wrapped_error_rows() {
 }
 
 #[test]
+fn fullscreen_wraps_the_error_badge_with_the_title_without_overflow() {
+    use dsh_build_tui::theme::{ColorSupport, color_support};
+    let message = "Connection failed during streaming. 请检查代理设置并重试。".repeat(3);
+    for width in [16, 37, 60] {
+        let mut model = TimelineModel::new();
+        model.apply(&ev(1, "turn", json!({ "turn": 1 })));
+        model.apply(&ev(
+            3,
+            "turn",
+            json!({
+                "turn": 1, "reason": { "kind": "error", "error": {
+                    "code":"IMAGE_OFFLOAD_REQUIRED", "offloadImages": 42, "message":message
+                } }
+            }),
+        ));
+        let viewport = model.fullscreen_mut().viewport(width, 80);
+        for line in &viewport.rows {
+            assert!(
+                line.width() <= width as usize,
+                "{width}: {line} ({})",
+                line.width()
+            );
+        }
+        let text = viewport
+            .rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert_eq!(
+            text.matches("[ERROR] ").count(),
+            usize::from(color_support() == ColorSupport::Mono),
+            "{text}"
+        );
+        let plain = text.split_whitespace().collect::<String>();
+        assert_eq!(plain.matches("请检查代理设置并重试").count(), 3, "{text}");
+        assert!(
+            plain.contains("图片超出请求预算·自动卸载后仍不足（还需42张）└请减小"),
+            "{text}"
+        );
+        assert!(plain.ends_with("Ctrl+E查看详情"), "{text}");
+    }
+}
+
+#[test]
 fn the_fullscreen_error_node_has_one_glyph_and_a_reader() {
     let mut model = TimelineModel::new();
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));

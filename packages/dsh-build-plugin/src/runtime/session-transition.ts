@@ -22,6 +22,8 @@ import { teardown } from './teardown.js';
 import { inputLockSeq, pushControlNew } from './window-control.js';
 import { SessionCreationError } from './workspace.js';
 
+class SessionReleasing extends Error {}
+
 /** 一次日志读取确定的分支截点与可选回合。 */
 export interface ForkAdmission {
   /** 所选回合的 `turn/end` 序号，复制时包含该事件。 */
@@ -468,6 +470,9 @@ export async function switchIntoSession(
         const existing =
           targetSessionId !== undefined ? liveTableOf(state).get(String(targetSessionId)) : undefined;
         if (existing !== undefined && existing.handle !== null) {
+          if (state.releases?.has(existing.handle)) {
+            throw new SessionReleasing(t('resume.releasing', { id: existing.sessionId }));
+          }
           // 合同 6a：切回活会话 = 重绑现有句柄（不调 createOrResumeAgent/
           // agents.resume —— live collision 会被宿主拒绝）。
           liveTargetEntry = existing;
@@ -614,6 +619,8 @@ export async function switchIntoSession(
           return;
         }
         if (liveTableOf(state).get(sourceEntry.sessionId) !== sourceEntry) throw new Error('live source entry missing for rollback rebind');
+        // The stop listener owns the published source once the transition is idle.
+        if (state.releases?.has(sourceEntry.handle)) return;
         if (!await enterChat(ctx, config, state, logger, sourceEntry.handle, true, { sessionSwitch: true, restoreSettings: sourceEntry.configStore ?? undefined })) {
           throw new Error('live source window could not be restored');
         }
@@ -656,7 +663,7 @@ export async function switchIntoSession(
     } else if (outcome.status === 'rolled-back') {
       logTransitionRollback(logger, outcome, branch?.entry ?? 'in-process switch');
       const { error } = outcome;
-      const message = error instanceof SessionCreationError ? error.message
+      const message = error instanceof SessionCreationError || error instanceof SessionReleasing ? error.message
         : createdId ? new SessionCreationError(ctx, createdId, error).message
         : error instanceof ForkRefused ? error.message
         : targetSessionId ? `${t('resume.rolled_back')} (${targetSessionId})`

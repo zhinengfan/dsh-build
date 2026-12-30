@@ -114,7 +114,7 @@ type PresetRegistry = NonNullable<Context['agentPresets']>;
 
 async function persistDefaultPreset(settings: Context['settings'], presets: PresetRegistry, id: string,
   baseline?: { explicit: string | null }): Promise<void> {
-  const descriptor = settings.describe().find(view => String(view.ns) === SETTINGS_ENTRY);
+  const descriptor = settings.describe({ redactSecrets: true }).find(view => String(view.ns) === SETTINGS_ENTRY);
   if (descriptor === undefined) throw new Error(t('preset.settings_missing'));
   if (baseline && (presets.config.selectedDefault.get() ?? null) !== baseline.explicit) {
     throw Object.assign(new Error(t('settings.conflict')), { code: 'SETTINGS_CONFLICT' });

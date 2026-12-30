@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Context, Logger } from '@deepseek-ai/cordis';
+import { Context, type Logger } from '@deepseek-ai/cordis';
+import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { pickerProjections } from './helpers/resume-picker.js';
@@ -73,6 +74,9 @@ test('a management command before first bind rejects attachments and acknowledge
   assert.equal(events.filter(event => event.kind === 'side_hide').length, 1);
   const acknowledgements = receipts().filter(receipt => receipt.submissionId === 'without-image');
   assert.equal(acknowledgements.length, 2);
+  const ledger = windowOf(state)!.submissions;
+  assert.equal(ledger.lookup('with-image')?.result?.acceptance, 'not-accepted');
+  assert.equal(ledger.lookup('without-image')?.result?.acceptance, 'accepted');
   assert.ok(acknowledgements.every(receipt => receipt.accepted && receipt.receiptKind === 'submission-receipt'));
 });
 
@@ -123,7 +127,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     const pane = {
       deliveredWindow: { sessionId: handle.agent.id, generation: 2 },
-      callbacks: { onAction(action: TuiAction) { childActions.push(action); if (action.type === 'submit') delivered.push(action.text); } },
+      callbacks: { onAction(action: TuiAction) { childActions.push(action); if (action.type === 'submit') delivered.push(action.text); return true; } },
     } as unknown as RuntimeState;
     bindTestWindow(pane, { session: { id: handle.agent.id, snapshotEvents: () => [
       { type: 'user/message', seq: 4, data: { content: '旁聊' } },
@@ -232,6 +236,7 @@ test('side delegation reserves the root through child settlement and refuses A a
     calls.push(String(action.submissionId));
     if (action.type === 'submit' && action.submissionId === 'A' && action.attempt === 1) delayed = action;
     else claimSubmission(pane, action)!(result(action.submissionId!));
+    return true;
   } } } as unknown as RuntimeState;
   const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
@@ -306,6 +311,7 @@ test('a side handle returned to an expired window is reused without sending the 
     calls.push('bind');
     const pane = { callbacks: { onAction(action: TuiAction) {
       if (action.type === 'submit') calls.push(action.text);
+      return true;
     } } } as unknown as RuntimeState;
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
@@ -449,6 +455,7 @@ function sideImageFixture() {
       assert.ok(action.type === 'command-submit');
       claimSubmission(pane, action)!({ seq: 0, kind: 'submission-receipt', control: true,
         payload: { submissionId: action.submissionId!, acceptance: 'accepted' } });
+      return true;
     } },
   } as unknown as RuntimeState;
   const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
@@ -465,6 +472,83 @@ function sideImageFixture() {
   };
   return { parent, id, root, state, pane, chats, events, commands, delivered, send };
 }
+
+test('a bound /copy refuses an earlier ID when either ledger is full without retiring the later copy', async () => {
+  for (const fillParent of [true, false]) {
+    const { id, parent, root, pane, chats, events, commands, send } = sideImageFixture();
+    await send('mount');
+    const child = windowOf(pane)!;
+    const address = { parent: id, generation: 2, child: child.sessionId };
+    const copy = (n: number) => chats.interact(parent, {
+      type: 'command-submit', line: '/copy 1', submissionId: `cmd-${process.pid}-${n}`, attempt: 1,
+    }, address);
+    copy(12);
+    assert.equal(commands.length, 1);
+    const ledger = (fillParent ? root : child).submissions;
+    const available = ledger.lookup('mount') ? 510 : 511;
+    for (let i = 0; i < available; i++) {
+      ledger.begin(`pinned-${i}`, 1).finish!({ acceptance: 'unknown' });
+    }
+    copy(11);
+    assert.equal(commands.length, 1);
+    assert.equal(events.at(-1)?.kind, 'side_receipt');
+    assert.partialDeepStrictEqual(events.at(-1)?.payload, {
+      submissionId: `cmd-${process.pid}-11`, attempt: 1, accepted: false, instance: child.instance,
+    });
+    assert.equal(ledger.lookup(`cmd-${process.pid}-12`)?.result?.acceptance, 'accepted');
+    assert.equal(ledger.begin(`cmd-${process.pid}-11`, 1).reason, 'full');
+    assert.deepEqual(root.submissions.unresolved().pending, []);
+    assert.deepEqual(child.submissions.unresolved().pending, []);
+  }
+});
+
+test('a refused child dispatch settles locally and releases the unused child reservation', async () => {
+  const { id, root, pane, parent, chats, events, send } = sideImageFixture();
+  await send('mount');
+  const child = windowOf(pane)!;
+  const address = { parent: id, generation: 2, child: child.sessionId };
+  let routed: TuiAction | undefined;
+  pane.callbacks!.onAction = action => { routed = action; return false; };
+  chats.interact(parent, { type: 'command-submit', line: '/copy 1', submissionId: 'copy', attempt: 1,
+    origin: { ...address, sessionId: id, instance: root.instance, pane: 'member' } }, address);
+  assert.equal(routed?.origin?.pane, 'side');
+  assert.equal(child.submissions.lookup('copy'), undefined);
+  assert.equal(root.submissions.lookup('copy')?.result?.acceptance, 'not-accepted');
+  assert.partialDeepStrictEqual(events.at(-1)?.payload, { submissionId: 'copy', accepted: false, attempt: 1 });
+  assert.deepEqual(root.submissions.unresolved().pending, []);
+  assert.deepEqual(child.submissions.unresolved().pending, []);
+});
+
+test('confirmed side close clears unclaimed work before stopping input and cancelling the agent', async t => {
+  const { parent, root, pane, chats, events, send } = sideImageFixture();
+  await send('mount');
+  const { handle, submitLane } = windowOf(pane)!;
+  await submitLane.whenIdle();
+  const calls: string[] = [];
+  const nextTurn = [{ id: 'queued', content: [{ type: 'text', text: 'unsent' }] }];
+  Object.assign(handle.agent, {
+    status: 'running', inbox: { nextTurn, nextStep: [], remove(id: string) {
+      calls.push('remove ' + id);
+      return nextTurn.pop();
+    } },
+    cancel() { calls.push('cancel ' + pane.inputStopped); }, whenIdle: async () => {},
+  });
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const session = await testSession(ctx, parent.id);
+  Object.assign(parent, { session });
+  Object.assign(root, { session });
+  Object.assign(handle, { async dispose() {} });
+  chats.command(parent, 'close', false);
+  await new Promise(resolve => setImmediate(resolve));
+  const decision = events.find(event => event.kind === 'side_decision')?.payload as { id: string };
+  assert.ok(decision?.id);
+  chats.decide(parent, decision.id, 'confirmed');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['remove queued', 'cancel true']);
+  assert.deepEqual(nextTurn, []);
+  assert.ok(events.some(event => event.kind === 'side_closed'));
+});
 
 test('a bound /btw queued behind image preparation settles only on its retained parent', async () => {
   const { id, root, state, pane, events, delivered, send } = sideImageFixture();

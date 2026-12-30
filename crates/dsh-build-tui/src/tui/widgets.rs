@@ -698,10 +698,7 @@ pub(crate) fn thinking_span(span: Span<'static>) -> Span<'static> {
         Some(fg) if fg == p.md_text => span.style.fg(p.thinking),
         Some(_) => span.style,
     };
-    if matches!(
-        crate::theme::color_support(),
-        crate::theme::ColorSupport::Mono | crate::theme::ColorSupport::Ansi16
-    ) {
+    if crate::theme::color_support() == crate::theme::ColorSupport::Ansi16 {
         Span::styled(span.content, style.add_modifier(Modifier::DIM))
     } else {
         Span::styled(span.content, style)

@@ -265,9 +265,7 @@ impl TimelineModel {
     pub fn session_transcript_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines: Vec<Line<'static>> = Vec::new();
         let dim = crate::theme::muted();
-        let thinking = Style::default()
-            .fg(crate::theme::palette().thinking)
-            .add_modifier(Modifier::DIM);
+        let thinking = crate::theme::dim_style().fg(crate::theme::palette().thinking);
         let bold = Style::default().add_modifier(Modifier::BOLD);
         let push_wrapped = |lines: &mut Vec<Line<'static>>, line: Line<'static>| {
             for wrapped in wrap_line(&line, width.max(1)) {

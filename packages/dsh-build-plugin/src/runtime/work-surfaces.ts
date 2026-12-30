@@ -266,7 +266,7 @@ export class WorkSurfaceBridge {
     this.stops = options.jobStops ?? new Map();
     if (options.jobs) {
       this.output = new JobOutput(options.jobs, this.caller(), options.generation,
-        id => this.isLive() ? this.visibleJob(id) : undefined,
+        key => this.isLive() ? this.jobs.get(key) : undefined,
         () => this.throttleWindowMs(), event => {
           if (this.isLive()) options.push(event);
         }, options.warn);
@@ -637,8 +637,8 @@ export class WorkSurfaceBridge {
       this.origins.inRegistry(job.owner, job.id);
       if (!job.attached) rows.set(jobKey(job.owner, job.id), job);
     }
-    for (const [key, job] of this.jobs) {
-      if (!rows.has(key)) this.output?.remove(job.id);
+    for (const key of this.jobs.keys()) {
+      if (!rows.has(key)) this.output?.remove(key);
     }
     // A job may have left the registry while another window was active.
     for (const key of this.stops.keys()) {
@@ -664,7 +664,7 @@ export class WorkSurfaceBridge {
       if (event.type === 'removed') this.origins.forget(job.owner, job.id);
       if (!this.jobs.delete(key)) return;
       this.stops.delete(key);
-      this.output?.remove(job.id);
+      this.output?.remove(key);
     } else {
       if (previous && !running(previous)) return;
       this.jobs.set(key, job);
@@ -994,10 +994,10 @@ export class WorkSurfaceBridge {
       if (current.mode !== 'external') {
         const descriptor = memberDescriptor(observation, current.parentId);
         if (descriptor) this.providers.set(childSessionId, descriptor.provider);
-        if (current.mode === 'continuable' && descriptor?.mode !== 'continuable') {
+        if (current.mode === 'continuable' && descriptor && descriptor.mode !== 'continuable') {
           this.readOnly.add(childSessionId);
         }
-        state.interactive &&= this.controls(latest)?.send === true;
+        state.interactive &&= !!descriptor && this.controls(latest)?.send === true;
         if (descriptor || this.readOnly.has(childSessionId)) this.publish(false);
       }
       state.activity = latest.activity;

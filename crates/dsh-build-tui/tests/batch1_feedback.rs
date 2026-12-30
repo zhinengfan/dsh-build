@@ -234,12 +234,12 @@ fn command_hint_split_success_warning_error_and_neutral() {
         Some(p.text_primary),
         "neutral uses default fg"
     );
-    assert!(
+    assert_eq!(
         line.spans[0]
             .style
             .add_modifier
             .contains(ratatui::style::Modifier::DIM),
-        "neutral copy is muted with SGR DIM"
+        dsh_build_tui::theme::color_support() != dsh_build_tui::theme::ColorSupport::Mono
     );
 }
 

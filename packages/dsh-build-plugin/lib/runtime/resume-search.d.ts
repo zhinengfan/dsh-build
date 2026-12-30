@@ -43,7 +43,7 @@ export declare class ResumeSearch {
     private retries;
     private paged;
     constructor(ctx: Context, request: ScopedQuery, scopeIncomplete: boolean, signal: AbortSignal, publish: (result: SearchSnapshot) => void);
-    matches(query: string, ids: readonly SessionId[]): boolean;
+    matches(query: string, ids: readonly SessionId[], followUp: 'more' | 'retry'): boolean;
     private send;
     read(followUp?: 'more' | 'retry'): Promise<void>;
 }

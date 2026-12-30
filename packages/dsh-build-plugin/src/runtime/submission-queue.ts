@@ -82,7 +82,7 @@ export class SubmissionQueueProjection {
   private readonly versions = new WeakMap<object, number>();
   private revision = 0;
   private readonly mutations = new WeakSet<Agent>();
-  private readonly uncertain = new WeakMap<Agent, Map<string, { message: UserMessage; from?: number }>>();
+  private readonly uncertain = new WeakMap<Agent, Map<string, { message: UserMessage; from?: number; beforeSteer: boolean }>>();
 
   /** Host messages are immutable. The boundary bit also invalidates a
    * selection when the same message moves between the two queues. */
@@ -110,9 +110,9 @@ export class SubmissionQueueProjection {
     finally { this.mutations.delete(agent); }
   }
 
-  retainDispatch(agent: Agent, message: UserMessage, from?: number): void {
+  retainDispatch(agent: Agent, message: UserMessage, from?: number, beforeSteer = false): void {
     const rows = this.uncertain.get(agent) ?? new Map();
-    rows.set(message.id, { message, from });
+    rows.set(message.id, { message, from, beforeSteer });
     this.uncertain.set(agent, rows);
   }
 

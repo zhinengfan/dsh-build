@@ -91,10 +91,7 @@ mod tests {
             span.style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            matches!(
-                crate::theme::color_support(),
-                crate::theme::ColorSupport::Ansi16 | crate::theme::ColorSupport::Mono
-            )
+            crate::theme::color_support() == crate::theme::ColorSupport::Ansi16
         );
     }
 }

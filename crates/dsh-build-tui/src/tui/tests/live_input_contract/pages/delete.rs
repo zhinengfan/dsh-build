@@ -54,6 +54,39 @@ fn prepare(p: &mut Panel) -> String {
 }
 
 #[test]
+fn a_truncated_session_id_disarms_delete_even_when_there_is_no_local_work() {
+    let _locale = LocaleOverride::new(Some(Locale::Zh));
+    for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+        let mut p = Panel::new();
+        p.model.screen_mode = mode;
+        let request = prepare(&mut p);
+        response(&mut p, &request, FIRST, "ready", "");
+        p.keys(&[Right]);
+        p.width = 24;
+        p.height = 7;
+        let tiny = p.draw();
+        assert!(
+            tiny.contains("放大窗口") && !tiny.contains("确认永久删除"),
+            "{tiny}"
+        );
+        p.keys(&[Right, Enter, KeyCode::Tab, Enter]);
+        assert!(p.model.take_delete_action().is_none());
+        p.width = 44;
+        p.height = 24;
+        let expanded = p.draw();
+        assert!(
+            expanded.contains("▎[取消]") && expanded.replace(['│', '\n'], "").contains(FIRST),
+            "{expanded}"
+        );
+        p.keys(&[Esc]);
+        assert_eq!(
+            p.model.take_delete_decision(),
+            Some((FIRST.into(), DeleteDecision::Cancel))
+        );
+    }
+}
+
+#[test]
 fn permanent_delete_freezes_the_detail_and_does_not_rearm_after_submission() {
     let _locale = LocaleOverride::new(Some(Locale::Zh));
     for width in [44, 80] {

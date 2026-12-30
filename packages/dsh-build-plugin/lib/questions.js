@@ -168,7 +168,7 @@ export class QuestionBridge {
                 if (signal.aborted || !this.live.has(pending.binding.requestId))
                     return;
                 pending.event = requestControl('question', pending.binding, {
-                    questions: pending.questions.map(questionToDto), phase: 'blocking',
+                    questions: pending.questions.map(questionToDto), phase: pending.timed ? 'timed' : 'blocking',
                     ...('remainingMs' in frame ? { expiresAt: Date.now() + frame.remainingMs } : { held: true }),
                 });
                 this.push(pending.event);
@@ -286,10 +286,10 @@ export class QuestionBridge {
         }
         const records = new Map(active.map(record => [record.callId, record]));
         for (const live of this.live.values()) {
-            if (!live.binding.callId || live.review)
+            if (!live.binding.callId)
                 continue;
             const record = records.get(live.binding.callId);
-            if (live.timed && record?.state === 'continued') {
+            if (!live.review && live.timed && record?.state === 'continued') {
                 live.finish('timeout', undefined, new UserQuestionError('foreground wait ended', 'ASK_TIMED_OUT'));
             }
             else if (record)

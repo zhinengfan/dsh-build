@@ -181,7 +181,8 @@ test('ask(timeoutMs) observes the real host clock without holding it and cannot 
   const pending = ctx.userQuestions.ask({ agent, questions, timeoutMs: 50 });
   const action = answer();
   await assert.rejects(pending, { code: 'ASK_TIMED_OUT' });
-  assert.ok(events.some(event => typeof (event.payload as { expiresAt?: number }).expiresAt === 'number'));
+  const tick = events.find(event => typeof (event.payload as { expiresAt?: number }).expiresAt === 'number');
+  assert.partialDeepStrictEqual(tick?.payload, { phase: 'blocking' });
   assert.equal((events.at(-1)!.payload as { outcome: string }).outcome, 'expired');
   assert.equal(bridge.respond(action), false);
   assert.equal(bridge.repushPending(), 0);
@@ -338,6 +339,19 @@ test('teardown and interruption reject pending questions without inventing a sub
   await assert.rejects(timed, { code: 'ASK_ABORTED' });
   assert.equal(bridge.respond(action), false);
   assert.equal(bridge.pendingCount(), 0);
+});
+
+test('a live review remains a single request when its call is also in the question projection', async t => {
+  const { ctx, agent, bridge, card, logged } = await harness(t);
+  logged();
+  const pending = ctx.userQuestions.ask({ agent, questions: [{
+    id: 'review', question: 'Review?', detail: '# Plan',
+    options: [{ label: 'Revise' }, { label: 'Go' }],
+    intent: { kind: 'plan-review', approve: 'Go', callId },
+  }] });
+  assert.equal(bridge.repushPending(), 1);
+  assert.equal(bridge.respond({ ...identity(card()), ...owner, generation: 2, type: 'plan-review-decision', value: 'approve' }), true);
+  assert.deepEqual(await pending, { answers: [{ id: 'review', selected: ['Go'] }] });
 });
 
 test('a new plan revokes the old callback and stale decisions never approve it', async t => {

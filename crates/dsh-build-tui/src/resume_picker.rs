@@ -742,8 +742,23 @@ impl ResumePicker {
             || token("queryRevision") != Some(u64::from(self.query_revision))
             || token("scopeRevision") != Some(u64::from(self.scope_revision))
             || token("sourceFrameRevision") != Some(u64::from(self.search_from_frame))
-            || frame <= self.result_frame_revision
         {
+            return false;
+        }
+        if payload["followUpExpired"] == true {
+            if frame == 0
+                || frame != self.result_frame_revision
+                || self.search_status != Some(ResumeSearchStatus::Building)
+            {
+                return false;
+            }
+            self.more_focused = false;
+            self.search_status = Some(ResumeSearchStatus::Error(
+                tr(k::RESUME_SEARCH_EXPIRED).into(),
+            ));
+            return true;
+        }
+        if frame <= self.result_frame_revision {
             return false;
         }
         self.result_frame_revision = frame;

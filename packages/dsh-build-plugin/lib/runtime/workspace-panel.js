@@ -30,8 +30,11 @@ export async function openWorkspace(ctx, state, from) {
     panels.set(state, panel);
     const host = new WorkspaceHost(ctx, state, { sessionId: from?.sessionId });
     const review = await host.listWorkspaces();
-    if (!panel.ownsView() || state.inputStopped || (from && !ownsDetail(state, from)))
+    if (!panel.ownsView() || state.inputStopped || (from && !ownsDetail(state, from))) {
+        if (panels.get(state) === panel)
+            panels.delete(state);
         return;
+    }
     panel.review = review;
     panel.selectedId = review.actual.id;
     presentWorkspace(state, panel);
@@ -83,10 +86,13 @@ async function sessionDetail(ctx, state, action) {
         });
 }
 export async function runWorkspaceAction(ctx, config, state, logger, action) {
-    if (state.sideParent || !acceptsNativeAction(state, action) || state.inputStopped)
+    if (state.sideParent || !acceptsNativeAction(state, action))
         return;
-    if (action.type === 'resume-workspace')
-        return sessionDetail(ctx, state, action);
+    if (action.type === 'resume-workspace') {
+        if (!state.inputStopped)
+            await sessionDetail(ctx, state, action);
+        return;
+    }
     const panel = panels.get(state);
     const { scope, revision, rowId, snapshotId, values } = action;
     if (!panel?.ownsView() || !panel.review || snapshotId !== panel.snapshotId
@@ -98,15 +104,15 @@ export async function runWorkspaceAction(ctx, config, state, logger, action) {
         if (scopeRevision !== panel.scopeRevision)
             return;
         panels.delete(state);
-        if (panel.from && ownsDetail(state, panel.from)) {
+        if (!state.inputStopped && panel.from && ownsDetail(state, panel.from)) {
             await sessionDetail(ctx, state, { ...panel.from, scope: 'describe' });
         }
         return;
     }
     const selecting = rowId !== panel.selectedId;
-    if (scopeRevision !== panel.scopeRevision + Number(selecting)
-        || (selecting && (scope !== 'read' || !panel.review.choices.some(choice => choice.id === rowId))))
+    if (scopeRevision !== panel.scopeRevision + Number(selecting) || (selecting && scope !== 'read'))
         return;
+    const missing = selecting && !panel.review.choices.some(choice => choice.id === rowId);
     const before = panel.review.actual;
     const preview = panel.preview;
     panel.preview = undefined;
@@ -116,8 +122,13 @@ export async function runWorkspaceAction(ctx, config, state, logger, action) {
     const current = () => panel.ownsView() && panel.revision === revision && !state.inputStopped;
     const host = new WorkspaceHost(ctx, state, { current, sessionId: panel.from?.sessionId });
     const reply = (status, review, draft, canSave = false) => {
-        if (!current())
+        if (!panel.ownsView() || panel.revision !== revision)
             return;
+        if (state.inputStopped && scope !== 'save') {
+            status = scope === 'create' ? 'createFailed' : 'unavailable';
+            review = draft = undefined;
+            canSave = false;
+        }
         if (scope === 'read' && !review)
             panel.selectedId = before.id;
         if (review) {
@@ -128,6 +139,8 @@ export async function runWorkspaceAction(ctx, config, state, logger, action) {
         }
         publish(state, 'workspace_panel', { snapshotId, scope, scopeRevision, revision, status, ...review, draft, canSave });
     };
+    if (state.inputStopped || missing)
+        return reply(scope === 'create' ? 'createFailed' : 'unavailable');
     try {
         if (scope === 'read') {
             return reply('read', await host.listWorkspaces(rowId || undefined));

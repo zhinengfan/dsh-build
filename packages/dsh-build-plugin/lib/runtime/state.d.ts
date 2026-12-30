@@ -43,7 +43,7 @@ export interface ResumePickerWatch {
 }
 /** Process callbacks supplied by the composition root before chat entry. */
 export interface RuntimeCallbacks {
-    onAction(action: TuiAction): void;
+    onAction(action: TuiAction): boolean;
     modelDirectSwitch(name: string, effort: string | undefined): Promise<ModelSwitchOutcome>;
     effortCommand(arg: string | undefined): Promise<ModelSwitchOutcome>;
     thinkingCommand(mode: 'on' | 'off' | undefined): Promise<ThinkingCommandOutcome>;

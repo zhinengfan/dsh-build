@@ -21,6 +21,10 @@ interface Settlement {
   restoreText?: false;
 }
 
+type Admission =
+  | { finish: (result?: Settlement) => boolean; reason?: never }
+  | { finish?: never; reason: 'full' | 'retired' | 'pending' | 'stale' };
+
 interface Cursor {
   pending?: number;
   settled: number;
@@ -55,13 +59,13 @@ export class SubmissionLedger {
     if (this.attempts.size < 512) return true;
     for (const [old, cursor] of this.attempts) {
       const at = sequence(old);
-      if (at === undefined || cursor.pending || cursor.parent || cursor.check
+      if (at === undefined || (n !== undefined && at >= n) || cursor.pending || cursor.parent || cursor.check
         || cursor.result?.acceptance === 'unknown' || cursor.result?.retainedImages
         || cursor.result?.canSendText || cursor.result?.acceptance === 'not-accepted' && cursor.side
         || this.deferred.has(old)) continue;
       this.retiredThrough = Math.max(this.retiredThrough, at);
       this.attempts.delete(old);
-      return n === undefined || n > this.retiredThrough;
+      return true;
     }
     return false;
   }
@@ -135,20 +139,31 @@ export class SubmissionLedger {
 
   /** Bind the parent's pending slot before dispatch. Only this attempt may
    * claim the child slot, and only its final receipt settles both entries. */
-  linkParent(id: string, attempt: number, finish: (result?: Settlement) => void): boolean {
+  linkParent(id: string, attempt: number, finish: (result?: Settlement) => void) {
     const cursor = this.attempts.get(id) ?? { settled: 0 };
-    if (cursor.parent || !this.canBegin(id, attempt) || !this.reserve(id)) return false;
-    cursor.parent = { attempt, finish };
+    if (cursor.parent || !this.canBegin(id, attempt) || !this.reserve(id)) return;
+    const link = cursor.parent = { attempt, finish };
     this.attempts.set(id, cursor);
-    return true;
+    return () => {
+      if (cursor.parent !== link || cursor.pending) return false;
+      delete cursor.parent;
+      if (!cursor.settled) this.attempts.delete(id);
+      return true;
+    };
   }
 
-  begin(id: string, attempt: number): ((result?: Settlement) => boolean) | undefined {
-    if (!this.canBegin(id, attempt) || !this.reserve(id)) return;
+  begin(id: string, attempt: number): Admission {
+    if (!this.canBegin(id, attempt)) {
+      const cursor = this.attempts.get(id);
+      if (cursor?.pending) return { reason: 'pending' };
+      if (!cursor && (sequence(id) ?? Infinity) <= this.retiredThrough) return { reason: 'retired' };
+      return { reason: 'stale' };
+    }
+    if (!this.reserve(id)) return { reason: 'full' };
     const cursor = this.attempts.get(id) ?? { settled: 0 };
     cursor.pending = attempt;
     this.attempts.set(id, cursor);
-    return result => {
+    const finish = (result?: Settlement) => {
       if (cursor.pending !== attempt) return false;
       cursor.settled = attempt;
       cursor.result = result;
@@ -159,6 +174,7 @@ export class SubmissionLedger {
       parent?.finish(result);
       return true;
     };
+    return { finish };
   }
 }
 
@@ -175,14 +191,14 @@ export function claimSubmission(
   if (!entry || submissionId === undefined || attempt === undefined) return;
   if (action.origin && (action.origin.sessionId !== entry.sessionId
     || action.origin.instance !== entry.instance)) return;
-  const finish = entry.submissions.begin(submissionId, attempt);
+  const { finish, reason } = entry.submissions.begin(submissionId, attempt);
   if (!finish) {
     const cursor = entry.submissions.lookup(submissionId);
     const pending = cursor?.pending;
     if (pending && attempt > pending && Number.isSafeInteger(attempt)) {
       status(state, entry, submissionId, attempt, { acceptance: 'pending', pendingAttempt: pending });
-    } else if (!cursor && Number.isSafeInteger(attempt) && attempt > 0) {
-      status(state, entry, submissionId, attempt, { acceptance: 'unknown' });
+    } else if ((reason === 'full' || reason === 'retired') && Number.isSafeInteger(attempt) && attempt > 0) {
+      status(state, entry, submissionId, attempt, { acceptance: 'not-accepted' });
     }
     return;
   }
@@ -312,7 +328,7 @@ export function checkSubmission(
   if (!cursor && action.type === 'submission-check') {
     // Rust retained a draft but this entry lost the association. Reserve
     // its ID so a late duplicate cannot turn the lookup into a second write.
-    owner.submissions.begin(submissionId, attempt)?.({ acceptance: 'unknown' });
+    owner.submissions.begin(submissionId, attempt).finish?.({ acceptance: 'unknown' });
   }
   if (cursor?.pending === attempt) {
     if (action.type === 'submission-cancel' && !cursor.preparation?.opening && cursor.preparation?.cancel()) return;

@@ -256,7 +256,7 @@ test('预设面板与提交都遵守宿主 blank、运行态和两条输入队�
     assert.deepEqual(selected, locked ? [] : ['fixture']);
     if (locked) continue;
     selected.length = 0;
-    const pending = windowOf(h.state)!.submissions.begin('image-loading', 1)!;
+    const pending = windowOf(h.state)!.submissions.begin('image-loading', 1).finish!;
     apply();
     await windowOf(h.state)!.submitLane.whenIdle();
     assert.deepEqual(selected, [], 'unsettled work keeps the original preset context');

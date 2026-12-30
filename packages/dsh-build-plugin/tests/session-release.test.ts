@@ -3,6 +3,7 @@ import { test, type TestContext } from 'node:test';
 import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { SessionId, type Session } from '@deepseek-ai/dsh-session';
+import { composeRuntimeCallbacks } from '../src/index.js';
 import { bindSessionRelease } from '../src/runtime/session-release.js';
 import { ensureLiveEntry } from '../src/runtime/live-entry.js';
 import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
@@ -88,6 +89,40 @@ test('one stop fan-out joins duplicate notifications, ignores foreign sessions a
   }
   assert.equal(calls.length, 8);
   assert.equal(events.some(e => (e.payload as { deleted?: boolean }).deleted), false);
+});
+
+test('only the matching root can quit during release, and released exit arguments settle as refused', async t => {
+  const { ctx, state, active, events, stop, origin } = harness(t);
+  const stopped = stop('main');
+  assert.equal(state.releases?.has(active.handle), true);
+  assert.equal(acceptsNativeAction(state, { type: 'quit', origin }), true);
+  assert.equal(acceptsNativeAction(state, { type: 'quit', origin: { ...origin, instance: 'old' } }), false);
+  assert.equal(acceptsNativeAction(state, { type: 'submit', origin, submissionId: 'q', attempt: 1, text: 'old' }), false);
+  await stopped;
+  const callbacks = composeRuntimeCallbacks(ctx, { batchDelayMs: 0 }, state, {} as Logger);
+  for (const line of ['/quit foo', '/exit\tbar']) {
+    assert.ok(callbacks.onAction({ type: 'command-submit', origin, line, submissionId: line, attempt: 1 }));
+    assert.equal(events.at(-1)?.kind, 'submission-receipt');
+    assert.partialDeepStrictEqual(events.at(-1)?.payload, {
+      submissionId: line, instance: active.instance, attempt: 1, acceptance: 'not-accepted',
+    });
+    assert.equal(state.disposed, false);
+  }
+  assert.equal(acceptsNativeAction(state, { type: 'command-submit', origin, line: '/quit-later' }), false);
+});
+
+test('a stopped source still owns its published window while rollback leaves it unbound', async t => {
+  const { events, state, stop, add, origin, active } = harness(t);
+  add('other');
+  state.activeSessionId = null;
+  await stop('other');
+  assert.equal(state.releasedWindow, undefined);
+  await stop(active.sessionId);
+  assert.deepEqual(state.releasedWindow, { ...origin, deleted: false });
+  const release = events.find(e => e.kind === 'session_released' && e.sessionId === active.sessionId);
+  assert.partialDeepStrictEqual(release?.payload, { instance: active.instance, deleted: false });
+  assert.ok((release?.payload as { notice?: string }).notice?.includes(active.sessionId));
+  assert.equal(liveTableOf(state).size, 0);
 });
 
 test('a host deadline leaves the current window read-only until a separate deletion notice names it', async t => {

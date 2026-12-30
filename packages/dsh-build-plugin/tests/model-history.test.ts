@@ -323,6 +323,22 @@ test('PTC redacts both the binding failure and its matching wrapper, preserving 
   }
 });
 
+test('an unmapped error code cannot bypass a recognized history access refusal', () => {
+  for (const tools of [undefined, new ToolPresenter(undefined, undefined)]) {
+    const projector = new PresentationProjector();
+    const rows = projector.fold([
+      event(1, 'tool/call', { name: 'session_event_read', callId: 'read', arguments: '{}' }),
+      event(2, 'tool/result', {
+        message: { toolCallId: 'read', isError: true,
+          content: [{ type: 'text', text: 'Error: session target is outside the caller workspace' }] },
+        error: { name: 'ToolError', code: 'WRAPPED_ERROR' },
+      }),
+    ], tools);
+    assert.match(JSON.stringify(rows.at(-1)), /目标会话不可用/);
+    assert.doesNotMatch(JSON.stringify(rows.at(-1)), /outside|WRAPPED_ERROR/);
+  }
+});
+
 test('a detached error can identify the history service by code alone, never by matching unrelated text', () => {
   const message = { toolCallId: 'unknown', isError: true, content: [{ type: 'text', text: 'Error: session was not found' }] };
   for (const tools of [undefined, new ToolPresenter(undefined, undefined)]) {

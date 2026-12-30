@@ -138,6 +138,10 @@ function matches(actual: WorkspaceRecord, paths: readonly string[]): boolean {
     && actual.directories.every((dir, i) => dir.path === paths[i]);
 }
 
+function readable({ unavailableReason }: WorkspaceRecord): boolean {
+  return !unavailableReason || unavailableReason === 'readonly' || unavailableReason === 'pending';
+}
+
 function sameSnapshot(actual: WorkspaceRecord, before: WorkspaceRecord): boolean {
   return actual.id === before.id && actual.environmentId === before.environmentId
     && actual.revision === before.revision && matches(actual, before.directories.map(dir => dir.path));
@@ -284,7 +288,7 @@ export class WorkspaceHost {
   mainDirectory(id: string): string {
     const workspace = this.read(id);
     const main = workspace.directories[0]?.path;
-    if (!main || workspace.unavailableReason) throw new Error(t('fork.workspace_changed'));
+    if (!main || !readable(workspace)) throw new Error(t('fork.workspace_changed'));
     return main;
   }
 
@@ -293,7 +297,7 @@ export class WorkspaceHost {
     const registry = this.ctx.get('workspaceRegistry');
     const before = this.read(workspaceId);
     const main = before.directories[0]?.path;
-    if (!registry || !this.options.create || !main || before.unavailableReason
+    if (!registry || !this.options.create || !main || !readable(before)
       || (await inspect(main)).state !== 'available' || !sameSnapshot(this.read(workspaceId), before)
       || this.state.disposed || this.options.current?.() === false) {
       throw new Error('Workspace main directory unavailable or changed');
@@ -315,7 +319,7 @@ export class WorkspaceHost {
       const after = this.read(workspaceId);
       if (owner?.id !== workspaceId || owner.defaultEnvironmentId !== before.environmentId
         || !after.affectedSessionIds.includes(session.id) || after.environmentId !== before.environmentId
-        || after.unavailableReason || !matches(after, before.directories.map(dir => dir.path))
+        || !readable(after) || !matches(after, before.directories.map(dir => dir.path))
         || this.state.disposed || this.options.current?.() === false) {
         throw new Error('Workspace attachment unverified');
       }

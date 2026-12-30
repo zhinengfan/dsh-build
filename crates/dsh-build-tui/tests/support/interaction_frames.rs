@@ -532,11 +532,6 @@ fn plan_review_replacement_keeps_parked_feedback_read_only_until_explicit_insert
     chat.settle_plan("old", "replaced");
     chat.review("new");
     chat.frame(
-        "plan-saved-parked",
-        &["计划评审已暂放", "上份反馈已保留，打开新方案可取回"],
-    );
-    chat.press(KeyCode::Tab);
-    chat.frame(
         "plan-replaced",
         &["方案 new", "p 查看上份反馈", "▎ 阅读原文"],
     );

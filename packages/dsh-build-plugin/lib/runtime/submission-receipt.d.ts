@@ -16,6 +16,13 @@ interface Settlement {
     restore?: false;
     restoreText?: false;
 }
+type Admission = {
+    finish: (result?: Settlement) => boolean;
+    reason?: never;
+} | {
+    finish?: never;
+    reason: 'full' | 'retired' | 'pending' | 'stale';
+};
 interface Cursor {
     pending?: number;
     settled: number;
@@ -61,8 +68,8 @@ export declare class SubmissionLedger {
     bindSide(id: string, attempt: number, opening: string, entry?: EntryAddress): boolean;
     /** Bind the parent's pending slot before dispatch. Only this attempt may
      * claim the child slot, and only its final receipt settles both entries. */
-    linkParent(id: string, attempt: number, finish: (result?: Settlement) => void): boolean;
-    begin(id: string, attempt: number): ((result?: Settlement) => boolean) | undefined;
+    linkParent(id: string, attempt: number, finish: (result?: Settlement) => void): (() => boolean) | undefined;
+    begin(id: string, attempt: number): Admission;
 }
 /** The host outcome belongs to the source entry even if the recipient is
  * another pane. Visibility controls delivery of the receipt only. */

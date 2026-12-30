@@ -11,6 +11,7 @@ import { SCOPE_LABELS, type ConfigStore, type ScopeId } from '../config/scopes.j
 import { advanceBaseline, bindSettingsDestination, commitSettings, isSettingsConflict, settingsSurfaceToken, type FieldChange,
   type SettingsPatch, type SettingsSettlement, type UnverifiedWrite } from '../config/settings-commit.js';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { pushConfigSettlement, refreshConfigSurface } from '../pickers.js';
 import type { RuntimeState } from '../runtime/state.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
@@ -194,10 +195,10 @@ export function handleConfigSave(ctx: Context, state: RuntimeState, action: Extr
     const results = extra ? [...failures, extra] : failures;
     const scopes = Object.keys(saved).filter((scope): scope is ScopeId => SAVE_ORDER.some(id => id === scope));
     const success = scopes.map(scope => SCOPE_LABELS[scope]).join(' · ');
-    const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
+    const describe = (error: unknown) => diagnosticText(error instanceof Error ? error.message : String(error));
     const shortReason = (error: unknown) => {
       if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
-        return error.code;
+        return diagnosticText(error.code);
       }
       return describe(error);
     };

@@ -1,4 +1,4 @@
-import type { JobEvent, JobId, JobView } from '@deepseek-ai/dsh-jobs';
+import type { JobEvent, JobView } from '@deepseek-ai/dsh-jobs';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import { type PresentationEvent } from '../types.js';
 import type { JobsSurface } from './work-surfaces.js';
@@ -19,7 +19,7 @@ export declare class JobOutput {
     private readonly pending;
     private reader?;
     private lastWindow;
-    constructor(registry: JobsSurface, caller: SessionId, generation: number, current: (id: JobId) => JobView | undefined, throttle: () => number, push: (event: PresentationEvent) => void, warn?: ((message: string) => void) | undefined);
+    constructor(registry: JobsSurface, caller: SessionId, generation: number, current: (key: string) => JobView | undefined, throttle: () => number, push: (event: PresentationEvent) => void, warn?: ((message: string) => void) | undefined);
     /** Initial list and off→on both skip bytes written before notices were enabled. */
     reconcile(rows: Iterable<JobView>): void;
     registered(job: JobView, promoted: boolean): void;
@@ -27,7 +27,7 @@ export declare class JobOutput {
     settled(event: Settlement): void;
     follow(job: JobView, requestId: string): void;
     close(requestId?: string): void;
-    remove(id: JobId): void;
+    remove(key: string): void;
     dispose(): void;
     private scheduleRead;
     private readDetail;

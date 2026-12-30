@@ -158,10 +158,10 @@ export function ensureLiveEntry(state, handle) {
         return existing;
     if (existing !== undefined) {
         const failures = disposeEntrySurfaces(existing, { clear: true });
+        dropLiveEntry(state, existing);
         if (failures.length > 0) {
             throw new Error(`live entry replacement cleanup failed: ${failures.join('; ')}`);
         }
-        dropLiveEntry(state, existing);
     }
     // A failed disposal may retain its watermark until another handle binds.
     clearSessionWatermark(state, sessionId);

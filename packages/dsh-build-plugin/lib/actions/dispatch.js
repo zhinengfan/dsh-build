@@ -4,6 +4,7 @@ import { handleQueueRowAction, handleQueueBulkAction, handleCancelAction } from 
 import { handlePickerAction, handleAgentPresetAction } from './pickers.js';
 import { handleForkAction, handleResumeOrRewindAction } from './session.js';
 import { handleModelPickerAction } from './model.js';
+import { t } from '../i18n.js';
 import { requestQuit } from '../pickers.js';
 import { showReleasedWindow } from '../runtime/session-release.js';
 import { switchIntoSession } from '../runtime/session-transition.js';
@@ -15,7 +16,8 @@ export function dispatchAction(ctx, config, state, logger, action, agent) {
         // There is no command registry owner left. Only navigation and process
         // exit remain available, and no command is handed to another driver.
         const line = action.line.trim();
-        if (line === '/quit' || line === '/exit') {
+        let accepted = true;
+        if ((line === '/quit' || line === '/exit') && !action.files?.length && !action.images?.length) {
             requestQuit(ctx, state, logger, action.values);
         }
         else if (line === '/resume' || line === '/sessions') {
@@ -25,11 +27,14 @@ export function dispatchAction(ctx, config, state, logger, action, agent) {
             void switchIntoSession(ctx, config, state, logger, undefined, undefined, action.values);
         }
         else
-            return;
+            accepted = false;
         if (action.submissionId)
             pushControlNew(state, {
                 seq: RESYNC_CONTROL_SEQ, kind: 'submission-receipt', control: true,
-                payload: { submissionId: action.submissionId, attempt: action.attempt ?? 1, instance: state.releasedWindow.instance, acceptance: 'accepted' },
+                payload: {
+                    submissionId: action.submissionId, attempt: action.attempt ?? 1, instance: state.releasedWindow.instance,
+                    ...(accepted ? { acceptance: 'accepted' } : { acceptance: 'not-accepted', reason: t('resume.exit_only') }),
+                },
             });
         return;
     }

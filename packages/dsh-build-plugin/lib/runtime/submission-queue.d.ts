@@ -58,10 +58,11 @@ export declare class SubmissionQueueProjection {
     changing(agent: Agent): boolean;
     /** Fold the synchronous discard/insert pair before publishing a snapshot. */
     mutate<T>(agent: Agent, work: () => T): T;
-    retainDispatch(agent: Agent, message: UserMessage, from?: number): void;
+    retainDispatch(agent: Agent, message: UserMessage, from?: number, beforeSteer?: boolean): void;
     uncertainDispatch(agent: Agent, id: string): {
         message: UserMessage;
         from?: number;
+        beforeSteer: boolean;
     } | undefined;
     uncertainIds(agent: Agent): string[];
     settledDispatch(agent: Agent, id: string): void;

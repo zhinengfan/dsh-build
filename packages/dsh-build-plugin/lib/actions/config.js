@@ -6,6 +6,7 @@ import { describeProfile, profileOps, settingsFailure, verifyProfileEdit } from 
 import { SCOPE_LABELS } from '../config/scopes.js';
 import { advanceBaseline, bindSettingsDestination, commitSettings, isSettingsConflict, settingsSurfaceToken } from '../config/settings-commit.js';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { pushConfigSettlement, refreshConfigSurface } from '../pickers.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { bindDefaultPresetSave } from '../runtime/agent-preset.js';
@@ -177,10 +178,10 @@ export function handleConfigSave(ctx, state, action) {
         const results = extra ? [...failures, extra] : failures;
         const scopes = Object.keys(saved).filter((scope) => SAVE_ORDER.some(id => id === scope));
         const success = scopes.map(scope => SCOPE_LABELS[scope]).join(' · ');
-        const describe = (error) => error instanceof Error ? error.message : String(error);
+        const describe = (error) => diagnosticText(error instanceof Error ? error.message : String(error));
         const shortReason = (error) => {
             if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
-                return error.code;
+                return diagnosticText(error.code);
             }
             return describe(error);
         };

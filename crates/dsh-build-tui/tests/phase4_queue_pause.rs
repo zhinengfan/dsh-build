@@ -145,12 +145,7 @@ fn completion_and_repaired_interruption_do_not_signal_a_user_stop() {
             "prompt",
             false
         )])));
-        let payload = if reason.get("reason").is_some() {
-            reason
-        } else {
-            json!({ "turn": 1, "reason": reason })
-        };
-        model.apply(&ev(2, "turn", payload));
+        model.apply(&ev(2, "turn", json!({ "turn": 1, "reason": reason })));
         assert!(model.queue().pause().is_none());
     }
 }

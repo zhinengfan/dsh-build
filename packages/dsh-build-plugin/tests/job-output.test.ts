@@ -945,6 +945,28 @@ const details = (events: PresentationEvent[]) => events.filter(e => e.kind === '
   .map(e => e.payload as unknown as { requestId: string; fromTotal: number; toTotal: number; earliest: number;
     chunks: JobChunkLike[]; lossy: boolean; failed?: boolean });
 
+test('removing or settling an unowned job with the same ID leaves the owned reader and notice alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({
+    chunksByCall: [[], [{ at: 0, text: 'first' }], [{ at: 0, text: 'first' }]],
+    nexts: [0, 5, 5], losses: [false, false, false],
+  });
+  const bridge = makeBridge(host.registry, pushed, 100);
+  await bridge.start();
+  bridge.follow('bash-1', 'owned');
+  const shared = { ...host.registry.get('bash-1'), owner: undefined };
+  host.emit({ type: 'registered', job: shared });
+  host.setTotal(5);
+  host.emit({ type: 'output', id: 'bash-1', total: 5 });
+  host.emit({ type: 'settled', job: { ...shared, status: 'completed' } });
+  host.emit({ type: 'removed', job: shared });
+  t.mock.timers.tick(110);
+  assert.equal(jobOutputs(pushed).length, 1);
+  assert.deepEqual(details(pushed).map(row => [row.requestId, row.toTotal]), [['owned', 0], ['owned', 5]]);
+  bridge.dispose();
+});
+
 test('explicit reads remain available with notifications off, resume at absolute bytes and trim UTF-8 overlap', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pushed: PresentationEvent[] = [];

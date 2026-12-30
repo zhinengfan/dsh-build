@@ -111,6 +111,7 @@ impl SheetFrameLayout {
         top
     }
 
+    /// Returns whether the complete right-hand label fits beside the title.
     pub(crate) fn paint_page(
         &mut self,
         frame: &mut crate::terminal::Frame<'_>,
@@ -118,10 +119,10 @@ impl SheetFrameLayout {
         right: &str,
         footer: &str,
         danger: bool,
-    ) {
+    ) -> bool {
         use crate::{selection::shorten_middle, theme};
         if self.panel.is_empty() {
-            return;
+            return false;
         }
         self.paint_surface(frame);
         let border = if danger {
@@ -184,6 +185,7 @@ impl SheetFrameLayout {
             }
             frame.render_widget(Paragraph::new(footer).style(theme::panel_caption()), rect);
         }
+        right.is_empty() || (room >= 4 && UnicodeWidthStr::width(right) <= room)
     }
 
     fn paint_surface(&self, frame: &mut crate::terminal::Frame<'_>) {

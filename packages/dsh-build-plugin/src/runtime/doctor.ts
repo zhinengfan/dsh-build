@@ -216,11 +216,16 @@ export async function readDoctorReport({
   if (web === undefined) {
     add(text('网页搜索', 'Web search'), text('当前配置未启用', 'Unavailable in this profile'));
   } else {
-    const webSettings = ctx.get('settings')?.describe().find((row) => String(row.ns) === 'web');
+    let webSettings;
+    try {
+      webSettings = ctx.get('settings')?.describe({ redactSecrets: true }).find(row => String(row.ns) === 'web');
+    } catch {
+      webSettings = null;
+    }
     const explicit = identifier(record(webSettings?.value)?.searchProvider);
     const env = identifier(process.env.DSH_WEB_SEARCH_PROVIDER);
     const searchProviders = web.listProviders().search.map((row) => row.id);
-    const configured = explicit ?? env;
+    const configured = webSettings === null ? undefined : explicit ?? env;
     const unavailable = configured !== undefined && !searchProviders.includes(configured);
     const setting = { tone: unavailable ? 'warn' : 'ok' } as const;
     const configuredLabel = configured !== undefined && !unavailable
@@ -229,7 +234,9 @@ export async function readDoctorReport({
     const preferred = provider === 'deepseek-official' || provider === 'deepseek-account'
       ? 'deepseek-official'
       : provider === undefined ? undefined : 'deepseek-search-api';
-    if (explicit !== undefined) {
+    if (webSettings === null) {
+      add(text('网页搜索设置', 'Web search setting'), text('无法读取设置', 'Settings unavailable'), { tone: 'warn' });
+    } else if (explicit !== undefined) {
       const user = identifier(record(webSettings?.user)?.searchProvider);
       const source = user === undefined ? text('配置档', 'Profile') : text('用户设置', 'User settings');
       add(text('网页搜索设置', 'Web search setting'), `${configuredLabel} · ${source}`, setting);

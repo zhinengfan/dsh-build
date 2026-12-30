@@ -191,8 +191,8 @@ export class SideChats {
       const handle = side.handle;
       if (handle) {
         if (side.pane) {
-          side.pane.inputStopped = true;
           clearUnclaimedQueue(side.pane, { agent: handle.agent });
+          side.pane.inputStopped = true;
           await stopInlineShells(side.pane);
           await currentLiveEntryOf(side.pane)?.submitLane.whenIdle();
         }
@@ -401,7 +401,8 @@ export class SideChats {
   private childAction(pane: RuntimeState, action: TuiAction): TuiAction {
     const window = pane.deliveredWindow;
     if (!window || currentLiveEntryOf(pane)?.instance !== window.instance) throw new Error(t('submit.expired'));
-    return { ...action, origin: { ...window, pane: action.origin?.pane === 'member' ? 'member' : 'side' } };
+    const member = action.type === 'member-submit' || action.type === 'member-rename' || action.type === 'member-cancel';
+    return { ...action, origin: { ...window, pane: member ? 'member' : 'side' } };
   }
 
   interact(parent: Agent | null, action: TuiAction, address: NonNullable<TuiAction['sideWindow']>) {
@@ -462,8 +463,19 @@ export class SideChats {
     const owner = currentLiveEntryOf(this.state);
     if (!owner || (id !== undefined && (!id || attempt === undefined))) return;
     const operation = id && attempt !== undefined ? { submissionId: id, attempt } : undefined;
-    const finish = operation && owner.submissions.begin(operation.submissionId, operation.attempt);
+    const receiptKind = inner.type === 'shell-execute' ? 'shell-submit-rejected'
+      : (inner.type === 'command-submit' || inner.type === 'submit') && (inner.files?.length || inner.images?.length)
+        ? 'image-submit-rejected' : 'submission-receipt';
+    const admission = operation && owner.submissions.begin(operation.submissionId, operation.attempt);
+    const finish = admission?.finish;
     if (operation && !finish) {
+      if (admission?.reason === 'full' || admission?.reason === 'retired') {
+        const instance = side.pane?.deliveredWindow?.instance;
+        this.push(parent, 'side_receipt', {
+          ...operation, ...(instance ? { instance } : {}), accepted: false, receiptKind, reason: t('submit.expired'),
+        });
+        return;
+      }
       // Serialize the reply with a local command that may still be opening the drawer.
       side.lane = side.lane.then(() => {
         if (this.sides.get(parent) !== side) return;
@@ -494,30 +506,35 @@ export class SideChats {
       const child = pane && currentLiveEntryOf(pane);
       if (!child || !pane?.callbacks) throw new Error(t('side.unavailable'));
       const routed = this.childAction(pane, action);
-      if (operation && finish) {
-        if (!owner.submissions.bindSide(operation.submissionId, operation.attempt, side.opening, child)
-          || !child.submissions.linkParent(operation.submissionId, operation.attempt, finish)) {
-          throw new Error(t('submit.expired'));
-        }
-        owner.submissions.preparing(operation.submissionId, operation.attempt);
-        side.lastLocalReceipt = undefined;
+      if (!operation || !finish) {
+        pane.callbacks.onAction(routed);
+        return;
       }
-      delegated = true;
-      pane.callbacks.onAction(routed);
+      const { submissionId, attempt } = operation;
+      if (!owner.submissions.bindSide(submissionId, attempt, side.opening, child)) throw new Error(t('submit.expired'));
+      const unlink = child.submissions.linkParent(submissionId, attempt, finish);
+      if (!unlink) throw new Error(t('submit.expired'));
+      owner.submissions.preparing(submissionId, attempt);
+      side.lastLocalReceipt = undefined;
+      try {
+        if (!pane.callbacks.onAction(routed)) throw new Error(t('submit.expired'));
+        delegated = true;
+      } catch (error) {
+        // A synchronous claim already owns the result, even if a later callback threw.
+        delegated = !unlink();
+        throw error;
+      }
     };
     const copyNow = inner.type === 'command-submit' && address.child && side.pane?.callbacks && !side.pending
       && !inner.images?.length && !inner.files?.length && parseCommand(inner.line)?.name === 'copy';
-    const receiptKind = inner.type === 'shell-execute' ? 'shell-submit-rejected'
-      : (inner.type === 'command-submit' || inner.type === 'submit') && (inner.files?.length || inner.images?.length)
-        ? 'image-submit-rejected' : 'submission-receipt';
     const prefix = side.handle ? [] : parent.session.snapshotEvents();
     const admit = async () => {
       if (this.sides.get(parent) !== side) {
-        finish?.();
+        finish?.({ acceptance: 'not-accepted' });
         return;
       }
       const settleLocal = (result: Pick<LocalReceipt, 'accepted' | 'reason' | 'receiptKind'>) => {
-        if (!operation || !finish?.()) return;
+        if (!operation || !finish?.({ acceptance: result.accepted ? 'accepted' : 'not-accepted' })) return;
         const instance = side.pane?.deliveredWindow?.instance;
         side.lastLocalReceipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
         if (this.sides.get(parent) === side) this.push(parent, 'side_receipt', side.lastLocalReceipt);

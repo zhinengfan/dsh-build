@@ -2145,10 +2145,7 @@ mod batch1_visual_tests {
                 .style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            matches!(
-                ColorSupport::detect(),
-                ColorSupport::Ansi16 | ColorSupport::Mono
-            )
+            ColorSupport::detect() == ColorSupport::Ansi16
         );
         // Mono collapses every readable role to Gray, so adjacent body and
         // semantic spans may merge; only assert the distinct semantic color
@@ -2200,7 +2197,7 @@ mod batch1_visual_tests {
             code.style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            matches!(level, ColorSupport::Ansi16 | ColorSupport::Mono)
+            level == ColorSupport::Ansi16
         );
         assert!(code.style.add_modifier.contains(Modifier::BOLD));
         match level {
@@ -2249,11 +2246,11 @@ mod batch1_visual_tests {
             .find(|span| span.content.contains("transcript reasoning"))
             .expect("transcript thinking body");
         assert_eq!(span.style.fg, Some(p.thinking));
-        assert!(
+        assert_eq!(
             span.style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            "transcript thinking is muted with SGR DIM"
+            ColorSupport::detect() != ColorSupport::Mono
         );
     }
 
@@ -9530,13 +9527,15 @@ mod unified_design_contract_tests {
         terminal
             .draw(|frame| {
                 frame.buffer_mut()[(0, 0)].set_symbol("X");
-                render_settings_picker_overlay(frame, &mut model, frame.area());
+                let area = frame.area();
+                render_settings_picker_overlay(frame, &mut model, area);
+                crate::theme::adapt_buffer(frame.buffer_mut(), area);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let row = model.sheet.layout.row_rects[0];
         assert!(buffer[(row.x, row.y)].modifier.contains(Modifier::REVERSED));
-        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
         model.close_settings_picker();
         model.apply(
             &PresentationEvent::new(

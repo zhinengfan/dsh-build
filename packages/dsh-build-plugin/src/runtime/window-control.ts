@@ -19,11 +19,12 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
       || action.type === 'resume-apply' || action.type === 'resume-hover' || action.type === 'resume-search'
       || action.type === 'resume-load-all' || action.type === 'resume-close'
       || (action.type === 'resume-delete' && (action.scope === 'refresh' || action.scope === 'cancel'))
-      || (action.type === 'command-submit' && !action.images?.length && !action.files?.length
-        && /^\/(?:resume|sessions|new|clear|quit|exit)$/.test(action.line.trim()));
+      || (action.type === 'command-submit' && (/^\/(?:quit|exit)(?:[ \t\r\n]|$)/.test(action.line.trim())
+        || (!action.images?.length && !action.files?.length && /^\/(?:resume|sessions|new|clear)$/.test(action.line.trim()))));
   }
   if (!origin || !entry || !window || !entry.instance || entry.instance !== window.instance
-    || state.releases?.has(entry.handle) || state.sideParent?.releases?.has(entry.handle)
+    || (state.releases?.has(entry.handle) && (action.type !== 'quit' || !!sideWindow || !!state.sideParent))
+    || state.sideParent?.releases?.has(entry.handle)
     || origin.instance !== entry.instance || origin.sessionId !== entry.sessionId
     || origin.sessionId !== window.sessionId || origin.generation !== window.generation) return false;
   if (action.type === 'model-close' || action.type === 'model-pick-model' || action.type === 'model-apply') {

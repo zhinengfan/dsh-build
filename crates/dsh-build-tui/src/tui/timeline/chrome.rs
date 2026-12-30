@@ -587,7 +587,7 @@ impl TimelineModel {
                 HintOutcome::Neutral => (String::new(), p.text_primary, true),
             };
             let mut style = Style::default().fg(color);
-            if neutral {
+            if neutral && crate::theme::color_support() != crate::theme::ColorSupport::Mono {
                 style = style.add_modifier(Modifier::DIM);
             }
             Line::from(Span::styled(format!("{prefix}{text}"), style))

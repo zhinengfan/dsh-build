@@ -285,6 +285,24 @@ test('explicit new sessions re-read the selected main, wait for direct attachmen
   assert.equal(order.length, 5);
 });
 
+test('read-only environment resources still allow startup and a verified workspace attachment', async t => {
+  const { ctx, state, twin, store, other, writes } = await fixture(t);
+  store.get(twin.defaultEnvironmentId)!.resources = resources(other);
+  Reflect.deleteProperty(store, 'setResources');
+  const host = new WorkspaceHost(ctx, state, { create: async cwd => ({
+    agent: { id: 'child', session: { id: 'child', header: { id: 'child', cwd } } },
+    dispose: assert.fail,
+  }) as unknown as AgentHandle });
+  twin.attachSession = async id => { twin.sessionIds.push(id); };
+  assert.equal(host.mainDirectory(twin.id), other);
+  assert.equal((await host.createIn(twin.id)).agent.id, 'child');
+  assert.ok(twin.sessionIds.includes('child'));
+  assert.deepEqual(writes, []);
+  store.get(twin.defaultEnvironmentId)!.resources = [];
+  assert.throws(() => host.mainDirectory(twin.id));
+  await assert.rejects(host.createIn(twin.id), /unavailable/);
+});
+
 test('a changing main during creation disposes the unpublished handle before attachment', async t => {
   const { ctx, state, env, other, owner } = await fixture(t);
   let disposed = false;
@@ -338,6 +356,36 @@ test('a concurrent edit replaces the comparison, cannot implicitly confirm itsel
   assert.deepEqual(writes, []);
   await dispatch('save', 3, { previewRevision: 2 });
   assert.deepEqual(writes, [{ id: 'env-one', table: resources(main, other) }]);
+});
+
+test('a frozen workspace acknowledges each owned request and still accepts close', async t => {
+  const { ctx, state, dispatch, frames, writes, next } = await fixture(t);
+  await openWorkspace(ctx, state);
+  state.inputStopped = true;
+  let revision = 0;
+  for (const scope of ['read', 'stage', 'preview', 'save', 'create'] as const) {
+    await dispatch(scope, ++revision, { paths: next.map(d => d.path) });
+    assert.partialDeepStrictEqual(frames.at(-1), {
+      scope, revision, scopeRevision: 0, status: scope === 'create' ? 'createFailed' : 'unavailable',
+    });
+  }
+  await dispatch('close', ++revision);
+  state.inputStopped = false;
+  await dispatch('read', ++revision);
+  assert.equal(frames.length, 6);
+  assert.deepEqual(writes, []);
+});
+
+test('a missing workspace choice consumes its read scope without replacing the old selection or leaking the panel', async t => {
+  const { ctx, state, dispatch, frames, owner } = await fixture(t);
+  await openWorkspace(ctx, state);
+  await dispatch('read', 1, { scopeRevision: 1 }, { rowId: 'gone' });
+  assert.partialDeepStrictEqual(frames.at(-1), { scope: 'read', revision: 1, scopeRevision: 1, status: 'unavailable' });
+  await dispatch('read', 2, { scopeRevision: 1 });
+  assert.equal(frames.at(-1)?.actual.id, owner.id);
+  await dispatch('close', 3, { scopeRevision: 1 });
+  await dispatch('read', 4, { scopeRevision: 1 });
+  assert.equal(frames.length, 3);
 });
 
 test('late responses cannot replace a newer panel, restore a closed row or write after release', async t => {

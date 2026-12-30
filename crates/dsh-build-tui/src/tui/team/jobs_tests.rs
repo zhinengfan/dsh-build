@@ -346,6 +346,11 @@ fn only_current_owner_can_stop_and_no_cancel_is_inferred_from_a_request() {
 fn stop_failure_is_bound_to_the_selected_job_in_the_published_window() {
     let mut ws = Workspace::new(json!([job("one"), job("two")]));
     ws.press(KeyCode::Enter);
+    let mut pending = job("one");
+    pending["stopRequestedAt"] = json!(13000);
+    pending["status"] = json!("stopping");
+    ws.model.apply(&snapshot(2, json!([pending, job("two")])));
+    assert!(ws.press(KeyCode::Char('x')).is_empty());
     for (id, generation, visible) in [("two", 3, false), ("one", 5, false), ("one", 3, true)] {
         ws.team.apply(
             &control(

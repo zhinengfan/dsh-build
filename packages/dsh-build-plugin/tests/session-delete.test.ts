@@ -197,6 +197,36 @@ test('stop alone retains the list. Only exact deletion notifications remove rows
   assert.match(h.response().message, /已收到删除通知/);
 });
 
+test('release timeout retains RC2 and wrapped IDs for notifications and refresh without retrying deletion', async t => {
+  const h = await fixture(t);
+  const timeout = Object.assign(new WorkspaceSessionReleaseTimeoutError(root, [root, related], 913), {
+    remainingSessionIds: [root, fork],
+  });
+  h.registry.result = async () => {
+    await h.gone(related);
+    throw timeout;
+  };
+  await h.action('prepare');
+  await h.action('confirm');
+  assert.equal(h.response().status, 'timeout');
+  assert.match(h.response().message, /已收到删除通知.*related/);
+  assert.ok(h.response().message.includes(fork));
+  h.storage.ids = [root, twin];
+  await h.action('refresh');
+  assert.match(h.response().message, /刷新时仍在.*session-123/);
+  assert.ok(h.response().message.includes('刷新时未找到') && h.response().message.includes(fork));
+  assert.equal(h.response().status, 'timeout');
+  assert.deepEqual(h.calls, [[root]]);
+});
+
+test('an empty remaining set is not proof of partial deletion', async t => {
+  const h = await fixture(t);
+  h.registry.result = async () => { throw new WorkspaceSessionDeleteFailedError(root, [], new Error('busy')); };
+  await h.action('prepare');
+  await h.action('confirm');
+  assert.equal(h.response().status, 'failed');
+});
+
 test('whole-set remainingSessionIds are provisional. Notifications, failed reads and complete inventories stay distinct', async t => {
   const h = await fixture(t);
   h.registry.result = async () => {

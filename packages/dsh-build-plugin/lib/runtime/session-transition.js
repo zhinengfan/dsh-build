@@ -15,6 +15,8 @@ import { activeSessionOf, clearSessionWatermark, currentLiveEntryOf, liveTableOf
 import { teardown } from './teardown.js';
 import { inputLockSeq, pushControlNew } from './window-control.js';
 import { SessionCreationError } from './workspace.js';
+class SessionReleasing extends Error {
+}
 /**
  * 按已送达的窗口核对来源。日志在选择后可以继续增长，选择时的序号
  * 必须落在当前日志里，并覆盖所选回合。身份不匹配时先提示再返回 null。
@@ -407,6 +409,9 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 }
                 const existing = targetSessionId !== undefined ? liveTableOf(state).get(String(targetSessionId)) : undefined;
                 if (existing !== undefined && existing.handle !== null) {
+                    if (state.releases?.has(existing.handle)) {
+                        throw new SessionReleasing(t('resume.releasing', { id: existing.sessionId }));
+                    }
                     // 合同 6a：切回活会话 = 重绑现有句柄（不调 createOrResumeAgent/
                     // agents.resume —— live collision 会被宿主拒绝）。
                     liveTargetEntry = existing;
@@ -556,6 +561,9 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 }
                 if (liveTableOf(state).get(sourceEntry.sessionId) !== sourceEntry)
                     throw new Error('live source entry missing for rollback rebind');
+                // The stop listener owns the published source once the transition is idle.
+                if (state.releases?.has(sourceEntry.handle))
+                    return;
                 if (!await enterChat(ctx, config, state, logger, sourceEntry.handle, true, { sessionSwitch: true, restoreSettings: sourceEntry.configStore ?? undefined })) {
                     throw new Error('live source window could not be restored');
                 }
@@ -596,7 +604,7 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
         else if (outcome.status === 'rolled-back') {
             logTransitionRollback(logger, outcome, branch?.entry ?? 'in-process switch');
             const { error } = outcome;
-            const message = error instanceof SessionCreationError ? error.message
+            const message = error instanceof SessionCreationError || error instanceof SessionReleasing ? error.message
                 : createdId ? new SessionCreationError(ctx, createdId, error).message
                     : error instanceof ForkRefused ? error.message
                         : targetSessionId ? `${t('resume.rolled_back')} (${targetSessionId})`

@@ -288,7 +288,7 @@ export function submitTextViaLane(
       // An explicit queue cancellation discards the pending copy, while a
       // liveness drop restores it only on the still-bound source surface.
       const cancelled = live();
-      receipt(t(source && cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
+      receipt(t(cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
       showQueue();
     },
     {
@@ -331,8 +331,8 @@ export function queueItemViewText(state: RuntimeState, itemId: string, revision?
   if (!agent) return;
   const original = projectionFor(state).uncertainDispatch(agent, itemId);
   if (!original) return;
-  // Only inspect evidence since the second handoff. Its canceled removal
-  // and the original insertion are both older, even though IDs match.
+  // The boundary belongs to the last attempted operation (remove or steer).
+  // The original insertion is older, even though the ID is the same.
   const result = original.from === undefined ? undefined : deliveryEvidence(agent, itemId, original.from);
   if (result) {
     projectionFor(state).settledDispatch(agent, itemId);
@@ -341,7 +341,7 @@ export function queueItemViewText(state: RuntimeState, itemId: string, revision?
     return;
   }
   const parts = messageTextParts(original.message);
-  return [...parts.texts, t('queue.check_unknown'), itemId].join('\n');
+  return [...parts.texts, t(original.beforeSteer ? 'queue.steer_not_called' : 'queue.check_unknown'), itemId].join('\n');
 }
 
 export function viewQueueItem(state: RuntimeState, itemId: string, revision?: number): boolean {
@@ -429,6 +429,7 @@ export type QueueDispatchResult =
        * - `lost`: an observed-clean window allowed a write-back, which failed.
        */
       outcome: 'restored' | 'discarded' | 'uncertain' | 'lost';
+      beforeSteer?: true;
       cause: string;
       /** A restored row does not itself wake an idle Agent. */
       idleRestored?: boolean;
@@ -546,14 +547,14 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
   const followingId = messageId(queued[index + 1]);
   const current = () => deliveryAllowed(state, token) && currentLiveEntryOf(state)?.handle.agent === agent;
 
-  const restore = (cause: string): QueueDispatchResult => {
+  const restore = (cause: string, from: number | undefined, beforeSteer = false): QueueDispatchResult => {
     if (current() && restoreRemovedPrompt(inbox, message, index, previousId, followingId)) {
       const target = pendingLocation(inbox, itemId);
       if (target) noteQueueLanding(state, itemId, target, message, prior);
       return failedRestored(cause, agent);
     }
-    projection.retainDispatch(agent, message);
-    return { status: 'failed', outcome: 'lost', cause };
+    projection.retainDispatch(agent, message, from, beforeSteer);
+    return { status: 'failed', outcome: 'lost', cause, ...(beforeSteer ? { beforeSteer } : {}) };
   };
 
   try {
@@ -575,7 +576,7 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
       if (!current() || !entry.submitLane.canSteer(agent)
         || entry.submitLane.stopEpoch(agent) !== admitted.stopEpoch
         || entry.submitLane.admission(agent).turn !== admitted.turn) {
-        return restore(t('submit.steer_expired'));
+        return restore(t('submit.steer_expired'), removal.before, true);
       }
 
       const probe = observeSubmissionAcceptance(agent, itemId);
@@ -602,7 +603,7 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
         }
         return { status: 'sent', mode: probe.location === 'next-turn' ? 'followup' : 'steer' };
       }
-      if (acceptance === 'not-accepted') return restore(cause!);
+      if (acceptance === 'not-accepted') return restore(cause!, probe.before);
       projection.retainDispatch(agent, message, probe.before);
       return { status: 'failed', outcome: 'uncertain', cause: cause ?? '' };
     });

@@ -91,6 +91,61 @@ fn workspace_live_tab_and_close_reject_stale_scope_window_and_wrong_target() {
 }
 
 #[test]
+fn workspace_can_escape_a_missing_reply_without_discarding_a_dirty_draft() {
+    use crate::shortcuts::PageCommand;
+    for reason in ["readonly", "pending", "environment"] {
+        let mut p = Panel::new();
+        let mut frame = snapshot();
+        frame["actual"]["unavailableReason"] = json!(reason);
+        apply(&mut p, frame);
+        let panel = p.model.sheet.workspace.as_mut().unwrap();
+        assert!(!panel.commands().contains(&PageCommand::Add));
+        if reason == "environment" {
+            assert!(!panel.commands().contains(&PageCommand::CreateInWorkspace));
+            continue;
+        }
+        panel.invoke(PageCommand::CreateInWorkspace);
+        action(&mut p, "create");
+        p.draw();
+        p.keys(&[Esc]);
+        action(&mut p, "close");
+        assert!(p.model.sheet.workspace.is_none());
+    }
+
+    let mut p = Panel::new();
+    apply(&mut p, snapshot());
+    p.draw();
+    p.keys(&[Down, Char('p'), Char('v')]);
+    action(&mut p, "preview");
+    p.keys(&[Esc, Esc]);
+    let panel = p.model.sheet.workspace.as_ref().unwrap();
+    assert!(!panel.busy());
+    assert_eq!(panel.page, WorkspacePage::Discard);
+    assert!(panel.changed());
+    p.keys(&[Right, Enter]);
+    action(&mut p, "close");
+}
+
+#[test]
+fn workspace_unavailable_ends_the_matching_read_and_can_close_at_the_new_scope() {
+    let mut p = Panel::new();
+    apply(&mut p, snapshot());
+    p.draw();
+    p.keys(&[KeyCode::Tab]);
+    action(&mut p, "read");
+    apply(
+        &mut p,
+        json!({"scope":"read","status":"unavailable","snapshotId":6,
+        "revision":1,"scopeRevision":1}),
+    );
+    let panel = p.model.sheet.workspace.as_ref().unwrap();
+    assert!(!panel.busy());
+    assert_eq!(panel.actual.id, "ws-a");
+    p.keys(&[Esc]);
+    assert_eq!(action(&mut p, "close").values.unwrap()["scopeRevision"], 1);
+}
+
+#[test]
 fn workspace_save_requires_review_and_keeps_both_values_after_rejection() {
     let _locale = LocaleOverride::new(Some(Locale::Zh));
     let mut p = Panel::new();

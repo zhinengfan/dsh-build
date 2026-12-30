@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import z from '@deepseek-ai/schemastery';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 export function settingsFailure(error) {
     const facts = error && typeof error === 'object' ? error : {};
     const code = typeof facts.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(facts.code) ? facts.code : '';
@@ -9,7 +10,8 @@ export function settingsFailure(error) {
         || /\bread[- ]only\b|\bpermission denied\b|\bwrite (?:denied|forbidden)\b|^Config field .* is not volatile$|^Configuration for .* is overridden by a home patch or command-line overlay$/i.test(message);
     const missing = /^No configurable plugin entry |^Plugin entry .* (?:has no volatile fields|is no longer configurable)$|^Configuration (?:entry is no longer available|plugin is no longer active)$/.test(message);
     // Do not display stack traces, document excerpts or unbounded error objects.
-    const detail = message.split(/[\r\n]/, 1)[0]?.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+    const firstLine = message.split(/[\r\n]/, 1)[0] ?? '';
+    const detail = diagnosticText(firstLine).slice(0, 200);
     return {
         code,
         access: denied ? 'denied' : missing ? 'missing' : 'unknown',

@@ -1639,6 +1639,41 @@ fn enter_on_more_and_ctrl_n_consume_one_page_and_f5_starts_a_new_query_lifetime(
 }
 
 #[test]
+fn expired_follow_up_keeps_hits_and_only_ends_the_matching_wait() {
+    let mut model = model_with_hits();
+    let action = handle_resume_picker_key(&ctrl(KeyCode::Char('n')), &mut model)
+        .pop()
+        .unwrap();
+    let scope = action.search_scope.unwrap();
+    let mut reply = json!({
+        "query": action.query, "snapshotId": action.snapshot_id, "revision": action.revision,
+        "queryRevision": scope.query_revision, "scopeRevision": scope.scope_revision,
+        "sourceFrameRevision": scope.source_frame_revision, "followUpExpired": true,
+        "resultFrameRevision": scope.result_frame_revision.unwrap() + 1,
+    });
+    model.apply(&control(kind::RESUME_SEARCH_RESULTS, reply.clone()));
+    assert!(render_at(&mut model, 80, 24).text().contains("正在检索"));
+    reply["resultFrameRevision"] = json!(scope.result_frame_revision);
+    model.apply(&control(kind::RESUME_SEARCH_RESULTS, reply.clone()));
+    let frame = render_at(&mut model, 80, 24).text();
+    assert!(
+        !frame.contains("正在检索") && frame.contains("续查已过期"),
+        "{frame}"
+    );
+    assert_eq!(
+        model
+            .resume_picker()
+            .unwrap()
+            .selected_session_id()
+            .as_deref(),
+        Some("s-body")
+    );
+    handle_resume_picker_key(&key(KeyCode::F(5)), &mut model);
+    model.apply(&control(kind::RESUME_SEARCH_RESULTS, reply));
+    assert!(render_at(&mut model, 80, 24).text().contains("正在检索"));
+}
+
+#[test]
 fn only_a_visible_unchanged_picker_may_consume_a_due_recheck() {
     let mut model = model_with_hits();
     let mut data = wire_fixture();

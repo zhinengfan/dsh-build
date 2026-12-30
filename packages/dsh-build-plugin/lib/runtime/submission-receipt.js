@@ -30,14 +30,14 @@ export class SubmissionLedger {
             return true;
         for (const [old, cursor] of this.attempts) {
             const at = sequence(old);
-            if (at === undefined || cursor.pending || cursor.parent || cursor.check
+            if (at === undefined || (n !== undefined && at >= n) || cursor.pending || cursor.parent || cursor.check
                 || cursor.result?.acceptance === 'unknown' || cursor.result?.retainedImages
                 || cursor.result?.canSendText || cursor.result?.acceptance === 'not-accepted' && cursor.side
                 || this.deferred.has(old))
                 continue;
             this.retiredThrough = Math.max(this.retiredThrough, at);
             this.attempts.delete(old);
-            return n === undefined || n > this.retiredThrough;
+            return true;
         }
         return false;
     }
@@ -114,18 +114,33 @@ export class SubmissionLedger {
     linkParent(id, attempt, finish) {
         const cursor = this.attempts.get(id) ?? { settled: 0 };
         if (cursor.parent || !this.canBegin(id, attempt) || !this.reserve(id))
-            return false;
-        cursor.parent = { attempt, finish };
+            return;
+        const link = cursor.parent = { attempt, finish };
         this.attempts.set(id, cursor);
-        return true;
+        return () => {
+            if (cursor.parent !== link || cursor.pending)
+                return false;
+            delete cursor.parent;
+            if (!cursor.settled)
+                this.attempts.delete(id);
+            return true;
+        };
     }
     begin(id, attempt) {
-        if (!this.canBegin(id, attempt) || !this.reserve(id))
-            return;
+        if (!this.canBegin(id, attempt)) {
+            const cursor = this.attempts.get(id);
+            if (cursor?.pending)
+                return { reason: 'pending' };
+            if (!cursor && (sequence(id) ?? Infinity) <= this.retiredThrough)
+                return { reason: 'retired' };
+            return { reason: 'stale' };
+        }
+        if (!this.reserve(id))
+            return { reason: 'full' };
         const cursor = this.attempts.get(id) ?? { settled: 0 };
         cursor.pending = attempt;
         this.attempts.set(id, cursor);
-        return result => {
+        const finish = (result) => {
             if (cursor.pending !== attempt)
                 return false;
             cursor.settled = attempt;
@@ -137,6 +152,7 @@ export class SubmissionLedger {
             parent?.finish(result);
             return true;
         };
+        return { finish };
     }
 }
 /** The host outcome belongs to the source entry even if the recipient is
@@ -152,15 +168,15 @@ export function claimSubmission(state, action) {
     if (action.origin && (action.origin.sessionId !== entry.sessionId
         || action.origin.instance !== entry.instance))
         return;
-    const finish = entry.submissions.begin(submissionId, attempt);
+    const { finish, reason } = entry.submissions.begin(submissionId, attempt);
     if (!finish) {
         const cursor = entry.submissions.lookup(submissionId);
         const pending = cursor?.pending;
         if (pending && attempt > pending && Number.isSafeInteger(attempt)) {
             status(state, entry, submissionId, attempt, { acceptance: 'pending', pendingAttempt: pending });
         }
-        else if (!cursor && Number.isSafeInteger(attempt) && attempt > 0) {
-            status(state, entry, submissionId, attempt, { acceptance: 'unknown' });
+        else if ((reason === 'full' || reason === 'retired') && Number.isSafeInteger(attempt) && attempt > 0) {
+            status(state, entry, submissionId, attempt, { acceptance: 'not-accepted' });
         }
         return;
     }
@@ -295,7 +311,7 @@ export function checkSubmission(state, action, lookup = deliveryEvidence) {
     if (!cursor && action.type === 'submission-check') {
         // Rust retained a draft but this entry lost the association. Reserve
         // its ID so a late duplicate cannot turn the lookup into a second write.
-        owner.submissions.begin(submissionId, attempt)?.({ acceptance: 'unknown' });
+        owner.submissions.begin(submissionId, attempt).finish?.({ acceptance: 'unknown' });
     }
     if (cursor?.pending === attempt) {
         if (action.type === 'submission-cancel' && !cursor.preparation?.opening && cursor.preparation?.cancel())

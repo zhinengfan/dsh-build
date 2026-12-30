@@ -473,6 +473,7 @@ pub(crate) fn adapt_buffer(buffer: &mut ratatui::buffer::Buffer, area: ratatui::
         if level == ColorSupport::Mono {
             cell.fg = Color::Reset;
             cell.bg = Color::Reset;
+            cell.modifier.remove(ratatui::style::Modifier::DIM);
         } else {
             for color in [&mut cell.fg, &mut cell.bg] {
                 if matches!(*color, Color::Rgb(..)) {
@@ -745,9 +746,12 @@ pub(crate) fn inline_approval_choice_style(selected: bool) -> Style {
 
 pub(crate) fn dim_style() -> Style {
     use ratatui::style::Modifier;
-    Style::default()
-        .fg(palette().text_secondary)
-        .add_modifier(Modifier::DIM)
+    let style = Style::default().fg(palette().text_secondary);
+    if color_support() == ColorSupport::Mono {
+        style
+    } else {
+        style.add_modifier(Modifier::DIM)
+    }
 }
 
 pub(crate) fn apply_backdrop_dim(
@@ -756,6 +760,9 @@ pub(crate) fn apply_backdrop_dim(
     panel: ratatui::layout::Rect,
 ) {
     use ratatui::style::Modifier;
+    if color_support() == ColorSupport::Mono {
+        return;
+    }
     for pos in area.positions() {
         if !panel.contains(pos) {
             buffer[pos].modifier.insert(Modifier::DIM);
@@ -1462,6 +1469,22 @@ mod tests {
             }
         }
         assert_eq!(palette(), before);
+    }
+
+    #[test]
+    fn mono_adaptation_removes_faint_text_and_keeps_focus_and_emphasis() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buffer = Buffer::empty(area);
+        let emphasis = Modifier::BOLD | Modifier::REVERSED;
+        buffer[(0, 0)].modifier = emphasis | Modifier::DIM;
+        adapt_buffer(&mut buffer, area);
+        let cell = &buffer[(0, 0)];
+        assert!(cell.modifier.contains(emphasis));
+        assert_eq!(
+            cell.modifier.contains(Modifier::DIM),
+            color_support() != ColorSupport::Mono
+        );
     }
 
     #[test]

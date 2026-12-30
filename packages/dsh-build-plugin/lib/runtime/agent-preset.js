@@ -98,7 +98,7 @@ export async function pushAgentPreset(ctx, state, agent, surface = 'badge') {
     }
 }
 async function persistDefaultPreset(settings, presets, id, baseline) {
-    const descriptor = settings.describe().find(view => String(view.ns) === SETTINGS_ENTRY);
+    const descriptor = settings.describe({ redactSecrets: true }).find(view => String(view.ns) === SETTINGS_ENTRY);
     if (descriptor === undefined)
         throw new Error(t('preset.settings_missing'));
     if (baseline && (presets.config.selectedDefault.get() ?? null) !== baseline.explicit) {

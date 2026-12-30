@@ -62,6 +62,18 @@ test('non-Orca sessions have no Orca diagnostics', async () => {
   assert.ok(!JSON.stringify(outside).includes('Orca'));
 });
 
+test('a failed redacted web settings read leaves the rest of the doctor report available', async () => {
+  let options: unknown;
+  const result = await report({ env: {}, home: '' }, 'en', {
+    web: { listProviders: () => ({ search: [] }) },
+    settings: { describe(input: unknown) { options = input; throw new Error('private settings'); } },
+  });
+  assert.deepEqual(options, { redactSecrets: true });
+  assert.equal(result.items.find(row => row.label === 'Web search setting')?.tone, 'warn');
+  assert.ok(result.items.some(row => row.label === 'Registered search providers'));
+  assert.doesNotMatch(JSON.stringify(result), /private settings/);
+});
+
 test('doctor groups web, MCP and bundle issues with their correct actions', async () => {
   const { items } = await report({ env: {}, home: '' }, 'en', {
     web: { listProviders: () => ({ search: [] }) },

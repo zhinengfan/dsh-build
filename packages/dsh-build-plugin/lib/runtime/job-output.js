@@ -1,4 +1,5 @@
 import { RESYNC_CONTROL_SEQ } from '../types.js';
+import { jobKey } from './task-origin.js';
 const NOTICE_BYTES = 64 * 1024;
 /** RC2 returns whole UTF-8 chunks, even when the requested offset is inside one. */
 function suffix(chunk, from) {
@@ -81,72 +82,77 @@ export class JobOutput {
         const window = this.throttle();
         const changed = this.lastWindow !== window;
         if (changed && !window) {
-            for (const id of this.pending.keys())
-                this.cancelNotice(id);
+            for (const key of this.pending.keys())
+                this.cancelNotice(key);
             this.notified.clear();
         }
         for (const job of rows) {
             // The first model read after settlement can shrink the retained head
             // without advancing the absolute end or emitting another output pulse.
             const reader = this.reader;
-            if (reader?.job.id === job.id && (reader.next < job.output.total || reader.earliest < job.output.earliest)) {
+            const key = jobKey(job.owner, job.id);
+            if (reader?.key === key && (reader.next < job.output.total || reader.earliest < job.output.earliest)) {
                 this.scheduleRead();
             }
             if (!window || job.owner !== this.caller || !['running', 'stopping'].includes(job.status))
                 continue;
-            if (!this.lastWindow || !this.notified.has(job.id))
-                this.notified.set(job.id, job.output.total);
-            const pending = this.pending.get(job.id);
+            if (!this.lastWindow || !this.notified.has(key))
+                this.notified.set(key, job.output.total);
+            const pending = this.pending.get(key);
             if (changed && pending)
-                this.scheduleNotice(job.id, pending, window);
+                this.scheduleNotice(key, pending, window);
         }
         this.lastWindow = window;
     }
     registered(job, promoted) {
-        if (!this.throttle() || job.owner !== this.caller || this.notified.has(job.id))
+        const key = jobKey(job.owner, job.id);
+        if (!this.throttle() || job.owner !== this.caller || this.notified.has(key))
             return;
         // A promoted tool result is formatted text with no raw end coordinate.
         // Leave that prefix in the explicit retained-output reader.
-        this.notified.set(job.id, promoted ? job.output.total : 0);
+        this.notified.set(key, promoted ? job.output.total : 0);
         if (!promoted && job.output.total)
             this.output(job, job.output.total);
     }
     output(job, total) {
-        if (this.reader?.job.id === job.id && total > this.reader.next)
+        const key = jobKey(job.owner, job.id);
+        if (this.reader?.key === key && total > this.reader.next)
             this.scheduleRead();
         if (job.owner !== this.caller)
             return;
-        const from = this.notified.get(job.id);
+        const from = this.notified.get(key);
         if (from === undefined || total <= from)
             return;
         const window = this.throttle();
         if (!window) {
-            this.cancelNotice(job.id);
-            this.notified.set(job.id, total);
+            this.cancelNotice(key);
+            this.notified.set(key, total);
             return;
         }
-        const batch = this.readNotice(job.id, from);
+        const batch = this.readNotice(key, job.id, from);
         if (batch && !batch.timer)
-            this.scheduleNotice(job.id, batch, window);
+            this.scheduleNotice(key, batch, window);
     }
     settled(event) {
         const { job } = event;
-        if (this.reader?.job.id === job.id)
+        const key = jobKey(job.owner, job.id);
+        if (this.reader?.key === key)
             this.readDetail(this.reader);
-        const from = this.notified.get(job.id);
+        const from = this.notified.get(key);
         if (job.owner === this.caller && this.throttle()) {
             if (from !== undefined && from < job.output.total)
-                this.readNotice(job.id, from);
+                this.readNotice(key, job.id, from);
             this.flushNotice(job, event);
         }
-        this.cancelNotice(job.id);
-        this.notified.delete(job.id);
+        this.cancelNotice(key);
+        this.notified.delete(key);
     }
     follow(job, requestId) {
-        if (this.reader?.requestId === requestId)
+        const key = jobKey(job.owner, job.id);
+        if (this.reader?.requestId === requestId && this.reader.key === key)
             return;
         this.close();
-        const reader = this.reader = { job, requestId, earliest: 0, next: 0 };
+        const reader = this.reader = { key, job, requestId, earliest: 0, next: 0 };
         this.readDetail(reader);
     }
     close(requestId) {
@@ -155,16 +161,16 @@ export class JobOutput {
         clearTimeout(this.reader?.timer);
         this.reader = undefined;
     }
-    remove(id) {
-        this.cancelNotice(id);
-        this.notified.delete(id);
-        if (this.reader?.job.id === id)
+    remove(key) {
+        this.cancelNotice(key);
+        this.notified.delete(key);
+        if (this.reader?.key === key)
             this.close();
     }
     dispose() {
         this.close();
-        for (const id of this.pending.keys())
-            this.cancelNotice(id);
+        for (const key of this.pending.keys())
+            this.cancelNotice(key);
         this.notified.clear();
     }
     scheduleRead() {
@@ -179,7 +185,7 @@ export class JobOutput {
         clearTimeout(reader.timer);
         reader.timer = undefined;
         const { job, requestId, next: from } = reader;
-        if (this.reader !== reader || !this.current(job.id))
+        if (this.reader !== reader || !this.current(reader.key))
             return;
         const identity = { sessionId: this.caller, generation: this.generation, jobId: job.id, requestId };
         try {
@@ -204,7 +210,7 @@ export class JobOutput {
                 payload: { ...identity, fromTotal: from, toTotal: from, failed: true } });
         }
     }
-    readNotice(id, from) {
+    readNotice(key, id, from) {
         let read;
         try {
             read = this.registry.readAt(id, from, this.caller);
@@ -216,33 +222,33 @@ export class JobOutput {
                 this.registry.get(id, this.caller);
             }
             catch {
-                this.remove(id);
+                this.remove(key);
             }
             return;
         }
         if (read.next < from)
             return;
-        this.notified.set(id, read.next);
+        this.notified.set(key, read.next);
         if (!read.chunks.length && !read.lossy)
             return;
-        const batch = this.pending.get(id) ?? {
+        const batch = this.pending.get(key) ?? {
             startedAt: Date.now(), from, next: from, chunks: [], bytes: 0,
             channels: new Set(), pulses: 0, lossy: false, truncated: false,
         };
         appendNotice(batch, read);
-        this.pending.set(id, batch);
+        this.pending.set(key, batch);
         return batch;
     }
-    cancelNotice(id) {
-        clearTimeout(this.pending.get(id)?.timer);
-        this.pending.delete(id);
+    cancelNotice(key) {
+        clearTimeout(this.pending.get(key)?.timer);
+        this.pending.delete(key);
     }
-    scheduleNotice(id, batch, window) {
+    scheduleNotice(key, batch, window) {
         clearTimeout(batch.timer);
         batch.timer = setTimeout(() => {
-            const job = this.current(id);
+            const job = this.current(key);
             if (job?.owner !== this.caller || !this.throttle()) {
-                this.cancelNotice(id);
+                this.cancelNotice(key);
                 return;
             }
             this.flushNotice(job);
@@ -250,9 +256,10 @@ export class JobOutput {
         batch.timer.unref?.();
     }
     flushNotice(job, event) {
-        const batch = this.pending.get(job.id);
-        this.cancelNotice(job.id);
-        const total = this.notified.get(job.id) ?? job.output.total;
+        const key = jobKey(job.owner, job.id);
+        const batch = this.pending.get(key);
+        this.cancelNotice(key);
+        const total = this.notified.get(key) ?? job.output.total;
         const payload = {
             sessionId: this.caller, generation: this.generation, jobId: job.id, jobKind: job.kind,
             jobOwner: this.caller, jobLabel: job.description?.trim() || job.label,

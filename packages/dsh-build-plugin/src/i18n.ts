@@ -87,6 +87,8 @@ const STRINGS: Record<string, [string, string]> = {
   'presetPtcName': ['PTC 模式', 'PTC mode'],
   'shell.delivery': ['Shell 结果 · 待领取 {queued} · 已领取 {claimed} · 已撤销 {withdrawn} · 状态未知 {unknown}。未自动重发。', 'Shell results · queued {queued} · claimed {claimed} · withdrawn {withdrawn} · unknown {unknown}. Nothing was resent.'],
   'cmd.exit.claimed': ['已领取但尚未处理的消息', 'Messages claimed before the next step'],
+  'resume.exit_only': ['请单独输入 /quit 或 /exit，不带参数或附件。', 'Use /quit or /exit without arguments or attachments.'],
+  'resume.releasing': ['会话 {id} 正在停止写入，暂时无法切换。', 'Session {id} is being released. Cannot switch to it.'],
   'resume.released': ['已停止写入 {id}，删除尚未确认。Ctrl+L 复制余稿，Ctrl+R 选择会话，Ctrl+N 新建。', 'Stopped writing to {id}. Deletion is unconfirmed. Ctrl+L to copy drafts, Ctrl+R to choose a session, Ctrl+N for a new one.'],
   'resume.deleted': ['会话 {id} 已删除。Ctrl+L 复制余稿，Ctrl+R 选择会话，Ctrl+N 新建。', 'Session {id} was deleted. Ctrl+L to copy drafts, Ctrl+R to choose a session, Ctrl+N for a new one.'],
   'preset.command': ['选择 Agent 预设', 'Choose an agent preset'],
@@ -144,6 +146,7 @@ const STRINGS: Record<string, [string, string]> = {
 
   'resume.guard.protected': ['请先回到原会话处理以下内容。{items}', 'Return to the original session to resolve these items first. {items}'],
   'resume.guard.transition': ["会话切换进行中：请稍候再使用 /resume", "Session switch in progress; wait before using /resume"],
+  'queue.steer_not_called': ['未执行插话，原件已保留，不会自动重发', 'Steer was not attempted. Original kept. No automatic resend.'],
   'queue.check_unknown': ['送达未知 · 保留原件，仅核对，不会重发', 'Delivery unknown · Original kept for checking only'],
   'queue.accepted': ['已核实宿主接收了原消息', 'Host acceptance confirmed'],
   'queue.clear_changed': ['可撤项已变化，请重新确认', 'The selection changed. Review it again.'],

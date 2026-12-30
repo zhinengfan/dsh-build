@@ -2,6 +2,36 @@
 //! in Ctrl+L, outside the ID-based draft swap used by ordinary switches.
 use super::*;
 
+impl DraftRestore {
+    fn into_local_copy(self) -> DraftStash {
+        let mut draft = DraftStash {
+            text: self.text,
+            ..Default::default()
+        };
+        for chip in self.chips {
+            let (start, end) = payload::nth_placeholder_range(
+                &draft.text,
+                chip.display_number,
+                chip.token_ordinal.unwrap_or(0),
+            )
+            .unwrap_or_else(|| {
+                // A legacy restore may provide a chip without its placeholder.
+                let start = draft.text.len();
+                draft
+                    .text
+                    .push_str(&format!("[Image #{}]", chip.display_number));
+                (start, draft.text.len())
+            });
+            draft.chips.push((start..end, chip));
+        }
+        if !self.diagnostics.is_empty() {
+            draft.text.push_str(&self.diagnostics.join("；"));
+        }
+        draft.cursor = draft.text.len();
+        draft
+    }
+}
+
 impl TimelineModel {
     pub(crate) fn released_notice(&self) -> Option<&str> {
         self.recovery.released.as_deref()
@@ -97,7 +127,7 @@ impl TimelineModel {
         for restore in recovery.draft_restore.extract_if(.., |p| {
             belongs(p.session_id.as_deref(), p.instance.as_deref())
         }) {
-            texts.push(restore.text);
+            copies.push(restore.into_local_copy());
         }
         copies.extend(texts.into_iter().map(|text| DraftStash {
             text,
@@ -198,6 +228,57 @@ mod tests {
             shared,
             editor
         ));
+    }
+
+    #[test]
+    fn release_preserves_queued_recovery_images_legacy_chips_and_diagnostics() {
+        let mut model = TimelineModel::new();
+        model.session_id = Some("root".into());
+        model.instance = Some("entry".into());
+        let mut editor = TextArea::new();
+        editor.set_text("busy");
+        for payload in [
+            json!({"sessionId":"root", "recovery":true, "imageCount":1,
+                "text":"字面 [Image #1] 附件 [Image #1]",
+                "chips":[{"displayNumber":1,"mediaType":"image/png","dataB64":"AQ==","tokenOrdinal":1}]}),
+            json!({"sessionId":"root","text":"旧 [Image #2]",
+                "chips":[{"displayNumber":2,"mediaType":"image/png","dataB64":"Ag=="}]}),
+            json!({"sessionId":"root","text":"旧附件 ",
+                "chips":[{"displayNumber":3,"mediaType":"image/png","dataB64":"Aw=="}]}),
+            json!({"sessionId":"root","text":"","recovery":true,"imageCount":0,
+                "diagnostics":["read failed","missing attachment"]}),
+            json!({"sessionId":"other","text":"not ours"}),
+        ] {
+            model.apply_draft_restore_control(&PresentationEvent::new(
+                u32::MAX,
+                "draft_restore",
+                payload,
+            ));
+        }
+        model.release_window(
+            &stopped("entry"),
+            &mut editor,
+            &mut team::TeamWorkspace::default(),
+        );
+        let rows = &model.recovery.text_submit_restore;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].draft.text, "busy");
+        for (row, prefix, data) in [
+            (&rows[1], "字面 [Image #1] 附件 ", "AQ=="),
+            (&rows[2], "旧 ", "Ag=="),
+            (&rows[3], "旧附件 ", "Aw=="),
+        ] {
+            assert_eq!(row.phase, Delivery::Detached);
+            assert!(row.attachments);
+            let draft = &row.draft;
+            assert_eq!(draft.chips.len(), 1);
+            assert_eq!(draft.chips[0].0, prefix.len()..draft.text.len());
+            assert_eq!(draft.chips[0].1.data_b64.as_ref(), data);
+        }
+        assert_eq!(rows[3].draft.text, "旧附件 [Image #3]");
+        assert_eq!(rows[4].draft.text, "read failed；missing attachment");
+        assert_eq!(model.recovery.draft_restore.len(), 1);
+        assert_eq!(model.recovery.draft_restore[0].text, "not ours");
     }
 
     #[test]

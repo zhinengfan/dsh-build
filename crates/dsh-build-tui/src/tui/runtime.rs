@@ -16,6 +16,7 @@ struct PendingGap {
 /// recoverable even when the JS thread cannot dispatch that command.
 struct QuitWait {
     started: Instant,
+    origin: Option<crate::dto::ActionOrigin>,
     command: Option<String>,
 }
 
@@ -46,6 +47,7 @@ impl QuitWait {
         };
         Some(Self {
             started: Instant::now(),
+            origin: action.origin.clone(),
             command,
         })
     }
@@ -55,6 +57,15 @@ impl QuitWait {
             && match event.kind.as_str() {
                 kind::COMMAND_RESULT => event.payload["quitCancelled"] == true,
                 kind::SESSION_RESET => true,
+                kind::SESSION_RELEASED => self.origin.as_ref().is_some_and(|origin| {
+                    event.payload["sessionId"] == origin.session_id
+                        && event.payload["instance"] == origin.instance
+                        && event.payload.get("parent").is_none()
+                        && event
+                            .payload
+                            .get("generation")
+                            .is_none_or(|generation| generation.as_i64() == Some(origin.generation))
+                }),
                 kind::SUBMISSION_STATUS if event.payload["acceptance"] == "pending" => false,
                 // Refused commands (e.g. unsupported attachments) never call the
                 // exit handler. A successful exit stops ingress before settlement.
@@ -67,6 +78,31 @@ impl QuitWait {
                     .is_some_and(|id| event.payload["submissionId"] == id),
                 _ => false,
             }
+    }
+}
+
+#[test]
+fn only_the_released_exit_window_disarms_the_host_timeout() {
+    for mut action in [TuiAction::quit(), TuiAction::command_submit("/exit")] {
+        action.origin = Some(crate::dto::ActionOrigin {
+            session_id: "root".into(),
+            instance: "writer".into(),
+            generation: 3,
+            pane: crate::dto::Pane::Main,
+        });
+        let wait = QuitWait::start(&action).unwrap();
+        let release = |id: &str, instance: &str, generation: i64| {
+            PresentationEvent::new(
+                u32::MAX,
+                kind::SESSION_RELEASED,
+                serde_json::json!({"sessionId":id, "instance":instance, "generation":generation}),
+            )
+            .with_control(true)
+        };
+        assert!(!wait.cancelled(&release("other", "writer", 3)));
+        assert!(!wait.cancelled(&release("root", "old", 3)));
+        assert!(!wait.cancelled(&release("root", "writer", 2)));
+        assert!(wait.cancelled(&release("root", "writer", 3)));
     }
 }
 

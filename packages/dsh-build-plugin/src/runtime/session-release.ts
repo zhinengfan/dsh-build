@@ -42,7 +42,8 @@ async function releaseOne(
   const pane = side ? detached?.pane : state;
   const entry = pane && liveTableOf(pane).get(sessionId);
   if (!side && entry !== owner) return;
-  const selected = !!entry && pane === state && currentLiveEntryOf(state) === entry;
+  // A failed switch can leave its still-published source unbound during rollback.
+  const selected = !!entry && pane === state && (currentLiveEntryOf(state) === entry || state.activeSessionId === null);
   const failures = detached?.failures ?? [];
   const attempt = async (fn: () => unknown) => {
     try { await fn(); } catch (error) { failures.push(error); }

@@ -22,22 +22,28 @@ function resultText(content: unknown): string | undefined {
 // distinguish a missing session from one outside the caller's scope.
 export function historyFailureView(name: string | undefined, result: ToolResultLike, historyProgram = false): JsonValue | undefined {
   if (!result.isError) return;
-  let reason: string | undefined;
+  let message: string | undefined;
   if (isModelHistoryTool(name)) {
-    reason = result.error?.code ?? resultText(result.content)?.replace(/^Error: /, '');
+    message = historyFailureMessage(result.error?.code)
+      ?? historyFailureMessage(resultText(result.content)?.replace(/^Error: /, ''));
   } else if (historyProgram && result.error?.code === 'CODE_RUN_FAILED') {
     // An unhandled PTC binding rejection also appears in the outer result,
     // with a stack and optional captured output below the exception header.
     const first = Array.isArray(result.content) ? result.content[0] : undefined;
     if (first?.type === 'text' && typeof first.text === 'string') {
-      reason = /^Error: code run failed \(exception\): ToolCallError: ([^\r\n]+)/.exec(first.text)?.[1];
+      const reason = /^Error: code run failed \(exception\): ToolCallError: ([^\r\n]+)/.exec(first.text)?.[1];
+      message = historyFailureMessage(reason);
     }
   } else if (name === undefined) {
     // A detached result can identify the history service by code alone.
     // Never classify an unpaired tool by its free-form output.
-    reason = result.error?.code;
+    message = historyFailureMessage(result.error?.code);
   }
-  let message;
+  if (!message) return;
+  return { card: 'generic', title: name ?? 'tool', content: [{ type: 'text', text: message }] };
+}
+
+function historyFailureMessage(reason: string | undefined): string | undefined {
   switch (reason) {
     case 'SESSION_QUERY_TOOL_UNAUTHORIZED':
     case 'SESSION_QUERY_SESSION_NOT_FOUND':
@@ -46,8 +52,7 @@ export function historyFailureView(name: string | undefined, result: ToolResultL
     case 'cross-session search is unavailable because the caller session has no workspace':
     case 'session was not found':
     case 'session was not found in the search index':
-      message = t('history.unavailable');
-      break;
+      return t('history.unavailable');
     case 'SESSION_QUERY_INDEX_FAILED':
     case 'SESSION_QUERY_SEARCH_DISABLED':
     case 'SESSION_SEARCH_INDEX_FAILED':
@@ -57,12 +62,8 @@ export function historyFailureView(name: string | undefined, result: ToolResultL
     case 'session search index is unavailable':
     case 'session search is disabled in this deployment':
     case 'session search is unavailable in this deployment':
-      message = t('history.search_failed');
-      break;
-    default:
-      return;
+      return t('history.search_failed');
   }
-  return { card: 'generic', title: name ?? 'tool', content: [{ type: 'text', text: message }] };
 }
 
 // The host returns plain text, not structured hits. Match only its frame,

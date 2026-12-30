@@ -4,7 +4,7 @@ import { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '@deepseek-ai/cordis';
 import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { RuntimeState } from '../src/runtime/state.js';
+import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { composeRuntimeCallbacks, handleAction } from '../src/index.js';
 import { handleResyncAction, handleTerminalAction } from '../src/actions/surfaces.js';
@@ -199,50 +199,94 @@ function nativeHarness(h: Awaited<ReturnType<typeof harness>>) {
 test('one outstanding attempt per ID, a monotonic settled watermark and independent IDs', () => {
   const ledger = new SubmissionLedger();
   for (const invalid of [0, -1, 0.1, NaN, Number.MAX_SAFE_INTEGER + 1]) {
-    assert.equal(ledger.begin('a', invalid), undefined);
+    assert.equal(ledger.begin('a', invalid).finish, undefined);
   }
-  assert.equal(ledger.begin('', 1), undefined);
-  const first = ledger.begin('a', 1)!;
-  assert.equal(ledger.begin('a', 1), undefined);
-  assert.equal(ledger.begin('a', 2), undefined);
-  assert.equal(ledger.begin('b', 1)!(), true);
+  assert.equal(ledger.begin('', 1).finish, undefined);
+  const first = ledger.begin('a', 1).finish!;
+  assert.equal(ledger.begin('a', 1).finish, undefined);
+  assert.equal(ledger.begin('a', 2).reason, 'pending');
+  assert.equal(ledger.begin('b', 1).finish!(), true);
   assert.equal(first(), true);
   for (const invalid of [0, -1, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
     assert.equal(ledger.hasSettled('a', invalid), false);
   }
-  const next = ledger.begin('a', 3)!;
+  const next = ledger.begin('a', 3).finish!;
   assert.equal(first(), false);
-  assert.equal(ledger.begin('a', 3), undefined);
+  assert.equal(ledger.begin('a', 3).finish, undefined);
   assert.equal(next(), true);
-  for (const prior of [1, 2, 3]) assert.equal(ledger.begin('a', prior), undefined);
+  for (const prior of [1, 2, 3]) assert.equal(ledger.begin('a', prior).finish, undefined);
   assert.equal(ledger.canBegin('a', 4), true);
 });
 
 test('retired native IDs stay retired while pending, ambiguous and cross-pane receipts survive compaction', () => {
   const ledger = new SubmissionLedger();
   const id = (i: number) => `text-${process.pid}-${i}`;
-  const finish = ledger.begin(id(1), 1)!;
-  ledger.begin(id(2), 1)!({ acceptance: 'unknown' });
-  ledger.begin(id(3), 1)!({ acceptance: 'accepted' });
+  const finish = ledger.begin(id(1), 1).finish!;
+  ledger.begin(id(2), 1).finish!({ acceptance: 'unknown' });
+  ledger.begin(id(3), 1).finish!({ acceptance: 'accepted' });
   ledger.requireCheck(id(3));
-  const refused = ledger.begin(id(4), 1)!;
+  const refused = ledger.begin(id(4), 1).finish!;
   assert.ok(ledger.bindSide(id(4), 1, 'original'));
   refused({ acceptance: 'not-accepted' });
-  for (let i = 5; i <= 2048; i++) ledger.begin(id(i), 1)!({ acceptance: 'accepted' });
+  for (let i = 5; i <= 2048; i++) ledger.begin(id(i), 1).finish!({ acceptance: 'accepted' });
   assert.equal(ledger.lookup(id(5)), undefined);
-  assert.equal(ledger.begin(id(5), 1), undefined);
-  assert.equal(ledger.begin(id(5), 2), undefined);
-  assert.equal(ledger.begin(id(1), 2), undefined);
+  assert.equal(ledger.begin(id(5), 1).finish, undefined);
+  assert.equal(ledger.begin(id(5), 2).reason, 'retired');
+  assert.equal(ledger.begin(id(1), 2).finish, undefined);
   assert.ok(finish());
   assert.deepEqual(ledger.unresolved(), { pending: [], unknown: [id(2) + '/1', id(3) + '/1'] });
-  assert.equal(ledger.begin(id(2), 2), undefined);
-  assert.equal(ledger.begin(id(3), 2), undefined);
-  assert.ok(ledger.begin(id(4), 2));
+  assert.equal(ledger.begin(id(2), 2).finish, undefined);
+  assert.equal(ledger.begin(id(3), 2).finish, undefined);
+  assert.ok(ledger.begin(id(4), 2).finish);
   assert.equal(ledger.bindSide(id(4), 2, 'replacement'), false);
   const opaque = new SubmissionLedger();
-  for (let i = 0; i < 512; i++) opaque.begin('opaque-' + i, 1)!();
-  assert.equal(opaque.begin('overflow', 1), undefined);
-  assert.equal(opaque.begin('opaque-0', 1), undefined);
+  for (let i = 0; i < 512; i++) opaque.begin('opaque-' + i, 1).finish!();
+  assert.equal(opaque.begin('overflow', 1).reason, 'full');
+  assert.equal(opaque.begin('opaque-0', 1).finish, undefined);
+});
+
+test('a full ledger and a retired retry refuse undispatched work without locking the composer', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, action, onAction } = nativeHarness(h);
+  const ledger = entry.submissions;
+  const first = 'text-' + process.pid + '-1';
+  ledger.begin(first, 1).finish!({ acceptance: 'not-accepted' });
+  for (let i = 0; i < 512; i++) ledger.begin('pinned-' + i, 1).finish!({ acceptance: 'unknown' });
+  assert.equal(ledger.lookup(first), undefined);
+  for (const [submissionId, attempt] of [[first, 2], ['next', 1]] as const) {
+    onAction({ ...action, submissionId, attempt });
+    assert.equal(h.events.at(-1)?.kind, 'submission-status');
+    assert.partialDeepStrictEqual(h.events.at(-1)?.payload, { submissionId, attempt, acceptance: 'not-accepted' });
+  }
+  assert.equal(h.calls.length, 0);
+  assert.equal(ledger.unresolved().unknown.length, 512);
+});
+
+test('an overtaking copy never evicts a later native ID or retires the waiting command', () => {
+  const ledger = new SubmissionLedger();
+  const id = (n: number) => 'cmd-' + process.pid + '-' + n;
+  ledger.begin(id(12), 1).finish!({ acceptance: 'accepted' });
+  const older = ledger.begin(id(10), 1).finish!;
+  for (let i = 0; i < 510; i++) ledger.begin('opaque-' + i, 1).finish!();
+  assert.equal(ledger.begin(id(11), 1).reason, 'full');
+  assert.equal(ledger.lookup(id(12))?.settled, 1);
+  older({ acceptance: 'accepted' });
+  assert.ok(ledger.begin(id(11), 1).finish);
+  assert.equal(ledger.lookup(id(10)), undefined);
+  assert.equal(ledger.lookup(id(12))?.settled, 1);
+});
+
+test('a failed replacement drops the half-disposed live entry', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry } = nativeHarness(h);
+  entry.disposeQueueWatch = () => { throw new Error('cleanup refused'); };
+  const handle = { ...entry.handle, agent: { ...h.agent } as Agent };
+  assert.throws(() => ensureLiveEntry(h.state, handle), /cleanup refused/);
+  assert.equal(h.state.activeSessionId, null);
+  assert.equal(liveTableOf(h.state).has(entry.sessionId), false);
+  assert.notEqual(ensureLiveEntry(h.state, handle), entry);
 });
 
 test('a hidden window bounds unacknowledged terminal events and publishes each exactly once', async t => {
@@ -660,7 +704,7 @@ test('no correlation after reconnect leaves the write unknown even if an unrelat
   const h = await harness('success');
   t.after(() => h.ctx.fiber.dispose());
   const { entry, action, onAction } = nativeHarness(h);
-  entry.submissions.begin(action.submissionId, 1)!({ acceptance: 'unknown' });
+  entry.submissions.begin(action.submissionId, 1).finish!({ acceptance: 'unknown' });
   const unlinked = { id: 'unlinked', content: 'prompt' };
   entry.session.append('user/message', unlinked as never, { surfaceOp: 'append' });
   for (let turn = 0; turn < 2; turn++) {

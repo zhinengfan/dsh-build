@@ -261,7 +261,7 @@ export function submitTextViaLane(state, agent, logger, text, deliveryMode, subm
         // An explicit queue cancellation discards the pending copy, while a
         // liveness drop restores it only on the still-bound source surface.
         const cancelled = live();
-        receipt(t(source && cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
+        receipt(t(cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
         showQueue();
     }, {
         id: queuedId,
@@ -308,8 +308,8 @@ export function queueItemViewText(state, itemId, revision) {
     const original = projectionFor(state).uncertainDispatch(agent, itemId);
     if (!original)
         return;
-    // Only inspect evidence since the second handoff. Its canceled removal
-    // and the original insertion are both older, even though IDs match.
+    // The boundary belongs to the last attempted operation (remove or steer).
+    // The original insertion is older, even though the ID is the same.
     const result = original.from === undefined ? undefined : deliveryEvidence(agent, itemId, original.from);
     if (result) {
         projectionFor(state).settledDispatch(agent, itemId);
@@ -318,7 +318,7 @@ export function queueItemViewText(state, itemId, revision) {
         return;
     }
     const parts = messageTextParts(original.message);
-    return [...parts.texts, t('queue.check_unknown'), itemId].join('\n');
+    return [...parts.texts, t(original.beforeSteer ? 'queue.steer_not_called' : 'queue.check_unknown'), itemId].join('\n');
 }
 export function viewQueueItem(state, itemId, revision) {
     const row = currentRow(state, itemId, revision);
@@ -495,15 +495,15 @@ export function sendNowQueueItem(state, itemId, revision) {
     const previousId = messageId(queued[index - 1]);
     const followingId = messageId(queued[index + 1]);
     const current = () => deliveryAllowed(state, token) && currentLiveEntryOf(state)?.handle.agent === agent;
-    const restore = (cause) => {
+    const restore = (cause, from, beforeSteer = false) => {
         if (current() && restoreRemovedPrompt(inbox, message, index, previousId, followingId)) {
             const target = pendingLocation(inbox, itemId);
             if (target)
                 noteQueueLanding(state, itemId, target, message, prior);
             return failedRestored(cause, agent);
         }
-        projection.retainDispatch(agent, message);
-        return { status: 'failed', outcome: 'lost', cause };
+        projection.retainDispatch(agent, message, from, beforeSteer);
+        return { status: 'failed', outcome: 'lost', cause, ...(beforeSteer ? { beforeSteer } : {}) };
     };
     try {
         return projection.mutate(agent, () => {
@@ -530,7 +530,7 @@ export function sendNowQueueItem(state, itemId, revision) {
             if (!current() || !entry.submitLane.canSteer(agent)
                 || entry.submitLane.stopEpoch(agent) !== admitted.stopEpoch
                 || entry.submitLane.admission(agent).turn !== admitted.turn) {
-                return restore(t('submit.steer_expired'));
+                return restore(t('submit.steer_expired'), removal.before, true);
             }
             const probe = observeSubmissionAcceptance(agent, itemId);
             let cause;
@@ -563,7 +563,7 @@ export function sendNowQueueItem(state, itemId, revision) {
                 return { status: 'sent', mode: probe.location === 'next-turn' ? 'followup' : 'steer' };
             }
             if (acceptance === 'not-accepted')
-                return restore(cause);
+                return restore(cause, probe.before);
             projection.retainDispatch(agent, message, probe.before);
             return { status: 'failed', outcome: 'uncertain', cause: cause ?? '' };
         });

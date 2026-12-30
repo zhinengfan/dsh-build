@@ -216,6 +216,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                     // Full-buffer draw must not print wide-char continuation
                     // cells as literal spaces (CJK artifact) — normalize them.
                     clear_wide_continuations(buf);
+                    if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                        crate::theme::adapt_buffer(buf, buf.area);
+                    }
                 });
                 match result {
                     Ok(()) => model.ack_commits_n(end - base),
@@ -245,6 +248,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                             buf.set_line(0, y as u16, line, buf.area.width);
                         }
                         clear_wide_continuations(buf);
+                        if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                            crate::theme::adapt_buffer(buf, buf.area);
+                        }
                     });
                     if result.is_err() {
                         failed = true;

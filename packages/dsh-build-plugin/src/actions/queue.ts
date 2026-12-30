@@ -214,7 +214,7 @@ export function handleQueueBulkAction(state: RuntimeState, logger: Logger, actio
         pushCommandResult(state, t('queue.not_steerable'), 'warning');
       } else {
         logger.warn('[dsh-build-tui] queue steer: ' + sent.outcome);
-        const key = sent.outcome === 'restored'
+        const key = sent.beforeSteer ? 'queue.steer_not_called' : sent.outcome === 'restored'
           ? sent.idleRestored ? 'queue.send_failed_restored_idle' : 'queue.send_failed_restored'
           : sent.outcome === 'discarded' ? 'queue.send_failed_discarded'
           : sent.outcome === 'uncertain' ? 'queue.send_failed_uncertain' : 'queue.send_failed_lost';

@@ -210,26 +210,25 @@ impl TeamPanel {
     }
 
     pub(in crate::tui::team) fn apply_job_error(&mut self, payload: &serde_json::Value) -> bool {
-        let Some(Target::Job(id)) = self.commands().interrupt else {
+        let Some(Row::Job(job)) = self.active_row() else {
             return false;
         };
         if !self.open
             || payload["sessionId"] != self.board.work.session_id
             || payload["generation"] != self.board.work.generation
-            || payload["jobId"] != id
+            || payload["jobId"] != job.id
         {
             return false;
         }
         self.job_error = payload["message"]
             .as_str()
-            .map(|message| (id.to_owned(), one_line(message)));
+            .map(|message| (job.id.clone(), one_line(message)));
         true
     }
 
     fn job_error(&self) -> Option<&str> {
         let (id, message) = self.job_error.as_ref()?;
-        matches!(self.commands().interrupt, Some(Target::Job(current)) if current == id)
-            .then_some(message)
+        matches!(self.active_row(), Some(Row::Job(job)) if &job.id == id).then_some(message)
     }
 
     pub(crate) fn apply_job_output(&mut self, payload: &serde_json::Value) -> bool {

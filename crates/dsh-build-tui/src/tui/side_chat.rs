@@ -396,7 +396,6 @@ impl SideDrawer {
             self.parent = Some(id.into());
             let view = self.views.entry(id.into()).or_insert_with(SideView::new);
             view.opening = opening.map(str::to_owned);
-            view.model.draft_instance = super::composer_references::next_instance();
             if view.model.session_id.is_none() {
                 view.model.apply(
                     &PresentationEvent::new(u32::MAX, "commands", ev.payload.clone())
@@ -746,6 +745,25 @@ mod tests {
                 .any(|(owner, draft)| owner == "parent" && draft.text == "private")
         );
         assert!(!root.side_chat.is_open());
+    }
+
+    #[test]
+    fn reopening_the_same_drawer_keeps_the_composer_instance() {
+        let mut root = TimelineModel::new();
+        let mut open = PresentationEvent::new(
+            u32::MAX,
+            "side_open",
+            serde_json::json!({"parent":"parent","generation":1,"opening":"same","fresh":false}),
+        )
+        .with_control(true);
+        let mut show = |event: &PresentationEvent| {
+            root.side_chat.apply(event, Some("parent"), Some(1), &[]);
+            root.side_chat.views["parent"].model.draft_instance
+        };
+        let first = show(&open);
+        assert_eq!(show(&open), first);
+        open.payload["fresh"] = true.into();
+        assert_ne!(show(&open), first);
     }
 
     #[test]

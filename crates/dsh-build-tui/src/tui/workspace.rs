@@ -251,12 +251,14 @@ impl WorkspacePanel {
             {
                 actions.push(NextWorkspace);
             }
-            if self.actual.unavailable_reason.is_none()
-                && self
-                    .actual
-                    .directories
-                    .first()
-                    .is_some_and(|d| d.state == DirectoryState::Available)
+            if matches!(
+                self.actual.unavailable_reason.as_deref(),
+                None | Some("readonly" | "pending")
+            ) && self
+                .actual
+                .directories
+                .first()
+                .is_some_and(|d| d.state == DirectoryState::Available)
             {
                 actions.push(CreateInWorkspace);
             }
@@ -415,14 +417,18 @@ impl WorkspacePanel {
             return false;
         }
         if self.pending.is_some() {
-            if action == ListSheetAction::Back && key.kind == KeyEventKind::Press {
-                if self.page != Directories {
-                    self.show(Directories);
-                } else if self.pending == Some("read") && !self.changed() && self.input.is_empty() {
-                    return true;
-                }
+            if action != ListSheetAction::Back || key.kind != KeyEventKind::Press {
+                return false;
             }
-            return false;
+            if self.page != Directories {
+                self.show(Directories);
+                return false;
+            }
+            // Stop waiting for the reply. A dirty draft still needs explicit discard.
+            self.pending = None;
+            self.outbox = None;
+            self.target = None;
+            self.notice = None;
         }
         if let ListSheetAction::Move(delta) | ListSheetAction::ControlMove(delta) = action
             && self.page != Discard

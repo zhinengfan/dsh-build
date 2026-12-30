@@ -737,8 +737,8 @@ impl TimelineModel {
             return;
         };
         let saved = self.parked_plan_reviews.remove(index).unwrap();
-        question.parked = saved.parked;
         if saved.binding.as_ref() == Some(&question.binding) {
+            question.parked = saved.parked;
             review.feedback = saved.feedback;
             review.previous = saved.previous;
         } else if saved.feedback.text().trim().is_empty() {

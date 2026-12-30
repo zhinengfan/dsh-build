@@ -202,7 +202,9 @@ export function composeRuntimeCallbacks(
 ): RuntimeCallbacks {
   return {
     onAction: (action) => {
-      if (acceptsNativeAction(state, action)) handleAction(ctx, config, state, logger, action);
+      if (!acceptsNativeAction(state, action)) return false;
+      handleAction(ctx, config, state, logger, action);
+      return true;
     },
     modelDirectSwitch: (name, effort) => runModelDirectSwitch(ctx, state, logger, name, effort),
     effortCommand: (arg) => runEffortCommand(ctx, state, logger, arg),

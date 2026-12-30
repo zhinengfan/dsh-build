@@ -1171,17 +1171,27 @@ export async function runResumeSearch(
   const previous = state.resumeSearch;
   const query = action.query.trim();
   const { followUp } = searchScope;
+  if (previous && (queryRevision < previous.queryRevision || scopeRevision < previous.scopeRevision
+    || sourceFrameRevision < previous.sourceFrameRevision)) return;
   if (followUp !== undefined) {
-    if ((followUp !== 'more' && followUp !== 'retry') || !previous?.search || previous.controller.signal.aborted
+    const { resultFrameRevision } = searchScope;
+    if ((followUp !== 'more' && followUp !== 'retry') || resultFrameRevision === undefined
+      || !Number.isSafeInteger(resultFrameRevision) || resultFrameRevision < 1) return;
+    if (!previous?.search || previous.controller.signal.aborted
       || queryRevision !== previous.queryRevision || scopeRevision !== previous.scopeRevision
       || sourceFrameRevision !== previous.sourceFrameRevision || searchScope.waitingForScope
-      || searchScope.resultFrameRevision !== previous.resultFrameRevision
-      || !previous.search.matches(query, searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds))) return;
+      || resultFrameRevision !== previous.resultFrameRevision
+      || !previous.search.matches(query, searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds), followUp)) {
+      pushControlNew(state, {
+        seq: RESYNC_CONTROL_SEQ, kind: 'resume_search_results', control: true,
+        payload: { query, revision, snapshotId, queryRevision, scopeRevision, sourceFrameRevision,
+          resultFrameRevision, followUpExpired: true },
+      });
+      return;
+    }
     return previous.search.read(followUp);
   }
-  if (previous && (queryRevision < previous.queryRevision || scopeRevision < previous.scopeRevision
-    || sourceFrameRevision < previous.sourceFrameRevision
-    || (queryRevision === previous.queryRevision && scopeRevision === previous.scopeRevision))) return;
+  if (previous && queryRevision === previous.queryRevision && scopeRevision === previous.scopeRevision) return;
 
   previous?.controller.abort();
   const controller = new AbortController();

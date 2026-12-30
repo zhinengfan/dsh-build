@@ -2011,6 +2011,41 @@ test('续查绑定已经发布的查询、范围、会话池与最后一帧，�
   assert.equal(requests.length, 3);
 });
 
+test('续查遇到结果帧漂移、范围变化或读已撤销时按原请求返回过期帧', async t => {
+  const h = makeHarness();
+  t.after(() => releaseResumeSnapshot(h.state));
+  const initial = searchAction(await openPicker(h));
+  initial.searchScope.includeSessionIds = ['session-real'];
+  let calls = 0;
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream() {
+      calls++;
+      yield { type: 'matches', items: [
+        { sessionId: 'session-real', match: { field: 'prompt', seq: 0, time: 1, snippet: 'snippet', highlights: [] } },
+      ] };
+      yield { type: 'done', complete: false, hasMore: true, progress: { state: 'indexing' } };
+    },
+  });
+  await runResumeSearch(h.ctx, h.state, initial);
+  const frame = Number(searchResults(h).at(-1)?.resultFrameRevision);
+  for (const changed of [{ resultFrameRevision: frame - 1 }, { includeSessionIds: [] }, {}]) {
+    if (!Object.keys(changed).length) h.state.resumeSearch!.controller.abort();
+    for (const followUp of ['more', 'retry'] as const) {
+      const searchScope = { ...initial.searchScope, followUp, resultFrameRevision: frame, ...changed };
+      const before = searchResults(h).length;
+      await runResumeSearch(h.ctx, h.state, { ...initial, searchScope });
+      assert.equal(searchResults(h).length, before + 1);
+      assert.deepEqual(searchResults(h).at(-1), {
+        query: initial.query, revision: initial.revision, snapshotId: initial.snapshotId,
+        queryRevision: searchScope.queryRevision, scopeRevision: searchScope.scopeRevision,
+        sourceFrameRevision: searchScope.sourceFrameRevision, resultFrameRevision: searchScope.resultFrameRevision,
+        followUpExpired: true,
+      });
+    }
+  }
+  assert.equal(calls, 1);
+});
+
 test('改词、补查和供应商故障不会把查询或错误详情写进日志，已有命中保留', async () => {
   const h = makeHarness();
   const frame = await openPicker(h);

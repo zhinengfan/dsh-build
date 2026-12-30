@@ -37,6 +37,7 @@ export type QueueDispatchResult = {
      * - `lost`: an observed-clean window allowed a write-back, which failed.
      */
     outcome: 'restored' | 'discarded' | 'uncertain' | 'lost';
+    beforeSteer?: true;
     cause: string;
     /** A restored row does not itself wake an idle Agent. */
     idleRestored?: boolean;

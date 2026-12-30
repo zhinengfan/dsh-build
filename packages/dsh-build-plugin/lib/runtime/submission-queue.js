@@ -61,9 +61,9 @@ export class SubmissionQueueProjection {
             this.mutations.delete(agent);
         }
     }
-    retainDispatch(agent, message, from) {
+    retainDispatch(agent, message, from, beforeSteer = false) {
         const rows = this.uncertain.get(agent) ?? new Map();
-        rows.set(message.id, { message, from });
+        rows.set(message.id, { message, from, beforeSteer });
         this.uncertain.set(agent, rows);
     }
     uncertainDispatch(agent, id) {

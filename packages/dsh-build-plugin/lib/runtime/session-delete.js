@@ -8,7 +8,7 @@ import { pushControlNew } from './window-control.js';
 // this window and request, even after release replaced the list snapshot.
 const requests = new WeakMap();
 function validIds(value) {
-    return Array.isArray(value) && value.every(id => typeof id === 'string' && id.trim().length > 0)
+    return Array.isArray(value) && value.length > 0 && value.every(id => typeof id === 'string' && id.trim().length > 0)
         && new Set(value).size === value.length;
 }
 function reason(error) {
@@ -17,16 +17,21 @@ function reason(error) {
 function failed(error) {
     const name = error instanceof Error ? error.name : '';
     const message = reason(error);
-    if (name === 'WorkspaceSessionReleaseTimeoutError')
-        return { status: 'timeout', reason: message };
+    const remaining = error && typeof error === 'object' && 'remainingSessionIds' in error && validIds(error.remainingSessionIds)
+        ? error.remainingSessionIds : undefined;
+    if (name === 'WorkspaceSessionReleaseTimeoutError') {
+        // RC2 names the release set sessionIds. A wrapped failure may also report remainingSessionIds.
+        const releasing = error instanceof Error && 'sessionIds' in error && validIds(error.sessionIds) ? error.sessionIds : [];
+        return { status: 'timeout', ids: [...new Set([...releasing, ...remaining ?? []])], reason: message };
+    }
     if (name === 'WorkspaceSessionDeleteUnsupportedError')
         return { status: 'unsupported', reason: message };
     if (name === 'WorkspaceSessionDeleteOriginError')
         return { status: 'failed', reason: t('delete.origin') };
-    if (error && typeof error === 'object' && 'remainingSessionIds' in error && validIds(error.remainingSessionIds)) {
+    if (remaining) {
         // The registry can report the entire set, including histories already
         // removed. Its wrapper's "still exist" text is not a per-ID verdict.
-        return { status: 'partial', ids: error.remainingSessionIds, reason: 'cause' in error ? reason(error.cause) : '' };
+        return { status: 'partial', ids: remaining, reason: error && typeof error === 'object' && 'cause' in error ? reason(error.cause) : '' };
     }
     const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
     if (!message || /^(AbortError|TimeoutError|DisconnectError|NetworkError)$/.test(name)
@@ -37,7 +42,7 @@ function failed(error) {
     return { status: 'failed', reason: message };
 }
 function checkIds(job) {
-    return new Set([job.sessionId, ...(job.phase.status === 'partial' ? job.phase.ids : [])]);
+    return new Set([job.sessionId, ...(job.phase.status === 'partial' || job.phase.status === 'timeout' ? job.phase.ids : [])]);
 }
 function publish(state, job) {
     if (requests.get(state) !== job || state.deliveredWindow !== job.window || state.disposed)
@@ -52,7 +57,7 @@ function publish(state, job) {
     else {
         const text = status === 'waiting' ? '' : phase.reason;
         message = [t('delete.' + status), text].filter(Boolean).join('\n');
-        if (status === 'partial' || checked || notified.has(sessionId)) {
+        if (status === 'partial' || status === 'timeout' || checked || notified.has(sessionId)) {
             for (const id of checkIds(job)) {
                 const present = checked?.get(id);
                 const key = notified.has(id) ? 'deleted' : present === undefined ? 'unchecked' : present ? 'present' : 'absent';

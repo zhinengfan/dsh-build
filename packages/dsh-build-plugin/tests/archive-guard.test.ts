@@ -211,7 +211,7 @@ test('后台实例有工作或读不到状态时，归档不会先停止活动�
     } } as unknown as AgentHandle);
     if (reason === 'request') entry.approvalAnswerer = { pendingKeys: () => ['ask'] } as typeof entry.approvalAnswerer;
     if (reason === 'pending') entry.submissions.begin('preparing', 1);
-    if (reason === 'unknown') entry.submissions.begin('held', 1)!({ acceptance: 'unknown' });
+    if (reason === 'unknown') entry.submissions.begin('held', 1).finish!({ acceptance: 'unknown' });
     const payload = await archive(h, id);
     assert.deepEqual(h.archiveCalls, [], reason);
     assert.deepEqual(canceled, []);

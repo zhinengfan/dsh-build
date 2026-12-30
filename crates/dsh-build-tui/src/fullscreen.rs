@@ -4653,12 +4653,39 @@ fn render_node_inner(
     } else {
         format!("{icon} {}", node.title)
     };
-    let mut rows = wrap_plain(
-        &title_text,
-        title_budget,
-        Style::default().fg(color).add_modifier(emphasis),
-    );
+    let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
+    let badge = "[ERROR] ";
+    let show_badge = node.kind == FullscreenNodeKind::Error
+        && node.failed
+        && (!missing_image || title_text.width() + badge.len() <= title_budget)
+        && crate::theme::color_support() == crate::theme::ColorSupport::Mono;
+    let style = Style::default().fg(color).add_modifier(emphasis);
+    let mut rows = if show_badge {
+        wrap_plain(&format!("{badge}{title_text}"), title_budget, style)
+    } else {
+        wrap_plain(&title_text, title_budget, style)
+    };
+    // Count the badge in wrapping, but exclude its bytes from selection and copy.
+    let mut prefixes = Vec::new();
+    if show_badge {
+        let mut remaining = badge.len();
+        for row in &mut rows {
+            let text = row.spans[0].content.to_mut();
+            let count = remaining.min(text.len());
+            prefixes.push(text.drain(..count).collect::<String>());
+            remaining -= count;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
     read.record(0, &title_text, &rows, None);
+    for (i, prefix) in prefixes.into_iter().enumerate() {
+        read.prefix(i, prefix.len());
+        rows[i]
+            .spans
+            .insert(0, Span::styled(prefix, crate::theme::error_badge_style()));
+    }
     if !icon.is_empty() {
         read.skip_prefix(0, icon.len() + 1);
     }
@@ -4666,19 +4693,6 @@ fn render_node_inner(
         let spans = &mut rows[0].spans;
         spans[0].content.to_mut().drain(..icon.len());
         spans.insert(0, Span::styled(icon, Style::default().fg(tint)));
-    }
-    let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
-    if node.kind == FullscreenNodeKind::Error
-        && node.failed
-        && title_text.width() + "[ERROR] ".width() <= width
-        && crate::theme::color_support() == crate::theme::ColorSupport::Mono
-        && let Some(first) = rows.first_mut()
-    {
-        read.prefix(0, "[ERROR] ".len());
-        first.spans.insert(
-            0,
-            Span::styled("[ERROR] ", crate::theme::error_badge_style()),
-        );
     }
     if let (Some(ts), Some(first)) = (&timestamp, rows.first_mut()) {
         let dim = crate::theme::muted();
@@ -4727,6 +4741,7 @@ fn render_node_inner(
             );
         }
     }
+    let body_start = rows.len();
     if missing_image {
         rows.extend(missing_image_rows(width, ScreenMode::Fullscreen, true));
     } else if !node.collapsed && !body.is_empty() {
@@ -4739,7 +4754,11 @@ fn render_node_inner(
             width,
             node.failed,
             node.outcome,
-            2,
+            if node.kind == FullscreenNodeKind::Error {
+                4
+            } else {
+                2
+            },
         );
         if node.kind != FullscreenNodeKind::Tool
             && node.foldable
@@ -4773,30 +4792,23 @@ fn render_node_inner(
     }
     if node.kind == FullscreenNodeKind::Error && !missing_image {
         let detail_hint = tr(k::FS_ERROR_DETAIL_HINT);
-        if !body.is_empty() && rows.len() > 1 {
-            if let Some(first_body) = rows.get_mut(1) {
-                let prefix = Span::styled("  └ ", crate::theme::chevron());
-                if let Some(lead) = first_body.spans.first_mut()
-                    && lead.content == "  "
-                {
-                    read.prefix(1, prefix.content.len() - lead.content.len());
-                    *lead = prefix;
-                } else {
-                    read.prefix(1, prefix.content.len());
-                    first_body.spans.insert(0, prefix);
-                }
-            }
-            if let Some(last) = rows.last_mut() {
-                last.spans.push(Span::styled(
-                    format!(" · {detail_hint}"),
-                    crate::theme::muted(),
-                ));
-            }
+        if rows.len() > body_start
+            && let Some(last) = rows.last_mut()
+            && last.width() + 3 + detail_hint.width() <= width
+        {
+            last.spans.push(Span::styled(
+                format!(" · {detail_hint}"),
+                crate::theme::muted(),
+            ));
         } else {
-            rows.push(Line::from(vec![
-                Span::styled("  └ ", crate::theme::chevron()),
-                Span::styled(detail_hint.to_string(), crate::theme::muted()),
-            ]));
+            let start = rows.len();
+            let prefix = if start == body_start { "  └ " } else { "  " };
+            rows.extend(wrap_plain(
+                &format!("{prefix}{detail_hint}"),
+                width,
+                crate::theme::muted(),
+            ));
+            read.omit(start..rows.len());
         }
     }
     // per-step usage/timing metadata as ONE dim row under the body
@@ -4895,8 +4907,13 @@ fn render_body(
         let rows = wrap_plain(line, content_width, style);
         read.record(out.len(), line, &rows, None);
         for mut row in rows {
-            read.prefix(out.len(), 2);
-            row.spans.insert(0, Span::raw("  "));
+            let prefix = if kind == FullscreenNodeKind::Error && out.is_empty() {
+                Span::styled("  └ ", crate::theme::chevron())
+            } else {
+                Span::raw("  ")
+            };
+            read.prefix(out.len(), prefix.content.len());
+            row.spans.insert(0, prefix);
             out.push(row);
         }
     }

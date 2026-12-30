@@ -28,7 +28,7 @@ import type { RuntimeState } from '../src/index.js';
 import { liveTableOf } from '../src/runtime/state.js';
 import type { LiveSessionEntry } from '../src/runtime/state.js';
 import { sessionWatermark } from '../src/runtime/state.js';
-import { setUiLocale } from '../src/i18n.js';
+import { setUiLocale, t } from '../src/i18n.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, PluginConfig } from '../src/types.js';
 import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -435,6 +435,31 @@ test('P1b 对照组：容忍重名的 registry 下同一切换提交（证明重
   assert.ok(h.resumeCalls.includes('session-b'), '冷目标走了 agents.resume');
 });
 
+
+for (const stopSource of [false, true]) test('a stop during source flush prevents live rebind, including rollback: ' + stopSource, async () => {
+  const h = makeHarness({ duplicateRefusing: true });
+  await bindInitial(h);
+  const target = windowOf(h.state)!;
+  await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-b');
+  const source = windowOf(h.state)!;
+  assert.equal(source.sessionId, 'session-b');
+  h.pushed.length = 0;
+  h.state.sessions!.flush = async () => {
+    h.state.releases = new Map([[target.handle, Promise.resolve()]]);
+    if (stopSource) h.state.releases.set(source.handle, Promise.resolve());
+    return true;
+  };
+  const result = await switchIntoSession(h.ctx, h.config, h.state, h.logger, target.sessionId);
+  assert.equal(result, undefined);
+  assert.equal(target.disposeCommands, null);
+  assert.equal(h.resumeCalls.includes(target.sessionId), false);
+  assert.equal(h.state.activeSessionId, stopSource ? null : source.sessionId);
+  assert.equal(h.state.disposed, false);
+  assert.equal(h.state.inputStopped, false);
+  assert.equal(h.pushed.some(e => e.kind === 'session_reset' && e.sessionId === target.sessionId), false);
+  if (!stopSource) assert.ok(h.pushed.some(e => e.kind === 'command_result'
+    && (e.payload as { text?: string }).text === t('resume.releasing', { id: target.sessionId })));
+});
 
 test('P1a-重绑腿：切回活会话重绑后注册仍是恰一份 live（注册随每次 bind 重装）', async () => {
   const h = makeHarness({ duplicateRefusing: true });

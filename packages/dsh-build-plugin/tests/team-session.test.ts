@@ -336,6 +336,7 @@ test('member write and stop require a live owner and stop requires an actual tur
     const calls: string[] = [];
     let owned = true;
     let listed = true;
+    let descriptorReady = false;
     const bridge = new WorkSurfaceBridge({
       ...window, agent: root, agents: { get: id => id === 'child' ? child as unknown as Agent : root },
       subagents: {
@@ -352,13 +353,18 @@ test('member write and stop require a live owner and stop requires an actual tur
         readSession: async () => ({ events: [] }),
         observeSession: async id => ({
           header: { id, parentSession: 'root' }, inheritedEventCount: 0,
-          events: mode === 'external' ? [] : [descriptor('spawn', mode)], [Symbol.dispose]() {},
+          events: !descriptorReady || mode === 'external' ? [] : [descriptor('spawn', mode)], [Symbol.dispose]() {},
         }),
       },
       projector: () => new PresentationProjector(), live: () => true, push: e => events.push(e),
     });
     await bridge.start();
     await bridge.openTranscript('child');
+    const transcript = () => events.filter(e => e.kind === 'subagent_transcript').at(-1)?.payload;
+    assert.partialDeepStrictEqual(transcript(), { interactive: false });
+    descriptorReady = true;
+    await bridge.openTranscript('child');
+    assert.partialDeepStrictEqual(transcript(), { interactive: mode === 'continuable' });
     const latest = () => JSON.parse(JSON.stringify(events.filter(e => e.kind === 'work_surface_snapshot').at(-1)!.payload)).subagents[0];
     const interactive = mode === 'continuable';
     assert.equal(!!latest().canSend, interactive);

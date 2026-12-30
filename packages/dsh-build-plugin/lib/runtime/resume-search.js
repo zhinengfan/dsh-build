@@ -54,7 +54,9 @@ export class ResumeSearch {
             this.allowed.delete(id);
         this.request = { ...request, excludeSessionIds: request.excludeSessionIds ?? [] };
     }
-    matches(query, ids) {
+    matches(query, ids, followUp) {
+        if (this.next && !(followUp === 'more' ? this.next.hasMore : this.next.retryAfterMs))
+            return false;
         const original = this.request.includeSessionIds;
         return this.request.query === query && original.length === ids.length && original.every((id, i) => id === ids[i]);
     }
