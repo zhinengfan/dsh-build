@@ -33,6 +33,7 @@ export type PresentationKind =
   | 'developer_message'
   | 'workspace_changes'
   | 'assistant_chunk'
+  | 'assistant_attempt'
   | 'assistant_message'
   | 'tool_call'
   | 'tool_result'

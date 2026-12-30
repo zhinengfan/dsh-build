@@ -1724,7 +1724,7 @@ pub(crate) struct TurnCompletionText {
 /// 「回合完成 · 3.2s · 423K tok · 结束 14:32」 with the durable elapsed folded
 /// from `turn/start` → `turn/end`, the official turn total, and the local end
 /// clock. `show_timing` is the caller's resolved `turnTiming` gate; when off
-/// (or when a segment is missing) that segment is omitted — never `0`.
+/// the suffix is omitted. A missing usage report is never a zero.
 /// Fullscreen, Minimal live and Minimal replay share this one label/format.
 /// The `●` glyph is the renderer's (Fullscreen early-return / Minimal marker
 /// line).
@@ -1759,6 +1759,8 @@ pub(crate) fn turn_completion_text(
     }
     if let Some(total) = total_tokens {
         append(&mut text, format_tokens_total(total), true);
+    } else {
+        append(&mut text, tr(k::TL_TURN_USAGE_UNAVAILABLE).to_owned(), false);
     }
     if let Some(ended) = ended_clock {
         append(&mut text, tw!(k::FS_TURN_ENDED, "t" => ended), false);

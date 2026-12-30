@@ -89,10 +89,6 @@ export interface SessionLike {
             reasoningEffort?: string;
         };
     } | undefined;
-    /** 宿主缓存的最新 route metadata 折（生产 refresh 的 O(1) 窗口来源）。 */
-    requestContext?(): {
-        contextWindow?: number;
-    } | undefined;
 }
 /**
  * SessionEvent 的 duck-typed 读面（消费 type / seq / time / data）。
@@ -179,13 +175,6 @@ export declare function latestRequestHeaderConfig(events: readonly SessionEventL
     model?: string;
     reasoningEffort?: string;
 } | undefined;
-/**
- * 从会话日志的 LATEST `request/context` 事件解析 contextWindow（旧/测试面）。
- * `request/context` 数据直接是 `{ provider, model, contextWindow? }`（非
- * `data.header` 嵌套）；malformed 事件安全忽略。contextWindow 必须为正数
- * 才作为分母（非正数视为缺失）。
- */
-export declare function latestRequestContextWindow(events: readonly SessionEventLike[] | undefined): number | undefined;
 /** 非终态 job 状态（运行中 / 停止中），其余一律不计。 */
 export declare const RUNNING_JOB_STATUSES: Set<string>;
 /**

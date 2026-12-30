@@ -30,6 +30,7 @@ impl TimelineModel {
     /// field of this model stays in place: draft, pending approval/question,
     /// shell, overlays, selection/focus/scroll.
     pub fn take_pure_history(&mut self) -> crate::fullscreen::PureHistory {
+        self.remember_reading_position();
         let mut history = self.presentation.take_pure_history();
         // the durable-derived input history and turn state belong to the
         // session prefix, so a warm switch-back restores them too.
@@ -393,6 +394,16 @@ impl TimelineModel {
                 }
                 true
             }
+            Some(PresentationMutation::AssistantAttempt { title }) => {
+                self.live.reset();
+                self.live_thinking.reset();
+                self.streaming_assistant = false;
+                self.streaming_thinking = false;
+                if render_minimal && let Some(title) = title {
+                    self.queue_commit(PendingCommit::Marker(title.clone()));
+                }
+                true
+            }
             Some(PresentationMutation::AssistantMessage { text, thinking }) => {
                 // Settle-commit (Grok minimal): the settled Thinking (FULL
                 // text — history is static and always open) and the answer
@@ -408,13 +419,9 @@ impl TimelineModel {
                     // same message must still reach native scrollback: gating
                     // the batch on `text` silently dropped it. Settle
                     // commits whichever real content arrived, in one batch.
-                    let thinking_lines = if self.live_thinking.active {
-                        Some(self.live_thinking.view_lines())
-                    } else {
-                        thinking
-                            .as_deref()
-                            .map(|value| render_full_markdown(value, theme()))
-                    };
+                    let thinking_lines = thinking
+                        .as_deref()
+                        .map(|value| render_full_markdown(value, theme()));
                     if self.visibility.thinking
                         && let Some(lines) = thinking_lines
                     {
@@ -671,7 +678,7 @@ impl TimelineModel {
                         // turn/start → turn/end elapsed, the official turn
                         // total and the local end clock ride the same Worked
                         // label in both modes. `turnTiming` gates the whole
-                        // summary; any missing piece is omitted, never `0`.
+                        // summary; no missing usage is substituted with a zero.
                         let elapsed = turn_elapsed_ms(self.turn_clock.event_started_at, ev.time)
                             .map(format_duration_turn);
                         let ended =

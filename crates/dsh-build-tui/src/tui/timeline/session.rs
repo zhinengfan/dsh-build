@@ -18,7 +18,7 @@ fn is_preview_kind(kind: &str) -> bool {
     matches!(
         kind,
         kind::USER_MESSAGE
-            | kind::ASSISTANT_CHUNK
+            | kind::ASSISTANT_ATTEMPT
             | kind::ASSISTANT_MESSAGE
             | kind::TOOL_CALL
             | kind::TOOL_RESULT
@@ -160,6 +160,7 @@ impl TimelineModel {
         // handle is not attached yet, input stays latched, and the hint is the
         // only cue that the visible tail is still speculative.
         let loading = self.resume_loading.take();
+        self.remember_reading_position();
         self.reset_session_projection();
         self.resume_loading = loading;
         self.adopt_session_identity(Some(incoming.to_owned()), None);
@@ -265,6 +266,7 @@ impl TimelineModel {
                 let previous_session = self.session_id.clone();
                 let previous_generation = self.generation;
                 let leaving_review = self.has_plan_review();
+                self.remember_reading_position();
                 // Unit 5B: the real hydration for the previewed window has
                 // arrived. The reset replaces the optimistic rows wholesale;
                 // do not treat the frame as a rollback of the preview.
@@ -276,6 +278,9 @@ impl TimelineModel {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 self.reset_session_projection();
+                self.presentation.pending_reading = incoming_session
+                    .as_deref()
+                    .and_then(|id| self.reading_positions.take(id));
                 self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 self.generation = ev.payload.get("generation").and_then(|v| v.as_u64());
                 if leaving_review
@@ -655,6 +660,18 @@ impl TimelineModel {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(super) fn remember_reading_position(&mut self) {
+        if self.screen_mode == ScreenMode::Fullscreen
+            && self.preview_window.is_none()
+            && !self.preview_fold
+            && !self.presentation.nodes().is_empty()
+            && let Some(id) = self.session_id.as_deref()
+        {
+            self.reading_positions
+                .remember(id, self.presentation.reading_position());
         }
     }
 

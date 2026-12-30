@@ -808,6 +808,7 @@ pub struct TimelineModel {
     /// history belong to the real hydration, which runs right behind the
     /// preview. A preview must never leave a state the replay then duplicates.
     pub(crate) preview_fold: bool,
+    pub(crate) reading_positions: crate::tui::history_cache::ReadingPositions,
     pub(crate) brand_replay_through: Option<u32>,
     /// input-ship lock, the Rust half of the
     /// freeze contract (`docs/architecture.md#会话交接与恢复`

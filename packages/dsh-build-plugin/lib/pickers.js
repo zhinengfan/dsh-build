@@ -439,7 +439,7 @@ export function queryFileReferences(ctx, logger, agent, query, revision, pathOnl
         (async () => fileService?.list(agent, query, signal))(),
         (async () => sessionService?.remoteExportCandidates(agent, query, signal))(),
         (async () => sessionQuery?.listSessions(signal))(),
-        cwd ? listDiffEntries(agent.session, cwd, false, signal) : undefined,
+        cwd ? listDiffEntries(cwd, false, signal) : undefined,
     ]);
     void result.then(([files, sessions, listing, catalog]) => {
         if (signal.aborted)

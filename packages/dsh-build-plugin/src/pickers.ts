@@ -590,7 +590,7 @@ export function queryFileReferences(
     (async () => fileService?.list(agent, query, signal))(),
     (async () => sessionService?.remoteExportCandidates(agent, query, signal))(),
     (async () => sessionQuery?.listSessions(signal))(),
-    cwd ? listDiffEntries(agent.session, cwd, false, signal) : undefined,
+    cwd ? listDiffEntries(cwd, false, signal) : undefined,
   ] as const);
   void result.then(([files, sessions, listing, catalog]) => {
     if (signal.aborted) return;

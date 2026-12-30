@@ -8,6 +8,7 @@ import { bindTestWindow } from './helpers/window.js';
 
 const text = ' 中e\u0301\n ';
 const source = '前' + text + '后';
+const fenced = 'start\n\n\n```ts\n  const 雪 = 1;\n\n    next()\n```\n\nend';
 const values = { startByte: 3, endByte: 3 + Buffer.byteLength(text) };
 const quote = { type: 'message-quote', sessionId: 'root', generation: 4, requestId: 'q1',
   view: 'root:4/reader:2', fromSeq: 8, text, values } satisfies TuiAction;
@@ -18,6 +19,7 @@ function fixture() {
     native: { pushEvents(batch: PresentationEvent[]) { events.push(...batch); } },
   } as unknown as RuntimeState;
   const session = { id: 'root', snapshotEvents: () => [
+    { type: 'assistant/message', seq: 13, data: { content: '前' + fenced + '后' } },
     { type: 'assistant/message', seq: 11, data: { content: 'left\r\ndone' } },
     { type: 'assistant/message', seq: 12, data: { content: 'e\u0323\u0301' } },
     { type: 'user/message', seq: 7, data: { content: [{ type: 'text', text: source }] } },
@@ -79,4 +81,16 @@ test('equivalent representation keeps displayed text only in the live window', (
   send({ ...reordered, generation: 3 });
   const rejected = events.at(-1)?.payload;
   assert.ok(rejected && typeof rejected === 'object' && 'ok' in rejected && !rejected.ok);
+});
+
+test('a quote accepts only the selected source bytes including fences and blank lines', () => {
+  const { send, events } = fixture();
+  for (const text of [fenced, fenced.replaceAll('```', ''), fenced.replace('const 雪', 'const\n雪'), fenced.replace('\n\n\n', '\n')]) {
+    send({ ...quote, fromSeq: 13, text, values: { startByte: 3, endByte: 3 + Buffer.byteLength(text) } });
+    const result = events.at(-1)?.payload;
+    assert.ok(result && typeof result === 'object' && 'ok' in result);
+    assert.equal(result.ok, text === fenced);
+    if (result.ok) assert.partialDeepStrictEqual(result, { origin: 'exact', text: fenced });
+    else assert.ok(!('text' in result));
+  }
 });

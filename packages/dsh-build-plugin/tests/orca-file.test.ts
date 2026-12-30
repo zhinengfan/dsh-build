@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lstat, mkdtemp, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdtemp, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setUiLocale } from '../src/i18n.js';
@@ -22,6 +22,7 @@ function fixture(overrides: Partial<Dependencies> = {}, workspace: unknown = loc
       assert.equal(dir, cwd);
       return { dirStatus: 'dir', repoStatus: 'repo', worktreeRoot: '/repo' };
     },
+    access: async () => {},
     stat: async () => ({ isFile: () => true }),
     lstat: async () => ({}),
     realpath: async (path) => path,
@@ -170,6 +171,11 @@ test('reject sibling worktrees and symlink escapes even for deleted diffs', asyn
   const { calls, run } = fixture({
     realpath: async (path) => path.replace('/repo/src/link', '/repo-other'),
     lstat: async (path) => { if (path.endsWith('/gone')) throw absent; },
+    stat: async (path) => {
+      if (path.endsWith('/gone')) throw absent;
+      return { isFile: () => true };
+    },
+    git: async () => ' D src/gone\0',
   });
   for (const action of ['open', 'diff'] as const) {
     for (const path of ['/repo-other/a', '../../repo-other/a', 'link/gone']) {
@@ -274,7 +280,7 @@ test('a different registered folder with the same filename cannot receive an ope
     await writeFile(join(dir, 'same.txt'), dir);
   }
   const result = await runOrcaFile('open', 'same.txt', here, signal, {
-    env: { TERM_PROGRAM: 'orca' }, lstat, stat, realpath, git: async () => assert.fail('non-Git'),
+    env: { TERM_PROGRAM: 'orca' }, access, lstat, stat, realpath, git: async () => assert.fail('non-Git'),
     probe: async () => ({ dirStatus: 'dir', repoStatus: 'not-git' }),
     execFile: async (_, argv) => {
       assert.deepEqual(argv, ['worktree', 'current', '--json']);
@@ -291,4 +297,48 @@ test('refuses relative paths and non-Orca executables before probing', async () 
     assert.equal((await run('open', 'file')).kind, 'error');
     assert.deepEqual([...calls, ...probes], []);
   }
+});
+
+test('opening rechecks read permission and identity after resolving the Orca worktree', async () => {
+  for (const action of ['open', 'diff'] as const) {
+    for (const failure of ['denied', 'revoked', 'replaced', 'redirected']) {
+      let inspected = false;
+      const { run, calls, probes } = fixture({
+        realpath: async path => inspected && failure === 'redirected' && path === cwd + '/file' ? '/repo/other' : path,
+        stat: async () => ({ isFile: () => true, dev: 1, ino: inspected && failure === 'replaced' ? 2 : 1 }),
+        access: async (path, mode) => {
+          assert.equal(mode, 4);
+          if (failure === 'denied' || (inspected && failure === 'revoked')) {
+            throw Object.assign(new Error(path), { code: 'EACCES' });
+          }
+          inspected = true;
+        },
+      });
+      assert.equal((await run(action, 'file')).kind, 'error', failure);
+      assert.equal(probes.length, failure === 'denied' ? 0 : 1);
+      assert.equal(calls.length, 0);
+    }
+  }
+});
+
+test('a missing file must be a deletion on the requested Git side', async () => {
+  const { run, calls } = fixture({
+    stat: async () => { throw absent; },
+    lstat: async path => { if (path !== cwd) throw absent; },
+    git: async (_, args) => args.at(-1)?.endsWith('/deleted') ? 'D  src/dir/deleted\0' : '',
+  });
+  assert.equal((await run('diff', { path: 'unknown' })).kind, 'error');
+  assert.equal((await run('diff', { path: 'dir/deleted', staged: false })).kind, 'error');
+  assert.equal((await run('diff', { path: 'dir/deleted', staged: true })).kind, 'success');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]?.[1].includes('--staged'));
+});
+
+test('file diagnostics suppress echoed credentials and terminal controls', async () => {
+  const sample = 'sample-secret';
+  const { run } = fixture({ execFile: async () => { throw new Error(`\u001b[1mAuthorization: Bearer ${sample}`); } });
+  const result = await run('open', 'file');
+  assert.equal(result.kind, 'error');
+  assert.doesNotMatch(result.text, /\x1b/);
+  assert.ok(!result.text.includes(sample));
 });

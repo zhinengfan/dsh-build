@@ -26,29 +26,29 @@ fn minimal_model() -> TimelineModel {
     model
 }
 
-fn fg_of(block: &CommittedBlock) -> Option<Color> {
-    block
-        .lines
-        .first()
-        .and_then(|line| line.spans.first())
-        .and_then(|span| span.style.fg)
-}
-
-fn failure_title(block: &CommittedBlock) -> String {
-    let mut spans = block.lines[0].spans.as_slice();
-    if color_support() == ColorSupport::Mono {
-        let (badge, body) = spans.split_first().unwrap();
+fn outcome_line(block: &CommittedBlock, failed: bool) -> String {
+    let row = &block.lines[0];
+    let mono_badge = failed && color_support() == ColorSupport::Mono;
+    if mono_badge {
+        let badge = &row.spans[0];
         assert_eq!(badge.content, "[ERROR] ");
         assert!(
             badge
                 .style
                 .add_modifier
-                .contains(Modifier::REVERSED | Modifier::BOLD)
+                .contains(Modifier::BOLD | Modifier::REVERSED)
         );
-        spans = body;
     }
-    assert_eq!(spans[0].style.fg, Some(palette().accent_error));
-    spans.iter().map(|s| s.content.as_ref()).collect()
+    let expected: Color = if failed {
+        palette().accent_error
+    } else {
+        palette().warning
+    };
+    assert_eq!(row.spans[usize::from(mono_badge)].style.fg, Some(expected));
+    row.spans[usize::from(mono_badge)..]
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn turn_end_error_renders_low_key_error_block() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .expect("error block committed");
-    let text = failure_title(error);
+    let text = outcome_line(error, true);
     assert!(text.starts_with("✗ 模型错误"), "reason text: {text}");
     assert!(
         !text.contains("✗ ✗"),
@@ -107,16 +107,11 @@ fn turn_end_cancel_and_max_tokens_render_blocks() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .unwrap();
-    let text = cancel.lines[0].to_string();
+    let text = outcome_line(cancel, false);
     assert!(text.starts_with("⊘ 已取消"), "{text}");
     assert!(
         !text.starts_with('✗'),
         "a cancellation is never mislabelled with the failure glyph: {text}"
-    );
-    assert_eq!(
-        fg_of(cancel),
-        Some(palette().warning),
-        "cancellation keeps the warning tone, not the error accent"
     );
 
     let mut model = minimal_model();
@@ -131,7 +126,7 @@ fn turn_end_cancel_and_max_tokens_render_blocks() {
         .iter()
         .find(|c| c.kind == CommittedKind::Error)
         .unwrap();
-    let text = failure_title(max_tokens);
+    let text = outcome_line(max_tokens, true);
     assert!(text.contains("token 上限"), "{text}");
 }
 
@@ -157,8 +152,8 @@ fn completed_turn_lays_the_dim_completion_marker_without_error_block() {
     let text = commits[0].lines[0].to_string();
     assert!(text.starts_with("● 回合完成"), "marker text: {text}");
     assert!(
-        !text.contains('·'),
-        "no envelope time → no elapsed number: {text}"
+        text == "● 回合完成 · 本轮用量不可用",
+        "missing time and usage supply no number: {text}"
     );
 }
 
@@ -415,14 +410,9 @@ fn minimal_replay_keeps_failure_red_and_cancel_warning_toned() {
         .collect();
     assert_eq!(errors.len(), 2, "both turn-end blocks replay");
 
-    let failure = failure_title(errors[0]);
+    let failure = outcome_line(errors[0], true);
     assert!(failure.starts_with("✗ 模型错误"), "failure row: {failure}");
 
-    let cancel = errors[1].lines[0].to_string();
+    let cancel = outcome_line(errors[1], false);
     assert!(cancel.starts_with("⊘ 已取消"), "cancel row: {cancel}");
-    assert_eq!(
-        fg_of(errors[1]),
-        Some(palette().warning),
-        "replayed cancellation stays warning-toned"
-    );
 }

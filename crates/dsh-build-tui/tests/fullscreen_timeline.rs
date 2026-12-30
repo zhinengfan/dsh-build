@@ -1075,12 +1075,13 @@ fn error_block_tone_follows_the_official_turn_outcome() {
             .find(|line| line.to_string().contains(title))
             .unwrap_or_else(|| panic!("title row「{title}」missing in {:?}", rows));
         let title_text = title_row.to_string();
-        let prefix =
-            if dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono {
-                format!("[ERROR] {icon}")
-            } else {
-                icon.to_string()
-            };
+        let mono =
+            dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono;
+        let prefix = if mono && icon == '✗' {
+            format!("[ERROR] {icon}")
+        } else {
+            icon.to_string()
+        };
         assert!(
             title_text.trim_start().starts_with(&prefix),
             "expected outcome prefix {prefix}: {title_text:?}"
@@ -1180,7 +1181,7 @@ fn turn_usage_summary_never_counts_across_turns() {
         .expect("aborted turn 2 error block");
     assert_eq!(
         error.usage_meta.as_deref(),
-        Some("↑ 7 · ↓ 3"),
+        Some("↑ 7 · ↓ 3 · 缓存读 暂无数据 · 缓存写 暂无数据"),
         "turn 2 aggregate never inherits turn 1 usage"
     );
     assert!(

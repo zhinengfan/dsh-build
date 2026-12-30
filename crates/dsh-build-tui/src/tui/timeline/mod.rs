@@ -171,6 +171,7 @@ impl TimelineModel {
             resume_target: None,
             preview_window: None,
             preview_fold: false,
+            reading_positions: Default::default(),
             brand_replay_through: None,
             input_lock: None,
             pending_input_ownership: None,

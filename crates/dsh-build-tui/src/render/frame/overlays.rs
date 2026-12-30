@@ -255,21 +255,25 @@ pub(crate) fn render_usage_overlay(
     if base.width < 12 || base.height < 4 {
         return;
     }
+    let balance = crate::usage_view::has_balance(model.status_snapshot());
     let help = model.sheet.help == Some(ModalLayer::Usage);
     if help {
+        let mut keys = vec![
+            ("↑/↓ · j/k", tr(k::SHEET_SCROLL_ROWS)),
+            ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
+            ("Ctrl+U/D", tr(k::SHEET_SCROLL_HALF)),
+            ("Home/End · g/G", tr(k::SHEET_SCROLL_ENDS)),
+        ];
+        if balance {
+            keys.push(("r", tr(k::SHEET_BALANCE_REFRESH)));
+        }
         let layout = render_help_doc_dialog(
             frame,
             model,
             base,
             ModalLayer::Usage,
             tr(k::USAGE_TITLE),
-            &[
-                ("↑/↓ · j/k", tr(k::SHEET_SCROLL_ROWS)),
-                ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
-                ("Ctrl+U/D", tr(k::SHEET_SCROLL_HALF)),
-                ("Home/End · g/G", tr(k::SHEET_SCROLL_ENDS)),
-                ("r", tr(k::SHEET_BALANCE_REFRESH)),
-            ],
+            &keys,
         );
         let more = model.sheet.more;
         model.sheet.runtime.sheet(
@@ -299,11 +303,11 @@ pub(crate) fn render_usage_overlay(
         search: None,
         footer: Some(format!(
             "{} · {}",
-            tr(if base.width >= 36 {
-                k::SHEET_USAGE_KEYS
+            if balance && base.width >= 36 {
+                tr(k::SHEET_USAGE_KEYS)
             } else {
-                k::SHEET_CLOSE_HINT
-            }),
+                modal.footer(usize::from(base.width.saturating_sub(14)))
+            },
             tr(k::SHEET_HELP)
         )),
         preferred_width: 66,

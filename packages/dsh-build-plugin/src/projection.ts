@@ -19,8 +19,7 @@
  *   retried / cancelled) is appended as `assistant/attempt { turn, step,
  *   stream }`, a compact lossless record list. `expandAssistantStream` (also
  *   official `dsh-llm`) reconstructs the exact timed chunk sequence, which the
- *   same assembler turns back into the full-text projection — so a resumed
- *   session shows the attempt's text exactly as the old chunk run did.
+ *   same assembler recovers for a durable, inspectable attempt record.
  *
  * Since DSH `ContentBlockMap` carries `reasoning` blocks alongside `text`
  * (verified in dsh-llm at the pinned rev), the projection also carries the
@@ -38,6 +37,7 @@
  *                       (`kind: 'user'` = human submission; any other kind is
  *                       injected context/notice and never a human bubble).
  *   assistant_chunk   → { text: string, thinking?: string }  (full projection, replace semantics)
+ *   assistant_attempt → { turn, step, finish?, text?, thinking? } (durable)
  *   assistant_message → { content: string, thinking?: string } (settles the committed frontier)
  *   turn/end          → event.data verbatim + `hasFinalAssistantText?: boolean`
  *                       for a complete turn, and `turnUsage?: TurnTokenUsage`
@@ -112,7 +112,7 @@ function messageProjection(payload: unknown): { text: string | null; thinking: s
   if (payload === null || typeof payload !== 'object') return { text: null, thinking: null };
   const content = (payload as { content?: unknown }).content;
   return {
-    text: textFromContentBlocks(content),
+    text: typeof content === 'string' ? content : textFromContentBlocks(content),
     thinking: thinkingFromContentBlocks(content),
   };
 }
@@ -351,21 +351,6 @@ interface ChunkProjection {
 
 const EMPTY_PROJECTION: ChunkProjection = { text: null, thinking: null };
 
-/** Per-`turn:step` assembler with bounded memory (a runaway stream must not
- * grow the map forever). */
-function assemblerFor(key: string, assemblers: Map<string, BlockAssembler>): BlockAssembler {
-  let assembler = assemblers.get(key);
-  if (assembler === undefined) {
-    assembler = new BlockAssembler();
-    assemblers.set(key, assembler);
-    if (assemblers.size > 32) {
-      const oldest = assemblers.keys().next().value as string | undefined;
-      if (oldest !== undefined) assemblers.delete(oldest);
-    }
-  }
-  return assembler;
-}
-
 /** Current full text/thinking projection of one assembler (nulls when empty). */
 function projectionOf(assembler: BlockAssembler): ChunkProjection {
   const text: string[] = [];
@@ -380,42 +365,36 @@ function projectionOf(assembler: BlockAssembler): ChunkProjection {
   };
 }
 
-/**
- * DSH 0.1.5 durable `assistant/attempt { turn, step, stream }` → the current
- * full projection of that attempt. `expandAssistantStream` is the official
- * validating reader for the compact record list; every reconstructed chunk is
- * fed through the same `BlockAssembler` the live path uses, so a replayed
- * attempt renders exactly like the chunk run it replaced. Returns nulls when
- * the payload is not an attempt record or on any read/assembly error (the
- * generic presentation stays the fallback; nothing is ever dropped).
- */
-function assembleAttemptStream(payload: unknown, assemblers: Map<string, BlockAssembler>): ChunkProjection {
-  if (payload === null || typeof payload !== 'object') {
-    return EMPTY_PROJECTION;
-  }
-  const { turn, step, stream } = payload as { turn?: unknown; step?: unknown; stream?: unknown };
-  if (typeof turn !== 'number' || typeof step !== 'number' || !Array.isArray(stream)) {
-    return EMPTY_PROJECTION;
-  }
+/** Each settlement owns a complete stream, independent of the live deltas. */
+function assembleAttemptStream(stream: unknown): ChunkProjection {
+  if (!Array.isArray(stream)) return EMPTY_PROJECTION;
   try {
-    // A durable attempt record carries that attempt's COMPLETE lossless stream:
-    // the host appends `stream: live.stream` — the very same stream a successful
-    // `assistant/message` embeds (dsh-agent-loop, 0.1.5). The live bus frames for
-    // this `${turn}:${step}` already pushed those identical deltas into this map,
-    // so fold into a FRESH assembler: the durable record REPLACES the live
-    // projection instead of doubling its text, and two settled attempts on one
-    // step (retry / stream error) never concatenate. Live and replay therefore
-    // agree — the success path is released by `releaseAssemblers` instead.
-    const key = `${turn}:${step}`;
-    assemblers.delete(key);
-    const assembler = assemblerFor(key, assemblers);
-    for (const { chunk } of expandAssistantStream(stream as Parameters<typeof expandAssistantStream>[0])) {
-      assembler.push(chunk);
-    }
+    const assembler = new BlockAssembler();
+    for (const { chunk } of expandAssistantStream(stream)) assembler.push(chunk);
     return projectionOf(assembler);
   } catch {
     return EMPTY_PROJECTION;
   }
+}
+
+/** Only the host's outer framing blocks carry recorded recent messages.
+ * A quoted tag in the model's own summary is ordinary text. */
+function checkpointRecent(content: unknown): string | undefined {
+  if (!Array.isArray(content) || content.length < 2) return undefined;
+  const first = content[0];
+  const last = content.at(-1);
+  if (first?.type !== 'text' || last?.type !== 'text'
+    || typeof first.text !== 'string' || typeof last.text !== 'string') return undefined;
+  const start = '\n\n<recent-messages>\n';
+  const end = '\n</recent-messages>';
+  const before = '\n\n<compacted-summary>';
+  const after = '</compacted-summary>';
+  if (!first.text.endsWith(before) || !last.text.startsWith(after)) return undefined;
+  const head: string = first.text.slice(0, -before.length);
+  const tail: string = last.text.slice(after.length);
+  const frame = tail || head.slice(head.indexOf(start));
+  if (!frame.startsWith(start) || !frame.endsWith(end)) return undefined;
+  return frame.slice(start.length, -end.length) || undefined;
 }
 
 /**
@@ -626,8 +605,8 @@ function deriveTurnDecodeStats(
 }
 
 /**
- * One presentation projector per plugin instance. Stateful (per-block
- * assemblers) — create once, use for both the initial replay fold and the live
+ * One presentation projector per plugin instance. Stateful (one live stream
+ * and the last settlement) — create once, use for both the initial replay fold and the live
  * firehose (events arrive in seq order, so the projection is order-correct).
  *
  * 构造时可携带会话呈现地址 —— 折叠/投影出口（`project`、
@@ -636,7 +615,11 @@ function deriveTurnDecodeStats(
  * 是一次 enterChat 绑定（一个会话），构造即绑定其 `session.id`。
  */
 export class PresentationProjector {
-  private readonly assemblers = new Map<string, BlockAssembler>();
+  private live?: { turn: number; step: number; id?: string; assembler: BlockAssembler };
+  private streamRevision = -1;
+  private settlement?: {
+    turn: number; step: number; seq: number; finish?: Record<string, JsonValue>;
+  };
   private readOnlyHistory?: ToolPresenter;
   private readonly failedHistoryPrograms = new Set<string>();
 
@@ -684,13 +667,6 @@ export class PresentationProjector {
    * `fold()` never queues (marks are pre-seeded and applied inline).
    */
   private readonly deferredUpdates: PresentationEvent[] = [];
-
-  /**
-   * The turn:step of the open live attempt (DSH 0.1.5
-   * `agent/assistant-stream`). `start` opens it, `chunk` re-projects its full
-   * text, `end` closes it. Null until a `start` frame arrives.
-   */
-  private liveAttemptKey: string | null = null;
 
   /**
    * Pre-seed the offload state from a seq-ordered event list BEFORE folding
@@ -781,7 +757,7 @@ export class PresentationProjector {
   }
 
   /**
-   * Project one `agent/assistant-stream` frame (DSH 0.1.5 process-live
+   * Project one `agent/assistant-stream` frame (DSH 0.4 process-live
    * publication) into a `transient` `assistant_chunk` with the full-text
    * replace semantics the Rust delta slot expects. `start` opens (and resets)
    * the live block, `end` renders nothing (the durable settlement that precedes
@@ -796,28 +772,30 @@ export class PresentationProjector {
 
   private projectAssistantStreamFrameUnstamped(frame: unknown, seq: number): PresentationEvent | null {
     if (frame === null || typeof frame !== 'object') return null;
-    const typed = frame as { type?: unknown; turn?: unknown; step?: unknown; chunk?: unknown };
+    const typed = frame as {
+      type?: unknown; turn?: unknown; step?: unknown; chunk?: unknown;
+      attemptId?: string; revision?: number; outcome?: { kind?: string };
+    };
+    const { attemptId: id, revision, turn, step } = typed;
+    if (typeof revision === 'number' && revision <= this.streamRevision) return null;
     if (typed.type === 'start') {
-      if (typeof typed.turn === 'number' && typeof typed.step === 'number') {
-        this.liveAttemptKey = `${typed.turn}:${typed.step}`;
-        // A new attempt replaces the previous live projection.
-        this.assemblers.delete(this.liveAttemptKey);
+      if (typeof turn === 'number' && typeof step === 'number') {
+        this.live = { turn, step, id, assembler: new BlockAssembler() };
+        if (typeof revision === 'number') this.streamRevision = revision;
       }
       return null;
     }
+    if (!this.live || (id !== undefined && id !== this.live.id)) return null;
+    if (typeof revision === 'number') this.streamRevision = revision;
     if (typed.type === 'end') {
-      // The attempt is closed. Drop the live pointer so a later bare `chunk`
-      // (no new `start`) can never append to a settled attempt: an abandoned
-      // live projection must not outlive its attempt, or the screen would show
-      // text the log cannot reproduce. The durable settlement (`assistant/message`
-      // / `assistant/attempt`) always precedes this frame, so nothing is lost.
-      this.liveAttemptKey = null;
-      return null;
+      this.live = undefined;
+      return typed.outcome?.kind === 'abandoned'
+        ? { seq, kind: 'assistant_chunk', payload: { abandoned: true }, transient: true }
+        : null;
     }
-    if (typed.type !== 'chunk' || this.liveAttemptKey === null) return null;
-    if (typed.chunk === null || typeof typed.chunk !== 'object') return null;
+    if (typed.type !== 'chunk' || !typed.chunk || typeof typed.chunk !== 'object') return null;
     try {
-      const assembler = assemblerFor(this.liveAttemptKey, this.assemblers);
+      const { assembler } = this.live;
       assembler.push(typed.chunk as Parameters<BlockAssembler['push']>[0]);
       const { text, thinking } = projectionOf(assembler);
       if (text === null && thinking === null) return null;
@@ -941,7 +919,7 @@ export class PresentationProjector {
     const projected = this.attachTurnDetails(event, this.projectPayload(event, tools));
     // The manual-shell carrier is a dedicated execution surface, not a
     // generic message; its own node semantics must never be reclassified.
-    if (projected.kind === 'dsh-build/shell'
+    if (projected.display || projected.kind === 'dsh-build/shell'
       || projected.kind === 'image_offload'
       || (event.type as string) === 'deliverables/presented') {
       return projected;
@@ -972,6 +950,12 @@ export class PresentationProjector {
         // markers in block order (text-only messages keep the old path).
         const data = event.data as { id?: unknown; content?: unknown; source?: unknown };
         const content = data?.content;
+        const source = data?.source as { kind?: unknown; compactionId?: unknown } | undefined;
+        if (source?.kind === 'compact-checkpoint' && typeof source.compactionId === 'string'
+          && source.compactionId && typeof base.surfaceOp === 'object' && base.surfaceOp.op === 'replace') {
+          const recent = checkpointRecent(content);
+          return { ...base, payload: { source: data.source as JsonValue, ...(recent && { recent }) }, display: { node: false } };
+        }
         // Offload bookkeeping: retain image-bearing content (offload targets
         // are resolved against it later) and record what this projection
         // showed, so a later `image/offload` knows whether a deferred update
@@ -1007,47 +991,59 @@ export class PresentationProjector {
         }
         return base;
       }
-      case 'assistant_chunk': {
-        // Durable path only: `assistant/attempt` (0.1.5). The live path is
-        // `projectAssistantStreamFrame` — it never routes through `project()`.
-        const { text, thinking } = assembleAttemptStream(event.data, this.assemblers);
-        if (text !== null || thinking !== null) {
-          const payload: JsonValue = {};
-          if (text !== null) payload.text = text;
-          if (thinking !== null) payload.thinking = thinking;
-          return { ...base, payload };
-        }
-        return base;
-      }
+      case 'assistant_attempt':
       case 'assistant_message': {
-        // Settle the committed frontier with the authoritative final text.
-        // DSH nests the assembled message: `{ turn, step, message: { content },
-        // usage? }` — read the nested content first, fall back to a bare
-        // Message-shaped payload (defensive; the Rust contract accepts both).
-        const payload = event.data as {
-          message?: { content?: unknown };
-          // DSH guarantees lossless-JSON `data`; these ride through verbatim.
-          usage?: JsonValue;
-          interrupted?: JsonValue;
-        };
-        const nested = messageProjection(payload?.message);
-        const fallback = messageProjection(event.data);
-        const text = nested.text ?? fallback.text;
-        const thinking = nested.thinking ?? fallback.thinking;
-        if (text !== null || thinking !== null) {
-          this.releaseAssemblers(event.data);
-          const out: JsonValue = {};
+        if ((event.type !== 'assistant/attempt' && event.type !== 'assistant/message') || !event.data) return base;
+        const { turn, step } = event.data;
+        if (this.live && this.live.turn === turn && this.live.step === step) this.live = undefined;
+        const { finish } = base.payload as { finish?: Record<string, JsonValue> };
+        this.settlement = Number.isSafeInteger(turn) && Number.isSafeInteger(step)
+          ? { turn, step, seq: event.seq, finish } : undefined;
+        const out: Record<string, JsonValue> = {};
+        if (typeof turn === 'number') out.turn = turn;
+        if (typeof step === 'number') out.step = step;
+        if (finish) out.finish = finish;
+        if (event.type === 'assistant/attempt') {
+          const { text, thinking } = assembleAttemptStream(event.data.stream);
+          if (text !== null) out.text = text;
+          if (thinking !== null) out.thinking = thinking;
+        } else {
+          const { text, thinking } = messageProjection(event.data.message ?? event.data);
           if (text !== null) out.content = text;
           if (thinking !== null) out.thinking = thinking;
-          // preserve the official per-step metadata fields the Rust
-          // single fold renders (`usage?: TokenUsage`, `interrupted?: true`).
-          // The projected payload replaces `data` wholesale, so without this
-          // forward the Assistant metadata row is dead code.
-          if (payload.usage !== undefined) out.usage = payload.usage;
-          if (payload.interrupted !== undefined) out.interrupted = payload.interrupted;
-          return { ...base, payload: out };
+          if (event.data.usage !== undefined) out.usage = event.data.usage as unknown as JsonValue;
+          if (event.data.interrupted) out.interrupted = true;
         }
+        return { ...base, payload: out };
+      }
+      case 'step':
+        if (event.type === 'step/start') this.settlement = undefined;
         return base;
+      case 'llm_retry':
+      case 'llm_retry_started': {
+        const data = base.payload as Record<string, JsonValue>;
+        const previous = this.settlement;
+        if (!previous || !data || previous.turn !== data.turn || previous.step !== data.step) return base;
+        if (base.kind === 'llm_retry_started') this.settlement = undefined;
+        return { ...base, payload: { ...data, attemptSeq: previous.seq } };
+      }
+      case 'turn': {
+        const previous = this.settlement;
+        this.settlement = undefined;
+        this.live = undefined;
+        if (event.type !== 'turn/end' || !previous || previous.turn !== event.data?.turn) return base;
+        const { finish } = previous;
+        const data = base.payload as Record<string, JsonValue>;
+        const reason = data.reason as Record<string, JsonValue>;
+        if (!finish || finish.kind !== reason?.kind) return base;
+        if (reason.kind === 'error') {
+          const error = reason.error as Record<string, JsonValue>;
+          if (!error || error.code !== finish.code
+            || ['requestId', 'traceId'].some(key => error[key] && finish[key] && error[key] !== finish[key])) return base;
+          const { kind: _kind, ...failure } = finish;
+          return { ...base, payload: { ...data, reason: { ...reason, error: { ...failure, ...error } }, attemptSeq: previous.seq } };
+        }
+        return { ...base, payload: { ...data, reason: { ...reason, finish }, attemptSeq: previous.seq } };
       }
       case 'tool/ptc-dispatch-start':
       case 'tool/ptc-dispatch': {
@@ -1151,15 +1147,6 @@ export class PresentationProjector {
     return { ...base, kind: 'tool_result', payload };
   }
 
-  /** Drop per-block assemblers that settled (their chunks are committed). */
-  private releaseAssemblers(payload: unknown): void {
-    if (payload === null || typeof payload !== 'object') return;
-    const { turn, step } = payload as { turn?: unknown; step?: unknown };
-    if (typeof turn === 'number' && typeof step === 'number') {
-      this.assemblers.delete(`${turn}:${step}`);
-    }
-  }
-
   /**
    * Project a replay fold (seq-sorted, defensive re-sort — never reorder).
    * The offload state is seeded FIRST so user-message projections are born
@@ -1187,7 +1174,7 @@ export class PresentationProjector {
  * 由 TS 按同一 Session Log 折取：边界与 Rust 锚表同源（`turn` 类事件、
  * `payload.turn`、`reason` 缺省 = start 侧锚；下一 `turn/start` 前闭），正文
  * 只取合同承诺的 user+assistant（`user_message.content` /
- * `assistant_message.content` / `assistant_chunk.text`）。user 侧只取
+ * `assistant_message.content` 与未被替换的末次尝试）。user 侧只取
  * `source.kind === 'user'` 的人类消息 —— DSH 同样以 `user/message` 落日志的
  * 上下文注入载体（`agent-instructions` / `plugin` snapshot /
  * `skill-catalog`，正文即 system-reminder 帧）不算用户正文（口径）。
@@ -1204,6 +1191,7 @@ export function foldTurnCopyText(events: readonly SessionEvent[], turn: number):
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const parts: string[] = [];
   let inside = false;
+  let incomplete: string | undefined;
   for (const event of sorted) {
     const projected = projector.project(event);
     if (projected.kind === 'turn') {
@@ -1226,12 +1214,14 @@ export function foldTurnCopyText(events: readonly SessionEvent[], turn: number):
       const content = (projected.payload as { content?: unknown } | null)?.content;
       if (typeof content === 'string' && content.length > 0) parts.push(content);
     } else if (projected.kind === 'assistant_message') {
+      incomplete = undefined;
       const content = (projected.payload as { content?: unknown } | null)?.content;
       if (typeof content === 'string' && content.length > 0) parts.push(content);
-    } else if (projected.kind === 'assistant_chunk') {
+    } else if (projected.kind === 'assistant_attempt') {
       const text = (projected.payload as { text?: unknown } | null)?.text;
-      if (typeof text === 'string' && text.length > 0) parts.push(text);
+      incomplete = typeof text === 'string' ? text : undefined;
     }
   }
+  if (incomplete) parts.push(incomplete);
   return parts.length > 0 ? parts.join('\n\n') : null;
 }

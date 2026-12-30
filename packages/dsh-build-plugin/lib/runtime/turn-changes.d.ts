@@ -1,13 +1,16 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
-import type { WorkspaceChangedFile } from '@deepseek-ai/dsh-workspace-changes';
 import type { TuiAction } from '../types.js';
+import { type ChangePreview } from './change-safety.js';
 export declare function cancelChangePreviews(session: Session): void;
 export declare function installTurnChanges(ctx: Context): void;
-export declare function sessionChangedFiles(session: object): Promise<WorkspaceChangedFile[]>;
 export declare function turnChanges(session: object | undefined, events: SessionEvent[], turn: number, delivered: {
     path: string;
 }[]): {
+    seq: number;
+    turn: number;
+    unavailable: "incomplete" | "released";
+} | {
     token: string;
     seq: import("@deepseek-ai/dsh-session").SessionSeq;
     turn: number;
@@ -16,6 +19,8 @@ export declare function turnChanges(session: object | undefined, events: Session
     added: number;
     deleted: number;
     files: {
+        presented: boolean;
+        unavailable?: import("./change-safety.js").PreviewIssue | undefined;
         path: string;
         display: string;
         added: number;
@@ -23,9 +28,10 @@ export declare function turnChanges(session: object | undefined, events: Session
         binary: boolean;
         oversized: boolean;
         previewable: boolean;
-        presented: boolean;
     }[];
 } | undefined;
-export declare function changePreview(session: Session, action: Extract<TuiAction, {
+type PreviewAction = Extract<TuiAction, {
     type: 'change-preview';
-}>, publish: (lines: string[]) => void, readDelivery?: (path: string, signal: AbortSignal) => Promise<string[]>): Promise<void>;
+}>;
+export declare function changePreview(session: Session, action: PreviewAction, publish: (preview: ChangePreview) => void): Promise<void>;
+export {};

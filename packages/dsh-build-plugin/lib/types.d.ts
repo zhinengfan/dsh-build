@@ -26,7 +26,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | {
     [key: string]: JsonValue;
 };
 /** Presentation kinds derived from DSH SessionEvent types (fold-only mapping). */
-export type PresentationKind = 'user_message' | 'system_message' | 'developer_message' | 'workspace_changes' | 'assistant_chunk' | 'assistant_message' | 'tool_call' | 'tool_result' | 'step' | 'turn' | 'approval_request' | 'approval_decided' | 'llm_retry' | 'llm_retry_started'
+export type PresentationKind = 'user_message' | 'system_message' | 'developer_message' | 'workspace_changes' | 'assistant_chunk' | 'assistant_attempt' | 'assistant_message' | 'tool_call' | 'tool_result' | 'step' | 'turn' | 'approval_request' | 'approval_decided' | 'llm_retry' | 'llm_retry_started'
 /**
  * Compaction lifecycle events (start/summary/end/prune), declared-merged
  * into SessionEventMap by the installed host's `@deepseek-ai/dsh-compaction`

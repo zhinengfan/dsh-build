@@ -37,6 +37,13 @@ pub(crate) struct UsageLayout {
     pub total: usize,
 }
 
+/// The plugin publishes wallet state only when the account service supports queries.
+pub(crate) fn has_balance(snapshot: Option<&StatusSnapshot>) -> bool {
+    snapshot
+        .and_then(|s| s.values.get("deepseekBalanceState"))
+        .is_some_and(serde_json::Value::is_string)
+}
+
 impl UsageModal {
     pub fn new() -> Self {
         Self::default()
@@ -139,33 +146,35 @@ impl UsageModal {
         );
         paint_summary(&mut lines[1..], width);
 
-        lines.push(Line::default());
-        lines.push(usage_heading(tr(k::USAGE_ACCOUNT_BALANCE)));
-        let wallet_start = lines.len();
-        let wallet = raw("deepseekBalanceDetail")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|line| !line.is_empty());
-        let mut seen = std::collections::HashSet::new();
-        let wallet: Vec<_> = wallet.filter(|line| seen.insert(*line)).collect();
-        if wallet.is_empty() {
-            lines.push(crate::render::primitives::muted_line(format!(
-                "  {}",
-                tr(k::USAGE_NO_DATA)
-            )));
-        } else {
-            for line in wallet {
-                if let Some((label, amount)) = line.split_once(": ") {
-                    push_row(&mut lines, label, Some(amount.to_owned()), false, edge);
-                } else {
-                    push_indented(&mut lines, Line::raw(line.to_owned()), 2, edge);
+        if has_balance(snapshot) {
+            lines.push(Line::default());
+            lines.push(usage_heading(tr(k::USAGE_ACCOUNT_BALANCE)));
+            let wallet_start = lines.len();
+            let wallet = raw("deepseekBalanceDetail")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|line| !line.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            let wallet: Vec<_> = wallet.filter(|line| seen.insert(*line)).collect();
+            if wallet.is_empty() {
+                lines.push(crate::render::primitives::muted_line(format!(
+                    "  {}",
+                    tr(k::USAGE_NO_DATA)
+                )));
+            } else {
+                for line in wallet {
+                    if let Some((label, amount)) = line.split_once(": ") {
+                        push_row(&mut lines, label, Some(amount.to_owned()), false, edge);
+                    } else {
+                        push_indented(&mut lines, Line::raw(line.to_owned()), 2, edge);
+                    }
                 }
             }
+            paint_summary(&mut lines[wallet_start..], width);
         }
-        paint_summary(&mut lines[wallet_start..], width);
 
         for (heading, rows) in [
             (
@@ -351,7 +360,7 @@ fn usage_value(key: &str, value: &serde_json::Value) -> Option<String> {
     Some(match key {
         "llmTimeMs" | "toolTimeMs" => format_duration(number),
         "avgTTFT" => format_ttft(number),
-        "tokPerSec" => format!("{number} tok/s"),
+        "tokPerSec" => return crate::status::format_status_value(key, value),
         "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens" => {
             format_human(number)
         }
@@ -418,6 +427,16 @@ mod tests {
         assert!(small.lines[1].to_string().contains("0%"));
         assert!(missing.lines[1].to_string().contains(tr(k::USAGE_NO_DATA)));
         let lines: Vec<_> = zero.lines.iter().map(ToString::to_string).collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(tr(k::USAGE_ACCOUNT_BALANCE)))
+        );
+        let wallet = layout(serde_json::json!({
+            "deepseekBalanceState": "checking",
+            "deepseekBalanceDetail": ["Checking…"]
+        }));
+        let lines: Vec<_> = wallet.lines.iter().map(ToString::to_string).collect();
         let wallet = lines
             .iter()
             .position(|line| line.contains(tr(k::USAGE_ACCOUNT_BALANCE)))
@@ -474,13 +493,14 @@ mod tests {
         // every key it now populates must be consumed by the Rust panel rather
         // than fall back to "no data".
         let snap = snapshot(serde_json::json!({
+            "deepseekBalanceState": "available",
             "deepseekBalanceDetail": ["Wallet: CNY 0", "Bonus wallet: USD 42.50"],
             "turns": 3,
             "steps": 12,
             "llmTimeMs": 65_000,
             "toolTimeMs": 8_000,
             "avgTTFT": 1_900,
-            "tokPerSec": 42,
+            "tokPerSec": 42.8,
             "inputTokens": 12_000,
             "outputTokens": 3_400,
             "cacheReadTokens": 5_000,
@@ -503,7 +523,7 @@ mod tests {
             "1m05s",
             "8s",
             "1.9s",
-            "42 tok/s",
+            "42.8 tok/s",
             "12K",
             "3.4K",
             "5K",

@@ -73,7 +73,8 @@ export interface UsageProvenanceEventLike {
  * Feed one durable event into the provenance fold.
  *
  * Replacement semantics mirror the official fold: one last-wins sample per
- * attempt, and `llm/retry-started` closes that slot so the retried attempt's
+ * attempt. A sampled attempt with a finish or `llm/retry-started` closes the
+ * slot so the retried attempt's
  * sample adds instead of replacing. A replacement rewrites the previous
  * sample's omission counts even when the official numeric buckets are equal
  * (for example, an omitted cache field and an explicit zero both wire as 0):

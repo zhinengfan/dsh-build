@@ -1,15 +1,10 @@
-import { gitChanges } from './change-safety.js';
+import { type FileChecks, gitChanges } from './change-safety.js';
 import { type CwdIdentity } from './repo-identity.js';
 type Action = 'open' | 'diff';
-interface Dependencies {
+interface Dependencies extends FileChecks {
     env: NodeJS.ProcessEnv;
     probe: (cwd: string) => Promise<CwdIdentity>;
     git: typeof gitChanges;
-    stat: (path: string) => Promise<{
-        isFile(): boolean;
-    }>;
-    lstat: (path: string) => Promise<unknown>;
-    realpath: (path: string) => Promise<string>;
     execFile: (cmd: string, argv: string[], options: {
         cwd: string;
         env: NodeJS.ProcessEnv;

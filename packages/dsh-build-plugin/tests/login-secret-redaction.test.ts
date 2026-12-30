@@ -588,3 +588,28 @@ test('A1② 新绑定名=答案的 8 字后缀：后缀同样不出现在任何�
   const warnLine = world.logger.lines.find((line) => line.includes('target changed during prompt'));
   assert.ok(warnLine !== undefined && warnLine.includes(MARKER), '日志过闸且保留事实');
 });
+
+test('启动凭据错误识别 cause，不打印凭据或尚未加载的交互操作', async () => {
+  const { startupDiagnostic, diagnosticText } = await import('../src/runtime/model-diagnostics.js');
+  const error = Object.assign(new Error('no API key for provider route "x"; export DEEPSEEK_API_KEY; token=fixture-private'), {
+    code: 'MISSING_CREDENTIAL',
+  });
+  const line = startupDiagnostic(new Error('cannot start', { cause: error }), 'demo');
+  assert.match(line, /demo.*DEEPSEEK_API_KEY/);
+  const required = startupDiagnostic(new Error('startup failed: credentials (required) fixture-private'));
+  assert.match(required, /凭据服务|credentials service/);
+  assert.doesNotMatch(required, /fixture-private|\/login/u);
+  assert.match(line, /凭据服务|credentials service/);
+  assert.doesNotMatch(line, /fixture-private|\/login|\/model|dsh login|清空|删除/u);
+  const sample = 'fixture-private';
+  const url = new URL('https://example.invalid');
+  url.username = 'name';
+  url.password = sample;
+  const cookie = `session=${sample}`;
+  for (const message of [
+    `Authorization: Bearer ${sample}`, `https://example.invalid/?key=${sample}`,
+    url.href, JSON.stringify({ api_key: sample }),
+    `sk-${sample}`, `Cookie: ${cookie}`, `--api-key ${sample}`,
+  ]) assert.ok(!diagnosticText(message).includes(sample));
+  assert.equal(diagnosticText('\u001b[31mHTTP 429\u001b[0m'), 'HTTP 429');
+});

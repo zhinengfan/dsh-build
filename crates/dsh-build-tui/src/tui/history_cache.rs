@@ -39,10 +39,30 @@
 use std::collections::HashMap;
 
 use crate::dto::PresentationEvent;
-use crate::fullscreen::PureHistory;
+use crate::fullscreen::{PureHistory, ReadingPosition};
 
 /// Default bounded entry count.
 pub const DEFAULT_CAPACITY: usize = 8;
+
+/// Per-window bookmarks stay outside the durable prefix. They survive a
+/// cold replay, but never restore selection, drafts or a speculative preview.
+#[derive(Debug, Default)]
+pub(crate) struct ReadingPositions(std::collections::VecDeque<(String, ReadingPosition)>);
+
+impl ReadingPositions {
+    pub(crate) fn remember(&mut self, session: &str, position: Option<ReadingPosition>) {
+        self.take(session);
+        if let Some(position) = position {
+            self.0.push_front((session.to_owned(), position));
+            self.0.truncate(DEFAULT_CAPACITY);
+        }
+    }
+
+    pub(crate) fn take(&mut self, session: &str) -> Option<ReadingPosition> {
+        let index = self.0.iter().position(|(id, _)| id == session)?;
+        self.0.remove(index).map(|(_, position)| position)
+    }
+}
 
 /// Default byte budget. The budget counts the retained folded bytes the entry
 /// reports (nodes, todo and prompt-history families included); process

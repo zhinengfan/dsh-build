@@ -4,8 +4,8 @@ import type { PresentationEvent } from './types.js';
 /** Join the visible text of an LLM message content block array (text blocks only). */
 export declare function textFromContentBlocks(content: unknown): string | null;
 /**
- * One presentation projector per plugin instance. Stateful (per-block
- * assemblers) — create once, use for both the initial replay fold and the live
+ * One presentation projector per plugin instance. Stateful (one live stream
+ * and the last settlement) — create once, use for both the initial replay fold and the live
  * firehose (events arrive in seq order, so the projection is order-correct).
  *
  * 构造时可携带会话呈现地址 —— 折叠/投影出口（`project`、
@@ -16,7 +16,9 @@ export declare function textFromContentBlocks(content: unknown): string | null;
 export declare class PresentationProjector {
     private readonly sessionAddress?;
     private readonly session?;
-    private readonly assemblers;
+    private live?;
+    private streamRevision;
+    private settlement?;
     private readOnlyHistory?;
     private readonly failedHistoryPrograms;
     constructor(sessionAddress?: string | undefined, session?: object | undefined);
@@ -56,12 +58,6 @@ export declare class PresentationProjector {
      */
     private readonly deferredUpdates;
     /**
-     * The turn:step of the open live attempt (DSH 0.1.5
-     * `agent/assistant-stream`). `start` opens it, `chunk` re-projects its full
-     * text, `end` closes it. Null until a `start` frame arrives.
-     */
-    private liveAttemptKey;
-    /**
      * Pre-seed the offload state from a seq-ordered event list BEFORE folding
      * it, so user-message projections are born with their final marks (cold
      * replay: the bubble never flickers unmarked). `fold()` calls this; custom
@@ -87,7 +83,7 @@ export declare class PresentationProjector {
      */
     private projectImageOffload;
     /**
-     * Project one `agent/assistant-stream` frame (DSH 0.1.5 process-live
+     * Project one `agent/assistant-stream` frame (DSH 0.4 process-live
      * publication) into a `transient` `assistant_chunk` with the full-text
      * replace semantics the Rust delta slot expects. `start` opens (and resets)
      * the live block, `end` renders nothing (the durable settlement that precedes
@@ -131,8 +127,6 @@ export declare class PresentationProjector {
     private projectUnstamped;
     private projectPayload;
     private projectToolResult;
-    /** Drop per-block assemblers that settled (their chunks are committed). */
-    private releaseAssemblers;
     /**
      * Project a replay fold (seq-sorted, defensive re-sort — never reorder).
      * The offload state is seeded FIRST so user-message projections are born
@@ -153,7 +147,7 @@ export declare class PresentationProjector {
  * 由 TS 按同一 Session Log 折取：边界与 Rust 锚表同源（`turn` 类事件、
  * `payload.turn`、`reason` 缺省 = start 侧锚；下一 `turn/start` 前闭），正文
  * 只取合同承诺的 user+assistant（`user_message.content` /
- * `assistant_message.content` / `assistant_chunk.text`）。user 侧只取
+ * `assistant_message.content` 与未被替换的末次尝试）。user 侧只取
  * `source.kind === 'user'` 的人类消息 —— DSH 同样以 `user/message` 落日志的
  * 上下文注入载体（`agent-instructions` / `plugin` snapshot /
  * `skill-catalog`，正文即 system-reminder 帧）不算用户正文（口径）。

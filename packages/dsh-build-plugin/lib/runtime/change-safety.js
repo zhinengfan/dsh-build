@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { lstat, realpath } from 'node:fs/promises';
-import { dirname, relative, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { access, lstat, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { sanitizedGitEnv } from './repo-identity.js';
 export const maxDiffBytes = 2 * 1024 * 1024;
@@ -13,6 +14,10 @@ export async function gitChanges(cwd, args, signal) {
 }
 export function missing(error) {
     return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+export function inside(root, path) {
+    const rel = relative(root, path);
+    return !!rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
 }
 // A deleted diff may have lost its parent directories. Never treat a dangling link as deleted.
 export async function canonicalDiff(path, fs = { lstat, realpath }) {
@@ -30,14 +35,38 @@ export async function canonicalDiff(path, fs = { lstat, realpath }) {
     }
     return resolve(await fs.realpath(ancestor), relative(ancestor, path));
 }
+/** Only a deleted Git entry may have no current file. Verify actual read access, not a mode guess. */
+export async function inspectChangeFile(path, root, allowDeleted, fs = { lstat, realpath, stat, access }) {
+    const target = allowDeleted ? await canonicalDiff(path, fs) : await fs.realpath(path);
+    if (root && !inside(root, target))
+        return { issue: 'outside' };
+    const info = await fs.stat(target).catch(error => {
+        if (!allowDeleted || !missing(error))
+            throw error;
+    });
+    if (info) {
+        if (!info.isFile())
+            return { issue: 'notFile' };
+        await fs.access(target, constants.R_OK);
+    }
+    return { target, info };
+}
+export function unavailable(reason) {
+    return { lines: [], unavailable: reason };
+}
 export function cleanDisplayText(value) {
     return value.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, '�');
 }
-export function canPreviewPath(file) {
-    return !file.binary && !file.oversized
-        && !/(^|\/)(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa|dsa)|credentials(?:\.json)?|.*\.(pem|key|p12|pfx))$/iu.test(file.path);
+export function previewIssue(file) {
+    if (file.binary)
+        return 'binary';
+    if (file.oversized)
+        return 'oversized';
+    if (/(^|\/)(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa|dsa)|\.?credentials(?:\.(?:json|ya?ml))?|.*\.(pem|key|p12|pfx))$/iu.test(file.path)
+        || /(^|\/)(?:\.git|\.ssh)(\/|$)/iu.test(file.path))
+        return 'restricted';
 }
 export function isSensitivePreviewLine(line) {
-    return /-----BEGIN .*PRIVATE KEY-----|(?:password|secret|token|api[_-]?key)["']?\s*[:=]|authorization:\s*bearer/iu.test(line);
+    return /-----BEGIN .*PRIVATE KEY-----|(?:password|secret|token|api[_-]?key)["']?\s*[:=]|authorization\s*:\s*(?:bearer|basic)|\b(?:sk-|github_pat_|gh[pousr]_|xox[baprs]-)[\w-]{8,}/iu.test(line);
 }
 //# sourceMappingURL=change-safety.js.map

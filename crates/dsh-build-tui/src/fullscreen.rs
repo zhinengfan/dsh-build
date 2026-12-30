@@ -1162,6 +1162,18 @@ pub struct StableAnchor {
     pub viewport_offset: usize,
 }
 
+/// A transient reading location, independent of replay-local node IDs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadingPosition {
+    seq: u32,
+    ordinal: usize,
+    kind: FullscreenNodeKind,
+    time: Option<f64>,
+    fingerprint: u64,
+    row: usize,
+    viewport_row: usize,
+}
+
 /// Defensive `error` flag extraction for `tool/result` payloads.
 ///
 /// DSH types the field as `error?: { name; code }` — an object, not a boolean
@@ -1265,6 +1277,9 @@ pub enum PresentationMutation {
     AssistantChunk {
         text: Option<String>,
         thinking: Option<String>,
+    },
+    AssistantAttempt {
+        title: Option<String>,
     },
     AssistantMessage {
         text: Option<String>,
@@ -1499,6 +1514,19 @@ impl AppliedPresentation {
                 // `◆` row, or an empty Thinking row. Real text/thinking keeps
                 // its exact bytes; the step's usage remains in the turn
                 // aggregate. The Session Log is untouched.
+                kind::ASSISTANT_CHUNK if event.payload["abandoned"] == true => {
+                    PresentationMutation::AssistantAttempt { title: None }
+                }
+                kind::ASSISTANT_ATTEMPT => {
+                    let key = match event.payload["finish"]["kind"].as_str() {
+                        Some("max-tokens") => k::FS_ATTEMPT_LIMIT,
+                        Some("error") => k::FS_ATTEMPT_FAILURE,
+                        _ => k::FS_ATTEMPT,
+                    };
+                    PresentationMutation::AssistantAttempt {
+                        title: Some(tw!(key, "seq" => event.seq)),
+                    }
+                }
                 kind::ASSISTANT_CHUNK => PresentationMutation::AssistantChunk {
                     text: payload_text(&event.payload).filter(|text| !text.trim().is_empty()),
                     thinking: payload_thinking(&event.payload)
@@ -1873,6 +1901,7 @@ pub struct PresentationModel {
     follow: bool,
     scroll_top: usize,
     anchor: Option<StableAnchor>,
+    pub(crate) pending_reading: Option<ReadingPosition>,
     pub(crate) reading_selection: bool,
     viewer: Option<BlockViewer>,
     viewer_cache_rebuilds: usize,
@@ -2047,10 +2076,22 @@ fn turn_usage_cache_hit_pct(usage: &TurnTokenUsage) -> Option<u32> {
     Some(pct)
 }
 
+fn turn_cache_details(usage: &TurnTokenUsage, format: fn(u64) -> String) -> [String; 2] {
+    let bucket = |value: Option<u64>| {
+        value
+            .map(format)
+            .unwrap_or_else(|| tr(k::USAGE_NO_DATA).to_owned())
+    };
+    [
+        tw!(k::HOVER_USAGE_CACHE_READ, "n" => bucket(usage.cache_read_tokens)),
+        tw!(k::HOVER_USAGE_CACHE_WRITE, "n" => bucket(usage.cache_write_tokens)),
+    ]
+}
+
 /// The short detail appended to the completion row while the pointer rests on
 /// its total-usage segment: cache hit rate (only when exact), uncached input,
-/// cache read and output, plus cache write/reasoning when the provider
-/// reported them. Moving away restores the plain row.
+/// cache read/write and output, plus reasoning when reported. Missing cache
+/// buckets are labelled separately. Moving away restores the plain row.
 fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
     let mut segments = Vec::new();
     if let Some(pct) = turn_usage_cache_hit_pct(usage) {
@@ -2060,18 +2101,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
         k::HOVER_USAGE_UNCACHED_INPUT,
         "n" => crate::tui::format_tokens_total(usage.uncached_input_tokens)
     ));
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_total(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_total(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_total));
     segments.push(tw!(
         k::HOVER_USAGE_OUTPUT,
         "n" => crate::tui::format_tokens_total(usage.output_tokens)
@@ -2087,7 +2117,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
 
 /// Full per-turn detail opened by `e` on the completion marker: the official
 /// total, every available bucket, a reportable cache-hit rate, the durable
-/// elapsed, local end time and contributing routes. Missing fields are omitted.
+/// elapsed, local end time and contributing routes.
 fn turn_usage_expanded_detail(
     usage: &TurnTokenUsage,
     elapsed: Option<&str>,
@@ -2118,9 +2148,8 @@ fn turn_usage_expanded_detail(
 }
 
 /// The turn-aggregate detail line used by the existing Error-block Viewer:
-/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」. Optional
-/// buckets appear only when the official aggregate carried them; no zero is
-/// fabricated. Built from the same `turnUsage` facts the completed marker uses.
+/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」.
+/// Built from the same `turnUsage` facts the completed marker uses.
 fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<String> {
     let mut segments = vec![
         format!(
@@ -2129,18 +2158,7 @@ fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<
         ),
         format!("↓ {}", crate::tui::format_tokens_short(usage.output_tokens)),
     ];
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_short(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_short(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_short));
     if let Some(reasoning) = usage.reasoning_tokens {
         segments.push(tw!(
             k::HOVER_USAGE_REASONING,
@@ -2704,6 +2722,28 @@ pub(crate) fn missing_image_rows(
     rows
 }
 
+/// IDs belong to a single request. The provider can report either one alone.
+fn model_diagnostics(facts: &serde_json::Value) -> String {
+    let mut rows = Vec::new();
+    if let Some(code) = facts["code"].as_str().filter(|s| !s.is_empty()) {
+        rows.push(code.to_owned());
+    }
+    if let Some(status) = facts["status"].as_u64() {
+        rows.push(format!("HTTP {status}"));
+    }
+    if facts["kind"] == "max-tokens"
+        && let Some(cap) = facts["maxTokens"].as_u64().filter(|n| *n > 0)
+    {
+        rows.push(tw!(k::FS_LOWERED_LIMIT, "n" => cap));
+    }
+    for key in ["requestId", "traceId"] {
+        if let Some(id) = facts[key].as_str().filter(|s| !s.is_empty()) {
+            rows.push(format!("{key}  {id}"));
+        }
+    }
+    rows.join("\n")
+}
+
 pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> {
     // A missing `kind` must NOT be mistaken for a successful completion (red
     // line 3: unknown outcomes stay visible). Fall back to a generic outcome.
@@ -2776,7 +2816,11 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
                 code: code.map(str::to_owned),
                 glyph,
                 head: tr(k::FS_TURN_ERROR_MODEL_HEAD).to_string(),
-                detail: tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message),
+                detail: if matches!(code, Some("MISSING_CREDENTIAL" | "INVALID_CREDENTIAL")) {
+                    tr(k::FS_CREDENTIAL_HINT).to_owned()
+                } else {
+                    tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message)
+                },
             })
         }
         "aborted" => Some(FailureBlock {
@@ -2789,7 +2833,7 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
             code: None,
             glyph,
             head: tr(k::FS_TURN_ERROR_MAX_TOKENS_HEAD).to_string(),
-            detail: recover,
+            detail: tr(k::FS_LIMIT_HINT).to_string(),
         }),
         "interrupted" => Some(FailureBlock {
             code: None,
@@ -3274,6 +3318,12 @@ fn turn_completion_layout(
     }
     let mut timing_row = None;
     let mut usage_span = None;
+    if show_turn_usage_footer && turn_usage.is_none() {
+        if segs.is_empty() {
+            segs.push(format!("● {title}"));
+        }
+        segs.push(tr(k::TL_TURN_USAGE_UNAVAILABLE).to_owned());
+    }
     if show_turn_usage_footer && let Some(usage) = turn_usage {
         if separate_usage && !segs.is_empty() {
             timing_row = Some(segs.join("    "));
@@ -4617,7 +4667,8 @@ fn render_node_inner(
     }
     let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
     if node.kind == FullscreenNodeKind::Error
-        && (!missing_image || title_text.width() + "[ERROR] ".width() <= width)
+        && node.failed
+        && title_text.width() + "[ERROR] ".width() <= width
         && crate::theme::color_support() == crate::theme::ColorSupport::Mono
         && let Some(first) = rows.first_mut()
     {
@@ -4791,13 +4842,19 @@ fn render_body(
         } else {
             body
         };
-        let mut base = body.len() - body.trim_start().len();
-        let mut exact = true;
+        let offset = body.len() - body.trim_start_matches(['\r', '\n']).len();
+        let offset = if kind == FullscreenNodeKind::Assistant {
+            offset
+        } else {
+            0
+        };
+        let starts = reader::source_line_starts(markdown);
+        let mut previous = None;
         let (renderer, table_fences) = markdown_with_width(markdown, theme(), content_width);
         let view = renderer.view();
         let code = reader::code_lines(renderer.source(), view.line_source_map, &table_fences);
         let mut out = Vec::new();
-        for (line, code) in view.lines.iter().zip(code) {
+        for ((line, code), &source_line) in view.lines.iter().zip(code).zip(view.line_source_map) {
             for mut line in split_line_breaks(vec![line.clone()]) {
                 let logical = line.to_string();
                 if kind == FullscreenNodeKind::Thinking {
@@ -4812,16 +4869,10 @@ fn render_body(
                     if code { content_width } else { width.max(1) },
                     code,
                 );
-                exact &= body
-                    .get(base..)
-                    .is_some_and(|tail| tail.starts_with(&logical));
-                read.record(out.len(), &logical, &rows, exact.then_some(base));
-                base += logical.len();
-                if body.get(base..).is_some_and(|tail| tail.starts_with('\n')) {
-                    base += 1;
-                } else {
-                    exact = false;
-                }
+                let source = read::original_offset(markdown, &starts, source_line, &logical);
+                read.record(out.len(), &logical, &rows, source.map(|b| offset + b));
+                read.original_break(out.len(), read::original_gap(markdown, previous, source));
+                previous = source.map(|start| start + logical.len());
                 out.extend(rows);
             }
         }

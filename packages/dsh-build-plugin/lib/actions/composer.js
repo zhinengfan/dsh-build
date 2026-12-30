@@ -1,5 +1,4 @@
 import { textFromContentBlocks } from '../projection.js';
-import { sessionDiffPreview } from '../runtime/diff-catalog.js';
 import { changePreview } from '../runtime/turn-changes.js';
 import { deliveryAllowed, deliveryToken, retainInputDuringSwitch } from '../runtime/session-transition.js';
 import { buildPermissionPresetsEvent, requestFileReferences, resolveCapability } from '../pickers.js';
@@ -380,16 +379,13 @@ export function handleComposerUtilityAction(ctx, state, logger, action, agent) {
             if (!agent)
                 break;
             const token = deliveryToken(state);
-            void changePreview(agent.session, action, lines => {
+            void changePreview(agent.session, action, preview => {
                 if (deliveryAllowed(state, token)) {
                     pushControlNew(state, {
                         seq: RESYNC_CONTROL_SEQ, kind: 'change_preview', control: true,
-                        payload: { requestId: action.requestId, lines },
+                        payload: { requestId: action.requestId, ...preview },
                     });
                 }
-            }, (path, signal) => {
-                const cwd = (agent.ctx ?? ctx).get('workingDirectory')?.get(agent.session) ?? process.cwd();
-                return sessionDiffPreview(agent.session, cwd, path, 'auto', signal);
             });
             break;
         }

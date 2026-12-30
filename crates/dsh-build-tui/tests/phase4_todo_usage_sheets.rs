@@ -1250,3 +1250,45 @@ fn team_member_text_keeps_contrast_on_both_sides_of_the_selection() {
         press(&mut model, &mut editor, key(KeyCode::Down));
     }
 }
+
+#[test]
+fn balance_row_help_and_action_follow_the_current_capability() {
+    for mode in ["fullscreen", "minimal"] {
+        let mut model = TimelineModel::new();
+        model.apply(&control("screen_mode", json!({"mode":mode})));
+        model.open_usage();
+        let mut input = TextArea::new();
+        for (revision, available) in [(1, false), (2, true), (3, false)] {
+            let mut values = json!({"turns":0,"steps":0});
+            if available {
+                values["deepseekBalanceState"] = json!("available");
+                values["deepseekBalanceDetail"] = json!(["Wallet: CNY 12.34"]);
+                values["tokPerSec"] = json!(42.8);
+                values["steps"] = json!(1);
+                values["turns"] = json!(1);
+            }
+            model.apply(&control(
+                "status_snapshot",
+                json!({"revision":revision,"values":values}),
+            ));
+            let screen = frame(&mut model, 96, 38).join("\n");
+            assert_eq!(screen.contains("账号余额"), available, "{screen}");
+            assert_eq!(screen.contains("刷新余额"), available, "{screen}");
+            assert_eq!(screen.contains("42.8tok/s"), available, "{screen}");
+            assert!(!screen.contains("0tok/s"), "{screen}");
+            let actions = press(&mut model, &mut input, key(KeyCode::Char('r')));
+            assert_eq!(
+                actions,
+                if available {
+                    vec!["account-balance-refresh"]
+                } else {
+                    vec![]
+                }
+            );
+            press(&mut model, &mut input, key(KeyCode::Char('?')));
+            let help = frame(&mut model, 96, 38).join("\n");
+            assert_eq!(help.contains("刷新余额"), available, "{help}");
+            press(&mut model, &mut input, key(KeyCode::Esc));
+        }
+    }
+}

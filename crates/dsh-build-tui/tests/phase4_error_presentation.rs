@@ -359,3 +359,55 @@ fn minimal_alt_r_still_prefers_a_newer_assistant_reply() {
     assert!(text.contains("later reply body"), "{text}");
     assert!(!text.contains("✗ 模型错误"), "{text}");
 }
+
+#[test]
+fn processor_ids_and_lowered_limit_only_appear_in_the_matching_error_reader() {
+    for (reason, present, absent) in [
+        (
+            json!({"kind":"max-tokens","finish":{"kind":"max-tokens","maxTokens":8192,"traceId":"T-37"}}),
+            vec!["8192", "T-37"],
+            vec!["requestId"],
+        ),
+        (
+            json!({"kind":"max-tokens","finish":{"kind":"max-tokens","requestId":"R-85"}}),
+            vec!["R-85"],
+            vec!["traceId", "8192", "下调"],
+        ),
+        (
+            json!({"kind":"error","error":{"code":"RATE_LIMIT","message":"Busy","requestId":"R-22","status":429,"maxTokens":444}}),
+            vec!["R-22", "429"],
+            vec!["traceId", "444"],
+        ),
+    ] {
+        let mut model = minimal();
+        model.apply(&ev(1, "turn", json!({"turn":1})));
+        model.apply(&ev(2, "turn", json!({"turn":1,"reason":reason})));
+        let rows = take_error_rows(&mut model, 37);
+        assert!(
+            rows.iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) <= 37),
+            "{rows:?}"
+        );
+        assert!(!rows.join("").contains("Id"));
+        handle_key(
+            &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &SharedState::new(),
+            &mut TextArea::new(),
+            &mut model,
+        );
+        let detail = model
+            .fullscreen()
+            .viewer()
+            .unwrap()
+            .full_document_text()
+            .unwrap();
+        assert!(
+            present.iter().all(|value| detail.contains(value)),
+            "{detail}"
+        );
+        assert!(
+            absent.iter().all(|value| !detail.contains(value)),
+            "{detail}"
+        );
+    }
+}
