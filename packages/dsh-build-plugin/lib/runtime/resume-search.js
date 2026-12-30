@@ -1,6 +1,9 @@
 import { t } from '../i18n.js';
 const INDEX_RECHECK_MS = [400, 1_000, 2_500];
 function excerpt({ snippet, highlights }) {
+    if (typeof snippet !== 'string') {
+        return typeof snippet === 'number' || typeof snippet === 'boolean' ? { snippet: String(snippet) } : {};
+    }
     if (!Array.isArray(highlights) || !highlights.length)
         return { snippet };
     const segments = [];

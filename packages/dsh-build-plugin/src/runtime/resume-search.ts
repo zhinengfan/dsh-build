@@ -31,6 +31,9 @@ export type SearchSnapshot = {
 const INDEX_RECHECK_MS = [400, 1_000, 2_500];
 
 function excerpt({ snippet, highlights }: SessionSearchMatch): Pick<SearchHit, 'snippet' | 'segments'> {
+  if (typeof snippet !== 'string') {
+    return typeof snippet === 'number' || typeof snippet === 'boolean' ? { snippet: String(snippet) } : {};
+  }
   if (!Array.isArray(highlights) || !highlights.length) return { snippet };
   const segments: Segment[] = [];
   const splitsPair = (at: number) => snippet.charCodeAt(at - 1) >= 0xd800 && snippet.charCodeAt(at - 1) <= 0xdbff

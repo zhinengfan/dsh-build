@@ -215,6 +215,25 @@ test('UTF-16 多段含 emoji，任何一段越界、重叠、乱序或拆开代�
   }
 });
 
+test('单条片段不是字符串时跳过高亮，保留该行和同批后续命中', async () => {
+  const { read, last } = search(async function* () {
+    yield { type: 'matches', items: ids.map((sessionId, i) => ({
+      sessionId, createdAt: 1, match: {
+        field: 'prompt', seq: null, time: 2, snippet: [null, 8041, 'ok'][i] as string,
+        highlights: [{ start: 0, end: 2 }],
+      },
+    })) };
+    yield done;
+  });
+  await read.read();
+  assert.equal(last().complete, true);
+  assert.deepEqual(last().items.map(item => item.sessionId), ids);
+  assert.equal(last().items[0]?.snippet, undefined);
+  assert.equal(last().items[1]?.snippet, '8041');
+  assert.equal(last().items[1]?.segments, undefined);
+  assert.deepEqual(last().items[2]?.segments, [{ text: 'ok', highlight: true }]);
+});
+
 test('逐条返回 4096 个 ID 时首条立即发布，所有整表快照复制总量不超过 3N', async () => {
   const scope = Array.from({ length: 4096 }, (_, i) => SessionId(String(i)));
   const { read, frames, last } = search(async function* () {

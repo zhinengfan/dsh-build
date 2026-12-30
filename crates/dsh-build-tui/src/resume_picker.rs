@@ -727,6 +727,7 @@ impl ResumePicker {
             return false;
         }
         self.result_frame_revision = frame;
+        let selected = self.selected_session_id();
         self.remember_search_target();
         // A body-only anchor can disappear between batches of a repeated query.
         let anchor_id = self
@@ -772,7 +773,9 @@ impl ResumePicker {
         self.settled_search_frame =
             (self.search_status.is_none() && !self.pending_scope() && !self.progress.has_more)
                 .then_some(self.search_from_frame);
-        let kept = self.restore_search_choice().unwrap_or(false);
+        let kept = self
+            .restore_search_choice()
+            .unwrap_or_else(|| selected.is_some_and(|id| self.restore_cursor_by_id(&id)));
         if !kept {
             self.cursor = 0;
             self.viewport_anchor = 0;
@@ -4603,6 +4606,67 @@ mod tests {
         result["resultFrameRevision"] = json!(1);
         assert!(!picker.apply_search_results(&result));
         assert_eq!(ids(&picker), ["local"]);
+    }
+
+    #[test]
+    fn empty_query_reply_keeps_the_selected_session_and_viewport() {
+        for clear in [KeyCode::Esc, KeyCode::Backspace] {
+            let (mut picker, reply) = clear_search_on_second_row(clear);
+            assert!(picker.apply_search_results(&reply));
+            assert_eq!(picker.cursor, 1);
+            assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
+            assert_eq!(picker.viewport_anchor, 1);
+            assert_eq!(picker.anchor_session_id().as_deref(), Some("b"));
+        }
+    }
+
+    #[test]
+    fn empty_query_reply_respects_a_catalog_change_while_in_flight() {
+        for (sessions, selected, row) in [
+            (json!([{"sessionId":"a"}, {"sessionId":"c"}]), Some("c"), 1),
+            (json!([{"sessionId":"b", "archived":true}]), None, 0),
+        ] {
+            let (mut picker, reply) = clear_search_on_second_row(KeyCode::Esc);
+            let update = json!({
+                "snapshotId": 7, "revision": 9, "frameRevision": 13, "sessions": sessions
+            });
+            assert_eq!(picker.apply_payload(&update), Some(false));
+            assert_eq!(picker.selected_session_id().as_deref(), selected);
+            assert!(picker.apply_search_results(&reply));
+            assert_eq!(picker.cursor, row);
+            assert_eq!(picker.selected_session_id().as_deref(), selected);
+            assert_eq!(picker.viewport_anchor, row);
+            assert_eq!(picker.anchor_session_id().as_deref(), selected);
+        }
+    }
+
+    fn clear_search_on_second_row(clear: KeyCode) -> (ResumePicker, Value) {
+        let mut picker = open(json!({
+            "snapshotId": 7, "revision": 9, "frameRevision": 12,
+            "sessions": [
+                {"sessionId":"a", "title":"x"}, {"sessionId":"b", "title":"x"}, {"sessionId":"c"}
+            ]
+        }));
+        picker.handle_key(&key(KeyCode::Down));
+        picker.handle_wheel(1);
+        picker.handle_key(&key(KeyCode::Char('x')));
+        assert!(push_search(
+            &mut picker,
+            &json!({"query":"x", "revision":9, "items":[]})
+        ));
+        let request = picker.handle_key(&key(clear)).unwrap();
+        assert_eq!(request.r#type, "resume-search");
+        assert_eq!(request.query.as_deref(), Some(""));
+        assert_eq!(picker.selected_session_id().as_deref(), Some("b"));
+        assert_eq!(picker.viewport_anchor, 1);
+        // The empty-query reply echoes the emitted tokens and has no coverage fields.
+        let scope = request.search_scope.unwrap();
+        let reply = json!({
+            "query": request.query, "revision": request.revision, "snapshotId": request.snapshot_id,
+            "queryRevision": scope.query_revision, "scopeRevision": scope.scope_revision,
+            "sourceFrameRevision": scope.source_frame_revision, "resultFrameRevision": 1, "items": []
+        });
+        (picker, reply)
     }
 
     #[test]

@@ -463,6 +463,7 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
 
     // 清空查询（Esc 有词）也保留 b：它回到完整列表的第二行。
     let mut model = open_model(json!({
+        "snapshotId": 5,
         "sessions": [
             {"sessionId": "s-a", "title": "苹果"},
             {"sessionId": "s-b", "title": "香蕉", "draft": false},
@@ -474,7 +475,11 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
     handle_resume_picker_key(&key(KeyCode::Down), &mut model);
 
     type_text(&mut model, "香蕉");
-    handle_resume_picker_key(&key(KeyCode::Esc), &mut model);
+    let clear = handle_resume_picker_key(&key(KeyCode::Esc), &mut model)
+        .pop()
+        .unwrap();
+    assert_eq!(clear.query.as_deref(), Some(""));
+    response(&mut model, json!({"query":"", "revision":5, "items":[]}));
     let picker = model.resume_picker().unwrap();
     assert!(picker.query.is_empty(), "Esc 有词清空");
     assert_eq!(picker.cursor, 1, "b 回到完整列表的第二行");
@@ -483,6 +488,11 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
         Some("s-b"),
         "清空查询后仍保留 b（按 session id）"
     );
+    let action = handle_resume_picker_key(&key(KeyCode::Enter), &mut model)
+        .pop()
+        .unwrap();
+    assert_eq!(action.r#type, "resume-apply");
+    assert_eq!(action.session_id.as_deref(), Some("s-b"));
 }
 
 #[test]
