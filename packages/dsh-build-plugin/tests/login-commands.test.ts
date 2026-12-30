@@ -27,8 +27,6 @@ import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.j
 import { setUiLocale, t } from '../src/i18n.js';
 import { buildLoginListingEvent, buildLoginRows, buildLoginUnavailableEvent, loginRowId } from '../src/login.js';
 import type { LoginSurfaceContext } from '../src/login.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
@@ -219,8 +217,6 @@ function makeHarness(surface: FakeSurface = DEFAULT_SURFACE, hooks: HarnessHooks
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;

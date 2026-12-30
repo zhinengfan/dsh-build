@@ -27,10 +27,10 @@ export function closeModelPanel(state, snapshotId) {
 }
 function openPanel(state, visible) {
     closeModelPanel(state);
-    const entry = currentLiveEntryOf(state);
+    const owner = deliveryToken(state);
     const panel = {
-        imageOnly: !!entry && commandExitDrafts(entry.session)?.imageOnly === true,
-        snapshotId: ++state.modelCatalogRevision, owner: deliveryToken(state), catalog: new ModelCatalog(), visible,
+        imageOnly: !!owner.entry && commandExitDrafts(owner.entry.session)?.imageOnly === true,
+        snapshotId: ++state.modelCatalogRevision, owner, catalog: new ModelCatalog(), visible,
     };
     panels.set(state, panel);
     return panel;

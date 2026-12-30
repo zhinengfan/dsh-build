@@ -50,6 +50,7 @@ impl RowEditor {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
+    CopyLocal,
     Retry,
     Edit,
     Discard,
@@ -71,6 +72,7 @@ impl Choice {
     fn label(self) -> &'static str {
         use Choice::*;
         tr(match self {
+            CopyLocal => k::INPUT_COPY_LOCAL,
             Retry => k::INPUT_RETRY,
             Edit => k::INPUT_EDIT,
             Discard => k::INPUT_DISCARD,
@@ -92,6 +94,7 @@ impl Choice {
     fn shortcut(self) -> Option<char> {
         use Choice::*;
         Some(match self {
+            CopyLocal => 'c',
             Retry => 'r',
             Edit => 'e',
             OnlyText => 't',
@@ -119,6 +122,19 @@ pub(super) struct InputActions {
 }
 
 impl InputActions {
+    pub(super) fn edited_text(&self) -> Option<&str> {
+        self.editor.as_ref().map(|edit| edit.area.text())
+    }
+
+    pub(super) fn edited_copy(self) -> Option<DraftStash> {
+        let mut edit = self.editor?;
+        if edit.draft.text == edit.area.text() {
+            return None;
+        }
+        edit.draft.update(&edit.area);
+        Some(edit.draft)
+    }
+
     fn new(target: Target) -> Self {
         Self {
             target,
@@ -149,6 +165,7 @@ impl InputActions {
                     }
                 }
                 Delivery::Unknown => choices.extend([Check, Discard]),
+                Delivery::Detached => choices.extend([CopyLocal, Discard]),
                 Delivery::Rejected { can_send_text } => {
                     choices.extend([Edit, Retry]);
                     if can_send_text {
@@ -199,7 +216,10 @@ impl TimelineModel {
             .rev()
             .chain(&slots.pending_image_submits)
             .chain(&slots.pending_text_submits)
-            .filter(|p| p.session_id == self.session_id && p.instance == self.instance)
+            .filter(|p| {
+                p.phase == Delivery::Detached
+                    || (p.session_id == self.session_id && p.instance == self.instance)
+            })
     }
 
     fn operation(&self, target: &Target) -> Option<&PendingDraft> {
@@ -215,8 +235,8 @@ impl TimelineModel {
             return None;
         };
         self.recovery.text_submit_restore.iter().position(|p| {
-            p.session_id == self.session_id
-                && p.instance == self.instance
+            (p.phase == Delivery::Detached
+                || (p.session_id == self.session_id && p.instance == self.instance))
                 && p.submission_id == *id
                 && p.attempt == *attempt
         })
@@ -418,6 +438,16 @@ impl TimelineModel {
         menu.column = 0;
         menu.notice = None;
         match choice {
+            CopyLocal => {
+                if let Some(row) = self.operation(&menu.target) {
+                    shared
+                        .sink
+                        .lock()
+                        .unwrap()
+                        .push(TuiAction::copy(row.draft.text.clone()));
+                }
+                return true;
+            }
             Edit => {
                 let Some(i) = self.failed_position(&menu.target) else {
                     return true;
@@ -473,15 +503,7 @@ impl TimelineModel {
                 let Some(p) = self.operation(&menu.target) else {
                     return true;
                 };
-                let mut action = TuiAction::cancel();
-                action.r#type = if choice == Check {
-                    "submission-check"
-                } else {
-                    "submission-cancel"
-                }
-                .into();
-                action.submission_id = Some(p.submission_id.clone());
-                action.attempt = Some(p.attempt);
+                let action = submission_query(&p.submission_id, p.attempt, choice == Cancel);
                 shared.sink.lock().unwrap().push(action);
                 return true;
             }

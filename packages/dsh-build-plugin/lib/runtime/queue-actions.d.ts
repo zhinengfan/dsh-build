@@ -1,22 +1,20 @@
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { type QueueItemKind, type QueueProjectionItem } from './submission-queue.js';
+import { type QueueProjectionItem } from './submission-queue.js';
 import { type JsonValue } from '../types.js';
 import { type LiveSessionEntry, type RuntimeState } from './state.js';
 import { type SubmissionSource, type ReceiptSink } from './submission-receipt.js';
 export declare function startWorkSurfaces(state: RuntimeState, entry: LiveSessionEntry, agent: Agent, logger: Logger, rootCtx?: Context): void;
 export { projectionFor } from './submission-queue.js';
 export declare function currentQueueItems(state: RuntimeState): QueueProjectionItem[];
-export declare function queuePayload(state: RuntimeState, entry: LiveSessionEntry, items: QueueProjectionItem[]): JsonValue;
+export declare function queuePayload(entry: LiveSessionEntry, items: QueueProjectionItem[]): JsonValue;
 export declare function pushQueueSnapshot(state: RuntimeState): void;
-export declare function registerQueuedMessage(state: RuntimeState, message: ReturnType<typeof createUserMessage>, kind: QueueItemKind, summary: string): void;
 export declare function cancelQueueItem(state: RuntimeState, itemId: string, revision?: number): boolean;
 export declare function steerQueueItem(state: RuntimeState, itemId: string): boolean;
 export declare function submitTextViaLane(state: RuntimeState, agent: Agent, logger: Logger, text: string, deliveryMode: 'queue' | 'steer', submissionId?: string, source?: SubmissionSource, admitted?: {
     stopEpoch: number;
     turn: number;
-}, settle?: ReceiptSink): void;
+} | undefined, settle?: ReceiptSink): void;
 export declare function queueItemEditText(state: RuntimeState, itemId: string, revision?: number): string | undefined;
 export declare function queueItemViewText(state: RuntimeState, itemId: string, revision?: number): string | undefined;
 export declare function viewQueueItem(state: RuntimeState, itemId: string, revision?: number): boolean;

@@ -1963,8 +1963,9 @@ pub struct PresentationModel {
     /// lifecycle. The following official user_message is folded into the
     /// existing Shell node instead of being misattributed as a human bubble.
     shell_notice_message_ids: HashSet<String>,
-    /// Closing header id → log facts. The rail's display tone loses the
-    /// distinction between a user stop and a crash repair.
+    /// Access belongs to this window, never to a cached history prefix.
+    pub(crate) fork_allowed: bool,
+    /// Turn scope → durable closing facts, including the rows emitted by the end itself.
     turn_ends: HashMap<u64, TurnEnd>,
     /// 回合导航：全部回合的组头锚（turn/start 侧，事件序）。轮跳
     /// （⇧H/⇧L）、/jump、rail tick、当前回合指示共用这一份锚表；会话重置随

@@ -201,7 +201,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * including aborted and failed turns. An active turn has no row.
  * The boundary includes the selected `turn/end` event. Confirmation
  * returns the boundary via `rewind-apply`. The separate Timeline `f`
- * shortcut uses `pply` and requires a successful turn.
+ * shortcut additionally requires a saved reply and excludes crash repair.
  */
  | 'rewind_picker'
 /**
@@ -626,10 +626,13 @@ export type ModelDrafts = {
     imageDrafts?: string[];
     imageOnly?: boolean;
 };
+/** Only identities and opaque, process-local change tokens leave the editor. */
 export type ExitDrafts = {
     draftSessions?: string[];
     draftRevision?: number;
     draftSignature?: string;
+    draftRoots?: string[];
+    formSessions?: string[];
 };
 export type TuiAction = PaneAction & {
     origin?: View;
@@ -662,7 +665,7 @@ type PaneAction = {
     snapshotId: number;
     revision: number;
     rowId: string;
-    values: {
+    values: ExitDrafts & {
         scopeRevision: number;
         paths?: string[];
         previewRevision?: number;
@@ -724,6 +727,7 @@ type PaneAction = {
 })) | ({
     type: 'agent-preset-apply';
     preset: string;
+    values?: ExitDrafts;
 } & DisplayWindow & ({
     scope: 'session' | 'session-and-default';
 } | {
@@ -765,6 +769,7 @@ type PaneAction = {
  */
  | {
     type: 'resume-apply';
+    values?: ExitDrafts;
     sessionId?: string;
     /** open-life tokens: the producing modal's snapshot/revision. */
     snapshotId?: number;
@@ -777,6 +782,7 @@ type PaneAction = {
  */
  | {
     type: 'resume-archive';
+    values?: ExitDrafts;
     sessionId?: string;
     snapshotId?: number;
     revision?: number;
@@ -787,6 +793,7 @@ type PaneAction = {
  */
  | {
     type: 'resume-unarchive';
+    values?: ExitDrafts;
     sessionId?: string;
     snapshotId?: number;
     revision?: number;
@@ -1005,24 +1012,15 @@ type PaneAction = {
         showTimeline: boolean;
     };
 }
-/**
- * Timeline `f` selects a successful turn's inclusive `turn/end` sequence.
- * With no boundary, use the latest `turn/end` regardless of reason, as
- * `/fork` does. The host creates a child with `readonlyView().fork(childId, { at })`.
- * （外部）：`sessionId` + `generation` 是 Rust 构造点
- * 盖上的 surface identity（模型当前持有的 session id 与从 session_reset /
- * 快照学到的 generation）。TS admission（admitForkBoundary →
- * admitBranchIdentity）按合同对 exact active session / 当前 generation
- * 做 fail-closed 重验证；缺章仅容忍于「从未发过 session_reset 且 generation
- * 仍为 0」的直启窗口。
- */
+/** The timeline always names an inclusive turn/end and its source window.
+ * Slash commands and rewind select their own cuts. */
  | {
     type: 'fork-apply';
-    /** Explicit timeline cut. Slash commands and rewind have their own selection rules. */
-    scope?: 'timeline';
-    boundary?: number;
-    sessionId?: string;
-    generation?: number;
+    values?: ExitDrafts;
+    scope: 'timeline';
+    boundary: number;
+    sessionId: string;
+    generation: number;
     /** Durable Session Log seq represented by the Rust projection. */
     projectionRevision?: number;
 }
@@ -1037,14 +1035,10 @@ type PaneAction = {
 /**
  * Confirm the selected turn's inclusive `turn/end` sequence. The turn
  * may have succeeded, been aborted, or ended in an error.
- * The host uses the same transition as `pply` to create and enter
- * the child. The original session and its history remain available.
- *
- * 同 `pply` —— Rust 构造点盖 session id + generation 章，TS
- * admission fail-closed 重验证。
  */
  | {
     type: 'rewind-apply';
+    values?: ExitDrafts;
     boundary: number;
     sessionId?: string;
     generation?: number;
@@ -1392,17 +1386,13 @@ export interface PickerSession {
      */
     unreadDescendantCount?: number;
     /**
-     * （运行徽标 `▶`）：宿主 `workspace/session-activity` 家族
+     * （运行徽标 `◆`）：宿主 `workspace/session-activity` 家族
      * （turn/job/subagent/schedule）合并结果对该会话**非空**。
      * 只在确证非空时下发 `true`：查询 seam 缺失/抛错一律省略（fail-open），
      * 绝不伪造 `false` 冒充已计算。
      */
     running?: boolean;
-    /**
-     * **形状预留，不计算**（单一合同：字段名与载荷位置从
-     * 第一天就在 DTO，忙时切换〔分批第 5 批〕才计算填充）。宿主 activity 结果
-     * 不携带待确认事实，精确判据未定 —— 恒省略，渲染侧自然缺失。
-     */
+    /** 待处理（`?`）涵盖本会话和侧聊的请求、队列、待核对的交付与待领取的 Shell 结果。 */
     waiting?: boolean;
 }
 /**
@@ -1686,6 +1676,8 @@ export interface PluginConfig {
     sessionList?: Volatile<import('./config/user-settings.js').SessionListState | undefined>;
     /** Resume this persisted session id instead of creating a fresh session. */
     resumeSessionId?: string;
+    /** Optional startup workspace ID. Never derived from the current directory. */
+    workspaceId?: string;
     /** Explicit provider route override (default: `agentDefaultModel.currentSelection()`). */
     provider?: string;
     /** Explicit model id override (default: `agentDefaultModel.currentSelection()`). */

@@ -278,6 +278,7 @@ impl TimelineModel {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 self.reset_session_projection();
+                self.resume_writing();
                 self.presentation.pending_reading = incoming_session
                     .as_deref()
                     .and_then(|id| self.reading_positions.take(id));
@@ -317,12 +318,8 @@ impl TimelineModel {
                 self.permission_ring = None;
                 self.brand_cwd = None;
                 self.pending_branch_notice = None;
-                // resume-existing 会话内切换（`sessionSwitch` 标记
-                // 由 TS 只在 /resume 切换路径携带；fork/rewind 不带 —— 草稿
-                // 随 fork 存活是既有合同）。换装 = 由恢复域排定 switch 副本
-                // （帧循环顶部无条件消费）：目标会话有 stash 条目则恢复之，
-                // 否则清空 composer（旧草稿已在 resume-apply 时归源会话所有，
-                // 不得泄漏到目标会话）。
+                // Each window owns its draft. A fresh branch starts empty
+                // unless its command supplied an explicit prefill.
                 if ev.payload.get("sessionSwitch").and_then(|v| v.as_bool()) == Some(true) {
                     if ev
                         .payload
@@ -364,6 +361,7 @@ impl TimelineModel {
             }
             None if ev.kind == kind::CHAT_START => {
                 let chat = ChatStart::from_payload(&ev.payload);
+                self.presentation.fork_allowed = ev.payload["forkAllowed"].as_bool() == Some(true);
                 let previous_session_id = self.session_id.clone();
                 let previous_generation = self.generation;
                 // the chat-start control carries the session cwd as an

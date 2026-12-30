@@ -1,5 +1,4 @@
-/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建；同
- * `projectionFor` 的 house 先例 —— 生产路径全部经 bind/teardown 走这里）。 */
+/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建）。 */
 export function liveTableOf(state) {
     return state.liveSessions ?? (state.liveSessions = new Map());
 }
@@ -73,8 +72,7 @@ export function advanceSessionWatermark(state, sessionId, seq) {
     const table = state.sessionWatermarks ?? (state.sessionWatermarks = new Map());
     table.set(sessionId, Math.max(table.get(sessionId) ?? -1, seq));
 }
-/** 按会话清账（幂等）。清账点 = 切换 dispose 路径（disposeSourceHandle 清
- * 源会话、cleanupTarget 清失败目标）—— 账目不跨绑定残留。 */
+/** 会话释放或换用新句柄时清账。仅切换可见窗口时保留水位。 */
 export function clearSessionWatermark(state, sessionId) {
     state.sessionWatermarks?.delete(sessionId);
 }
@@ -95,8 +93,7 @@ export function currentSessionIdOf(state) {
  * 按会话待确认表 —— 每个活会话的未决审批 key 与未决提问
  * requestId 的**计算视图**，读源是各条目桥自己的 pending 账（waterfall
  * promise 的归属登记；不落第二份状态、无锁步维护）。N 合同 3/4 的「零永久
- * 搁置可枚举」核查面 + 切片内状态行提示段（`waiting` 半字段）的唯一
- * 数据源： 按「该会话是否有挂起审批/提问」消费本视图，不得另建账本。
+ * 搁置可枚举」核查面。状态行和会话列表从这里读取未决审批与提问。
  * 进程重启 = 全新内存态（桥与表都为空；N 合同 4 尾半：提问随请求消失、
  * 不做持久化恢复）。 */
 export function pendingConfirmationsOf(state) {

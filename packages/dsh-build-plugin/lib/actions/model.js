@@ -10,17 +10,18 @@ import { beginModelPick, closeModelPanel, ownsModelPanel, pushModelDetail, pushM
 /** A newer intent supersedes a read even when the model changed away and back. */
 function selectionIntent(state) {
     const owner = deliveryToken(state);
-    const entry = owner.entry;
-    if (!entry)
+    const expectedEntry = owner.entry;
+    if (!expectedEntry)
         return;
-    const agent = entry.handle.agent;
+    const agent = expectedEntry.handle.agent;
     const previous = agent.model.current();
-    const intent = ++entry.modelSelectionIntent;
-    const current = () => deliveryAllowed(state, owner) && entry.modelSelectionIntent === intent
+    const intent = ++expectedEntry.modelSelectionIntent;
+    const modelSelectionIntentHeld = () => expectedEntry.modelSelectionIntent === intent;
+    const current = () => deliveryAllowed(state, owner) && modelSelectionIntentHeld()
         && sameModelSelection(previous, agent.model.current());
-    return { owner, entry, agent, previous, intent, current };
+    return { owner, entry: expectedEntry, agent, previous, intent, current };
 }
-function queuedImages(state, { agent }) {
+function queuedImages({ entry, agent }) {
     const ids = new Set();
     const inbox = agent.inbox;
     if (inbox) {
@@ -29,7 +30,7 @@ function queuedImages(state, { agent }) {
                 ids.add(messageId(message) ?? '?');
         }
     }
-    for (const item of state.submitLane.snapshot())
+    for (const item of entry.submitLane.snapshot())
         if (item.hasImages)
             ids.add(item.id);
     return [...ids];
@@ -108,7 +109,7 @@ export function applyModelSelection(ctx, state, logger, provider, model, reasoni
         fail(t('model.expired'), 'warning');
         return false;
     };
-    state.submitLane.enqueue(current, async () => {
+    entry.submitLane.enqueue(current, async () => {
         if (!valid())
             return;
         const llm = ctx.get('llm');
@@ -137,7 +138,7 @@ export function applyModelSelection(ctx, state, logger, provider, model, reasoni
                 return fail(t('model.effort_removed'));
             }
             if (info.capability !== 'supported' && (previous?.provider !== provider || previous.model !== model)) {
-                const queued = queuedImages(state, action);
+                const queued = queuedImages(action);
                 if (queued.length || drafts.length) {
                     pushModelPickerResult(state, { stage: 'image', requestId, provider, model, capability: info.capability, drafts, queued });
                     return;

@@ -36,6 +36,7 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
     use ratatui::style::Modifier;
     use unicode_width::UnicodeWidthStr;
 
+    let has_fork = matches!(context, QuoteHints::Timeline { fork: true, .. });
     let (actions, nav) = match context {
         QuoteHints::Timeline {
             quote,
@@ -47,13 +48,13 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
             [
                 quote.then_some(("Alt+R", k::HINT_QUOTE)),
                 copy.then_some(("y", k::HINT_COPY)),
+                fork.then_some(("f", k::HINT_FORK)),
                 details.then_some(("Enter", k::HINT_DETAILS)),
                 collapsed.map(|closed| ("e", if closed { k::HINT_EXPAND } else { k::HINT_FOLD })),
             ],
             [
                 Some(k::HINT_INPUT),
                 Some(k::HINT_SCROLL),
-                fork.then_some(k::HINT_FORK),
                 Some(k::HINT_BACK),
             ],
         ),
@@ -68,11 +69,11 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
                 copy.then_some(("y", k::HINT_COPY_BLOCK)),
                 copy_all.then_some(("Y", k::HINT_COPY_ALL)),
                 None,
+                None,
             ],
             [
                 multiple.then_some(k::HINT_BLOCK),
                 Some(k::HINT_SEARCH),
-                None,
                 Some(k::HINT_BACK),
             ],
         ),
@@ -83,6 +84,7 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
         line.spans.clear();
         for (key, label) in actions.into_iter().flatten() {
             let label = match label {
+                k::HINT_FOLD | k::HINT_EXPAND | k::HINT_DETAILS if compact && has_fork => continue,
                 k::HINT_QUOTE_BLOCK if compact => k::HINT_QUOTE,
                 k::HINT_COPY_BLOCK if compact => k::HINT_COPY,
                 _ => label,
@@ -343,6 +345,7 @@ pub struct ShortcutContext {
     pub multiline: bool,
     pub focus: HelpFocus,
     pub timeline_enter: TimelineEnter,
+    pub timeline_fork: bool,
     pub has_stash: bool,
     pub question_scroll: bool,
     /// the open Viewer's attached source is still live, so `F` is
@@ -360,6 +363,7 @@ impl Default for ShortcutContext {
             multiline: false,
             focus: HelpFocus::Composer,
             timeline_enter: TimelineEnter::View,
+            timeline_fork: false,
             has_stash: false,
             question_scroll: false,
             viewer_search_active: false,
@@ -462,6 +466,9 @@ impl ShortcutRegistry {
                                     Blocking | Selection | Viewer | ReadOnlyWork | Completion
                                 );
                             }
+                        }
+                        if action == k::SC_TL_FORK {
+                            active &= c.timeline_fork;
                         }
                         if action == k::SC_MINIMAL_QUOTE {
                             active = c.mode == ScreenMode::Minimal

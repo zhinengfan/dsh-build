@@ -166,6 +166,9 @@ impl TimelineModel {
                     self.presentation.refresh_delivery_titles();
                     self.dirty = true;
                 }
+                if let Some(allowed) = values.get("forkAllowed") {
+                    self.presentation.fork_allowed = allowed.as_bool() == Some(true);
+                }
                 self.status_snapshot = Some(StatusSnapshot {
                     revision,
                     as_of_seq,
@@ -518,7 +521,7 @@ impl TimelineModel {
                 // `/rewind`、`/undo` 或空闲时连按两次 Esc 打开回退选择器。
                 // TS 返回有 `turn/end` 的回合，包括中止和出错的回合。
                 // 选中的截点包含该回合的 `turn/end` 事件。
-                // 时间线的 `f` 快捷键另有限制，只能选择成功回合。
+                // 回退不受时间线正文和中断恢复条件限制。
                 // #5 merge：缓冲键原样归还 composer。
                 self.resolve_pending_to_composer();
                 if let Some(picker) = RewindPicker::from_payload(&ev.payload) {

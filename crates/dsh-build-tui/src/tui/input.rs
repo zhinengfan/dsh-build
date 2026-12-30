@@ -1037,6 +1037,9 @@ pub fn composer_submit_action(
     textarea: &mut TextArea,
     model: &mut TimelineModel,
 ) -> Option<TuiAction> {
+    if model.released_notice().is_some() {
+        return None;
+    }
     if model.input_lock_alive() {
         model.set_input_lock_hint();
         return None;

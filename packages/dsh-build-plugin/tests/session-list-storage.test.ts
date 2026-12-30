@@ -16,12 +16,10 @@ import { disposeChatBindings } from '../src/runtime/live-entry.js';
 import { claimOrCreateAgent, newSessionFromCommand, recordSessionOpened } from '../src/runtime/session-startup.js';
 import { switchIntoSession, transitionToFork } from '../src/runtime/session-transition.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import { RuntimeSnapshotBuilder } from '../src/runtime/snapshot.js';
 import type { SessionEventLike, SessionLike } from '../src/runtime/snapshot.js';
-import type { NativeBinding, PluginConfig, PresentationEvent } from '../src/types.js';
+import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -243,7 +241,7 @@ test('seen 游标单调：已立的游标不被更小的写拨回，第二次写
 });
 
 const completedTurn = [
-  { type: 'user/message', seq: 0, time: 1, data: { text: 'question', source: { kind: 'user' } } },
+  { type: 'user/message', seq: 0, time: 1, surfaceOp: 'append', data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'question' }], source: { kind: 'user' } } },
   { type: 'turn/start', seq: 1, time: 2, data: { turn: 1 } },
   { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
 ];
@@ -255,7 +253,8 @@ function runtimeHarness() {
   const lifecycle: string[] = [];
   const controls: {
     duringFork?: () => void;
-    duringDispose?: () => void;
+    afterWrite?: (id: string) => void;
+    duringHandoff?: () => void;
     workspace?: { resolveBySession(id: string): unknown };
     noQuery?: boolean;
     blank?: boolean;
@@ -266,7 +265,8 @@ function runtimeHarness() {
       seq: events.length, inheritedEventCount: 0, surface: { nodes: [] },
       snapshotEvents: () => events,
       readEvents: async () => events,
-      readonlyView: () => ({
+      readonlyView() { return {
+        header: this.header, seq: this.seq, snapshotEvents: this.snapshotEvents,
         inheritedEventCount: 0,
         fork: async (childId: string, options: { at: number; meta: object }) => {
           lifecycle.push('fork');
@@ -276,10 +276,11 @@ function runtimeHarness() {
           const child = session(childId, events.slice(0, options.at + 1));
           child.header.isSeeded = true;
           sessionsById.set(childId, child);
+          controls.afterWrite?.(childId);
           controls.duringFork?.();
           return { header: child.header, close: async () => { lifecycle.push('close'); } };
         },
-      }),
+      }; },
       requestHeader: () => undefined,
       append: () => {},
     };
@@ -289,13 +290,12 @@ function runtimeHarness() {
     sessionsById.set(id, ownedSession);
     return { agent: {
       model: testAgentModel(),
-      id: `agent-${id}`, status: 'idle', session: ownedSession, inbox: { nextTurn: [], nextStep: [] },
+      id, status: 'idle', session: ownedSession, inbox: { nextTurn: [], nextStep: [] },
       ctx: { get: () => undefined, on: () => () => false },
       followup: () => {}, inject: () => {}, steer: () => {},
       cancel: () => {}, whenIdle: async () => {},
     }, dispose: async () => {
       lifecycle.push(id === 'source' ? 'release-source' : 'dispose-child');
-      if (id === 'source') controls.duringDispose?.();
     } } as unknown as AgentHandle;
   }
   const source = handle('source');
@@ -318,9 +318,12 @@ function runtimeHarness() {
     on: () => () => false,
     get: (name: string) => {
       if (name === 'sessions') return sessions;
+      if (name === 'remoteAccess') return { decide: () => ({ kind: 'allow' }) };
       if (name === 'sessionPersistence') {
         const rows = [{ header: session('target').header, revision: 'r' }, { header: session('draft', []).header, revision: 'r' }];
-        return { list: async () => rows, stat: async (id: string) => rows.find(row => row.header.id === id) };
+        return { list: async () => rows, stat: async (id: string) => controls.afterWrite && sessionsById.has(id)
+          ? { header: sessionsById.get(id)!.header, revision: 'r', sizeBytes: 90 }
+          : rows.find(row => row.header.id === id) };
       }
       if (name === 'workspaceRegistry') return controls.workspace ?? { archivedSessionIds: [], resolveBySession: () => undefined };
       if (name === 'sessionProjections') return pickerProjections;
@@ -333,6 +336,7 @@ function runtimeHarness() {
         turnBoundaryOf: () => ({ openTurnStartSeq: null, lastTurn: 0, lastStepBoundary: null }),
         createFromData: async (data: { header: { id: string }; close(): Promise<void> }, options: object) => {
           lifecycle.push('handoff');
+          controls.duringHandoff?.();
           assert.ok(!('mode' in options));
           if (failures.handoff) {
             await data.close();
@@ -372,7 +376,6 @@ function runtimeHarness() {
     batcher: null, configStore: prefs.store,
     modelSelectionRef: { current: { provider: 'p', model: 'm' }, assembled: undefined },
     lastSeq: 2, durableTurnLoadWatermark: 0, deliveredWindow: null,
-    submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     inputLockRequestId: null,
   } as unknown as RuntimeState;
@@ -518,6 +521,7 @@ test('fork and rewind record the child and its direct source without altering ch
     try {
       const source = h.state.session!;
       const history = source.snapshotEvents();
+      Object.assign(source, { seq: 4 });
       source.snapshotEvents = () => [...history, {
         type: 'session/title', seq: SessionSeq(3), time: 4,
         data: { title: 'Original', messageSeqs: [], source: { kind: 'user' } },
@@ -727,13 +731,15 @@ test('F-D8 prune queues behind opened/seen writes on the same serial tail', asyn
 });
 
 for (const entry of ['fork', 'rewind'] as const) {
-  test(entry + ' needs neither workspace nor query, hands off once and restores input', async () => {
+  test(entry + ' preserves an unbound parent without a query, hands off once and restores input', async () => {
     const h = runtimeHarness();
     try {
       h.controls.noQuery = true;
+      const original = windowOf(h.state);
       const result = await transitionToFork(h.ctx, h.prefs.config, h.state, h.prefs.logger, 2, { entry });
       assert.equal(result?.status, 'committed');
-      assert.deepEqual(h.lifecycle, ['fork', 'release-source', 'handoff']);
+      assert.equal(h.state.liveSessions?.get('source'), original);
+      assert.deepEqual(h.lifecycle, ['fork', 'handoff']);
       assert.equal(h.state.inputStopped, false);
       assert.equal(h.state.inputLockRequestId, null);
       assert.equal(h.pushed.filter(e => e.kind === 'input_lock').length, 1);
@@ -751,19 +757,19 @@ test('a legacy child can fork without an optional ancestor query', async () => {
     h.controls.workspace = { resolveBySession: () => undefined };
     const result = await transitionToFork(h.ctx, h.prefs.config, h.state, h.prefs.logger, 2);
     assert.equal(result?.status, 'committed');
-    assert.deepEqual(h.lifecycle, ['fork', 'release-source', 'handoff']);
+    assert.deepEqual(h.lifecycle, ['fork', 'handoff']);
   } finally { h.cleanup(); }
 });
 
-for (const phase of ['duringFork', 'duringDispose', 'handoff', 'attach', 'replay'] as const) {
-  test('ordinary fork releases exactly one owner and restores the parent on ' + phase, async () => {
+for (const phase of ['duringFork', 'duringHandoff', 'handoff', 'attach', 'replay'] as const) {
+  test('ordinary fork retains the parent and closes only the failed child on ' + phase, async () => {
     const h = runtimeHarness();
     try {
-      if (phase === 'duringFork' || phase === 'duringDispose') {
+      if (phase === 'duringFork' || phase === 'duringHandoff') {
         const { instance } = windowOf(h.state)!;
         h.controls[phase] = () => { h.state.deliveredWindow = { sessionId: 'source', instance, generation: 12 }; };
       } else if (phase === 'attach') {
-        h.controls.workspace = { resolveBySession: () => ({ sessionIds: ['source'], attachSession: async () => {
+        h.controls.workspace = { resolveBySession: id => id !== 'source' ? undefined : ({ id: 'main', sessionIds: ['source'], attachSession: async () => {
           h.lifecycle.push('attach');
           throw new Error('workspace refused');
         } }) };
@@ -775,12 +781,80 @@ for (const phase of ['duringFork', 'duringDispose', 'handoff', 'attach', 'replay
       assert.equal(h.state.inputLockRequestId, null);
       assert.deepEqual(h.lifecycle, {
         duringFork: ['fork', 'close'],
-        duringDispose: ['fork', 'release-source', 'close', 'resume-source'],
-        handoff: ['fork', 'release-source', 'handoff', 'close', 'resume-source'],
-        attach: ['fork', 'release-source', 'handoff', 'attach', 'dispose-child', 'close', 'resume-source'],
-        replay: ['fork', 'release-source', 'handoff', 'dispose-child', 'close', 'resume-source'],
+        duringHandoff: ['fork', 'handoff', 'dispose-child', 'close'],
+        handoff: ['fork', 'handoff', 'close'],
+        attach: ['fork', 'handoff', 'attach', 'dispose-child', 'close'],
+        replay: ['fork', 'handoff', 'dispose-child', 'close'],
       }[phase]);
-      assert.ok(h.pushed.some(e => e.kind === 'command_result' && (e.payload as { outcome: string }).outcome === 'error'));
+      const rejection = h.pushed.find(e => e.kind === 'command_result' && (e.payload as { outcome: string }).outcome === 'error');
+      assert.match(JSON.stringify(rejection?.payload), /session-[a-f0-9-]{36}/);
+      assert.match(JSON.stringify(rejection?.payload), /未登记到工作区|No workspace registration/i);
+    } finally { h.cleanup(); }
+  });
+}
+
+
+test('timeline admission requires the original window, its scope and a finalized answer', async () => {
+  const h = runtimeHarness();
+  try {
+    const entry = windowOf(h.state)!;
+    const stamp = { sessionId: entry.sessionId, instance: entry.instance, generation: 1 };
+    h.state.deliveredWindow = stamp;
+    const origin = { ...stamp, pane: 'main' as const };
+    const action = { type: 'fork-apply', scope: 'timeline', sessionId: entry.sessionId,
+      generation: 1, projectionRevision: 2, boundary: 2, origin } as const;
+    for (const patch of [
+      { sessionId: 'other' }, { generation: 2 }, { origin: { ...origin, pane: 'side' } },
+      { origin: { ...origin, generation: 0 } }, { origin: { ...origin, instance: 'expired' } },
+      { origin: undefined }, { scope: undefined }, { projectionRevision: 1 }, { projectionRevision: 3 },
+      { boundary: 1 }, { boundary: undefined },
+    ]) {
+      h.state.callbacks!.onAction({ ...action, ...patch } as TuiAction);
+    }
+    assert.ok(!h.pushed.some(e => e.kind === 'input_lock'));
+    h.state.callbacks!.onAction(action);
+    await h.state.transitionCoordinator.whenIdle();
+    await settle();
+    assert.equal(h.pushed.filter(e => e.kind === 'input_lock').length, 1);
+    assert.equal(h.pushed.filter(e => e.kind === 'input_unlock').length, 1);
+    assert.deepEqual(h.lifecycle, []);
+    assert.equal(windowOf(h.state), entry);
+    assert.equal(h.state.inputStopped, false);
+  } finally { h.cleanup(); }
+});
+
+for (const failure of ['write', 'registered', 'unknown'] as const) {
+  test(`fork reports the saved ID and fresh workspace status on ${failure} failure`, async () => {
+    const h = runtimeHarness();
+    let child = '';
+    const record = {
+      id: 'ws-unique', sessionIds: ['source'],
+      async attachSession(id: string) {
+        child = id;
+        if (failure === 'registered') record.sessionIds.push(id);
+        throw new Error('response lost');
+      },
+    };
+    h.controls.workspace = {
+      resolveBySession(id) {
+        if (failure === 'unknown' && child === id) throw new Error('unavailable');
+        return record.sessionIds.includes(id) ? record : undefined;
+      },
+    };
+    if (failure === 'write') h.controls.afterWrite = id => {
+      child = id;
+      throw new Error('write completed before error');
+    };
+    try {
+      assert.equal(await transitionToFork(h.ctx, h.prefs.config, h.state, h.prefs.logger, 2), undefined);
+      await settle();
+      const notice = JSON.stringify(h.pushed.filter(e => e.kind === 'command_result').at(-1)?.payload);
+      assert.ok(child && notice.includes(child), notice);
+      assert.match(notice, failure === 'registered' ? /ws-unique/ : failure === 'unknown'
+        ? /登记状态未知|registration unknown/i : /未登记到工作区|No workspace registration/i);
+      assert.deepEqual(h.lifecycle, failure === 'write' ? ['fork'] : ['fork', 'handoff', 'dispose-child', 'close']);
+      assert.equal(h.state.activeSessionId, 'source');
+      assert.equal(h.prefs.live[child]?.forkSourceId, 'source');
     } finally { h.cleanup(); }
   });
 }

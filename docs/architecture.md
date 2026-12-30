@@ -81,7 +81,9 @@ Cordis 插件和 DSH 共用服务、事件和模块实例。由宿主判断命�
 
 ## 会话交接与恢复
 
-[活会话表](../packages/dsh-build-plugin/src/runtime/state.ts)按会话 ID 保存 Agent 句柄、模型选择、订阅、待确认状态和资源。主时间线一次只显示一个会话。切走时，后台任务仍由原会话持有。异步回调开始时记下来源会话和窗口代次，完成后再核对，防止旧回包改动新画面。
+[活会话表](../packages/dsh-build-plugin/src/runtime/state.ts)按会话 ID 找到当前实例。实例持有 Agent 句柄、模型选择、订阅、待确认请求、提交队列和回执。主时间线一次只显示一个会话。切走后，图片准备、待发消息和后台任务都留在原实例。回调结算时核对原实例，更新画面时再核对窗口代次。同一 ID 重新打开也不能接收旧实例的回执。
+
+[离开判断](../packages/dsh-build-plugin/src/runtime/resume-guard.ts)按操作区分能保留和会失去的内容。Rust 提供当前和隐藏编辑器的草稿与表单，[插件](../packages/dsh-build-plugin/src/runtime/leave.ts)核对在途提交、待发消息、请求、回合、作业、终端和 Shell。保留原实例的切换允许后台继续投递。归档遇到未交付内容、活动或无法确认的状态就停止，调用宿主时也不要求代停。恢复后重新读取归档和置顶状态。
 
 ### 打开会话列表
 
@@ -120,6 +122,10 @@ TypeScript 按会话 ID 去重，首次命中立即发送整表，之后在命�
 
 补齐缺失事件的请求、应答和宿主主动同步都携带同一个窗口地址。重置会清除旧窗口的请求和延迟事件。Rust 应用快照后只更新匹配窗口的接收水位。
 
+重绑时先核对宿主记录、实际收件箱、仍有效的请求和状态快照，再消费水位后的事件。原请求和消息的关联丢失时，[回执表](../packages/dsh-build-plugin/src/runtime/submission-receipt.ts)保留结果未知的原稿供核对。重绑和补齐都不会重新执行写入。
+
+插件只注册一组[释放监听](../packages/dsh-build-plugin/src/runtime/session-release.ts)。`workspace/session-stop` 只作用于通知点名且本进程持有的实例。重复通知共用同一次释放，各实例独立刷盘和释放句柄。当前实例被释放时窗口转为只读，本地原稿可复制。无论释放完成还是超时，都要等宿主的 `workspace/session-deleted` 才按确认移除的 ID 失效记录。
+
 ### 日志身份
 
 同一个会话 ID 可能对应多代文件。为避免逐行遍历所有项目，[JSONL 索引](../packages/dsh-build-plugin/src/runtime/resume-log-index.ts)先扫描日志根目录。第 0 代是 `session.jsonl`，其余为 `session.vN.jsonl`，`N` 是无前导零的正整数。索引按配置识别 `.zstd`，选最高代。
@@ -148,9 +154,13 @@ Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行
 
 ### 分支、模型和推理档位
 
-`/fork`、`/rewind`、`/undo` 和双 Esc 以已结束回合的 `turn/end` 为截点，包含该事件。时间线 `f` 另要求回合成功结束。回退切到独立的普通分支，原会话保留在恢复列表中。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
+`/fork` 取最近的 `turn/end`。`/rewind`、`/undo` 和双 Esc 取用户选中的 `turn/end`。时间线 `f` 取所选回合的 `turn/end.seq`，包含该事件。三者都切到独立的普通分支。[侧栏对话](Reference/sessions.md#侧栏对话)还保留回合结束至下次输入前的独立事件，单独记录父 ID 和 `side` 来源。
 
-[创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](Reference/sessions.md#侧栏对话)单独记录父 ID 和 `side` 来源。
+[回合投影](../packages/dsh-build-plugin/src/projection.ts)只从已追加的正式 `assistant/message` 读取非空白正文。实时显示、历史回放、快捷键说明与 `f` 使用同一个 `TurnEnd.timeline_branch()` 结果。崩溃修复的 `interrupted` 禁用。有正文的用户中止、报错、输出达上限均可选。窗口权限单独读取，历史缓存不能授权。
+
+[创建分支](../packages/dsh-build-plugin/src/runtime/session-fork.ts)前先刷盘，再对所选截点调用 `buildForkCreation`。宿主校验种子日志后，插件在内存中读 `inbox` 投影。投影必须已注册、无错误、覆盖到种子末尾，且 `next-turn` 和 `next-step` 均为空。再次核对窗口、活实例、日志版本和 `session/fork` 权限后，才调用同一只读视图的 `fork`。交接前失效由插件关闭子数据。调用一次 `agents.createFromData` 后由宿主接管。
+
+[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)保留原句柄和草稿。工作区只按 `resolveBySession` 的直接登记核实。来源有归属时，子项登记并回读后才能进入。切换失败时回到原窗口，已保存的子项保留并报告 ID 和登记状态。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
 
 `/model` 与 `/effort` 共用[模型目录](../packages/dsh-build-plugin/src/runtime/model-catalog.ts)。提供方的 `listModels` 决定可选集合，`resolveModelInfo` 返回的 `reasoning.efforts` 和 `inputModalities` 决定档位和图片能力。确认前重新核对目录成员和 `resolveCallConfig`。**提供方默认**省略档位字段，适配器为本次请求补出的值不会写回选择。
 
@@ -209,7 +219,7 @@ TypeScript 生产者与 Rust 消费者用同一组实际样例核对控制事件
 | 裸 `!` 或 `/shell` | 同进程 TerminalController 打开用户终端。输入、尺寸、屏幕和确认均绑定会话、终端和本次连接。默认预设没有全局终端列举和读屏工具。 | 切走视图释放输入连接，终端随会话继续。 |
 | `!<命令>` | [内联执行](../packages/dsh-build-plugin/src/runtime/inline-shell.ts)调用 DSH Shell 服务。插件按会话登记执行，切回时补发运行状态。 | 关闭会话句柄或退出前取消相关执行并等待结算。结果经宿主收件箱写入 Session Log。 |
 
-[shell-exit.ts](../packages/dsh-build-plugin/src/runtime/shell-exit.ts) 只读检查已结束的 Shell 记录和旧检查点。日志重放恢复命令和显示历史。旧检查点无法证明消息仍可交付，首次绑定只提示投递状态不明，不调用 `inject`。
+[Shell 回放](../packages/dsh-build-plugin/src/runtime/shell-exit.ts)分别核对命令历史和交付状态。首次绑定按消息 ID 对照收件箱、增删记录和已领取消息，区分待领取、已领取、已撤销和状态未知。只有旧检查点时无法确定投递状态。回放只恢复显示，不执行命令，也不调用 `inject`。
 
 产品约定按执行 ID 识别写入收件箱和模型领取的同一条结果。命令文本相同、执行 ID 不同的两次执行应各留一条。
 
@@ -267,7 +277,7 @@ Fullscreen 在工作区声明完成后，用最近的指针坐标检查当前帧
 
 Raw mode 下 Rust 独占终端。插件暂存宿主控制台输出，归还终端后再写入 stderr。退出时先停止输入和投递，再归还终端。终端恢复后可显示一次无法继续运行的错误。
 
-正常退出前，[退出检查](../packages/dsh-build-plugin/src/runtime/teardown.ts)列出运行中的回合、待发项、草稿和终端涉及的会话。首次提示保留界面。确认放弃后，正常退出和挂断共用同一次收尾，按顺序停止输入、等待结算、刷盘并核对尾部，释放句柄和原生终端。若 `Ctrl+Q` 退出请求发出后 15 秒仍没有收到取消回执或释放通知，Rust 恢复终端并向宿主报告超时。此时不能据此判定宿主已退出或日志已落盘。
+正常退出前，[退出检查](../packages/dsh-build-plugin/src/runtime/teardown.ts)列出所有受影响的会话和可能丢失的内容。首次提示保留界面。只有同一窗口在 10 秒内确认且待处理内容仍然一致时，才会放弃这些内容。正常退出、挂断和致命错误共用同一次收尾，按顺序停止输入、等待结算、刷盘并核对尾部，释放句柄和原生终端。若主窗口的 `/quit`、`/exit` 或两次 `Ctrl+Q` 退出请求发出后 15 秒仍未收到取消回执或释放通知，Rust 恢复终端并向宿主报告超时。此时不能据此判定宿主已退出或日志已落盘。
 
 每项资源安装后立即登记清理动作。清理时先取走自己持有的资源，再逐项释放。某项失败时其余清理仍继续。主错误和后续清理错误各自保留名称。
 

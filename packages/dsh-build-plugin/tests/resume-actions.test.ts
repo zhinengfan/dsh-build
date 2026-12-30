@@ -9,8 +9,6 @@ import { CommandBridge } from '../src/commands.js';
 import type { CommandRuntimeLike } from '../src/commands.js';
 import { setUiLocale } from '../src/i18n.js';
 import { applyAgentPreset, pushAgentPreset } from '../src/runtime/agent-preset.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -144,8 +142,6 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
@@ -253,15 +249,21 @@ test('预设面板与提交都遵守宿主 blank、运行态和两条输入队�
     await pushAgentPreset(h.ctx, h.state, agent, 'picker');
     const payload = h.pushed.find(event => event.kind === 'agent_preset_picker')?.payload;
     assert.equal((payload as { defaultOnly: boolean }).defaultOnly, locked);
-    const apply = () => applyAgentPreset(h.ctx, h.state, { type: 'agent-preset-apply', ...window, preset: 'fixture', scope: 'session' });
+    const apply = () => applyAgentPreset(h.ctx, h.state, { type: 'agent-preset-apply', ...window, preset: 'fixture', scope: 'session',
+      values: { draftSessions: [agent.id] } });
     apply();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.deepEqual(selected, locked ? [] : ['fixture']);
     if (locked) continue;
     selected.length = 0;
-    h.state.submitLane.enqueue(() => true, () => { nextTurn.push({}); }, error => assert.fail(String(error)));
+    const pending = windowOf(h.state)!.submissions.begin('image-loading', 1)!;
     apply();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
+    assert.deepEqual(selected, [], 'unsettled work keeps the original preset context');
+    pending({ acceptance: 'not-accepted' });
+    windowOf(h.state)!.submitLane.enqueue(() => true, () => { nextTurn.push({}); }, error => assert.fail(String(error)));
+    apply();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.deepEqual(selected, []);
   }
 });

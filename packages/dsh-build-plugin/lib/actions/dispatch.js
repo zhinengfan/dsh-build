@@ -4,8 +4,35 @@ import { handleQueueRowAction, handleQueueBulkAction, handleCancelAction } from 
 import { handlePickerAction, handleAgentPresetAction } from './pickers.js';
 import { handleForkAction, handleResumeOrRewindAction } from './session.js';
 import { handleModelPickerAction } from './model.js';
+import { requestQuit } from '../pickers.js';
+import { showReleasedWindow } from '../runtime/session-release.js';
+import { switchIntoSession } from '../runtime/session-transition.js';
+import { pushControlNew } from '../runtime/window-control.js';
+import { RESYNC_CONTROL_SEQ } from '../types.js';
 // Preset actions take precedence over the six groups below.
 export function dispatchAction(ctx, config, state, logger, action, agent) {
+    if (state.releasedWindow && !agent && action.type === 'command-submit') {
+        // There is no command registry owner left. Only navigation and process
+        // exit remain available, and no command is handed to another driver.
+        const line = action.line.trim();
+        if (line === '/quit' || line === '/exit') {
+            requestQuit(ctx, state, logger, action.values);
+        }
+        else if (line === '/resume' || line === '/sessions') {
+            showReleasedWindow(ctx, state, logger);
+        }
+        else if (line === '/new' || line === '/clear') {
+            void switchIntoSession(ctx, config, state, logger, undefined, undefined, action.values);
+        }
+        else
+            return;
+        if (action.submissionId)
+            pushControlNew(state, {
+                seq: RESYNC_CONTROL_SEQ, kind: 'submission-receipt', control: true,
+                payload: { submissionId: action.submissionId, attempt: action.attempt ?? 1, instance: state.releasedWindow.instance, acceptance: 'accepted' },
+            });
+        return;
+    }
     if (handleAgentPresetAction(ctx, state, action, agent))
         return;
     if (handleActionStage1(ctx, config, state, logger, action, agent))

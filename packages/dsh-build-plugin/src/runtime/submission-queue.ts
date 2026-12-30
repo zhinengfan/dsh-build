@@ -1,14 +1,13 @@
 /** live queue projection. DSH Inbox remains authoritative after handoff. */
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
-import type { RuntimeState } from './state.js';
+import { currentLiveEntryOf, type RuntimeState } from './state.js';
 import type { SubmitLane } from './submit-lane.js';
 
 export function projectionFor(state: RuntimeState): SubmissionQueueProjection {
-  // Several controlled test harnesses construct the historical RuntimeState
-  // shape through a cast. Lazily initialize there; production initializes it
-  // eagerly in apply().
-  return state.queueProjection ??= new SubmissionQueueProjection();
+  const entry = currentLiveEntryOf(state);
+  if (!entry) throw new Error('No active submission queue');
+  return entry.queueProjection;
 }
 
 export type QueueItemKind = 'prompt' | 'image' | 'steer' | 'context' | 'reply';
@@ -119,6 +118,10 @@ export class SubmissionQueueProjection {
 
   uncertainDispatch(agent: Agent, id: string) {
     return this.uncertain.get(agent)?.get(id);
+  }
+
+  uncertainIds(agent: Agent): string[] {
+    return [...(this.uncertain.get(agent)?.keys() ?? [])];
   }
 
   settledDispatch(agent: Agent, id: string): void {
@@ -253,9 +256,26 @@ export class SubmissionQueueProjection {
   }
 
   pendingCount(agent: Agent | null, lane: SubmitLane): number {
-    // Until queue-bearing switches are supported, keep an unresolved
-    // promotion with its live Agent just like other active user rows.
-    return this.snapshot(agent, lane).filter(activeRow).length;
+    const ids = new Set(lane.snapshot().map(item => item.id));
+    if (agent) {
+      for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+        if (isUserQueueRow(message)) ids.add(message.id);
+      }
+      for (const id of this.uncertainIds(agent)) ids.add(id);
+    }
+    return ids.size;
+  }
+
+  /** Hidden drivers have no UI listener for claim/discard notifications.
+   * The actual Inbox and staging lane replace all stale display metadata. */
+  reconcile(agent: Agent, lane: SubmitLane): void {
+    const retained = new Set(lane.snapshot().map(item => item.id));
+    for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+      retained.add(message.id);
+    }
+    for (const id of this.metadata.keys()) {
+      if (!retained.has(id)) this.metadata.delete(id);
+    }
   }
 
   snapshot(agent: Agent | null, lane?: SubmitLane): QueueProjectionItem[] {

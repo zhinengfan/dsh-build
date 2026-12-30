@@ -172,6 +172,7 @@ test('host capacity and continuation refusals return the exact member draft iden
   for (const [code, reason] of [
     ['ACTIVATION_LIMIT_REACHED', 'Capacity reached'],
     ['NOT_RESUMABLE', 'Target has no resumable session'],
+    ['CONTINUATION_UNAVAILABLE', 'Continuation unavailable'],
   ]) {
     setAdmission(async () => {
       throw new Error('subagent prompt failed', { cause: Object.assign(new Error(reason), { code }) });
@@ -183,7 +184,20 @@ test('host capacity and continuation refusals return the exact member draft iden
   }
   setAdmission(undefined);
   await bridge.memberAction(msg('one', 'retry'));
-  assert.deepEqual(requests.map(request => request.delivery), ['queue', 'queue', 'queue']);
+  assert.deepEqual(requests.map(request => request.delivery), ['queue', 'queue', 'queue', 'queue']);
+  bridge.dispose();
+});
+
+test('a lost member response after invoking the host is unknown and never retried', async () => {
+  const { bridge, requests, events, setAdmission } = fixture();
+  await bridge.start();
+  await bridge.openTranscript('one');
+  setAdmission(async () => { throw new Error('response lost'); });
+  await bridge.memberAction(msg('one', 'ambiguous'));
+  assert.deepEqual(events.filter(event => event.kind === 'member_receipt').at(-1)?.payload, {
+    ...window, childSessionId: 'one', submissionId: 'ambiguous', acceptance: 'unknown', reason: 'response lost',
+  });
+  assert.equal(requests.length, 1);
   bridge.dispose();
 });
 

@@ -3,6 +3,9 @@ import { ToolPresenter } from './tools.js';
 import type { PresentationEvent } from './types.js';
 /** Join the visible text of an LLM message content block array (text blocks only). */
 export declare function textFromContentBlocks(content: unknown): string | null;
+/** RC2 keeps the last finalized message for each step. A retry clears that
+ * step only. Later tool calls cannot change an earlier step's answer. */
+export declare function finalAssistantText(events: readonly SessionEvent[], endIndex: number): boolean | undefined;
 /**
  * One presentation projector per plugin instance. Stateful (one live stream
  * and the last settlement) — create once, use for both the initial replay fold and the live

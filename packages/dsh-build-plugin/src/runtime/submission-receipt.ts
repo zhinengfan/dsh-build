@@ -1,6 +1,7 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { UserMessage } from '@deepseek-ai/dsh-session';
+import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import { messageId } from './submission-queue.js';
+import { foldDelivery, type Delivery } from './delivery.js';
 import { RESYNC_CONTROL_SEQ, type EntryAddress, type PresentationEvent, type TuiAction } from '../types.js';
 import { currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from './state.js';
 import { pushControlNew } from './window-control.js';
@@ -13,6 +14,7 @@ export interface ReceiptSink {
 interface Settlement {
   acceptance: SubmissionAcceptance;
   messageId?: string;
+  recipient?: string;
   canSendText?: boolean;
   retainedImages?: boolean;
   restore?: false;
@@ -25,21 +27,71 @@ interface Cursor {
   parent?: { attempt: number; finish: (result?: Settlement) => void };
   side?: { opening: string; entry?: EntryAddress };
   result?: Settlement;
+  check?: boolean;
   preparation?: { opening?: string; cancel: () => boolean };
 }
 
-/** One ledger per live handle. IDs are opaque (commands, images, shell, etc.),
- * so only attempts within one ID are ordered. Never retain the input. */
+// dto::next_submission_id uses one process-wide counter across composers.
+// Only retired native IDs can be compressed. Opaque IDs must never be
+// forgotten and then silently treated as new operations.
+function sequence(id: string): number | undefined {
+  const match = /^(?:cmd|text|img|shell|edit)-(\d+)-(\d+)$/.exec(id);
+  if (!match || match[1] !== String(process.pid)) return;
+  const value = Number(match[2]);
+  if (Number.isSafeInteger(value) && value > 0) return value;
+}
+
+/** Bound both the recent receipts and the terminal events waiting for a
+ * hidden window. If every slot is still needed, decline new work. */
 export class SubmissionLedger {
   private readonly attempts = new Map<string, Cursor>();
-  readonly deferred: PresentationEvent[] = [];
+  readonly deferred = new Map<string, PresentationEvent>();
+  private retiredThrough = 0;
+
+  private reserve(id: string): boolean {
+    if (this.attempts.has(id)) return true;
+    const n = sequence(id);
+    if (n !== undefined && n <= this.retiredThrough) return false;
+    if (this.attempts.size < 512) return true;
+    for (const [old, cursor] of this.attempts) {
+      const at = sequence(old);
+      if (at === undefined || cursor.pending || cursor.parent || cursor.check
+        || cursor.result?.acceptance === 'unknown' || cursor.result?.retainedImages
+        || cursor.result?.canSendText || cursor.result?.acceptance === 'not-accepted' && cursor.side
+        || this.deferred.has(old)) continue;
+      this.retiredThrough = Math.max(this.retiredThrough, at);
+      this.attempts.delete(old);
+      return n === undefined || n > this.retiredThrough;
+    }
+    return false;
+  }
+
+  *checks() {
+    for (const [id, cursor] of this.attempts) {
+      if (!cursor.pending && (cursor.check || cursor.result?.acceptance === 'unknown')) yield { id, cursor };
+    }
+  }
+
+  requireCheck(id: string) {
+    const cursor = this.attempts.get(id);
+    if (cursor) cursor.check = true;
+  }
+
+  checked(id: string, attempt: number, evidence?: Delivery) {
+    const cursor = this.attempts.get(id);
+    if (!cursor || cursor.pending || cursor.settled !== attempt) return;
+    delete cursor.check;
+    if (cursor.result && evidence) cursor.result.acceptance = 'accepted';
+  }
 
   canBegin(id: string, attempt: number): boolean {
     const cursor = this.attempts.get(id);
     return !!id && Number.isSafeInteger(attempt) && attempt > 0
-      && !cursor?.pending && cursor?.result?.acceptance !== 'unknown'
+      && !cursor?.pending && !cursor?.check && cursor?.result?.acceptance !== 'unknown'
+      && !this.deferred.has(id)
       && (!cursor || attempt > cursor.settled)
-      && (!cursor?.parent || cursor.parent.attempt === attempt);
+      && (!cursor?.parent || cursor.parent.attempt === attempt)
+      && (cursor !== undefined || (sequence(id) ?? Infinity) > this.retiredThrough);
   }
 
   hasSettled(id: string, attempt: number): boolean {
@@ -49,6 +101,18 @@ export class SubmissionLedger {
 
   lookup(id: string): Readonly<Cursor> | undefined {
     return this.attempts.get(id);
+  }
+
+  /** The command that asked to leave is never itself an outstanding loss. */
+  unresolved(except?: string) {
+    const pending: string[] = [];
+    const unknown: string[] = [];
+    for (const [id, cursor] of this.attempts) {
+      if (id === except) continue;
+      if (cursor.pending || cursor.parent) pending.push(`${id}/${cursor.pending ?? cursor.parent?.attempt}`);
+      else if (cursor.check || cursor.result?.acceptance === 'unknown') unknown.push(`${id}/${cursor.settled}`);
+    }
+    return { pending, unknown };
   }
 
   preparing(id: string, attempt: number, cancel?: () => boolean, opening?: string): void {
@@ -73,14 +137,14 @@ export class SubmissionLedger {
    * claim the child slot, and only its final receipt settles both entries. */
   linkParent(id: string, attempt: number, finish: (result?: Settlement) => void): boolean {
     const cursor = this.attempts.get(id) ?? { settled: 0 };
-    if (cursor.parent || !this.canBegin(id, attempt)) return false;
+    if (cursor.parent || !this.canBegin(id, attempt) || !this.reserve(id)) return false;
     cursor.parent = { attempt, finish };
     this.attempts.set(id, cursor);
     return true;
   }
 
   begin(id: string, attempt: number): ((result?: Settlement) => boolean) | undefined {
-    if (!this.canBegin(id, attempt)) return;
+    if (!this.canBegin(id, attempt) || !this.reserve(id)) return;
     const cursor = this.attempts.get(id) ?? { settled: 0 };
     cursor.pending = attempt;
     this.attempts.set(id, cursor);
@@ -113,9 +177,12 @@ export function claimSubmission(
     || action.origin.instance !== entry.instance)) return;
   const finish = entry.submissions.begin(submissionId, attempt);
   if (!finish) {
-    const pending = entry.submissions.lookup(submissionId)?.pending;
+    const cursor = entry.submissions.lookup(submissionId);
+    const pending = cursor?.pending;
     if (pending && attempt > pending && Number.isSafeInteger(attempt)) {
       status(state, entry, submissionId, attempt, { acceptance: 'pending', pendingAttempt: pending });
+    } else if (!cursor && Number.isSafeInteger(attempt) && attempt > 0) {
+      status(state, entry, submissionId, attempt, { acceptance: 'unknown' });
     }
     return;
   }
@@ -127,13 +194,17 @@ export function claimSubmission(
     }
     if (settled) return;
     if (phase === 'progress') {
-      if (currentLiveEntryOf(state) !== entry) return;
+      // Live-only progress is reconstructed from the driver on a rebind.
+      if (!canPublish(state, entry)) return;
     } else {
       const acceptance = data.acceptance === 'unknown' ? 'unknown'
-        : data.acceptance === 'accepted' || event.kind.endsWith('-accepted') ? 'accepted' : 'not-accepted';
+        : data.acceptance === 'accepted' || data.accepted === true || event.kind === 'dsh-build/shell'
+          || event.kind.endsWith('-accepted') ? 'accepted' : 'not-accepted';
+      const recipient = event.kind === 'member_receipt' ? data.childSessionId : data.recipient;
       if (!finish({
         acceptance,
         ...(typeof data.messageId === 'string' ? { messageId: data.messageId } : {}),
+        ...(typeof recipient === 'string' ? { recipient } : {}),
         ...(data.canSendText === true ? { canSendText: true } : {}),
         ...(data.retainedImages === true ? { retainedImages: true } : {}),
         ...(data.restore === false ? { restore: false } : {}),
@@ -142,24 +213,42 @@ export function claimSubmission(
       settled = true;
     }
     if (state.disposed || liveTableOf(state).get(entry.sessionId) !== entry) return;
-    entry.submissions.deferred.push({
+    const outgoing = {
       ...event,
       sessionId: entry.sessionId,
       payload: { ...data, instance: entry.instance, attempt },
-    });
+    };
+    if (phase === 'progress') {
+      // A missed rendering update must not orphan the running operation.
+      // Its final result and the live driver survive a view failure.
+      try { pushControlNew(state, outgoing); } catch { entry.submissions.requireCheck(submissionId); }
+      return;
+    }
+    entry.submissions.deferred.set(submissionId, outgoing);
     flushSubmissionReceipts(state, entry);
   };
   sink.preparing = cancel => entry.submissions.preparing(submissionId, attempt, cancel);
   return sink;
 }
 
+function canPublish(state: RuntimeState, entry: LiveSessionEntry) {
+  return !state.disposed && state.tuiReady && state.native && !entry.rebindActive
+    && currentLiveEntryOf(state) === entry && (!state.deliveredWindow || state.deliveredWindow.instance === entry.instance);
+}
+
 export function flushSubmissionReceipts(state: RuntimeState, entry: LiveSessionEntry): void {
   const { deferred } = entry.submissions;
-  while (deferred.length && !state.disposed && state.tuiReady && state.native
-    && currentLiveEntryOf(state) === entry && (!state.deliveredWindow || state.deliveredWindow.instance === entry.instance)) {
+  for (const [id, event] of deferred) {
+    if (!canPublish(state, entry)) break;
     // A throwing bridge may already have accepted this receipt. Never replay
     // it or run the submission again in response to the transport error.
-    pushControlNew(state, deferred.shift()!);
+    deferred.delete(id);
+    try {
+      pushControlNew(state, event);
+    } catch (error) {
+      entry.submissions.requireCheck(id);
+      throw error;
+    }
   }
 }
 
@@ -167,51 +256,64 @@ function status(
   state: RuntimeState, entry: LiveSessionEntry, submissionId: string, attempt: number,
   data: { acceptance: SubmissionAcceptance | 'pending'; pendingAttempt?: number; evidence?: string; recipient?: string },
 ) {
-  entry.submissions.deferred.push({
+  if (!canPublish(state, entry)) return;
+  pushControlNew(state, {
     seq: RESYNC_CONTROL_SEQ, control: true, kind: 'submission-status', sessionId: entry.sessionId,
     payload: { ...data, submissionId, attempt, instance: entry.instance },
   });
-  flushSubmissionReceipts(state, entry);
+  return true;
 }
 
 /** Look up the original message only. Never infer a refusal from an empty
  * Inbox: the host may already have claimed or withdrawn the message. */
-export function deliveryEvidence(agent: Agent, id: string, from = 0) {
-  const queues = { 'next-step': [] as boolean[], 'next-turn': [] as boolean[] };
-  let evidence: 'queued' | 'claimed' | 'withdrawn' | 'user' | 'ended' | undefined;
-  let turn: number | undefined;
-  let recordedTurn: number | undefined;
+function readDeliveries(
+  agent: Agent, select: (item: UserMessage, event: SessionEvent) => boolean, log?: readonly SessionEvent[],
+) {
+  let results = new Map<string, Delivery>();
   try {
-    for (const event of agent.session.snapshotEvents()) {
-      if (event.type === 'turn/start') turn = event.data.turn;
-      if (event.type === 'turn/end' && turn === event.data.turn) {
-        if (recordedTurn !== undefined && recordedTurn === turn) evidence = 'ended';
-        turn = undefined;
-      }
-      if (event.type === 'user/message' && messageId(event.data) === id && event.seq >= from) {
-        evidence = 'user';
-        recordedTurn = turn;
-      }
-      if (event.type !== 'agent/inbox/spliced') continue;
-      const { target, start, removedCount, inserted, outcome } = event.data;
-      const added = inserted.map(item => messageId(item) === id && event.seq >= from);
-      const removed = queues[target].splice(start, removedCount ?? 0, ...added);
-      if (removed.includes(true)) evidence = outcome === 'canceled' ? 'withdrawn' : 'claimed';
-      if (added.includes(true)) evidence = 'queued';
-    }
+    results = foldDelivery(log ?? agent.session.snapshotEvents(), select).results;
   } catch { /* An incomplete log cannot prove a refusal. */ }
   try {
-    if ([...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(item => messageId(item) === id)) return 'queued';
+    for (const item of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) results.set(item.id, 'queued');
   } catch { /* Preserve a positive log result. */ }
-  return evidence;
+  return results;
 }
 
-export function checkSubmission(state: RuntimeState, action: Extract<TuiAction, { type: 'submission-check' | 'submission-cancel' }>) {
+export function deliveryEvidence(agent: Agent, id: string, from = 0) {
+  return readDeliveries(agent, (item, event) => event.seq >= from && messageId(item) === id).get(id);
+}
+
+/** Queue steering reuses an ID. Only the later dispatch's suffix can
+ * settle it. A missing handoff boundary cannot be reconstructed. */
+export function reconcileDispatches(state: RuntimeState, agent: Agent, log: readonly SessionEvent[]) {
+  const entry = currentLiveEntryOf(state);
+  if (entry?.handle.agent !== agent) return;
+  const projection = entry.queueProjection;
+  const ids = projection?.uncertainIds(agent);
+  if (!ids?.length) return;
+  const found = readDeliveries(agent, (item, event) => {
+    const from = projection.uncertainDispatch(agent, item.id)?.from;
+    return from !== undefined && event.seq >= from;
+  }, log);
+  for (const id of ids) {
+    if (projection.uncertainDispatch(agent, id)?.from !== undefined && found.has(id)) projection.settledDispatch(agent, id);
+  }
+}
+
+export function checkSubmission(
+  state: RuntimeState, action: Extract<TuiAction, { type: 'submission-check' | 'submission-cancel' }>,
+  lookup: (agent: Agent, id: string) => Delivery | undefined = deliveryEvidence,
+) {
   const { submissionId, attempt, origin } = action;
   const owner = currentLiveEntryOf(state);
   if (!owner || !origin || origin.sessionId !== owner.sessionId || origin.instance !== owner.instance
       || !submissionId || !Number.isSafeInteger(attempt) || attempt < 1) return;
   const cursor = owner.submissions.lookup(submissionId);
+  if (!cursor && action.type === 'submission-check') {
+    // Rust retained a draft but this entry lost the association. Reserve
+    // its ID so a late duplicate cannot turn the lookup into a second write.
+    owner.submissions.begin(submissionId, attempt)?.({ acceptance: 'unknown' });
+  }
   if (cursor?.pending === attempt) {
     if (action.type === 'submission-cancel' && !cursor.preparation?.opening && cursor.preparation?.cancel()) return;
     return status(state, owner, submissionId, attempt, { acceptance: 'pending', pendingAttempt: attempt });
@@ -220,13 +322,36 @@ export function checkSubmission(state: RuntimeState, action: Extract<TuiAction, 
   const side = cursor?.side;
   const target = side ? state.sideChats?.recipient(owner.handle.agent, side.opening) : owner;
   const original = !side || (side.entry && target?.instance === side.entry.instance && target.sessionId === side.entry.sessionId);
-  const evidence = original && target && result?.messageId && result.acceptance === 'unknown'
-    ? deliveryEvidence(target.handle.agent, result.messageId) : undefined;
-  status(state, owner, submissionId, attempt, {
+  const evidence = original && target && result?.messageId && result.acceptance !== 'not-accepted'
+    && (!result.recipient || result.recipient === target.sessionId)
+    ? lookup(target.handle.agent, result.messageId) : undefined;
+  const published = status(state, owner, submissionId, attempt, {
     ...result, acceptance: evidence ? 'accepted' : result?.acceptance ?? 'unknown',
     ...(evidence ? { evidence } : {}),
-    ...(side?.entry || !side ? { recipient: side?.entry?.sessionId ?? owner.sessionId } : {}),
+    ...(side?.entry || (!side && result) ? { recipient: result?.recipient ?? side?.entry?.sessionId ?? owner.sessionId } : {}),
   });
+  if (published) owner.submissions.checked(submissionId, attempt, evidence);
+}
+
+/** On rebind the host log, pending requests and Inbox are already visible.
+ * A lost receipt triggers a read for the original owner, never a retry. */
+export function reconcileSubmissions(state: RuntimeState, entry: LiveSessionEntry, log?: readonly SessionEvent[]) {
+  if (!canPublish(state, entry)) return;
+  flushSubmissionReceipts(state, entry);
+  const window = state.deliveredWindow;
+  if (!window) return;
+  // Fold at most once per recipient, even after a long disconnect.
+  const read = new Map<Agent, Map<string, Delivery>>();
+  const lookup = (agent: Agent, id: string) => {
+    if (!read.has(agent)) read.set(agent, readDeliveries(agent, () => true, agent === entry.handle.agent ? log : undefined));
+    return read.get(agent)!.get(id);
+  };
+  for (const { id, cursor } of entry.submissions.checks()) {
+    checkSubmission(state, {
+      type: 'submission-check', submissionId: id, attempt: cursor.settled,
+      origin: { ...window, pane: state.sideParent ? 'side' : 'main' },
+    }, lookup);
+  }
 }
 
 /** Composer that owns a draft submitted to another pane. */
@@ -236,15 +361,31 @@ export interface SubmissionSource {
   current(): boolean;
 }
 
+/** An already-admitted prompt belongs to the retained driver. A window
+ * switch freezes new input only. A destructive transition, disposal or
+ * replacement of that exact owner still invalidates the handoff. */
+export function ownsSubmission(
+  state: RuntimeState, entry: LiveSessionEntry, agent: Agent, origin: RuntimeState['deliveredWindow'],
+): boolean {
+  const root = state.sideParent ?? state;
+  if (state.disposed || root.disposed || root.releases?.has(entry.handle)
+      || entry.handle.agent !== agent || liveTableOf(state).get(entry.sessionId) !== entry) return false;
+  if (currentLiveEntryOf(state) !== entry || state.restartBusy) return true;
+  if (state.inputStopped) return false;
+  const window = state.deliveredWindow;
+  return window === origin || (window?.instance === entry.instance && window.sessionId === entry.sessionId
+    && window.generation === state.transitionCoordinator.generation);
+}
+
 /** Return false before handing off an expired steer so the composer keeps its original draft. */
 export function deliverSubmission(
-  state: RuntimeState, agent: Agent, admitted: { stopEpoch: number; turn: number },
+  entry: LiveSessionEntry, agent: Agent, admitted: { stopEpoch: number; turn: number },
   mode: 'queue' | 'steer', message: UserMessage,
 ): boolean {
-  const current = state.submitLane.admission(agent);
+  const current = entry.submitLane.admission(agent);
   const stopped = current.stopEpoch !== admitted.stopEpoch;
   if (mode === 'steer') {
-    if (stopped || current.turn !== admitted.turn || !state.submitLane.canSteer(agent)) return false;
+    if (stopped || current.turn !== admitted.turn || !entry.submitLane.canSteer(agent)) return false;
     agent.steer(message);
   } else if (stopped) {
     agent.send(message, 'next-turn', false);

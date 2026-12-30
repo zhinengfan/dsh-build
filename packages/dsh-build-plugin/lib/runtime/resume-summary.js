@@ -7,7 +7,7 @@ import { ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data';
 import { foldPickerLog } from '../session-picker.js';
 import { maxActivitySeqOf } from '../types.js';
 import { hasShellRecord, pendingShellCheckpoint } from './shell-exit.js';
-import { currentProjection } from './projection-read.js';
+import { currentProjection, inboxIsEmpty } from './projection-read.js';
 import { fileRevision, CURRENT_SESSION_FORMAT_VERSION } from './resume-log-index.js';
 export function isSummary(value) {
     if (!value || typeof value !== 'object')
@@ -98,9 +98,7 @@ export function inputIsClear(ctx, data, events, hasSurface) {
         if (events.some(event => event.type === 'agent/inbox/spliced'
             && (event.data.removedCount ?? 0) > 0 && event.data.outcome !== 'canceled'))
             return false;
-        const cut = ctx.get('sessionProjections')?.getProjections(data, ['inbox']);
-        const inbox = currentProjection(cut, 'inbox');
-        return inbox && inbox['next-step'].length === 0 && inbox['next-turn'].length === 0;
+        return inboxIsEmpty(ctx, data);
     }
     catch {
         return undefined;

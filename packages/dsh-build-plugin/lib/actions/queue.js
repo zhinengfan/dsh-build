@@ -1,4 +1,5 @@
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
+import { ownsSubmission } from '../runtime/submission-receipt.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { cancelQueueItem, clearUnclaimedQueue, editQueueItem, sendNowQueueItem, currentQueueItems, pushQueueSnapshot, syncQueueItemEdit, viewQueueItem, } from '../runtime/queue-actions.js';
 import { pushControlNew } from '../runtime/window-control.js';
@@ -92,7 +93,13 @@ async function requestQueueWake(state, logger, action) {
     }
     const { agent } = target;
     const token = deliveryToken(state);
-    const lane = state.submitLane;
+    if (!token.entry)
+        return;
+    const lane = token.entry.submitLane;
+    const warn = (text) => {
+        if (deliveryAllowed(state, token))
+            pushCommandResult(state, text, 'warning');
+    };
     const admission = lane.admission(agent);
     if (admission.wake) {
         refreshQueue(state);
@@ -110,19 +117,23 @@ async function requestQueueWake(state, logger, action) {
             while (admission.wake === request && lane.snapshot().length)
                 await lane.whenIdle();
         }
-        const current = queueActionTarget(state, action);
-        if (!current.ok || current.agent !== agent || !deliveryAllowed(state, token)) {
-            return rejectStaleQueueAction(state, logger, action);
+        // The already-admitted wake waits for this driver's own staging only.
+        // A later view must neither inherit the request nor receive its notices.
+        if (!ownsSubmission(state, token.entry, agent, token.window)) {
+            if (!state.disposed && currentLiveEntryOf(state) === token.entry
+                && state.deliveredWindow?.instance === token.entry.instance)
+                rejectStaleQueueAction(state, logger, action);
+            return;
         }
         if (admission.stopEpoch !== stopEpoch) {
-            pushCommandResult(state, t('queue.resume_stopped'), 'warning');
+            warn(t('queue.resume_stopped'));
         }
         else if (admission.wake !== request || agent.status !== 'idle') {
             if (admission.wake === request)
-                pushCommandResult(state, t('queue.resume_running'), 'warning');
+                warn(t('queue.resume_running'));
         }
         else if (!agent.inbox.nextStep.some(isUserQueueRow) && !agent.inbox.nextTurn.some(isUserQueueRow)) {
-            pushCommandResult(state, t('queue.resume_none'), 'warning');
+            warn(t('queue.resume_none'));
         }
         else {
             called = true;
@@ -139,15 +150,15 @@ async function requestQueueWake(state, logger, action) {
     catch {
         if (called)
             request.phase = 'unknown';
-        if (deliveryAllowed(state, token))
-            pushCommandResult(state, t('queue.resume_failed'), 'warning');
+        warn(t('queue.resume_failed'));
     }
     finally {
         // Maintenance is publicly idle. Retain the latch even after wake()
         // returns, until there is a new turn, stop, or an empty queue.
         if (!called && admission.wake === request)
             delete admission.wake;
-        refreshQueue(state);
+        if (currentLiveEntryOf(state) === token.entry)
+            refreshQueue(state);
     }
 }
 export function handleQueueBulkAction(state, logger, action) {
@@ -223,7 +234,10 @@ export function handleCancelAction(state, logger, action, agent) {
         return false;
     if (!agent || (action.sessionId !== undefined && action.sessionId !== String(agent.id)))
         return true;
-    state.submitLane.markStopped(agent);
+    const entry = currentLiveEntryOf(state);
+    if (entry?.handle.agent !== agent)
+        return true;
+    entry.submitLane.markStopped(agent);
     try {
         abortInlineShellForSession(state, String(agent.id));
     }

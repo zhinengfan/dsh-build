@@ -1,15 +1,13 @@
 import { liveBlank, observePickerSession, pickerReaders, storedBlank } from './resume-summary.js';
 import { catalogOf } from './session-catalog.js';
 import { ResumePrewarm } from './resume-prewarm.js';
-import { projectionFor } from './submission-queue.js';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RESYNC_CONTROL_SEQ, } from '../types.js';
 import { t } from '../i18n.js';
 import { assembleSessionListRowsWithOrder, freezeSessionListOrder, gatherPickerSnapshot, } from '../session-picker.js';
 import { RepoIdentityResolver } from './repo-identity.js';
 import { applyResumeLocation, searchSessionIds, projectTreeIds, resolveResumeScopes, resumeGitFacts } from './resume-scope.js';
-import { RUNNING_JOB_STATUSES } from './snapshot.js';
-import { durableTurnBlocksSwitch, evaluateResumeGuard } from './resume-guard.js';
+import { inspectLeave } from './leave.js';
 import { ResumeSearch } from './resume-search.js';
 import { currentLiveEntryOf, currentSessionCwdOf, currentSessionIdOf, } from './state.js';
 import { applySessionListBadges, archivedSessionIdsOf, perSessionLiveStatus, pinnedSessionIdsOf, pinnedSessionIdOrderOf, sessionRunningSessionIds, sessionWaitingSessionIds, } from './session-badges.js';
@@ -341,12 +339,7 @@ async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger
         if (initial.size)
             void seenStore.writeSessionSeenBatch(initial).catch(() => { });
     }
-    // 运行/待确认状态（`▶`/`!`；running 改定，waiting
-    // 补齐）：唯一计算 `perSessionLiveStatus` 的消费者① —— running
-    // 取宿主第一方 `workspace/session-activity` 家族（turn/job/subagent/
-    // schedule 合并瀑布）逐行查询合并结果**非空**；waiting 取
-    // 按会话待确认表（挂起审批/提问非空）。查询 seam 缺失/抛错 → 该行 running
-    // 缺。是否已有对话回合和后台活动是独立状态。
+    // 与状态行共用同一套判断。◆ 来自宿主活动，? 汇总本端会话和侧聊的待处理项。
     const liveStatus = perSessionLiveStatus(statusIds, runningIds, sessionWaitingSessionIds(state));
     for (const row of rows) {
         const status = liveStatus.get(row.sessionId);
@@ -1126,6 +1119,11 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
         const registry = ctx.get('workspaceRegistry');
         if (typeof registry?.[method] !== 'function')
             return repush(t(`resume.${kind}_unavailable`));
+        if (action.type === 'resume-archive' || action.type === 'resume-unarchive') {
+            const decision = inspectLeave(ctx, state, archive ? 'archive' : 'restore', id, action.values);
+            if (decision.kind === 'block')
+                return repush(decision.hint);
+        }
         // No stopActivity. Archive drops a pin atomically and unarchive never restores it.
         await registry[method](sessionId);
     }
@@ -1144,56 +1142,8 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     logger.info(`[dsh-build-tui] ${success[kind]} session ${id}`);
     repush(t(`resume.${success[kind]}`, { id }), 'success');
 }
-/**
- * resume 守卫的 live 接线。把 RuntimeState/ctx 折成纯数据
- * 交给 `evaluateResumeGuard`（合同见 src/runtime/resume-guard.ts）；返回
- * null = 可恢复，否则为第一条未满足守卫的中性提示文案。jobs 读取失败按
- * fail-open 处理（与 status_snapshot 的 runningTasks 降级一致，不因读面
- * 缺失永久锁死 /resume）。
- *
- * 忙态臂（running/durable/jobs/approval/question）已退役 —— 下面
- * 的忙态输入仍照算（接口字段完整 + 冷恢复判据 `durableTurnBlocksSwitch`
- * 仍被切换/队列读面复用），但守卫不再据它们拒绝；拒绝臂只剩
- * transition/shell/queue。`/new`（`newSessionFromCommand` →
- * `switchIntoSession(undefined)`）走同一条守卫，同批放开（规格 §9 推定
- * 读法，只列不选）。
- */
-export function resumeGuardHint(ctx, state) {
-    // 输入改由活会话表折算 —— 当前窗口条目在场时读条目（水位
-    // 是**首次 bind** 的条目水位：保活期间无冷加载，开放 tail 恒按本进程
-    // live 算）；表内无登记（旧夹具/降级组合）按平面字段折算，行为与既有
-    // 完全等价。
-    const entry = currentLiveEntryOf(state);
-    const agent = entry?.handle.agent ?? null;
-    let runningBackgroundJobs = 0;
-    try {
-        const jobs = ctx.get('jobs');
-        if (jobs !== undefined) {
-            // 0.1.7-rc.2: `jobs.list` takes the caller's SESSION id (owned + unowned
-            // jobs); with no live agent the caller is omitted (unowned jobs only).
-            const callerId = agent === null ? undefined : agent.session.id;
-            runningBackgroundJobs = jobs
-                .list(callerId)
-                .filter((job) => RUNNING_JOB_STATUSES.has(job.status ?? '')).length;
-        }
-    }
-    catch {
-        runningBackgroundJobs = 0;
-    }
-    return evaluateResumeGuard({
-        agentRunning: agent !== null && agent.status === 'running',
-        // status 的 live 读数在「step 已 end、回合关闭
-        // 尚未落盘」窗口可观测为 idle，而 durable 回合边界仍开放。 勘注：
-        // 当初据它拒绝的根因（切换 quiesce 会 cancel 源回合）已被 保活
-        // 切换拆除（切走零 cancel），该臂退役； 冷恢复闭合规则（seq ≥ 加载
-        // 水位 = 本进程开启/live 关闭窗口；低于水位 = 冷崩溃痕迹豁免）的判据
-        // 函数 `durableTurnBlocksSwitch` 仍被切换/队列读面消费，输入照折。
-        durableTurnOpen: durableTurnBlocksSwitch(entry?.session.snapshotEvents() ?? [], entry?.durableTurnLoadWatermark ?? 0),
-        runningBackgroundJobs,
-        queueSize: projectionFor(state).pendingCount(agent, state.submitLane),
-        pendingApprovals: entry?.approvalAnswerer?.pendingCount() ?? 0,
-        pendingQuestions: entry?.questionBridge?.pendingCount() ?? 0,
-        transitionInProgress: state.transitionCoordinator.inProgress,
-    });
+export function resumeGuardHint(ctx, state, local) {
+    const decision = inspectLeave(ctx, state, 'switch', undefined, local);
+    return decision.kind === 'block' ? decision.hint : null;
 }
 //# sourceMappingURL=resume-picker-runtime.js.map

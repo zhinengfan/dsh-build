@@ -43,8 +43,6 @@ import {
   releaseResumeSnapshot,
   requestResumePickerLoadAll,
 } from '../src/runtime/session-startup.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RepoIdentityResolver, type CwdIdentity } from '../src/runtime/repo-identity.js';
 import { SessionCatalog } from '../src/runtime/session-catalog.js';
@@ -270,8 +268,6 @@ function makeHarness(options: {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     // 打开寿命登记的 token 基座。

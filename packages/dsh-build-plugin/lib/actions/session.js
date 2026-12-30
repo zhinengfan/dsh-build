@@ -3,21 +3,24 @@ import { switchIntoSession, transitionToFork } from '../runtime/session-transiti
 import { buildRewindPickerControlEvent } from '../pickers.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { mutateSessionFromPicker, liveResumeSnapshot, noteResumePickerHover, releaseResumeSnapshot, requestResumePickerLoadAll, runResumeSearch, } from '../runtime/resume-picker-runtime.js';
-import { pushControlNew } from '../runtime/window-control.js';
+import { acceptsNativeAction, pushControlNew } from '../runtime/window-control.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import { activeSessionOf } from '../runtime/state.js';
 import { t } from '../i18n.js';
 export function handleForkAction(ctx, config, state, logger, action) {
     switch (action.type) {
         case 'fork-apply': {
-            // /fork 默认取最近的 turn/end，结束原因不限。时间线 f 只为成功回合
-            // 提供显式截点。切换前重新校验会话、窗口代次和截点。
             if (state.disposed)
                 return true;
             if (state.inputStopped || activeSessionOf(state) === null || state.sessions === null) {
                 if (state.inputStopped) {
                     pushCommandResult(state, t('fork.switch_in_progress'), 'error');
                 }
+                return true;
+            }
+            if (action.scope !== 'timeline' || !Number.isSafeInteger(action.boundary)
+                || action.origin?.pane !== 'main' || !acceptsNativeAction(state, action)) {
+                pushCommandResult(state, t('fork.stale_identity'), 'error');
                 return true;
             }
             void transitionToFork(ctx, config, state, logger, action.boundary, { identity: action }).catch((error) => {
@@ -58,6 +61,11 @@ export function handleResumeOrRewindAction(ctx, config, state, logger, action) {
                 }
                 return true;
             }
+            if (!Number.isSafeInteger(action.boundary)
+                || action.origin?.pane !== 'main' || !acceptsNativeAction(state, action)) {
+                pushCommandResult(state, t('fork.stale_identity'), 'error');
+                return true;
+            }
             void transitionToFork(ctx, config, state, logger, action.boundary, { identity: action, entry: 'rewind' }).catch((error) => {
                 logger.error(`[dsh-build-tui] rewind transition crashed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
                 if (!state.disposed && state.inputStopped) {
@@ -88,7 +96,7 @@ export function handleResumeOrRewindAction(ctx, config, state, logger, action) {
                 });
                 return true;
             }
-            void switchIntoSession(ctx, config, state, logger, targetSessionId)
+            void switchIntoSession(ctx, config, state, logger, targetSessionId, undefined, action.values)
                 .catch((error) => logger.error(`[dsh-build-tui] resume switch crashed: ${String(error)}`))
                 .then((receipt) => pushControlNew(state, {
                 seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete',

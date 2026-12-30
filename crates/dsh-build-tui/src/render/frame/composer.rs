@@ -174,7 +174,9 @@ pub(super) fn paint_composer_block(
     }
     // Placeholder while the draft is empty（§3d：dsh 中文文案，灰阶同档）。
     if textarea.text().is_empty() {
-        let placeholder = if model.card_keyboard() {
+        let placeholder = if model.released_notice().is_some() {
+            tr(k::COMPOSER_RELEASED)
+        } else if model.card_keyboard() {
             tr(k::CARD_ACTIVE)
         } else if model.blocking_parked()
             && (model.has_pending_approval() || !model.questions.is_empty())

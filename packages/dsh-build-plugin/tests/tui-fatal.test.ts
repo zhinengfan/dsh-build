@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { handleAction } from '../src/index.js';
 import { EventBatcher } from '../src/batcher.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PluginConfig } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -30,7 +29,6 @@ test('fatal stops ready and pending pushes before teardown, then visibly exits w
     disposed: false, inputStopped: false, tuiReady: true, batcher, sessions: null,
     native: { dispose() { order.push('terminal-returned'); } },
     handle: { agent: { cancel() { order.push('cancel'); }, whenIdle: () => idle } },
-    submitLane: new SubmitLane(),
     disposeListener() { listenerClosed = true; },
   } as unknown as RuntimeState;
   adoptLegacyWindow(state);

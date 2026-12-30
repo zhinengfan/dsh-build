@@ -2,8 +2,47 @@ import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, parse } from 'node:path';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { t } from '../i18n.js';
 import { currentProjection } from './projection-read.js';
 import { currentLiveEntryOf } from './state.js';
+/** An absent membership is meaningful only after a successful lookup. */
+export function directWorkspace(ctx, id) {
+    const registry = ctx.get('workspaceRegistry');
+    if (!registry)
+        throw new Error(t('fork.workspace_changed'));
+    const workspace = registry.resolveBySession(id);
+    if (workspace !== undefined && !workspace?.id)
+        throw new Error(t('fork.workspace_changed'));
+    return workspace;
+}
+// A failed write may already have materialized the session. A reservation
+// or a failed lookup alone is not evidence of a saved child.
+export async function sessionWasStored(ctx, id) {
+    try {
+        const row = await ctx.get('sessionPersistence')?.stat(id);
+        return row?.header.id === id && (!!row.location || (row.sizeBytes ?? 0) > 0 || !!row.formatStatus);
+    }
+    catch {
+        return false;
+    }
+}
+/** A failed attach can still have committed. Report only what a fresh
+ * lookup confirms and never undo a host write on the user's behalf. */
+export class SessionCreationError extends Error {
+    constructor(ctx, id, cause) {
+        let binding = t('session.binding_unknown');
+        try {
+            const owner = directWorkspace(ctx, id);
+            if (!owner)
+                binding = t('session.unbound');
+            else if (owner.sessionIds.includes(id))
+                binding = t('session.bound', { id: owner.id });
+        }
+        catch { /* Membership stays unknown. */ }
+        const reason = cause instanceof Error ? cause.message : String(cause);
+        super(t('session.created_failed', { id, binding, reason }), { cause });
+    }
+}
 // A timeout does not cancel the host queue. Keep this environment out of
 // further writes (including after a panel reopens) until the call settles.
 const writing = new Set();
@@ -206,7 +245,15 @@ export class WorkspaceHost {
         }
         return { choices, actual: snapshot };
     }
-    /** Called inside the input-locked new-session transition, before enterChat. */
+    /** A requested workspace chooses the startup directory. Never infer an ID from a path. */
+    mainDirectory(id) {
+        const workspace = this.read(id);
+        const main = workspace.directories[0]?.path;
+        if (!main || workspace.unavailableReason)
+            throw new Error(t('fork.workspace_changed'));
+        return main;
+    }
+    /** Called before enterChat, with the composer still locked or not yet mounted. */
     async createIn(workspaceId) {
         const registry = this.ctx.get('workspaceRegistry');
         const before = this.read(workspaceId);
@@ -226,20 +273,29 @@ export class WorkspaceHost {
                 || this.options.current?.() === false || !sameSnapshot(this.read(workspaceId), before)) {
                 throw new Error('Workspace changed during session creation');
             }
-            await target.attachSession(session.id);
-            const owner = registry.resolveBySession(session.id);
+            const initial = directWorkspace(this.ctx, session.id);
+            if (initial && initial.id !== workspaceId)
+                throw new Error(t('fork.workspace_changed'));
+            if (!initial)
+                await target.attachSession(session.id);
+            const owner = directWorkspace(this.ctx, session.id);
             const after = this.read(workspaceId);
             if (owner?.id !== workspaceId || owner.defaultEnvironmentId !== before.environmentId
                 || !after.affectedSessionIds.includes(session.id) || after.environmentId !== before.environmentId
-                || after.directories[0]?.path !== main
+                || after.unavailableReason || !matches(after, before.directories.map(dir => dir.path))
                 || this.state.disposed || this.options.current?.() === false) {
                 throw new Error('Workspace attachment unverified');
             }
             return handle;
         }
         catch (error) {
-            await handle.dispose();
-            throw error;
+            try {
+                await handle.dispose();
+            }
+            catch (cleanup) {
+                throw new SessionCreationError(this.ctx, session.id, new AggregateError([error, cleanup], String(error)));
+            }
+            throw new SessionCreationError(this.ctx, session.id, error);
         }
     }
     async saveResources(workspaceId, before, next) {

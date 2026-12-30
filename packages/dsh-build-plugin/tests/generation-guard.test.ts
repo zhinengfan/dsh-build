@@ -16,7 +16,7 @@
  * Race model (deterministic, no timing):
  *   1. Admit the async action — the lane task holds its slot on a deferred
  *      promise (saveImages / resolveCallConfig / tools.execute).
- *   2. Trigger a REAL transition via `coordinator.transition()` with fake
+ *   2. Trigger a REAL transition via `coordinator.transitionObserve()` with fake
  *      deps that DO NOT await the lane (avoiding a deadlock: the transition's
  *      production `quiesce-source` awaits `lane.whenIdle()`, which would block
  *      until the lane task completes). The fake deps immediately commit the
@@ -36,7 +36,6 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { activeModelSelectionOf, adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import { modelRequest } from './helpers/model-picker.js';
@@ -170,7 +169,6 @@ function makeHarness(sourceAgent: FakeAgent): Harness {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     pushedEvents,
   } as unknown as RuntimeState;
@@ -193,30 +191,13 @@ function loggerStub(): Logger {
   return stub as unknown as Logger;
 }
 
-/** Trigger a REAL transition by calling `coordinator.transition()` with fake
- * deps that immediately commit (generation bumps, state rebinds to child).
- * This avoids the deadlock where the production `quiesce-source` awaits
- * `lane.whenIdle()` (which blocks until the in-flight lane task completes).
- * The fake deps simulate the production commit: generation bumps, state is
- * rebound to the child agent (a NEW object), and the coordinator's
- * `accepts` guard fails for the old generation. */
+// Stage an immediate replacement while a source callback is still in flight.
 async function triggerTransition(harness: Harness): Promise<void> {
   const { state, childAgent } = harness;
-  const coordinator = state.transitionCoordinator as unknown as AgentTransitionCoordinator<unknown, unknown>;
-
-  await coordinator.transition({
-    freezeInput: () => {
-      state.inputStopped = true;
-    },
-    quiesceSource: async () => {},
+  await state.transitionCoordinator.transitionObserve({
+    freezeInput: () => { state.inputStopped = true; },
     flushSource: async () => {},
-    forkChild: async () => ({
-      id: childAgent.id,
-      close: async () => {},
-      create: async () => ({ agent: childAgent }),
-    }),
-    assertCurrent: () => {},
-    disposeSourceHandle: async () => {
+    registerSource: () => {
       clearTestWindow(state);
       harness.clearedState = {
         activeSessionId: state.activeSessionId,
@@ -226,17 +207,16 @@ async function triggerTransition(harness: Harness): Promise<void> {
         modelSelection: activeModelSelectionOf(state),
       };
     },
-    rebindChild: async (child): Promise<AgentHandle> => {
-      const childHandle = child as AgentHandle;
+    rebindTarget: async (): Promise<AgentHandle> => {
+      const childHandle = { agent: childAgent } as unknown as AgentHandle;
       bindTestWindow(state, { handle: childHandle });
       bindTestWindow(state, { session: childAgent.session as unknown as RuntimeState['session'] });
       return childHandle;
     },
-    commitChild: () => {},
-    cleanupChild: async () => {},
-    resumeParent: async () => { throw new Error('not used'); },
-    rebindParent: async () => { throw new Error('not used'); },
-    commitParent: () => {},
+    commitTarget: () => {},
+    cleanupTarget: async () => {},
+    rebindSource: async () => { throw new Error('not used'); },
+    commitSource: () => {},
     restoreInput: () => { state.inputStopped = false; },
     failClosed: async (error) => { throw error; },
   });
@@ -295,7 +275,7 @@ test('a transition during image capability lookup stops before attachment storag
     type: 'submit', submissionId: 'image-model-change', attempt: 1, text: 'image',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(switched, true);
   assert.equal(writes, 0);
   assert.equal(followups, 0);
@@ -414,7 +394,7 @@ test('generation guard: model-apply is dropped when a transition commits during 
   await triggerTransition(harness);
   // The source window is genuinely empty during the transition: selector,
   // table entry and every read-only view must be clear (no silent no-op).
-  assert.ok(harness.clearedState, 'disposeSourceHandle observed the empty window');
+  assert.ok(harness.clearedState, 'registerSource observed the empty window');
   assert.equal(harness.clearedState!.activeSessionId, null, 'empty selector');
   assert.equal(harness.clearedState!.entries, 0, 'empty live table');
   assert.equal(harness.clearedState!.session, null);

@@ -3,20 +3,37 @@ import assert from 'node:assert/strict';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session';
+import { pickerProjections } from './helpers/resume-picker.js';
 import { handleAction } from '../src/index.js';
 import { SideChats, sideBoundary } from '../src/runtime/side-chat.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
-import { claimSubmission } from '../src/runtime/submission-receipt.js';
+import { claimSubmission, flushSubmissionReceipts } from '../src/runtime/submission-receipt.js';
 
 const prefix: SessionEvent[] = [
   { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
   { type: 'turn/end', seq: SessionSeq(1), time: 2, data: { turn: 1, reason: { kind: 'completed' } } },
 ];
+
+function withForkHost(ctx: Context, parent: Agent): Context {
+  const source = parent.session;
+  Object.assign(source.header, { id: parent.id });
+  Object.defineProperty(source, 'seq', { get: () => source.snapshotEvents().length });
+  const original = source.readonlyView;
+  source.readonlyView = () => Object.assign(original(), {
+    header: source.header, seq: source.seq, snapshotEvents: source.snapshotEvents,
+  });
+  const services: Record<string, unknown> = {
+    remoteAccess: { decide: () => ({ kind: 'allow' }) },
+    sessions: { get: (id: string) => id === source.id ? source : undefined },
+    workspaceRegistry: { resolveBySession: () => undefined },
+    sessionProjections: pickerProjections, sessionData: {},
+  };
+  const get = ctx.get.bind(ctx);
+  return Object.assign(ctx, { get: (name: string) => get(name) ?? services[name] });
+}
 
 test('first send includes standalone events after the last turn/end, up to the next admission', () => {
   const standalone: SessionEvent = { type: 'turn/start', seq: SessionSeq(3), time: 4, data: { turn: 2 } };
@@ -64,7 +81,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
     readonlyView: () => ({ fork: async (child: string, options: unknown) => {
       assert.deepEqual(options, { at: 1, meta: { origin: 'side', parentSession: id } });
-      return { header: { id: child, origin: 'side' } };
+      return { header: { id: child, origin: 'side', parentSession: id } };
     } }),
   } } as unknown as Agent;
   let attachCalls = 0;
@@ -76,23 +93,24 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   const entered = new Promise<void>(resolve => { attaching = resolve; });
   const gate = new Promise<void>(resolve => { unblock = resolve; });
   const workspace = {
-    sessionIds: [id],
-    async attachSession() {
+    id: 'selected', sessionIds: [id],
+    async attachSession(child: SessionId) {
       if (++attachCalls === 1) throw new Error('attach refused');
       if (attachCalls === 2) { attaching(); await gate; }
+      workspace.sessionIds.push(child);
     },
   };
   const agents = { async createFromData({ header: { id: sessionId } }: { header: { id: string } }) {
       creates++;
       return { agent: { id: sessionId, ctx: { get() {}, on() {} },
-        session: { id: sessionId, snapshotEvents: () => [] },
+        session: { id: sessionId, header: { id: sessionId, origin: 'side', parentSession: id }, snapshotEvents: () => [] },
         followup(message: { content: { text: string }[] }) { delivered.push(message.content[0]!.text); },
       } };
   } };
   const ctx = {
     get(name: string) {
       if (name === 'sessionQuery') return { listSessions: async () => [] };
-      if (name === 'workspaceRegistry') return { resolveBySession: () => workspace };
+      if (name === 'workspaceRegistry') return { resolveBySession: (key: SessionId) => workspace.sessionIds.includes(key) ? workspace : undefined };
       if (name === 'agents') return agents;
     },
     sessions: { flush: async () => true },
@@ -102,7 +120,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   } as unknown as RuntimeState;
   bindTestWindow(state, { handle: { agent: parent } });
   const childActions: TuiAction[] = [];
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     const pane = {
       deliveredWindow: { sessionId: handle.agent.id, generation: 2 },
       callbacks: { onAction(action: TuiAction) { childActions.push(action); if (action.type === 'submit') delivered.push(action.text); } },
@@ -124,6 +142,8 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
   assert.equal(creates, 1);
   assert.deepEqual(delivered, []);
   assert.match(JSON.stringify(events.at(-1)?.payload), /attach refused/);
+  assert.match(JSON.stringify(events.at(-1)?.payload), /session-[a-f0-9-]{36}/);
+  assert.equal(events.some(e => e.kind === 'side_update'), false);
   const switching = chats.submitFromMain(parent, { type: 'submit', text: 'direct during switch', submissionId: 'second' });
   await entered;
   state.activeSessionId = 'elsewhere';
@@ -186,7 +206,7 @@ test('a child survives workspace attach failure, duplicate Enter, and a switch d
 test('side delegation reserves the root through child settlement and refuses A after B and child replacement', async () => {
   const id = SessionId('parent');
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
-    readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
+    readonlyView: () => ({ fork: async (child: string) => ({ id: child, header: { id: child, origin: 'side', parentSession: id } }) }),
   } } as unknown as Agent;
   const events: PresentationEvent[] = [];
   const state = { deliveredWindow: { sessionId: id, generation: 1 }, tuiReady: true,
@@ -198,7 +218,7 @@ test('side delegation reserves the root through child settlement and refuses A a
       if (name === 'sessionQuery') return { listSessions: async () => [] };
       if (name === 'workspaceRegistry') return { resolveBySession: () => undefined };
       if (name === 'agents') return { createFromData: async (session: { id: string }) =>
-        ({ agent: { id: session.id, session: { ...session, header: { origin: 'side' } } } }) };
+        ({ agent: { id: session.id, session: { ...session, header: { id: session.id, origin: 'side', parentSession: id } } } }) };
     },
     sessions: { flush: async () => true },
   } as unknown as Context;
@@ -213,7 +233,7 @@ test('side delegation reserves the root through child settlement and refuses A a
     if (action.type === 'submit' && action.submissionId === 'A' && action.attempt === 1) delayed = action;
     else claimSubmission(pane, action)!(result(action.submissionId!));
   } } } as unknown as RuntimeState;
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
     return pane;
@@ -250,12 +270,14 @@ test('side delegation reserves the root through child settlement and refuses A a
   assert.partialDeepStrictEqual(events.at(-1)?.payload, { submissionId: 'A', attempt: 1, status: 'stale' });
   send('A', 2);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ['A', 'B', 'A']);
+  assert.deepEqual(calls, ['A', 'B'], 'a later attempt for the original child cannot target its replacement');
+  assert.partialDeepStrictEqual(events.at(-1)?.payload,
+    { submissionId: 'A', attempt: 2, instance: replacement.instance, accepted: false });
   assert.equal(root.submissions.canBegin('A', 2), false);
   const copy = { type: 'command-submit', submissionId: 'C', attempt: 1, line: '/copy 1' } as const;
   chats.interact(parent, copy, { ...address, child: child.sessionId });
   chats.interact(parent, copy, { ...address, child: child.sessionId });
-  assert.deepEqual(calls, ['A', 'B', 'A', 'C']);
+  assert.deepEqual(calls, ['A', 'B', 'C']);
   assert.equal(root.submissions.canBegin('C', 1), false);
   assert.equal(root.submissions.canBegin('C', 2), true);
 });
@@ -264,7 +286,7 @@ test('a side handle returned to an expired window is reused without sending the 
   const id = SessionId('parent');
   const state = { deliveredWindow: { sessionId: id, generation: 1 } } as unknown as RuntimeState;
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
-    readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
+    readonlyView: () => ({ fork: async (child: string) => ({ id: child, header: { id: child, origin: 'side', parentSession: id } }) }),
   } } as unknown as Agent;
   bindTestWindow(state, { handle: { agent: parent } });
   const calls: string[] = [];
@@ -275,12 +297,12 @@ test('a side handle returned to an expired window is reused without sending the 
       if (name === 'agents') return { createFromData: async (session: { id: string }) => {
         calls.push('create');
         state.deliveredWindow = { sessionId: id, instance: windowOf(state)!.instance, generation: 2 };
-        return { agent: { id: session.id, session: { ...session, header: { origin: 'side' } } } };
+        return { agent: { id: session.id, session: { ...session, header: { id: session.id, origin: 'side', parentSession: id } } } };
       } };
     },
     sessions: { flush: async () => true },
   } as unknown as Context;
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     calls.push('bind');
     const pane = { callbacks: { onAction(action: TuiAction) {
       if (action.type === 'submit') calls.push(action.text);
@@ -326,7 +348,7 @@ test('a direct first question keeps the parent boundary from Enter while looking
   const parent = { id, session: { id, header: {}, snapshotEvents: () => events,
     readonlyView: () => ({ fork: async (_child: string, options: { at: number }) => {
       end = options.at;
-      return { header: { id: _child } };
+      return { header: { id: _child, origin: 'side', parentSession: id } };
     } }),
   } } as unknown as Agent;
   const state = { deliveredWindow: { sessionId: id, generation: 1 } } as unknown as RuntimeState;
@@ -337,7 +359,7 @@ test('a direct first question keeps the parent boundary from Enter while looking
       : name === 'agents' ? { createFromData: async () => { throw new Error('create refused'); } } : undefined,
     sessions: { flush: async () => true },
   } as unknown as Context;
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected bind'); });
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected bind'); });
   const sent = chats.submitFromMain(parent, { type: 'submit', text: 'first question', submissionId: 'direct' });
   events = [...prefix, { type: 'turn/start', seq: SessionSeq(2), time: 3, data: { turn: 2 } },
     { type: 'turn/end', seq: SessionSeq(3), time: 4, data: { turn: 2, reason: { kind: 'completed' } } }];
@@ -361,13 +383,15 @@ for (const stale of [true, false]) test('side data is closed once by ' + (stale 
   const id = SessionId('parent');
   const state = { deliveredWindow: { sessionId: id, generation: 1 } } as unknown as RuntimeState;
   const calls: string[] = [];
+  let saved: string | undefined;
   const data = { close: async () => { calls.push('close'); } };
   const parent = { id, session: { id, header: { agentPreset: 'custom' }, snapshotEvents: () => prefix,
     readonlyView: () => ({ fork: async (_id: string, options: unknown) => {
+      saved = _id;
       calls.push('fork');
       assert.deepEqual(options, { at: 1, meta: { origin: 'side', parentSession: id, agentPreset: 'custom' } });
       if (stale) state.deliveredWindow = { sessionId: id, instance: windowOf(state)!.instance, generation: 2 };
-      return data;
+      return { ...data, header: { id: _id, origin: 'side', parentSession: id } };
     } }),
   } } as unknown as Agent;
   bindTestWindow(state, { handle: { agent: parent } });
@@ -377,20 +401,28 @@ for (const stale of [true, false]) test('side data is closed once by ' + (stale 
         calls.push('handoff');
         await owned.close();
         throw new Error('setup refused');
+      }, resume: async ({ resumeSessionId }: { resumeSessionId: string }) => {
+        calls.push('resume');
+        assert.equal(resumeSessionId, saved);
+        throw new Error('still unavailable');
       } } : undefined,
     sessions: { flush: async () => true },
   } as unknown as Context;
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected bind'); });
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected bind'); });
   await assert.rejects(chats.submitFromMain(parent, { type: 'submit', text: 'first', submissionId: 'direct' }),
-    stale ? /expired|失效|过期|变化|切换/i : /setup refused/);
-  assert.deepEqual(calls, stale ? ['fork', 'close'] : ['fork', 'handoff', 'close']);
+    stale ? /expired|stale|失效|过期|变化|切换/i : /setup refused/);
+  const expected = stale ? ['fork', 'close'] : ['fork', 'handoff', 'close'];
+  assert.deepEqual(calls, expected);
+  await assert.rejects(chats.submitFromMain(parent, { type: 'submit', text: 'retry', submissionId: 'again' }),
+    (error: Error) => error.message.includes('still unavailable') && error.message.includes(saved!));
+  assert.deepEqual(calls, [...expected, 'resume'], 'an empty inventory must not cause a second fork');
 });
 
 
-test('a main image keeps its receipt on main, with retry and model selection bound to the original child', async () => {
+function sideImageFixture() {
   const id = SessionId('parent');
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
-    readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
+    readonlyView: () => ({ fork: async (child: string) => ({ id: child, header: { id: child, origin: 'side', parentSession: id } }) }),
   } } as unknown as Agent;
   const events: PresentationEvent[] = [];
   const commands: TuiAction[] = [];
@@ -404,13 +436,13 @@ test('a main image keeps its receipt on main, with retry and model selection bou
       if (name === 'sessionQuery') return { listSessions: async () => [] };
       if (name === 'workspaceRegistry') return { resolveBySession: () => undefined };
       if (name === 'agents') return { createFromData: async (session: { id: string }) =>
-        ({ agent: { id: session.id, session: { ...session, header: { origin: 'side' }, snapshotEvents: () => [] },
+        ({ agent: { id: session.id, session: { ...session, header: { id: session.id, origin: 'side', parentSession: id }, snapshotEvents: () => [] },
           inbox: { nextTurn: [], nextStep: [] }, followup(message: unknown) { delivered.push(message); } } }) };
     },
     sessions: { flush: async () => true },
   } as unknown as Context;
   const pane = {
-    sideParent: state, submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
+    sideParent: state,
     transitionCoordinator: new AgentTransitionCoordinator(),
     callbacks: { onAction(action: TuiAction) {
       commands.push(action);
@@ -419,7 +451,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
         payload: { submissionId: action.submissionId!, acceptance: 'accepted' } });
     } },
   } as unknown as RuntimeState;
-  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
     return pane;
@@ -431,8 +463,43 @@ test('a main image keeps its receipt on main, with retry and model selection bou
       ...(attempt > 1 ? { scope: 'text-only' } : {}) };
     return chats.submitFromMain(parent, action, claimSubmission(state, action)!);
   };
+  return { parent, id, root, state, pane, chats, events, commands, delivered, send };
+}
+
+test('a bound /btw queued behind image preparation settles only on its retained parent', async () => {
+  const { id, root, state, pane, events, delivered, send } = sideImageFixture();
+  await send('image');
+  const child = windowOf(pane)!;
+  await child.submitLane.whenIdle();
+  assert.equal(root.submissions.lookup('image')?.result?.canSendText, true);
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  child.submitLane.enqueue(() => true, () => barrier, error => assert.fail(String(error)));
+  await send('image', 2);
+  const other = bindTestWindow(state, { sessionId: 'other' })!;
+  state.deliveredWindow = { sessionId: other.sessionId, instance: other.instance, generation: 3 };
+  const n = events.length;
+  release();
+  await child.submitLane.whenIdle();
+  assert.equal(delivered.length, 1);
+  assert.equal(events.length, n);
+  assert.equal(other.submissions.deferred.size, 0);
+  assert.equal(root.submissions.deferred.size, 1);
+  state.activeSessionId = id;
+  state.deliveredWindow = { sessionId: id, instance: root.instance, generation: 4 };
+  flushSubmissionReceipts(state, root);
+  flushSubmissionReceipts(state, root);
+  assert.equal(events.length, n + 1);
+  assert.partialDeepStrictEqual(events.at(-1), {
+    kind: 'image-submit-accepted', sessionId: id,
+    payload: { submissionId: 'image', attempt: 2, instance: root.instance, recipient: child.sessionId },
+  });
+});
+
+test('a main image keeps its receipt on main, with retry and model selection bound to the original child', async () => {
+  const { parent, id, root, pane, chats, events, commands, delivered, send } = sideImageFixture();
   await send('B');
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   const child = windowOf(pane)!;
   assert.equal(delivered.length, 0);
   assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-rejected'), {
@@ -447,7 +514,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
   assert.partialDeepStrictEqual(commands[0], { type: 'command-submit', line: '/model', sessionId: child.sessionId,
     origin: { instance: child.instance, pane: 'side' } });
   await send('B', 2);
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   assert.equal(delivered.length, 1);
   assert.partialDeepStrictEqual(delivered[0], { content: [{ type: 'text', text: 'B ' }] });
   assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-accepted'), {
@@ -460,7 +527,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
   assert.equal(commands.length, 2);
   assert.partialDeepStrictEqual(commands[1], { line: '/model', sessionId: child.sessionId });
   await send('C');
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   clearTestWindow(pane);
   const next = bindTestWindow(pane, { sessionId: child.sessionId })!;
   pane.deliveredWindow = { sessionId: next.sessionId, instance: next.instance, generation: 2 };

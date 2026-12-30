@@ -3,8 +3,8 @@ import { changePreview } from '../runtime/turn-changes.js';
 import { deliveryAllowed, deliveryToken, retainInputDuringSwitch } from '../runtime/session-transition.js';
 import { buildPermissionPresetsEvent, requestFileReferences, resolveCapability } from '../pickers.js';
 import { copyTextAndReport, pushCommandResult } from '../lifecycle.js';
-import { projectionFor, pushQueueSnapshot, registerQueuedMessage, submitTextViaLane } from '../runtime/queue-actions.js';
-import { checkSubmission, claimSubmission, deliverSubmission, observeSubmissionAcceptance } from '../runtime/submission-receipt.js';
+import { pushQueueSnapshot, submitTextViaLane } from '../runtime/queue-actions.js';
+import { checkSubmission, claimSubmission, deliverSubmission, observeSubmissionAcceptance, ownsSubmission } from '../runtime/submission-receipt.js';
 import { SIDE_OPERATIONS } from '../commands/catalog.js';
 import { pushControlNew } from '../runtime/window-control.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -21,7 +21,7 @@ import { t } from '../i18n.js';
  * capability gating, queue projection and accepted/rejected receipts cannot
  * diverge.
  */
-export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source, admitted = agent ? state.submitLane.stamp(agent) : undefined, receipt = event => pushControlNew(source?.state ?? state, event)) {
+export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source, admitted = agent ? currentLiveEntryOf(state)?.submitLane.stamp(agent) : undefined, receipt = event => pushControlNew(source?.state ?? state, event)) {
     // A switch can freeze input after Rust has handed off a draft. Reject
     // through its original receipt so only that pending copy can be restored.
     if (source && (!source.current() || state.disposed || state.inputStopped || !agent)) {
@@ -36,7 +36,8 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             : { kind: 'text', text, submissionId: actionSubmissionId }, receipt);
         return;
     }
-    if (agent === null || !admitted) {
+    const recipientEntry = currentLiveEntryOf(state);
+    if (!recipientEntry || agent === null || recipientEntry.handle.agent !== agent || !admitted) {
         emitComposerReceipt(receipt, actionSubmissionId, images.length + files.length > 0, 'not-accepted', 'no active agent');
         return;
     }
@@ -53,22 +54,21 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
     // image prompt — and multiple image submits reordered by admission
     // completion. The lane also drops stale tasks (disposed session /
     // agent replaced) instead of firing at the wrong handle.
-    const recipientEntry = currentLiveEntryOf(state);
-    const token = deliveryToken(state);
+    const { submitLane, queueProjection: projection } = recipientEntry;
+    const origin = state.deliveredWindow;
     const showQueue = () => { if (currentLiveEntryOf(state) === recipientEntry)
         pushQueueSnapshot(state); };
-    const live = () => (source?.current() ?? true) && !state.disposed && !state.inputStopped && recipientEntry !== null
-        && currentLiveEntryOf(state) === recipientEntry && recipientEntry.handle.agent === agent
-        && deliveryAllowed(state, token);
+    const visible = () => currentLiveEntryOf(state) === recipientEntry && !state.disposed
+        && (!source || currentLiveEntryOf(source.state)?.handle.agent === source.agent);
+    const live = () => (source?.current() ?? true) && ownsSubmission(state, recipientEntry, agent, origin);
     const laneError = () => logger.error('[dsh-build-tui] attachment handoff failed');
     if (images.length > 0 || files.length > 0) {
         // Never invent an ID that cannot resolve the origin composer's draft.
         if (!actionSubmissionId)
             return;
         const submissionId = actionSubmissionId;
-        const target = recipientEntry
-            ? { recipient: recipientEntry.sessionId } : undefined;
-        projectionFor(state).register(submissionId, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
+        const target = { recipient: recipientEntry.sessionId };
+        projection.register(submissionId, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
         const preparing = new AbortController();
         const textOnly = scope === 'text-only';
         const rejectImage = (reason, restore = true, options = {}) => {
@@ -91,18 +91,18 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
         // as the fork seam's ForkSourceSessionLike cast).
         const admit = admitEncodedImages;
         let acceptance = 'not-accepted';
-        state.submitLane.enqueue(live, async () => {
+        submitLane.enqueue(live, async () => {
             const context = agent.ctx ?? ctx;
             const attachments = context.get('attachments');
             const useImages = images.length > 0 && !textOnly && typeof attachments?.saveImages === 'function';
             const route = useImages ? agent.model.current() : undefined;
-            const modelIntent = recipientEntry?.modelSelectionAppliedIntent;
+            const modelIntent = recipientEntry.modelSelectionAppliedIntent;
             const current = () => live() && !preparing.signal.aborted;
             const sameModel = () => {
                 if (!useImages)
                     return true;
                 const selected = agent.model.current();
-                return route && recipientEntry?.modelSelectionAppliedIntent === modelIntent && selected?.provider === route.provider && selected.model === route.model;
+                return route && recipientEntry.modelSelectionAppliedIntent === modelIntent && selected?.provider === route.provider && selected.model === route.model;
             };
             if (useImages && !route)
                 return rejectImage(t('image.no_model'));
@@ -115,7 +115,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                 if (capability !== 'supported') {
                     const reason = t(capability === 'unknown' ? 'image.capability_unknown' : 'image.unsupported');
                     rejectImage(reason);
-                    if (live())
+                    if (live() && visible())
                         pushCommandResult(state, t('image.not_sent', { reason }), 'warning');
                     return;
                 }
@@ -136,7 +136,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                 catch (error) {
                     const reason = error instanceof Error ? error.message : String(error);
                     rejectImage(reason);
-                    if (source?.current())
+                    if (source?.current() && visible())
                         pushCommandResult(state, reason, 'warning');
                     return;
                 }
@@ -154,20 +154,19 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                     refusal = t('image.model_changed');
                     return false;
                 }
-                state.submitLane.handingOff(submissionId);
+                submitLane.handingOff(submissionId);
                 const message = createUserMessage({
                     content: [...content, ...fileBlocks],
                     source: { kind: 'user' },
                     ...(meta === undefined ? {} : { meta }),
                 });
-                if (target)
-                    target.messageId = message.id;
-                projectionFor(state).forget(submissionId);
-                registerQueuedMessage(state, message, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
+                target.messageId = message.id;
+                projection.forget(submissionId);
+                projection.register(message.id, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
                 const probe = observeSubmissionAcceptance(agent, message.id);
                 try {
-                    if (!deliverSubmission(state, agent, admitted, deliveryMode, message)) {
-                        projectionFor(state).forget(message.id);
+                    if (!deliverSubmission(recipientEntry, agent, admitted, deliveryMode, message)) {
+                        projection.forget(message.id);
                         refusal = t('submit.steer_expired');
                         return false;
                     }
@@ -180,7 +179,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                 }
                 finally {
                     if (acceptance !== 'accepted')
-                        projectionFor(state).forget(message.id);
+                        projection.forget(message.id);
                     probe.dispose();
                 }
                 showQueue();
@@ -194,7 +193,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             const outcome = await submitWithImages({
                 store: attachments,
                 admit, submit, text, images, textOnly,
-                notify: notice => { if (current())
+                notify: notice => { if (current() && visible())
                     pushCommandResult(source?.state ?? state, notice); },
                 log: () => logger.info('[dsh-build-tui] image admission'),
             });
@@ -221,7 +220,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                 restore: acceptance === 'not-accepted', submitted: acceptance === 'accepted', target,
                 retainedImages: textOnly && acceptance === 'accepted',
             });
-            if (live())
+            if (live() && visible())
                 pushCommandResult(state, reason, 'warning');
         }, () => {
             // A queued image dropped by the lane (fork/rewind freeze sets
@@ -231,7 +230,7 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             // receives the receipt before its reset.
             const cancelled = live();
             rejectImage(t(source && cancelled ? 'queue.cancelled' : 'submit.expired'), !!source || !cancelled);
-            projectionFor(state).forget(submissionId);
+            projection.forget(submissionId);
             showQueue();
         }, {
             id: submissionId,
@@ -239,11 +238,11 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             cancelPreparation: () => { preparing.abort(); return true; },
             onChange: showQueue,
             onSettled: () => {
-                projectionFor(state).forget(submissionId);
+                projection.forget(submissionId);
                 showQueue();
             },
         });
-        receipt.preparing?.(() => state.submitLane.cancel(submissionId));
+        receipt.preparing?.(() => submitLane.cancel(submissionId));
         return;
     }
     submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source, admitted, receipt);
@@ -444,7 +443,7 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                 return true;
             }
             const token = deliveryToken(state);
-            const admitted = state.submitLane.stamp(agent);
+            const admitted = entry.submitLane.stamp(agent);
             // The turn that an explicitly refused /steer addressed may have ended.
             // An operation-row retry joins the queue like other composer retries.
             const mode = (action.attempt ?? 1) === 1 && agent.status === 'running' ? 'steer' : 'queue';

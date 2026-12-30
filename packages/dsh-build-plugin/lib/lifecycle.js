@@ -5,8 +5,10 @@ import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewin
 import { refreshModelPanel, watchModelCatalog } from './runtime/model-panel.js';
 import { openAuxiliaryPanel, refreshAuxiliaryPanel } from './runtime/auxiliary-panel.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
+import { directWorkspace } from './runtime/workspace.js';
+import { canFork } from './runtime/session-fork.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
-import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
+import { SNAPSHOT_PUSH_INTERVAL_MS, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
 //! Moved out of `index.ts` (lifecycle.ts).
 import { buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, liveSessionsStatusOf, newSessionFromCommand, noteResumePickerActivity, planStartupSession, pushControlNew, recordSessionSeen, releaseResumeSnapshot, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
 import { recordSessionOpened } from './runtime/session-startup.js';
@@ -15,10 +17,10 @@ import { McpDiagnostics } from './runtime/mcp-diagnostics.js';
 import { readOrcaHooks } from './runtime/orca-hooks.js';
 import { readDoctorReport } from './runtime/doctor.js';
 import { AccountBalance } from './runtime/account-balance.js';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { UserSettingsLayer, watchUserSettings } from './config/user-settings.js';
 import { EventBatcher } from './batcher.js';
-import { commandExitDrafts } from './runtime/command-attachments.js';
-import { pendingShellCheckpoint } from './runtime/shell-exit.js';
+import { shellDeliveries } from './runtime/shell-exit.js';
 import { repushInlineShells } from './runtime/inline-shell.js';
 import { foldTurnCopyText, PresentationProjector } from './projection.js';
 import { attachmentImageLimits } from './attachments.js';
@@ -48,7 +50,7 @@ import { readPlanGoal } from './runtime/plan-goal.js';
 import { installConsoleCapture, releaseConsoleCapture } from './runtime/diagnostics.js';
 import { pushAgentPreset } from './runtime/agent-preset.js';
 import { disposeEntrySurfaces, dropLiveEntry, ensureLiveEntry, isWindowEntry } from './runtime/live-entry.js';
-import { flushSubmissionReceipts } from './runtime/submission-receipt.js';
+import { reconcileDispatches, reconcileSubmissions } from './runtime/submission-receipt.js';
 import { advanceSessionWatermark, currentLiveEntryOf, currentSessionIdOf, liveTableOf, sessionWatermark } from './runtime/state.js';
 export function captureChatSurfaceOwnership(state) {
     const entry = currentLiveEntryOf(state);
@@ -118,7 +120,7 @@ export function prependInitialConfig(state, initialEvents, sessionId) {
  * absent = neutral (no prefix, gray). Backward compatible both ways.
  */
 export function pushCommandResult(state, text, outcome, toast = false) {
-    if (state.deliveredWindow && currentLiveEntryOf(state)?.sessionId !== state.deliveredWindow.sessionId)
+    if (state.deliveredWindow && !state.releasedWindow && currentLiveEntryOf(state)?.sessionId !== state.deliveredWindow.sessionId)
         return;
     pushControlNew(state, {
         seq: RESYNC_CONTROL_SEQ,
@@ -147,7 +149,22 @@ export function copyTextAndReport(state, action) {
         pushControlNew(state, { seq: RESYNC_CONTROL_SEQ, kind: 'copy_result', control: true, sessionId, payload });
     }).catch(() => undefined);
 }
-/** 构造 `display_picker` 控制事件（读取当前 effective 显示配置）。 */
+/** Restore the host's current facts after either replay path. No pending
+ * callbacks, queue rows or writing actions are reconstructed from history. */
+export function reconcileWindow(state, entry, log) {
+    if (state.disposed || entry.rebindActive || currentLiveEntryOf(state) !== entry
+        || state.deliveredWindow?.instance !== entry.instance)
+        return;
+    entry.approvalAnswerer?.repushPending();
+    entry.questionBridge?.repushPending();
+    repushInlineShells(state, entry.sessionId);
+    entry.queueProjection.reconcile(entry.handle.agent, entry.submitLane);
+    reconcileDispatches(state, entry.handle.agent, log);
+    pushQueueSnapshot(state);
+    entry.snapshotBuilder?.resetForBind(log, entry.durableTurnLoadWatermark);
+    void entry.snapshotBuilder?.refresh();
+    reconcileSubmissions(state, entry, log);
+}
 export async function enterChat(ctx, config, state, logger, handle, tuiAlreadyStarted, opts) {
     const callbacks = state.callbacks;
     if (callbacks === undefined)
@@ -300,7 +317,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             if (state.native !== null && state.tuiReady && isWindowEntry(state, entry) && state.deliveredWindow?.instance === entry.instance) {
                 state.native.pushEvents([withSessionAddress(event, chatSessionId)]);
             }
-        }, () => requestQuit(ctx, state, logger, commandExitDrafts(agent.session)), {
+        }, () => requestQuit(ctx, state, logger), {
             sidePane: state.sideParent !== undefined,
             displayPickerEvent: () => buildDisplayPickerControlEvent(state),
             statusPickerEvent: () => buildStatusPickerControlEvent(state),
@@ -423,7 +440,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                     root.sideChats?.command(parent, input ?? '', !!state.sideParent, line);
                 }
             },
-            sideQueueAvailable: () => projectionFor(state).snapshot(agent, state.submitLane).length > 0,
+            sideQueueAvailable: () => entry.queueProjection.snapshot(agent, entry.submitLane).length > 0,
             closeShell: () => userTerminal?.close(agent) ?? Promise.resolve(false),
             todoEvent: () => ({
                 seq: RESYNC_CONTROL_SEQ,
@@ -434,13 +451,13 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             queueEvent: () => {
                 // no empty panel. The projection (staged lane + host Inbox) is
                 // the one emptiness authority; `/queue` reports inline instead.
-                const items = projectionFor(state).snapshot(entry.handle.agent, state.submitLane);
+                const items = entry.queueProjection.snapshot(entry.handle.agent, entry.submitLane);
                 if (items.length === 0)
                     return undefined;
                 return {
                     seq: RESYNC_CONTROL_SEQ,
                     kind: 'submission_queue_open',
-                    payload: queuePayload(state, entry, items),
+                    payload: queuePayload(entry, items),
                     control: true,
                 };
             },
@@ -681,6 +698,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             : null;
         entry.snapshotBuilder = new RuntimeSnapshotBuilder({
             session: () => entry.session,
+            forkAllowed: () => !state.sideParent && canFork(ctx, entry.session.id),
             // current 从持久 ref 读；permission/sessionName 为 live 派生值
             // （status_snapshot 生产者合同，runtime/snapshot.ts）。
             currentSelection: () => agent.model.current() ?? null,
@@ -755,6 +773,8 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     try {
         lineage = await resolveSessionLineage(ctx, agent.session.header.parentSession);
         checkpointObservedKey = await observeViewportIdentity(ctx, chatSessionId);
+        if (state.disposed || currentLiveEntryOf(state) !== entry)
+            return false;
         // 投影出口盖本绑定会话址（projector 寿命 = 本绑定）。
         // 重放 = 整卷新折替换条目的 live 折卷状态（后台期间的旧
         // assembler 作废 —— 重放批覆盖全量，投影连续性由权威日志保证）。
@@ -780,6 +800,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // 已在本卷、要么在 reset 投递后由 live listener 正常处理。
     const publishWindow = () => {
         state.deliveredWindow = candidate;
+        delete state.releasedWindow;
         entry.projector = replayProjector;
         advanceSessionWatermark(state, chatSessionId, replayMaxSeq);
     };
@@ -843,7 +864,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // metadata after claim/discard; they never mutate Session Log state.
     // 观察面 —— 非 durable 队列视图是当前窗口呈现；切走卸下、
     // 重绑重装（重装前先卸旧，零泄漏）。
-    const projection = projectionFor(state);
+    const projection = entry.queueProjection;
     const observing = (source) => source === agent && !state.disposed && !state.sideParent?.disposed
         && currentLiveEntryOf(state) === entry && entry.disposeQueueWatch === stopObserving;
     const stopClaims = projection.watchClaims(() => {
@@ -905,8 +926,15 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     const handleLiveSessionEvent = (session, event) => {
         if (liveTableOf(state).get(chatSessionId) !== entry)
             return;
+        // Deferred notifications may now be covered by a rebind's replay.
+        // Ignore them before touching turn admission or request state.
+        const expected = sessionWatermark(state, chatSessionId) + 1;
+        if (event.seq < expected) {
+            logger.warn(`[dsh-build-tui] duplicate seq ${event.seq} (expected ${expected}), skipped`);
+            return;
+        }
         if (event.type === 'turn/start') {
-            state.submitLane.turnStarted(agent);
+            entry.submitLane.turnStarted(agent);
             if (isWindowEntry(state, entry))
                 pushQueueSnapshot(state);
         }
@@ -954,14 +982,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         const entryProjector = entry.projector;
         if (entryBatcher === null || entryProjector === null)
             return;
-        const expected = sessionWatermark(state, chatSessionId) + 1;
         if (event.seq !== expected) {
-            if (event.seq < expected) {
-                // Duplicate/out-of-order replay of an already-delivered event: skip
-                // (forwarding again would double-render; nothing durable is lost).
-                logger.warn(`[dsh-build-tui] duplicate seq ${event.seq} (expected ${expected}), skipped`);
-                return;
-            }
             state.resyncRequested = true;
             logger.error(`[dsh-build-tui] SEQ GAP: expected ${expected}, got ${event.seq} — durable events missed; resync-requested flag set`);
             // Rebuild only the missing suffix from the Session Log. The log remains
@@ -980,7 +1001,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             const window = state.deliveredWindow;
             if (window?.instance === entry.instance) {
                 entryBatcher.push(buildResyncEvent(agent.session, entry.toolPresenter, {
-                    window, fromSeq: expected, origin: 'host-gap',
+                    window, fromSeq: expected, origin: 'host-gap', log: resyncLog,
                 }), resyncActivity);
             }
             entry.snapshotBuilder?.seedUsageCacheProvenance(agent.session, resyncLog);
@@ -1118,7 +1139,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // source order: model_detail → permission ring → log → replay receipt →
     // pending-question repush → settings/queue/status/work-surface tail.
     const finishBind = (logLine) => {
-        flushSubmissionReceipts(state, entry);
         // Installation can publish before this entry owns the terminal.
         if (entry.commandBridge && commandsRegistry) {
             entry.commandBridge.refresh({ commands: commandsRegistry }, agent);
@@ -1136,25 +1156,18 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             pushControlNew(state, presets);
         logger.info(logLine);
         recordReplayDelivery();
-        // Reattach the active prompts after replaying the log.
-        entry.approvalAnswerer?.repushPending();
-        entry.questionBridge?.repushPending();
-        if (firstBind && pendingShellCheckpoint(replaySourceEvents, agent.session.inheritedEventCount)) {
-            pushCommandResult(state, t('shell.delivery_unknown'), 'warning');
+        if (firstBind) {
+            const deliveries = shellDeliveries(replaySourceEvents, agent.session.inheritedEventCount, agent.inbox);
+            if (deliveries.size) {
+                const counts = { queued: 0, claimed: 0, withdrawn: 0, unknown: 0 };
+                for (const status of deliveries.values())
+                    counts[status]++;
+                pushCommandResult(state, t('shell.delivery', counts), counts.unknown ? 'warning' : 'success');
+            }
         }
-        repushInlineShells(state, chatSessionId);
         // Initial Phase 2 config control events (display_config + status_config).
         recomputeSettings();
-        pushQueueSnapshot(state);
-        // Seed the status builder from the authoritative log after the replay
-        // window. `resetForBind` also clears the JSON dedupe so Rust, whose
-        // snapshot was cleared by `session_reset`, always receives a fresh frame
-        // even when every value is identical.
-        entry.snapshotBuilder?.resetForBind(agent.session.snapshotEvents(), entry.durableTurnLoadWatermark);
-        // 纠偏⑤: don't wait for the 1s snapshot timer — push the first
-        // status_snapshot right away so the composer info line carries the
-        // current reasoningEffort from the very first frame.
-        void entry.snapshotBuilder?.refresh();
+        reconcileWindow(state, entry, replaySourceEvents);
         void pushAgentPreset(ctx, state, agent);
         startWorkSurfaces(state, entry, agent, logger, ctx);
         // Unit 5B: this bind just produced the settled replay frames for the
@@ -1163,7 +1176,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         // checkpoint (never awaited, never on the bind's critical path). The
         // live session is passed so the writer consumes the host's durability
         // proof — buffered-only rows are never stamped with the disk identity.
-        void refreshViewportCheckpoint(ctx, chatSessionId, initialEvents, checkpointObservedKey, agent.session);
+        void refreshViewportCheckpoint(ctx, chatSessionId, initialEvents, checkpointObservedKey, agent.session, () => !state.disposed && state.deliveredWindow === candidate && currentLiveEntryOf(state) === entry);
     };
     if (tuiAlreadyStarted) {
         try {
@@ -1188,6 +1201,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             const transport = deliverReplayBatch(state, { sessionId: chatSessionId, generation }, [
                 sessionResetEvent(chatSessionId, generation, {
                     instance: entry.instance,
+                    liveInstances: [...liveTableOf(state).values()].map(live => live.instance),
                     sessionSwitch: opts?.sessionSwitch === true,
                     draftPrefill: opts?.draftPrefill,
                     awaitResumeCommit: opts?.awaitResumeCommit,
@@ -1199,7 +1213,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 ...configControlEvents(state, chatSessionId),
                 chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state),
                 // 当前会话标题（退出摘要面）。
-                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance),
+                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance, !state.sideParent && canFork(ctx, entry.session.id)),
             ], initialEvents, logger);
             publishWindow();
             finishBind(`[dsh-build-tui] chat started with ${initialEvents.length} initial events (session_reset g${generation})`);
@@ -1246,7 +1260,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // ingress drains the control tier first, then the durable replay (via the
             // dedicated history-batch transport when the log is large).
             initialEvents: [
-                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation, entry.instance),
+                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation, entry.instance, !state.sideParent && canFork(ctx, entry.session.id)),
                 ...configControlEvents(state, chatSessionId),
             ],
             onAction: callbacks.onAction,
@@ -1482,7 +1496,20 @@ export async function bootstrap(ctx, config, state, logger) {
     if (plan.kind === 'resume') {
         const handle = await (async () => {
             await verifyExplicitResume(ctx, plan.sessionId);
-            return createOrResumeAgent(ctx, config, logger, plan.sessionId);
+            const matches = () => config.workspaceId === undefined
+                || directWorkspace(ctx, SessionId(plan.sessionId))?.id === config.workspaceId;
+            if (!matches())
+                throw new Error(t('fork.workspace_changed'));
+            const resumed = await createOrResumeAgent(ctx, config, logger, plan.sessionId);
+            try {
+                if (!matches())
+                    throw new Error(t('fork.workspace_changed'));
+                return resumed;
+            }
+            catch (cause) {
+                await resumed.dispose();
+                throw cause;
+            }
         })().catch((error) => {
             throw new Error(`Cannot resume session ${JSON.stringify(plan.sessionId)}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         });
@@ -1496,7 +1523,7 @@ export async function bootstrap(ctx, config, state, logger) {
         // bootstrap that cannot commit.
         const entered = await enterChat(ctx, config, state, logger, handle, false);
         if (!entered) {
-            logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+            logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
             await disposeLateBootstrapHandle(handle, state, logger);
         }
     }
@@ -1508,7 +1535,7 @@ export async function bootstrap(ctx, config, state, logger) {
         }
         const entered = await enterStartupSession(ctx, config, state, logger, handle);
         if (!entered) {
-            logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+            logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
             await disposeLateBootstrapHandle(handle, state, logger);
         }
     }

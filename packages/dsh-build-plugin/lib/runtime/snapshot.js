@@ -286,6 +286,8 @@ export class RuntimeSnapshotBuilder {
         const seq = ++this.refreshSeq;
         try {
             const values = await this.buildValues();
+            if (this.deps.forkAllowed)
+                values.forkAllowed = this.deps.forkAllowed();
             // await 后、推送前复核所有权 —— buildValues 经 git
             // 缓存异步（不在一个事件循环内），dispose（重绑/卸载）落在此窗口
             // 时，旧 builder 不得再向 Rust 推送（dispose 后严格零推送）。同一窗口

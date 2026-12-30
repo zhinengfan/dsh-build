@@ -156,17 +156,31 @@ function memberDirectory(observation: SessionObservationLike, cursor: number, bu
   return cwd;
 }
 
-function describeMemberFailure(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
+function memberRefusalCause(error: Error): Error | undefined {
   if (error.cause instanceof Error && 'code' in error.cause) {
     switch (error.cause.code) {
       case 'ACTIVATION_LIMIT_REACHED':
       case 'NOT_RESUMABLE':
       case 'CONTINUATION_UNAVAILABLE':
-        return error.cause.message;
+        return error.cause;
     }
   }
-  return error.message;
+}
+
+function describeMemberFailure(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  return memberRefusalCause(error)?.message ?? error.message;
+}
+
+/** RC2 can throw after inserting the prompt (for example during wake).
+ * Only an explicit admission refusal makes the original safe to retry. */
+function memberRefused(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if ('code' in error && [
+    'gateway/bad-request', 'subagent/attachment-invalid', 'subagent/invalid-time-zone',
+    'subagent/not-resumable', 'subagent/unauthorized', 'subagent/delivery-unavailable',
+  ].includes(String(error.code))) return true;
+  return memberRefusalCause(error) !== undefined;
 }
 
 function subagentToJson(entry: SubagentSurfaceEntry): Record<string, JsonValue> {
@@ -791,6 +805,7 @@ export class WorkSurfaceBridge {
 
     const child = SessionId(action.childSessionId);
     const selected = this.transcript;
+    let invoked = false;
     try {
       if (selected?.childSessionId !== child || !selected.interactive || !selected.ready) {
         throw new Error(t('ws.error.member_not_open'));
@@ -801,6 +816,7 @@ export class WorkSurfaceBridge {
       if (action.type === 'member-rename') {
         const resident = controls.child;
         if (resident === undefined) throw new Error(t('ws.error.member_active_required'));
+        invoked = true;
         await renameSession(resident.ctx, resident.session, action.text);
       } else {
         if (subagents?.prompt === undefined) throw new Error(t('ws.error.member_input_unavailable'));
@@ -809,20 +825,21 @@ export class WorkSurfaceBridge {
           content.push({ type: 'image', mediaType: image.mediaType, data: image.data,
             ...(image.name === undefined ? {} : { name: image.name }) });
         }
+        invoked = true;
         const receipt = await subagents.prompt({
           requestId: randomUUID(),
           childSessionId: child,
           delivery: action.scope === 'steer' ? 'steer' : 'queue',
           content,
         }, this.abort.signal);
-        if (this.transcript === selected) this.bindTranscriptTail(selected);
         this.memberReceipt(action, settle, undefined, receipt.messageId);
+        if (this.transcript === selected) this.bindTranscriptTail(selected);
         return;
       }
       this.memberReceipt(action, settle);
     } catch (error) {
       if (action.type === 'member-cancel') this.error('interrupt', error);
-      else this.memberReceipt(action, settle, describeMemberFailure(error));
+      else this.memberReceipt(action, settle, describeMemberFailure(error), undefined, invoked && !memberRefused(error));
     }
   }
 
@@ -831,6 +848,7 @@ export class WorkSurfaceBridge {
     settle: ReceiptSink | undefined,
     reason?: string,
     messageId?: string,
+    unknown = false,
   ): void {
     if (!settle && (this.disposed || !this.options.live())) return;
     (settle ?? this.options.push)({
@@ -841,7 +859,8 @@ export class WorkSurfaceBridge {
         generation: this.options.generation,
         childSessionId: action.childSessionId,
         submissionId: action.submissionId,
-        ...(reason === undefined ? { accepted: true } : { accepted: false, reason }),
+        ...(reason === undefined ? { accepted: true }
+          : unknown ? { acceptance: 'unknown', reason } : { accepted: false, reason }),
         ...(messageId === undefined ? {} : { messageId }),
       },
       control: true,

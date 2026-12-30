@@ -1,6 +1,4 @@
-import type { PendingFork } from './agent-transition.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import { type Session, type SessionSeq } from '@deepseek-ai/dsh-session';
 import { type AgentHandle, type ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { ImageLimitsPayload } from '../attachments.js';
 import { type JsonValue, type PluginConfig, type PresentationEvent } from '../types.js';
@@ -31,7 +29,8 @@ export declare function planStartupSession(options: {
 /** Explicit resume bypasses this path. Automatic startup tries each eligible
  * draft in LRU order and creates only after all candidates settled. */
 export declare function claimOrCreateAgent(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, cwd: string, mode: SessionStartupSetting): Promise<AgentHandle>;
-export declare function gatherClaimCandidates(ctx: Context, state: RuntimeState, cwd: string, signal?: AbortSignal): Promise<{
+export declare function gatherClaimCandidates(ctx: Context, state: RuntimeState, cwd: string, signal?: AbortSignal, workspaceId?: string): Promise<{
+    workspace: import("@deepseek-ai/dsh-workspace/types").WorkspaceId | undefined;
     stillCurrent: () => Promise<boolean>;
     sessionId: string;
     cwd?: string;
@@ -82,28 +81,6 @@ export declare function resolveSessionLineage(ctx: Context, parentSession: strin
     parentSession: string;
     parentTitle?: string;
 } | undefined>;
-/**
- * the `session_reset` control event. Emitted BEFORE the child's initial
- * events when `tuiAlreadyStarted=true` (in-process fork/rewind rebind). Rust
- * clears ALL session-derived state (presentation nodes, live viewport, tools,
- * approval/question, shell handshake, pickers, status snapshot, watermark)
- * while preserving process/UI preferences (screen mode, display/status config,
- * visibility, command registry, multiline, image limits). Replay rebuilds
- * the input history from the target session's log.
- *
- * The new session's initial events ride the SAME `pushEvents` batch after this
- * control (ingress drains control tier first), so the presentation model is
- * rebuilt from the child's prefix in one drain cycle.
- *
- * Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
- * draftPrefill?: string }` — presentation identity only.
- * `sessionSwitch: true` marks the resume-existing switch: Rust swaps
- * the composer draft with its per-session stash (auto-stash at resume-apply,
- * restored on switch-back). Fork/rewind rebinds omit the flag — the draft
- * deliberately survives them. `draftPrefill` rides the fork
- * rebind: Rust writes it into the composer as a real, editable, UNSENT draft
- * from `/fork <directive>` only if the draft is empty.
- */
 export declare function bootstrapSeedSelection(defaultModel: {
     currentSelection(): {
         provider: string;
@@ -114,10 +91,10 @@ export declare function bootstrapSeedSelection(defaultModel: {
     provider?: string;
     model?: string;
 }): ModelSelection;
-/** The data service writes the seed once. The caller owns it until createFromData,
- * which closes it on failure or when the returned handle is disposed. */
-export declare function prepareAgentFork(ctx: Context, config: PluginConfig, source: Session, at: SessionSeq, origin?: 'side'): Promise<PendingFork<AgentHandle>>;
-export declare function attachForkWorkspace(ctx: Context, source: Session, child: Session): Promise<void>;
+export declare function agentSetup(ctx: Context, mode: 'new' | 'resume'): {
+    id: string | undefined;
+    setup: (agentCtx: Context, agent: import("@deepseek-ai/dsh-agent").Agent) => Promise<void | import("@deepseek-ai/dsh-agent").AgentSetupCommit>;
+};
 export declare function createOrResumeAgent(ctx: Context, config: PluginConfig, logger: Logger, resumeSessionId: string | undefined, cwd?: string): Promise<AgentHandle>;
 /**
  * the `chat_start` control payload carries the session cwd as an
@@ -141,19 +118,17 @@ export declare function chatStartEvent(agentId: string, cwd: string | undefined,
 }, startupScreenMode?: 'fullscreen' | 'minimal', title?: string, branchSource?: {
     id: string;
     title?: string;
-}, replayThroughSeq?: number, generation?: number, instance?: string): PresentationEvent & {
+}, replayThroughSeq?: number, generation?: number, instance?: string, forkAllowed?: boolean): PresentationEvent & {
     payload: Record<string, JsonValue>;
 };
-/**
- * 启动模式 → `chat_start.startupScreenMode` 折算。
- * `fullscreen`/`minimal` 原样携带；`remember` 取本进程最后一次显式切换，
- * 无记录 = 省略字段（Rust 保持 fullscreen 出厂默认）。
- */
+/** A session switch restores the target's own draft. A fork directive is
+ * an editable, unsent prefill delivered with the child's replay only. */
 export declare function sessionResetEvent(sessionId: string, generation?: number, options?: {
     sessionSwitch?: boolean;
     draftPrefill?: string;
     awaitResumeCommit?: boolean;
     instance?: string;
+    liveInstances?: string[];
 }): PresentationEvent;
 export { archivedSessionIdsOf, pinnedSessionIdsOf, pinnedSessionIdOrderOf, recordSessionOpened, recordSessionSeen, applySessionListBadges, perSessionLiveStatus, liveSessionsStatusOf, } from './session-badges.js';
 export { liveResumeSnapshot, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';

@@ -127,8 +127,6 @@ test('strict remove-then-steer converges on a claim race without duplicate deliv
   const state = {
     handle: { agent },
     transitionCoordinator: new AgentTransitionCoordinator(),
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -147,8 +145,6 @@ test('cancel falls back from local staging to official Inbox remove', () => {
   let removed = '';
   const state = {
     handle: { agent: { inbox: { nextStep: [], nextTurn: [message('m9', 'text')], remove: (id: string) => { removed = id; return true; } } } },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -171,8 +167,6 @@ test('host delivery keeps busy queue and explicit steer paths distinct', async (
     handle: { agent },
     session: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -182,7 +176,7 @@ test('host delivery keeps busy queue and explicit steer paths distinct', async (
 
   handleAction(ctx, {} as never, state, logger, { type: 'submit', text: 'ordinary' });
   handleAction(ctx, {} as never, state, logger, { type: 'submit', text: 'explicit', scope: 'steer' });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(calls, ['queue', 'steer']);
 });
 
@@ -224,15 +218,15 @@ interface CapturedEvent {
 
 function stateWith(
   agent: unknown,
-  extra: Partial<RuntimeState> = {},
+  { submitLane, queueProjection, ...extra }: Partial<RuntimeState> & {
+    submitLane?: SubmitLane; queueProjection?: SubmissionQueueProjection;
+  } = {},
 ): { state: RuntimeState; events: CapturedEvent[] } {
   const events: CapturedEvent[] = [];
   const state = {
     handle: { agent },
     session: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     native: {
       pushEvents: (batch: CapturedEvent[]) => {
         for (const event of batch) events.push({ kind: event.kind, payload: event.payload });
@@ -241,15 +235,17 @@ function stateWith(
     tuiReady: true,
     ...extra,
   } as unknown as RuntimeState;
-  adoptLegacyWindow(state);
+  const entry = adoptLegacyWindow(state)!;
+  if (submitLane) Object.assign(entry, { submitLane });
+  if (queueProjection) Object.assign(entry, { queueProjection });
   return { state, events };
 }
 
 test('edit-load resolves the full staged text and pushes the queue_edit_load control event', () => {
   const agent = { status: 'idle' };
   const { state, events } = stateWith(agent);
-  state.queueProjection.register('p1', 'prompt', '完整草稿文本', '完整草稿文本');
-  state.submitLane.enqueue(
+  windowOf(state)!.queueProjection.register('p1', 'prompt', '完整草稿文本', '完整草稿文本');
+  windowOf(state)!.submitLane.enqueue(
     () => true,
     () => {},
     () => undefined,
@@ -315,7 +311,7 @@ test('live edit replaces a persistent Inbox row in place with the same identity'
   // Order/identity are unchanged; the row's real content follows the edit.
   assert.equal(nextTurn[0]?.id, 'm1');
   assert.equal(nextTurn[0]?.content[0]?.text, '编辑后的文本');
-  const items = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane);
+  const items = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
   assert.equal(items.length, 1);
   assert.equal(items[0]?.id, 'm1');
   assert.equal(items[0]?.summary, '编辑后的文本');
@@ -342,7 +338,7 @@ test('live edit writes English and multiline text verbatim to the real row', () 
   assert.equal(syncQueueItemEdit(state, 'm1', text), 'updated');
   assert.equal(nextTurn[0]?.content[0]?.text, text, 'no trim or line folding');
   assert.equal(queueItemEditText(state, 'm1'), text);
-  const row = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0];
+  const row = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0];
   assert.equal(row?.text, text);
 });
 
@@ -359,12 +355,12 @@ test('live edit updates a staged row in place and keeps its FIFO position', asyn
   });
   let releaseBlocker!: () => void;
   const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve; });
-  state.submitLane.enqueue(() => true, () => blocker, () => {});
+  windowOf(state)!.submitLane.enqueue(() => true, () => blocker, () => {});
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '原始草稿' });
-  const stagedId = state.submitLane.snapshot()[0]!.id;
-  assert.equal(state.submitLane.snapshot().length, 1, 'staged before lane run');
+  const stagedId = windowOf(state)!.submitLane.snapshot()[0]!.id;
+  assert.equal(windowOf(state)!.submitLane.snapshot().length, 1, 'staged before lane run');
 
   assert.equal(syncQueueItemEdit(state, stagedId, '编辑后的草稿'), 'updated');
   assert.equal(
@@ -372,22 +368,22 @@ test('live edit updates a staged row in place and keeps its FIFO position', asyn
     'unchanged',
     'the staged draft is deduped too',
   );
-  assert.equal(state.submitLane.textOf(stagedId), '编辑后的草稿');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '编辑后的草稿');
   assert.equal(queueItemEditText(state, stagedId), '编辑后的草稿');
-  assert.equal(state.submitLane.snapshot()[0]!.id, stagedId, 'identity stays');
+  assert.equal(windowOf(state)!.submitLane.snapshot()[0]!.id, stagedId, 'identity stays');
   assert.equal(
-    state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0]?.summary,
+    windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0]?.summary,
     '编辑后的草稿',
     'the row summary follows the live text',
   );
   assert.equal(syncQueueItemEdit(state, stagedId, '第二版'), 'updated');
-  assert.equal(state.submitLane.textOf(stagedId), '第二版');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '第二版');
   assert.equal(syncQueueItemEdit(state, stagedId, '   '), 'empty');
-  assert.equal(state.submitLane.textOf(stagedId), '第二版', 'empty text never writes');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '第二版', 'empty text never writes');
   assert.equal(syncQueueItemEdit(state, 'missing', 'x'), 'gone');
 
   releaseBlocker();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(delivered, ['第二版'], 'the lane delivers the latest in-place draft');
 });
 
@@ -404,20 +400,20 @@ test('live edit of a staged row keeps surrounding FIFO order', async () => {
   });
   let releaseBlocker!: () => void;
   const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve; });
-  state.submitLane.enqueue(() => true, () => blocker, () => {});
+  windowOf(state)!.submitLane.enqueue(() => true, () => blocker, () => {});
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '第一条' });
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '第二条' });
-  const [first, second] = state.submitLane.snapshot();
+  const [first, second] = windowOf(state)!.submitLane.snapshot();
   assert.equal(syncQueueItemEdit(state, first!.id, '第一条已编辑'), 'updated');
-  assert.deepEqual(state.submitLane.snapshot().map((item) => item.id), [first!.id, second!.id]);
-  assert.equal(state.submitLane.snapshot()[0]?.text, '第一条已编辑');
+  assert.deepEqual(windowOf(state)!.submitLane.snapshot().map((item) => item.id), [first!.id, second!.id]);
+  assert.equal(windowOf(state)!.submitLane.snapshot()[0]?.text, '第一条已编辑');
 
   releaseBlocker();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(delivered, ['第一条已编辑', '第二条']);
 });
 
@@ -444,7 +440,7 @@ test('non-text content blocks are never editable or silently dropped by write-ba
   assert.equal(editQueueItem(state, 'f1'), false);
   assert.equal(syncQueueItemEdit(state, 'f1', 'text only'), 'invalid', 'write-back refuses to drop the file block');
   assert.equal(replaceCalls, 0, 'no text-only replacement was attempted');
-  const row = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0];
+  const row = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0];
   assert.equal(row?.editable, false);
   assert.equal(row?.viewable, true, 'viewing stays available');
 });
@@ -752,7 +748,7 @@ test('send-now restores the removed row at its original slot when dispatch throw
     followup: () => {},
   };
   const { state } = stateWith(agent);
-  state.queueProjection.register('m2', 'prompt', '第二条', '第二条');
+  windowOf(state)!.queueProjection.register('m2', 'prompt', '第二条', '第二条');
 
   const result = sendNowQueueItem(state, 'm2');
   assert.equal(result.status, 'failed');
@@ -763,7 +759,7 @@ test('send-now restores the removed row at its original slot when dispatch throw
   assert.deepEqual(spliced, [
     { target: 'next-turn', start: 1, deleteCount: 0, inserted: [rows[1]] },
   ]);
-  const queueRows = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane);
+  const queueRows = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
   assert.deepEqual(queueRows.map((row) => row.id), ['m1', 'm2', 'm3']);
   assert.equal(queueRows[1]?.summary, '第二条');
 });
@@ -1007,7 +1003,7 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
       remove: (id: string) => {
         if (id !== 'm1') return false;
         nextTurn.length = 0;
-        state.queueProjection.forget(id);
+        windowOf(state)!.queueProjection.forget(id);
         return true;
       },
       splice: (target: string, start: number, deleteCount: number, inserted: unknown[]) => {
@@ -1023,7 +1019,7 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
   const created = stateWith(agent);
   state = created.state;
   const events = created.events;
-  state.queueProjection.register('m1', 'image', '保留摘要', '保留摘要');
+  windowOf(state)!.queueProjection.register('m1', 'image', '保留摘要', '保留摘要');
 
   handleAction(
     { get: () => undefined } as unknown as Context,
@@ -1043,8 +1039,8 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
     String((receipt?.payload as { text?: string }).text).includes('追加到下一回合队列'),
     'a tail-inserted next-turn row must not promise it is the next turn',
   );
-  const projected = state.queueProjection
-    .snapshot(agent as unknown as Agent, state.submitLane)
+  const projected = windowOf(state)!.queueProjection
+    .snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)
     .find((item) => item.id === 'm1');
   assert.equal(projected?.kind, 'image', 'the pre-remove image kind survives the lifecycle forget');
   assert.equal(projected?.summary, '保留摘要', 'the pre-remove summary survives the lifecycle forget');
@@ -1249,8 +1245,8 @@ test('send-now does not blind-insert when remove throws after committing', () =>
 test('send-now refuses staged rows: the submit lane already delivers them next', () => {
   const agent = { status: 'idle', inbox: { nextStep: [], nextTurn: [] } };
   const { state } = stateWith(agent);
-  state.queueProjection.register('p1', 'prompt', '排队文本', '排队文本');
-  state.submitLane.enqueue(() => true, () => {}, () => undefined, undefined, { id: 'p1' });
+  windowOf(state)!.queueProjection.register('p1', 'prompt', '排队文本', '排队文本');
+  windowOf(state)!.submitLane.enqueue(() => true, () => {}, () => undefined, undefined, { id: 'p1' });
   assert.deepEqual(sendNowQueueItem(state, 'p1'), { status: 'gone' });
 });
 
@@ -1692,7 +1688,7 @@ test('队列转插话时若移除监听器同步停止，原件回原位，不�
       nextStep: [], nextTurn: rows,
       remove: () => {
         rows.splice(1, 1);
-        state.submitLane.markStopped(agent as unknown as Agent);
+        windowOf(state)!.submitLane.markStopped(agent as unknown as Agent);
         return true;
       },
       splice: (_target: string, at: number, count: number, inserted: unknown[]) => rows.splice(at, count, ...inserted),
@@ -1717,7 +1713,7 @@ test('mixed rows preserve target order and shield context and question replies f
     },
   };
   const { state } = stateWith(agent);
-  const rows = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane);
+  const rows = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
   assert.deepEqual(rows.map(row => [row.id, row.kind, row.phase]), [
     ['host', 'context', 'host-stepped'], ['reply', 'reply', 'host-queued'], ['user', 'prompt', 'host-queued'],
   ]);
@@ -1728,7 +1724,7 @@ test('mixed rows preserve target order and shield context and question replies f
     assert.notEqual(syncQueueItemEdit(state, row.id, 'wrong'), 'updated');
     assert.deepEqual(sendNowQueueItem(state, row.id), { status: 'gone' });
   }
-  assert.equal(state.queueProjection.pendingCount(agent as unknown as Agent, state.submitLane), 1);
+  assert.equal(windowOf(state)!.queueProjection.pendingCount(agent as unknown as Agent, windowOf(state)!.submitLane), 1);
 });
 
 test('a returned claim is a single waiting row and never reappears as a receipt after removal', () => {
@@ -1754,10 +1750,10 @@ test('silent notification channels alone do not authorize reinsertion after a st
   };
   const { state } = stateWith(agent);
   assert.partialDeepStrictEqual(sendNowQueueItem(state, 'B'), { status: 'failed', outcome: 'uncertain' });
-  const unknown = state.queueProjection.snapshot(agent as unknown as Agent)[0];
+  const unknown = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent)[0];
   assert.equal(unknown?.phase, 'dispatch-unknown');
-  assert.equal(state.queueProjection.pendingCount(agent as unknown as Agent, state.submitLane), 1,
-    'unresolved promotion keeps the nonempty queue switch restriction');
+  assert.equal(windowOf(state)!.queueProjection.pendingCount(agent as unknown as Agent, windowOf(state)!.submitLane), 1,
+    'unresolved promotion keeps the source session marked pending');
   assert.ok(unknown?.viewable && !unknown.steerable && !unknown.cancellable && !unknown.editable);
 });
 
@@ -1791,7 +1787,7 @@ test('replacement projects one settled row, including after a post-commit observ
       nextStep: [], nextTurn,
       replace(id: string, after: unknown) {
         nextTurn.shift();
-        state.queueProjection.discard(id);
+        windowOf(state)!.queueProjection.discard(id);
         pushQueueSnapshot(state);
         nextTurn.push(after);
         pushQueueSnapshot(state);
@@ -1814,7 +1810,7 @@ test('a concurrent claim precludes a stale write and a returned original gets a 
   const { state } = stateWith(agent);
   const original = versionOf(state, 'B');
   const b = nextTurn.shift();
-  state.queueProjection.noteClaim('B', b);
+  windowOf(state)!.queueProjection.noteClaim('B', b);
   assert.equal(syncQueueItemEdit(state, 'B', 'draft', original), 'taken');
   nextTurn.push(b);
   assert.notEqual(versionOf(state, 'B'), original);
@@ -1895,7 +1891,7 @@ test('a canceled and reinserted original cannot be edited using the pre-removal 
   const { state } = stateWith({ status: 'idle', inbox: { nextStep: [], nextTurn } });
   const first = versionOf(state, 'B');
   nextTurn.shift();
-  state.queueProjection.discard('B', original as Agent['inbox']['nextTurn'][number]);
+  windowOf(state)!.queueProjection.discard('B', original as Agent['inbox']['nextTurn'][number]);
   nextTurn.push(original);
   assert.notEqual(versionOf(state, 'B'), first);
   assert.equal(syncQueueItemEdit(state, 'B', 'do not write', first), 'invalid');

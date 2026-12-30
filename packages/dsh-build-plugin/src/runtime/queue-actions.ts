@@ -17,7 +17,7 @@ import { t } from '../i18n.js';
 import { WorkSurfaceBridge, type JobsSurface, type SessionQuerySurface, type SubagentSurface } from './work-surfaces.js';
 import { currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from './state.js';
 import {
-  deliveryEvidence, deliverSubmission, observeSubmissionAcceptance, type SubmissionSource,
+  deliveryEvidence, deliverSubmission, observeSubmissionAcceptance, ownsSubmission, type SubmissionSource,
   type ReceiptSink, type SubmissionAcceptance,
 } from './submission-receipt.js';
 
@@ -100,15 +100,13 @@ export function startWorkSurfaces(
 export { projectionFor } from './submission-queue.js';
 
 export function currentQueueItems(state: RuntimeState): QueueProjectionItem[] {
-  return projectionFor(state).snapshot(
-    currentLiveEntryOf(state)?.handle?.agent ?? null,
-    state.submitLane,
-  );
+  const entry = currentLiveEntryOf(state);
+  return entry ? entry.queueProjection.snapshot(entry.handle.agent, entry.submitLane) : [];
 }
 
-export function queuePayload(state: RuntimeState, entry: LiveSessionEntry, items: QueueProjectionItem[]): JsonValue {
+export function queuePayload(entry: LiveSessionEntry, items: QueueProjectionItem[]): JsonValue {
   const agent = entry.handle.agent;
-  const admission = state.submitLane.admission(agent);
+  const admission = entry.submitLane.admission(agent);
   if (admission.wake?.phase !== 'pending' && !items.some(isOrdinaryRow)) delete admission.wake;
   return {
     instance: entry.instance,
@@ -134,20 +132,10 @@ export function pushQueueSnapshot(state: RuntimeState): void {
     seq: RESYNC_CONTROL_SEQ,
     kind: 'submission_queue',
     sessionId: entry.sessionId,
-    payload: queuePayload(state, entry, items),
+    payload: queuePayload(entry, items),
     control: true,
   });
   state.native.pushEvents(events);
-}
-
-export function registerQueuedMessage(
-  state: RuntimeState,
-  message: ReturnType<typeof createUserMessage>,
-  kind: QueueItemKind,
-  summary: string,
-): void {
-  const id = messageId(message);
-  if (id !== undefined) projectionFor(state).register(id, kind, summary);
 }
 
 function currentRow(state: RuntimeState, id: string, revision?: number) {
@@ -164,7 +152,7 @@ function writable(state: RuntimeState, agent: Agent) {
 
 function withdraw(state: RuntimeState, agent: Agent, row: QueueProjectionItem): boolean {
   if (!row.cancellable || !isOrdinaryRow(row)) return false;
-  if (row.phase === 'staged') return state.submitLane.cancel(row.id);
+  if (row.phase === 'staged') return currentLiveEntryOf(state)?.submitLane.cancel(row.id) ?? false;
   const queue = row.phase === 'host-stepped' ? agent.inbox.nextStep : agent.inbox.nextTurn;
   const original = queue.find(item => messageId(item) === row.id);
   return !!original && isUserQueueRow(original) && projectionFor(state).matches(row, original)
@@ -172,12 +160,13 @@ function withdraw(state: RuntimeState, agent: Agent, row: QueueProjectionItem): 
 }
 
 export function cancelQueueItem(state: RuntimeState, itemId: string, revision?: number): boolean {
-  const agent = currentLiveEntryOf(state)?.handle?.agent;
-  if (!agent || !writable(state, agent)) return false;
+  const entry = currentLiveEntryOf(state);
+  const agent = entry?.handle?.agent;
+  if (!entry || !agent || !writable(state, agent)) return false;
   try {
     const row = currentRow(state, itemId, revision);
     if (!row || !withdraw(state, agent, row)) return false;
-    projectionFor(state).forget(itemId);
+    entry.queueProjection.forget(itemId);
     return true;
   } catch {
     return false;
@@ -199,17 +188,19 @@ export function submitTextViaLane(
   deliveryMode: 'queue' | 'steer',
   submissionId?: string,
   source?: SubmissionSource,
-  admitted = state.submitLane.stamp(agent),
+  admitted = currentLiveEntryOf(state)?.submitLane.stamp(agent),
   settle?: ReceiptSink,
 ): void {
   const entry = currentLiveEntryOf(state);
+  if (!entry || !admitted || entry.handle.agent !== agent) return;
+  const { submitLane, queueProjection: projection } = entry;
   const token = deliveryToken(state);
-  const ownsLane = () => entry !== null && currentLiveEntryOf(state) === entry
+  const visible = () => currentLiveEntryOf(state) === entry
     && entry.handle.agent === agent && !state.disposed && state.deliveredWindow === token.window
     && state.sideParent?.deliveredWindow === token.ownerWindow
     && state.transitionCoordinator.generation === token.generation;
-  const showQueue = () => { if (ownsLane()) pushQueueSnapshot(state); };
-  const live = () => (source?.current() ?? true) && ownsLane() && deliveryAllowed(state, token);
+  const showQueue = () => { if (currentLiveEntryOf(state) === entry) pushQueueSnapshot(state); };
+  const live = () => (source?.current() ?? true) && ownsSubmission(state, entry, agent, token.window);
   const draft = { text };
   const message = createUserMessage({
     content: [{ type: 'text', text }],
@@ -229,10 +220,10 @@ export function submitTextViaLane(
   const receipt = (reason?: string, restore = true): void => {
     // Composer operations always settle on their captured entry, even if the
     // host changed the visible window synchronously inside followup().
-    if (!settle && !source && !ownsLane()) return;
+    if (!settle && !source && !visible()) return;
     if (submissionId === undefined) {
       // A queue edit has a host message ID but no composer operation.
-      if (reason === undefined || !restore) return;
+      if (reason === undefined || !restore || !visible()) return;
       pushCommandResult(state, `${t(`submit.${acceptance}`)}: ${reason}`, acceptance === 'accepted' ? 'warning' : 'error');
       return;
     }
@@ -252,24 +243,24 @@ export function submitTextViaLane(
       control: true,
     });
   };
-  projectionFor(state).register(
+  projection.register(
     queuedId,
     deliveryMode === 'steer' ? 'steer' : 'prompt',
     text,
     text,
   );
-  state.submitLane.enqueue(
+  submitLane.enqueue(
     live,
     () => {
       if (!live()) {
-        projectionFor(state).forget(queuedId);
+        projection.forget(queuedId);
         receipt(t('submit.expired'));
         return;
       }
       const probe = observeSubmissionAcceptance(agent, queuedId);
       try {
-        if (!deliverSubmission(state, agent, admitted, deliveryMode, currentMessage())) {
-          projectionFor(state).forget(queuedId);
+        if (!deliverSubmission(entry, agent, admitted, deliveryMode, currentMessage())) {
+          projection.forget(queuedId);
           receipt(t('submit.steer_expired'));
           return;
         }
@@ -287,13 +278,13 @@ export function submitTextViaLane(
     (error: unknown) => {
       // A throwing handoff may already have committed its Inbox splice.
       // Preserve accepted metadata; otherwise remove the local ghost row.
-      if (acceptance !== 'accepted') projectionFor(state).forget(queuedId);
+      if (acceptance !== 'accepted') projection.forget(queuedId);
       receipt(error instanceof Error ? error.message : String(error));
       showQueue();
       logger.error('[dsh-build-tui] text handoff failed');
     },
     () => {
-      projectionFor(state).forget(queuedId);
+      projection.forget(queuedId);
       // An explicit queue cancellation discards the pending copy, while a
       // liveness drop restores it only on the still-bound source surface.
       const cancelled = live();
@@ -305,18 +296,18 @@ export function submitTextViaLane(
       text,
       onTextEdit: (next) => {
         draft.text = next;
-        const meta = projectionFor(state).rowMetadata(queuedId);
-        projectionFor(state).register(queuedId, meta?.kind ?? 'prompt', next, next);
+        const meta = projection.rowMetadata(queuedId);
+        projection.register(queuedId, meta?.kind ?? 'prompt', next, next);
         showQueue();
       },
       onChange: showQueue,
     },
   );
-  settle?.preparing?.(() => state.submitLane.cancel(queuedId));
+  settle?.preparing?.(() => submitLane.cancel(queuedId));
 }
 
 function rowText(state: RuntimeState, row: QueueProjectionItem): string | undefined {
-  if (row.phase === 'staged') return state.submitLane.textOf(row.id) ?? projectionFor(state).textOf(row.id);
+  if (row.phase === 'staged') return currentLiveEntryOf(state)?.submitLane.textOf(row.id) ?? projectionFor(state).textOf(row.id);
   const agent = currentLiveEntryOf(state)?.handle?.agent;
   if (!agent) return;
   const message = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(item => item.id === row.id);
@@ -399,7 +390,7 @@ export function syncQueueItemEdit(
   if (row.phase === 'host-stepped' || row.phase === 'host-claimed') return 'taken';
   if (!row.editable || (revision !== undefined && row.revision !== revision)) return 'invalid';
   if (rowText(state, row) === text) return 'unchanged';
-  if (row.phase === 'staged') return state.submitLane.editText(itemId, text) ? 'updated' : 'unavailable';
+  if (row.phase === 'staged') return currentLiveEntryOf(state)?.submitLane.editText(itemId, text) ? 'updated' : 'unavailable';
 
   const { inbox } = agent;
   const original = inbox.nextTurn.find(item => item.id === itemId);
@@ -536,14 +527,15 @@ function noteQueueLanding(
  * alive across both, and never let the intermediate removal close the pane.
  */
 export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?: number): QueueDispatchResult {
-  const agent = currentLiveEntryOf(state)?.handle?.agent;
-  if (!agent || !writable(state, agent) || !state.submitLane.canSteer(agent)) return { status: 'gone' };
+  const entry = currentLiveEntryOf(state);
+  const agent = entry?.handle?.agent;
+  if (!entry || !agent || !writable(state, agent) || !entry.submitLane.canSteer(agent)) return { status: 'gone' };
   const token = deliveryToken(state);
   if (!deliveryAllowed(state, token)) return { status: 'gone' };
   const row = currentRow(state, itemId, revision);
   if (!row?.steerable) return { status: 'gone' };
   const projection = projectionFor(state);
-  const admitted = state.submitLane.stamp(agent);
+  const admitted = entry.submitLane.stamp(agent);
   const { inbox } = agent;
   const queued = inbox.nextTurn;
   const index = queued.findIndex(candidate => messageId(candidate) === itemId);
@@ -580,9 +572,9 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
       // A removal listener may have disposed this handle, returned the row
       // or even claimed it before remove() unwinds.
       if (removal.inserted || pendingLocation(inbox, itemId)) return { status: 'gone' };
-      if (!current() || !state.submitLane.canSteer(agent)
-        || state.submitLane.stopEpoch(agent) !== admitted.stopEpoch
-        || state.submitLane.admission(agent).turn !== admitted.turn) {
+      if (!current() || !entry.submitLane.canSteer(agent)
+        || entry.submitLane.stopEpoch(agent) !== admitted.stopEpoch
+        || entry.submitLane.admission(agent).turn !== admitted.turn) {
         return restore(t('submit.steer_expired'));
       }
 

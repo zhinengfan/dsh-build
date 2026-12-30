@@ -232,10 +232,12 @@ test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.updat
 
 function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn' | 'unknown'
     | 'next-step' | 'next-turn' | 'checkpoint' | 'restore-failed' | 'binding' | 'unavailable' | 'late'
-    | 'claimed' | 'incomplete' | 'open' | 'busy' | 'preset' | 'archive-after-setup' | 'flat-rewind' | (() => void)) {
+    | 'claimed' | 'incomplete' | 'open' | 'busy' | 'preset' | 'archive-after-setup' | 'flat-rewind'
+    | 'shell' | 'migration' | 'unbound' | 'no-registry' | 'unverified' | (() => void),
+    draft: { cwd?: string; acquire?: () => Promise<void>; registry?: object } = {}) {
   const calls: string[] = [];
   const leases: string[] = [];
-  const cwd = '/repo';
+  const cwd = draft.cwd ?? '/repo';
   const draftHeader = {
     version: 3,
     id: 'session-draft',
@@ -244,7 +246,13 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
     isSeeded: false,
     cwd,
   };
-  const log = change === 'checkpoint'
+  const log = change === 'shell' ? [{
+    seq: 0, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [{
+      id: 'shell', role: 'user', source: { kind: 'dsh-build' }, meta: {
+        'dsh-build/shell': { version: 1, command: 'pwd', cwd, executionId: 'done', submissionId: 's', state: 'success' },
+      },
+    }] },
+  }] : change === 'checkpoint'
     ? [{ seq: 0, type: 'plugin:dsh-build/pending-shell', ignorable: true, data: ['pending'] }]
     : change === 'claimed'
       ? [{ seq: 0, type: 'agent/inbox/spliced', data: { removedCount: 1, inserted: [] } }]
@@ -279,6 +287,7 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
             assert.equal(options.resumeSessionId, draftHeader.id);
             assert.ok(options.signal && options.setup);
             if (change === 'busy') throw new SessionAlreadyOwnedError(SessionId(draftHeader.id));
+            await draft.acquire?.();
             leases.push('open');
             try {
               if (change === 'restore-failed') throw new Error('restore failed');
@@ -295,9 +304,13 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
               throw error;
             }
           },
-          create: async (options: { sessionId: string }) => {
-            calls.push(`create:${options.sessionId}`);
-            return { agent: { id: 'agent-new' } } as unknown as AgentHandle;
+          create: async ({ sessionId, meta }: { sessionId: string; meta: { cwd: string } }) => {
+            calls.push(`create:${sessionId}`);
+            assert.equal(meta.cwd, cwd);
+            return {
+              agent: { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: meta.cwd } } },
+              dispose: async () => { calls.push('dispose'); },
+            } as unknown as AgentHandle;
           },
         };
       }
@@ -305,17 +318,22 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
         return { get: () => !leases.length ? undefined : change === 'owner' ? {} : session, list: () => [] };
       }
       if (name === 'sessionPersistence') {
-        const record = { header: draftHeader, revision: 'r', sizeBytes: 3 };
+        const record = { header: draftHeader, revision: 'r', sizeBytes: 3,
+          ...(change === 'migration' ? { formatStatus: 'migration-required' } : {}) };
         const listed = change === 'flat-rewind' ? { ...draftHeader, revision: 'r', sizeBytes: 3 } : record;
         return { list: async () => [listed], stat: async () => change === 'revision' ? { ...record, revision: 'new' } : record };
       }
       if (name === 'workspaceRegistry') {
+        if (change === 'no-registry') return;
+        if (draft.registry) return draft.registry;
         return {
           get archivedSessionIds() {
             return (change === 'archive' && leases.length) || (change === 'archive-after-setup' && prepared)
               ? [draftHeader.id] : [];
           },
           resolveBySession() {
+            if (change === 'unbound') return;
+            if (change === 'unverified') throw new Error('unverified');
             if (change === 'unavailable' && prepared) throw new Error('registry unavailable');
             return { id: change === 'binding' && prepared ? 'other' : 'initial' };
           },
@@ -352,7 +370,7 @@ test('claimOrCreateAgent：claim 认领最久未用的空草稿（不新建）',
 });
 
 for (const change of ['revision', 'archive', 'owner', 'cwd', 'turn', 'unknown', 'next-step', 'next-turn',
-  'checkpoint', 'restore-failed', 'binding', 'unavailable', 'late', 'claimed', 'incomplete', 'open', 'preset', 'archive-after-setup'] as const) {
+  'checkpoint', 'restore-failed', 'binding', 'unavailable', 'late', 'claimed', 'incomplete', 'open', 'preset', 'archive-after-setup', 'shell'] as const) {
   test(`claimOrCreateAgent：候选在接手时发生变化（${change}），释放租约并且只新建一次`, async () => {
     const { ctx, calls, cwd, leases } = claimHarness(change);
     const state = stateStub();
@@ -361,6 +379,64 @@ for (const change of ['revision', 'archive', 'owner', 'cwd', 'turn', 'unknown', 
     assert.equal(calls.length, 1);
     assert.match(calls[0]!, /^create:session-/);
     assert.equal(state.claimController, undefined);
+  });
+}
+
+test('two windows see the same draft and only the host lease winner can commit it', async () => {
+  let attempts = 0;
+  let release!: () => void;
+  const both = new Promise<void>(resolve => { release = resolve; });
+  const acquire = async () => {
+    if (++attempts === 1) return both;
+    release();
+    throw new SessionAlreadyOwnedError(SessionId('session-draft'));
+  };
+  const windows = [claimHarness(undefined, { acquire }), claimHarness(undefined, { acquire })];
+  const opened = await Promise.all(windows.map(w => claimOrCreateAgent(
+    w.ctx, config, stateStub(), loggerStub().logger, w.cwd, 'claim',
+  )));
+  assert.equal(attempts, 2);
+  assert.equal(opened.filter(h => h.agent.id === 'session-draft').length, 1);
+  assert.equal(windows.flatMap(w => w.calls).filter(c => c.startsWith('create:')).length, 1);
+  assert.deepEqual(windows.flatMap(w => w.leases), ['open']);
+});
+
+for (const change of ['unbound', 'no-registry', 'unverified', 'migration'] as const) {
+  test(`automatic claim without a workspace target handles ${change} before the lease`, async () => {
+    const h = claimHarness(change);
+    await claimOrCreateAgent(h.ctx, config, stateStub(), loggerStub().logger, h.cwd, 'claim');
+    assert.equal(h.calls.length, 1);
+    if (change === 'unbound') assert.deepEqual(h.calls, ['resume:session-draft']);
+    else {
+      assert.match(h.calls[0]!, /^create:/);
+      assert.deepEqual(h.leases, []);
+    }
+  });
+}
+
+for (const match of [false, true]) {
+  test(`a startup workspace requires its direct ID even with identical names and directories (match=${match})`, async () => {
+    const cwd = process.cwd();
+    const attached: string[] = [];
+    const target = {
+      id: 'selected', title: 'same', defaultEnvironmentId: 'e',
+      sessionIds: match ? ['session-draft'] : [] as string[],
+      async attachSession(id: string) { attached.push(id); this.sessionIds.push(id); },
+    };
+    const other = { ...target, id: 'other', sessionIds: match ? [] : ['session-draft'] };
+    const registry = {
+      get: (key: string) => key === target.id ? target : other,
+      environments: { get: () => ({ id: 'e', updatedAt: 'now', resources: [{ kind: 'dir', path: cwd }] }), setResources() {} },
+      archivedSessionIds: [],
+      resolveBySession: (id: string) => [other, target].find(w => w.sessionIds.includes(id)),
+    };
+    const h = claimHarness(undefined, { registry, cwd });
+    const opened = await claimOrCreateAgent(h.ctx, { ...config, workspaceId: target.id }, stateStub(),
+      loggerStub().logger, '/unrelated', 'claim');
+    assert.equal(registry.resolveBySession(opened.agent.id), target);
+    assert.equal(registry.resolveBySession('session-draft'), match ? target : other);
+    assert.deepEqual(h.leases, match ? ['open'] : []);
+    assert.deepEqual(attached, match ? [] : [opened.agent.id]);
   });
 }
 

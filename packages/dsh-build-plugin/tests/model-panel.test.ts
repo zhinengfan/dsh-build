@@ -10,7 +10,6 @@ import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { withCommandSubmission } from '../src/runtime/command-attachments.js';
 import { watchModelCatalog } from '../src/runtime/model-panel.js';
 import { acceptsNativeAction } from '../src/runtime/window-control.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { t } from '../src/i18n.js';
@@ -40,7 +39,7 @@ function deferred<T>() {
 function fixture(extra: Record<string, unknown> = {}, services: Record<string, unknown> = {}) {
   const pushed: PresentationEvent[] = [];
   const state = {
-    modelCatalogRevision: 0, transitionCoordinator: new AgentTransitionCoordinator(), submitLane: new SubmitLane(),
+    modelCatalogRevision: 0, transitionCoordinator: new AgentTransitionCoordinator(),
     tuiReady: true, native: { pushEvents: (events: PresentationEvent[]) => pushed.push(...events) },
     settingsScope: 'user', settingsRevision: 4, languageEffective: 'zh', disposed: false, inputStopped: false,
   } as unknown as RuntimeState;
@@ -195,7 +194,7 @@ test('close, replacement and a same-id rebind discard late reads and prevent a p
     if (cause === 'refresh') h.notify('beta');
     if (cause !== 'rebind') assert.equal(signal?.aborted, true);
     gate.resolve(target);
-    await h.state.submitLane.whenIdle();
+    await h.entry.submitLane.whenIdle();
     await setImmediate();
     assert.deepEqual(h.agent.model.current(), original);
     assert.equal(h.saves(), 0);
@@ -231,7 +230,7 @@ test('cancelled model checks release the submit lane even if an adapter ignores 
     assert.equal(waiting, true, blocked);
     h.send({ type: 'model-close', snapshotId: frame.snapshotId });
     let resumed = false;
-    h.state.submitLane.enqueue(() => true, async () => { resumed = true; }, () => assert.fail(blocked));
+    h.entry.submitLane.enqueue(() => true, async () => { resumed = true; }, () => assert.fail(blocked));
     await setImmediate();
     assert.equal(resumed, true, blocked);
     gate.resolve();
@@ -272,7 +271,7 @@ test('advertised route and exact call configuration must both be valid, and fail
   ] as const) {
     const h = fixture({ resolveCallConfig: async () => { throw Object.assign(new Error(secret), { code }); } });
     h.apply(await h.open(), { scope: 'profile' });
-    await h.state.submitLane.whenIdle();
+    await h.entry.submitLane.whenIdle();
     assert.equal(h.frames()[0]?.text, message);
     assert.equal(JSON.stringify(h.pushed).includes(secret), false);
     assert.deepEqual(h.agent.model.current(), original);
@@ -282,7 +281,7 @@ test('advertised route and exact call configuration must both be valid, and fail
   const first = await h.open();
   h.llm.listModels = async () => [];
   h.apply(first, { scope: 'profile' });
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.equal(h.frames()[0]?.text, t('model.removed', { model: target.model }));
   assert.deepEqual(h.agent.model.current(), original);
   assert.equal(h.saves(), 0);
@@ -311,7 +310,7 @@ test('missing, unauthorized and temporarily unavailable providers are distinct f
   assert.match(attempt.text, /obsolete.*light\+1/);
   assert.equal(stale.agent.model.current()?.reasoningEffort, 'obsolete');
   assert.equal((await runEffortCommand(stale.ctx, stale.state, logger, 'auto')).status, 'applied');
-  await stale.state.submitLane.whenIdle();
+  await stale.entry.submitLane.whenIdle();
   assert.deepEqual(stale.agent.model.current(), original);
 });
 
@@ -320,7 +319,7 @@ test('a provider-defined failure code can carry an authorization failure in the 
     throw LlmError.fromFailure({ message: 'private detail', code: 'PROVIDER_ACCESS_DENIED', status: 403 });
   } });
   h.apply(await h.open());
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.equal(h.frames()[0]?.text, t('model.unauthorized'));
   assert.doesNotMatch(JSON.stringify(h.pushed), /private detail/);
   assert.deepEqual(h.agent.model.current(), original);
@@ -352,7 +351,7 @@ test('only explicit profile scope saves, with effective and on-disk evidence req
       },
     });
     h.apply(await h.open(), { scope: 'profile' });
-    await h.state.submitLane.whenIdle();
+    await h.entry.submitLane.whenIdle();
     await setImmediate();
     assert.deepEqual(h.agent.model.current(), target);
     const confirmed = ['inherited', 'override'].includes(evidence);
@@ -362,7 +361,7 @@ test('only explicit profile scope saves, with effective and on-disk evidence req
   const h = fixture();
   const frame = await h.open();
   h.apply(frame);
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.equal(h.saves(), 0);
   assert.deepEqual(h.frames().map(f => f.stage), ['applied']);
   assert.deepEqual(h.agent.model.current(), target);
@@ -379,8 +378,8 @@ test('inbox, staged images and native draft labels block text-only or unknown ro
       { id: 'text', content: [text] });
     const before = structuredClone(h.inbox);
     h.apply(view, { scope: 'profile', values: { imageDrafts: ['[Image #1]', 'unsent-2 [Image #2]'] } });
-    h.state.submitLane.enqueue(() => true, async () => {}, () => assert.fail(), undefined, { id: 'preparing', hasImages: true });
-    await h.state.submitLane.whenIdle();
+    h.entry.submitLane.enqueue(() => true, async () => {}, () => assert.fail(), undefined, { id: 'preparing', hasImages: true });
+    await h.entry.submitLane.whenIdle();
     const [warning] = h.frames();
     assert.equal(warning?.stage, 'image');
     assert.equal(warning.requestId, 'confirmed');
@@ -398,7 +397,7 @@ test('direct switches carry only their own live draft context, and explicit imag
   const h = fixture();
   await withCommandSubmission(h.entry.session, 'cmd', () =>
     runModelDirectSwitch(h.ctx, h.state, logger, target.model, undefined), { imageDrafts: ['[Image #3]'] });
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.equal(h.frames()[0]?.stage, 'image');
   assert.deepEqual(h.frames()[0]?.drafts, ['[Image #3]']);
   assert.deepEqual(h.agent.model.current(), original);
@@ -406,7 +405,7 @@ test('direct switches carry only their own live draft context, and explicit imag
   assert.equal(fresh.imageOnly, true);
   const image = fixture({ resolveModelInfo: async () => supported });
   image.apply(await image.open(), { values: { imageDrafts: ['[Image #1]'] } });
-  await image.state.submitLane.whenIdle();
+  await image.entry.submitLane.whenIdle();
   assert.deepEqual(image.agent.model.current(), target);
   assert.equal(image.frames()[0]?.stage, 'applied');
 });
@@ -434,7 +433,7 @@ test('side views are session-only and settings opens the same main model picker'
   assert.equal(frame.sessionOnly, true);
   assert.equal(frame.saved, undefined);
   h.apply(frame, { scope: 'profile' });
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.equal(h.saves(), 0);
   assert.equal(h.frames().at(-1)?.text, t('side.main_action'));
   assert.deepEqual(h.agent.model.current(), original);
@@ -495,7 +494,7 @@ test('the native bridge rejects incomplete model requests and late callbacks aft
   assert.equal(acceptsNativeAction(h.state, { ...apply, snapshotId: 1.5 }), false);
   h.send({ type: 'model-close', snapshotId });
   h.send(apply);
-  await h.state.submitLane.whenIdle();
+  await h.entry.submitLane.whenIdle();
   assert.deepEqual(h.agent.model.current(), original);
   assert.equal(h.frames()[0]?.stage, 'failed');
 });

@@ -29,8 +29,6 @@ import { liveTableOf } from '../src/runtime/state.js';
 import type { LiveSessionEntry } from '../src/runtime/state.js';
 import { sessionWatermark } from '../src/runtime/state.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, PluginConfig } from '../src/types.js';
 import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -324,8 +322,6 @@ function makeHarness(opts: { duplicateRefusing: boolean }): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,

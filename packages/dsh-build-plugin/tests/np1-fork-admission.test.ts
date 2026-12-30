@@ -38,7 +38,6 @@ import type { RuntimeState } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { JsonValue, PluginConfig } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -94,7 +93,7 @@ interface CommandResultPush {
 
 interface Harness {
   state: RuntimeState;
-  coordinator: AgentTransitionCoordinator<unknown, unknown>;
+  coordinator: AgentTransitionCoordinator;
   commandResults: CommandResultPush[];
 }
 
@@ -102,7 +101,7 @@ interface Harness {
  * 生产类（generation 只能由真实 transition 推进 —— 拒绝路径必须零推进）。 */
 function makeHarness(session: ReturnType<typeof sessionOf> | null): Harness {
   const commandResults: CommandResultPush[] = [];
-  const coordinator = new AgentTransitionCoordinator<unknown, unknown>();
+  const coordinator = new AgentTransitionCoordinator();
   const state = {
     disposed: false,
     inputStopped: false,
@@ -115,7 +114,6 @@ function makeHarness(session: ReturnType<typeof sessionOf> | null): Harness {
       },
     },
     tuiReady: true,
-    submitLane: new SubmitLane(),
     transitionCoordinator: coordinator,
     deliveredWindow: null,
     durableTurnLoadWatermark: 0,
@@ -273,7 +271,7 @@ test('N-P1 准入：generation 盖章比对 deliveredWindow —— 缺章容忍�
     null,
   );
 
-  // pre-dispose rollback 语义：coordinator 推进而未发 session_reset ——
+  // 源窗口尚未解绑时回滚：coordinator 推进而未发 session_reset ——
   // Rust 的章停留在旧值，比对基准是 deliveredWindow 而非 coordinator。
   const rolledBack = makeHarness(busySecondTurnSession());
   rolledBack.state.deliveredWindow = { sessionId: String(rolledBack.state.activeSessionId), instance: windowOf(rolledBack.state)!.instance, generation: 1 };
@@ -285,7 +283,7 @@ test('N-P1 准入：generation 盖章比对 deliveredWindow —— 缺章容忍�
       projectionRevision: 4,
     })?.boundary,
     2,
-    'after a pre-dispose rollback the last-sent generation stays the comparison base',
+    'after rollback before the window changed the last-sent generation stays the comparison base',
   );
 });
 
@@ -366,7 +364,7 @@ test('N-P1 合并准入：transitionToFork 直接使用传入的预准入结果�
   assert.deepEqual(commandResultTexts(harness), ['正在切换到子会话…'], 'only the freeze toast — no admission rejection');
   assert.equal(coordinator.inProgress, true, 'the transition is running');
 
-  // agents 服务缺失 → forkChild 相位失败 → pre-dispose rollback 恢复输入。
+  // agents 缺失，准备分支时回滚并恢复输入。
   await pending;
   assert.equal(coordinator.inProgress, false);
   assert.equal(state.inputStopped, false, 'rolled back to a usable input');

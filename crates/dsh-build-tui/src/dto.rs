@@ -144,7 +144,7 @@ pub mod kind {
     /// The boundary is the inclusive source sequence of that `turn/end`.
     /// Rust returns the selected boundary via `rewind-apply` for TypeScript
     /// to validate against the current session. The separate Timeline `f`
-    /// shortcut uses `pply` and requires a successful turn.
+    /// shortcut additionally requires a saved reply and excludes crash repair.
     pub const REWIND_PICKER: &str = "rewind_picker";
     /// Control-only kind: open the `/jump` turn-navigation
     /// overlay. Payload `{ target?: number }` — the pre-highlighted turn from
@@ -263,6 +263,7 @@ pub mod kind {
     /// Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
     /// draftPrefill?: string }` — presentation identity only.
     pub const SESSION_RESET: &str = "session_reset";
+    pub const SESSION_RELEASED: &str = "session_released";
     /// Control-only kind (never a durable log entry): an Ask-User-Question is
     /// pending (the `ctx.userQuestions` provider bridge). Payload:
     /// `{ requestId, questions: [{ id, question, detail?, header?,
@@ -725,12 +726,8 @@ pub struct TuiAction {
     /// Action-specific scope. `config-save` identifies the configuration panel.
     /// `submit` uses `queue` or `steer` to identify the submission intent.
     pub scope: Option<String>,
-    /// Inclusive source sequence of a `turn/end` for `pply` and
-    /// `rewind-apply`. `Some(n)` includes the event at sequence `n`.
-    /// For `pply`, `None` uses the latest `turn/end`, as `/fork` does.
-    /// A rewind selection always supplies a boundary. The picker includes
-    /// aborted and failed turns as well as successful ones.
-    /// Only Timeline `f` restricts selection to successful turns.
+    /// Both `fork-apply` and `rewind-apply` require the selected `turn/end`
+    /// sequence. `/fork` selects its own cut in the command handler.
     pub boundary: Option<u32>,
     /// Encoded images accompanying a composer submission.
     pub images: Option<Vec<SubmitImage>>,
@@ -771,7 +768,7 @@ pub struct TuiAction {
     /// differs. `resume-search` — echoes the `resume_picker` payload
     /// revision the picker currently holds (host drops stale revisions).
     pub revision: Option<u32>,
-    /// `pply` / `rewind-apply` (外部) — 构造点
+    /// `fork-apply` / `rewind-apply` (外部) — 构造点
     /// 盖上的 surface generation（模型从 `session_reset` 载荷学到的最后一个
     /// generation；从未收到时为 `None`）。TS admission（`admitForkBoundary`
     /// `admitBranchIdentity`）按合同「确认 action 必须重新验证 exact
@@ -780,7 +777,7 @@ pub struct TuiAction {
     /// 可见拒绝，不依赖宿主创建分支时兜底。
     #[serde(rename = "generation")]
     pub generation: Option<i64>,
-    /// `pply` / `rewind-apply` — the durable Session Log sequence at
+    /// `fork-apply` / `rewind-apply` — the durable Session Log sequence at
     /// which Rust constructed the branch action. This is the authoritative
     /// projection cut checked by TS admission; it is intentionally distinct
     /// from picker/settings/search revisions.
@@ -2483,10 +2480,8 @@ impl TuiAction {
         }
     }
 
-    /// Timeline `f` selects a successful turn’s inclusive `turn/end` seq.
-    /// Without a selection, TypeScript uses the last ended turn and owns
-    /// both the host fork and the in-process transition.
-    pub fn fork_apply(boundary: Option<u32>) -> Self {
+    /// The timeline always selects a specific inclusive `turn/end` sequence.
+    pub fn fork_apply(boundary: u32) -> Self {
         Self {
             r#type: "fork-apply".into(),
             text: None,
@@ -2502,8 +2497,8 @@ impl TuiAction {
             from_seq: None,
             preset: None,
             items: None,
-            scope: None,
-            boundary,
+            scope: Some("timeline".into()),
+            boundary: Some(boundary),
             images: None,
             files: None,
             submission_id: None,

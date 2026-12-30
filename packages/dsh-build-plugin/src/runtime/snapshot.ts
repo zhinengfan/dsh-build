@@ -57,7 +57,7 @@ import type { GoalStatus, PlanStatus } from './plan-goal.js';
 /** （切片份额）：其他活会话的实时状态（呈现 DTO —— 会话 id +
  * 状态布尔，零服务对象）。取数走唯一计算（session-startup
  * `liveSessionsStatusOf`：running = 宿主 `workspace/session-activity` 瀑布
- * 非空、waiting = 按会话待确认表非空），与 resume picker 载荷的
+ * 非空、waiting = 会话或侧聊有待处理项），与 resume picker 载荷的
  * `running`/`waiting` 字段同源（N 单一合同约束：一个计算、两个消费者，
  * 不建第二状态通道）。必须用 type alias（同 values 形状的
  * JsonValue 隐式索引签名约束）。 */
@@ -73,6 +73,7 @@ export type OtherSessionStatusSnapshot = {
 export type StatusSnapshotValues = NotificationStatus & Partial<import('./account-balance.js').BalanceDisplay> & {
   /** 界面 locale（language 设置的解析结果；TS 单一事实源，Rust 只消费）。 */
   locale?: 'zh' | 'en';
+  forkAllowed?: boolean;
   workdir?: string;
   gitBranch?: string;
   worktree?: string;
@@ -185,6 +186,7 @@ export interface GitInfoCacheLike {
 export interface RuntimeSnapshotDeps {
   /** 当前会话（enterChat 后非空）。 */
   session: () => SessionLike | null;
+  forkAllowed?: () => boolean;
   /** 当前（live）模型选择。 */
   currentSelection: () => ModelSelection | null;
   /** live 生效权限（preset 名 + 解析后的 sandbox； 起 sandbox/name
@@ -454,6 +456,7 @@ export class RuntimeSnapshotBuilder {
     const seq = ++this.refreshSeq;
     try {
       const values = await this.buildValues();
+      if (this.deps.forkAllowed) values.forkAllowed = this.deps.forkAllowed();
       // await 后、推送前复核所有权 —— buildValues 经 git
       // 缓存异步（不在一个事件循环内），dispose（重绑/卸载）落在此窗口
       // 时，旧 builder 不得再向 Rust 推送（dispose 后严格零推送）。同一窗口

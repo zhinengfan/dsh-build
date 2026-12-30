@@ -4,6 +4,7 @@ import { isBuiltInPreset, presetDisplayText } from '@deepseek-ai/dsh-agent-prese
 import { t } from '../i18n.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { liveBlank } from './resume-summary.js';
+import { inspectLeave } from './leave.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import type { JsonValue, TuiAction } from '../types.js';
 import { pushControlNew } from './session-startup.js';
@@ -159,7 +160,7 @@ export function applyAgentPreset(
   const presets = ctx.get('agentPresets');
   const live = () => state.deliveredWindow === window && deliveryAllowed(state, token);
   if (action.scope !== 'session' && action.scope !== 'session-and-default' && action.scope !== 'default') return;
-  if (agent === undefined || !live()
+  if (!token.entry || agent === undefined || !live()
     || window?.sessionId !== agent.id || action.sessionId !== window.sessionId
     || action.generation !== window.generation) return;
   const defaultResult = (message: string, saved: boolean): void => {
@@ -179,7 +180,7 @@ export function applyAgentPreset(
   // accepts text and image prompts. Keep the guard inside the lane as the
   // first prompt may already have been handed to the host while we waited.
   let feedback = '';
-  state.submitLane.enqueue(live, async () => {
+  token.entry.submitLane.enqueue(live, async () => {
     const rows = await presets.list();
     if (!live()) return;
     const row = rows.find(candidate => candidate.id === action.preset);
@@ -188,6 +189,8 @@ export function applyAgentPreset(
     const name = presetDisplayText(row, t).name;
     if (action.scope !== 'default') {
       if (started(ctx, agent)) throw new Error(t('preset.started'));
+      const decision = inspectLeave(ctx, state, 'preset', agent.id, action.values);
+      if (decision.kind === 'block') throw new Error(decision.hint);
       await presets.select(agent, row.id);
       feedback = t('preset.switched', { name });
       void pushAgentPreset(ctx, state, agent);

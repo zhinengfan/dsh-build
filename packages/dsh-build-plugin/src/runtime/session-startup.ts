@@ -5,11 +5,10 @@ import { catalogOf } from './session-catalog.js';
 import { composePreset } from './agent-preset.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { switchIntoSession } from './session-transition.js';
-import type { PendingFork } from './agent-transition.js';
 import { randomUUID } from 'node:crypto';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import { SessionId, type Session, type SessionSeq } from '@deepseek-ai/dsh-session';
-import type {} from '@deepseek-ai/dsh-workspace';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { directWorkspace, SessionCreationError, sessionWasStored, WorkspaceHost } from './workspace.js';
 import { installModelSelection, type AgentHandle, type AgentRegistry, type ModelSelection } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { liveSettingsOf } from '../config/user-settings.js';
@@ -89,15 +88,13 @@ class DraftChanged extends Error {}
 
 /** The registry owns the write lease and unwinds an unpublished Agent on failure. */
 async function restoreCleanDraft(
-  ctx: Context, config: PluginConfig, cwd: string, id: string, signal: AbortSignal,
+  ctx: Context, config: PluginConfig, cwd: string, id: string, bindingCurrent: () => boolean, signal: AbortSignal,
 ): Promise<AgentHandle | undefined> {
   const sessionId = SessionId(id);
   const agents = ctx.get('agents');
   const sessions = ctx.get('sessions');
-  const registry = ctx.get('workspaceRegistry');
-  if (!agents || !sessions || !registry || sessions.get(sessionId)
-    || archivedSessionIdsOf(ctx)?.has(id) !== false) return;
-  const workspace = registry.resolveBySession(sessionId)?.id;
+  if (!agents || !sessions || sessions.get(sessionId)
+    || archivedSessionIdsOf(ctx)?.has(id) !== false || !bindingCurrent()) return;
   const preset = agentSetup(ctx, 'resume');
   try {
     return await agents.resume({
@@ -120,7 +117,7 @@ async function restoreCleanDraft(
               || sessions.get(sessionId) !== session || session.seq !== events.length
               || header.cwd !== cwd || header.origin !== undefined
               || archivedSessionIdsOf(ctx)?.has(id) !== false
-              || registry.resolveBySession(sessionId)?.id !== workspace
+              || !bindingCurrent()
               || liveBlank(ctx, session) !== true || boundary.openTurnStartSeq !== null
               || boundary.lastTurn !== 0 || boundary.lastStepBoundary !== null
               || agent.inbox.nextStep.length || agent.inbox.nextTurn.length) throw new DraftChanged();
@@ -146,14 +143,22 @@ export async function claimOrCreateAgent(
   cwd: string,
   mode: SessionStartupSetting,
 ): Promise<AgentHandle> {
+  const workspaceId = config.workspaceId;
+  const workspace = new WorkspaceHost(ctx, state, {
+    create: main => createOrResumeAgent(ctx, config, logger, undefined, main),
+  });
+  if (workspaceId !== undefined) cwd = workspace.mainDirectory(workspaceId);
   if (mode === 'claim') {
     const controller = state.claimController = new AbortController();
     const { signal } = controller;
     try {
-      const candidates = await gatherClaimCandidates(ctx, state, cwd, signal);
+      const candidates = await gatherClaimCandidates(ctx, state, cwd, signal, workspaceId);
       signal.throwIfAborted();
-      const outcome = await claimDraft(candidates, async ({ sessionId, stillCurrent }) => {
-        if (await stillCurrent()) return restoreCleanDraft(ctx, config, cwd, sessionId, signal);
+      const outcome = await claimDraft(candidates, async ({ sessionId, stillCurrent, workspace: original }) => {
+        if (!await stillCurrent()) return;
+        const bindingCurrent = () => directWorkspace(ctx, SessionId(sessionId))?.id === original
+          && (workspaceId === undefined || workspace.mainDirectory(workspaceId) === cwd);
+        return restoreCleanDraft(ctx, config, cwd, sessionId, bindingCurrent, signal);
       }, signal);
       if (outcome.status === 'claimed') {
         logger.info(`[dsh-build-tui] claimed draft ${outcome.sessionId}`);
@@ -168,7 +173,9 @@ export async function claimOrCreateAgent(
     }
   }
   logger.info(`[dsh-build-tui] sessionStartup=${mode} — creating a fresh session`);
-  return createOrResumeAgent(ctx, config, logger, undefined);
+  return workspaceId === undefined
+    ? createOrResumeAgent(ctx, config, logger, undefined, cwd)
+    : workspace.createIn(workspaceId);
 }
 
 export async function gatherClaimCandidates(
@@ -176,6 +183,7 @@ export async function gatherClaimCandidates(
   state: RuntimeState,
   cwd: string,
   signal?: AbortSignal,
+  workspaceId?: string,
 ) {
   const archivedSessionIds = archivedSessionIdsOf(ctx);
   try {
@@ -196,7 +204,14 @@ export async function gatherClaimCandidates(
     await catalog.flush();
     return claimCandidates(gathered.sessions, cwd).flatMap(row => {
       const record = eligible.get(row.sessionId);
-      return record ? [{ ...row, stillCurrent: () => catalog.stillCurrent(row.sessionId, record, opened) }] : [];
+      if (!record) return [];
+      try {
+        const workspace = directWorkspace(ctx, SessionId(row.sessionId))?.id;
+        if (workspaceId !== undefined && workspaceId !== workspace) return [];
+        return [{ ...row, workspace, stillCurrent: () => catalog.stillCurrent(row.sessionId, record, opened) }];
+      } catch {
+        return []; // Unknown ownership is not evidence of an unbound session.
+      }
     });
   } catch {
     signal?.throwIfAborted();
@@ -292,29 +307,6 @@ export async function resolveSessionLineage(
   }
 }
 
-/**
- * the `session_reset` control event. Emitted BEFORE the child's initial
- * events when `tuiAlreadyStarted=true` (in-process fork/rewind rebind). Rust
- * clears ALL session-derived state (presentation nodes, live viewport, tools,
- * approval/question, shell handshake, pickers, status snapshot, watermark)
- * while preserving process/UI preferences (screen mode, display/status config,
- * visibility, command registry, multiline, image limits). Replay rebuilds
- * the input history from the target session's log.
- *
- * The new session's initial events ride the SAME `pushEvents` batch after this
- * control (ingress drains control tier first), so the presentation model is
- * rebuilt from the child's prefix in one drain cycle.
- *
- * Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
- * draftPrefill?: string }` — presentation identity only.
- * `sessionSwitch: true` marks the resume-existing switch: Rust swaps
- * the composer draft with its per-session stash (auto-stash at resume-apply,
- * restored on switch-back). Fork/rewind rebinds omit the flag — the draft
- * deliberately survives them. `draftPrefill` rides the fork
- * rebind: Rust writes it into the composer as a real, editable, UNSENT draft
- * from `/fork <directive>` only if the draft is empty.
- */
-
 export function bootstrapSeedSelection(
   defaultModel: { currentSelection(): { provider: string; model: string; reasoningEffort?: string } } | undefined,
   config: { provider?: string; model?: string },
@@ -331,7 +323,7 @@ export function bootstrapSeedSelection(
   };
 }
 
-function agentSetup(ctx: Context, mode: 'new' | 'resume') {
+export function agentSetup(ctx: Context, mode: 'new' | 'resume') {
   const preset = composePreset(ctx, mode);
   return {
     id: preset.id,
@@ -340,51 +332,6 @@ function agentSetup(ctx: Context, mode: 'new' | 'resume') {
       return preset.setup(...args);
     },
   };
-}
-
-/** The data service writes the seed once. The caller owns it until createFromData,
- * which closes it on failure or when the returned handle is disposed. */
-export async function prepareAgentFork(
-  ctx: Context, config: PluginConfig, source: Session, at: SessionSeq, origin?: 'side',
-): Promise<PendingFork<AgentHandle>> {
-  const agents = ctx.get('agents');
-  if (!agents) throw new Error('agents service unavailable');
-  const agentPreset = ctx.get('agentPresets')?.presetForSession(source) ?? source.header.agentPreset;
-  const options = {
-    agentOptions: bootstrapSeedSelection(ctx.get('agentDefaultModel'), config),
-    setup: agentSetup(ctx, 'resume').setup,
-  };
-  const id = SessionId(`session-${randomUUID()}`);
-  const data = await source.readonlyView().fork(id, {
-    at,
-    meta: {
-      ...(origin === 'side' ? { origin, parentSession: source.id } : {}),
-      ...(agentPreset === undefined ? {} : { agentPreset }),
-    },
-  });
-  return { id, close: () => data.close(), create: () => agents.createFromData(data, options) };
-}
-
-export async function attachForkWorkspace(ctx: Context, source: Session, child: Session): Promise<void> {
-  const registry = ctx.get('workspaceRegistry');
-  if (!registry) {
-    if (child.header.origin === 'side') throw new Error(t('side.unavailable'));
-    return;
-  }
-  let workspace = registry.resolveBySession(source.id);
-  if (!workspace && source.header.parentSession) {
-    const query = ctx.get('sessionQuery');
-    if (!query) {
-      if (child.header.origin === 'side') throw new Error(t('side.unavailable'));
-      return;
-    }
-    const lineage = await query.traceSession(source.id);
-    for (const ancestor of lineage.ancestors) {
-      workspace = registry.resolveBySession(ancestor.header.id);
-      if (workspace) break;
-    }
-  }
-  if (workspace && !workspace.sessionIds.includes(child.id)) await workspace.attachSession(child.id);
 }
 
 export async function createOrResumeAgent(
@@ -405,16 +352,26 @@ export async function createOrResumeAgent(
       agentOptions,
       setup: agentSetup(ctx, 'resume').setup,
     });
+    if (handle.agent.session.id !== resumeSessionId || handle.agent.session.header.id !== resumeSessionId) {
+      await handle.dispose();
+      throw new Error(`Unexpected session returned for ${resumeSessionId}`);
+    }
     logger.info(`[dsh-build-tui] resumed session ${resumeSessionId}`);
     return handle;
   }
   const preset = agentSetup(ctx, 'new');
-  return agents.create({
-    sessionId: SessionId(`session-${randomUUID()}`),
-    meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
-    agentOptions,
-    setup: preset.setup,
-  });
+  const sessionId = SessionId(`session-${randomUUID()}`);
+  try {
+    return await agents.create({
+      sessionId,
+      meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
+      agentOptions,
+      setup: preset.setup,
+    });
+  } catch (error) {
+    if (await sessionWasStored(ctx, sessionId)) throw new SessionCreationError(ctx, sessionId, error);
+    throw error;
+  }
 }
 
 /**
@@ -445,10 +402,12 @@ export function chatStartEvent(
   replayThroughSeq?: number,
   generation?: number,
   instance?: string,
+  forkAllowed?: boolean,
 ): PresentationEvent & { payload: Record<string, JsonValue> } {
   const payload: Record<string, JsonValue> = { sessionId: agentId };
   if (generation !== undefined) payload.generation = generation;
   if (instance !== undefined) payload.instance = instance;
+  if (forkAllowed !== undefined) payload.forkAllowed = forkAllowed;
   if (cwd) payload.cwd = cwd;
   // 会话标题（退出摘要面；TS 折自 Session Log 的
   // `session/title`，仅呈现，缺失缺省）。
@@ -494,20 +453,17 @@ export function chatStartEvent(
   };
 }
 
-/**
- * 启动模式 → `chat_start.startupScreenMode` 折算。
- * `fullscreen`/`minimal` 原样携带；`remember` 取本进程最后一次显式切换，
- * 无记录 = 省略字段（Rust 保持 fullscreen 出厂默认）。
- */
-
+/** A session switch restores the target's own draft. A fork directive is
+ * an editable, unsent prefill delivered with the child's replay only. */
 export function sessionResetEvent(
   sessionId: string,
   generation?: number,
-  options?: { sessionSwitch?: boolean; draftPrefill?: string; awaitResumeCommit?: boolean; instance?: string },
+  options?: { sessionSwitch?: boolean; draftPrefill?: string; awaitResumeCommit?: boolean; instance?: string; liveInstances?: string[] },
 ): PresentationEvent {
   const payload: Record<string, JsonValue> = { sessionId };
   if (generation !== undefined) payload.generation = generation;
   if (options?.instance !== undefined) payload.instance = options.instance;
+  if (options?.liveInstances) payload.liveInstances = options.liveInstances;
   if (options?.sessionSwitch === true) payload.sessionSwitch = true;
   if (options?.awaitResumeCommit === true) payload.awaitResumeCommit = true;
   if (options?.draftPrefill !== undefined && options.draftPrefill.length > 0) {

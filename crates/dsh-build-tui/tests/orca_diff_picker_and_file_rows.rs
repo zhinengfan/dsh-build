@@ -306,7 +306,7 @@ fn tail_with_changes(
         "assistant_message",
         json!({"content":"done"}),
     ));
-    let mut end = json!({"turn":1,"boundary":"end","reason":{"kind":"completed"}});
+    let mut end = json!({"turn":1,"boundary":"end","reason":{"kind":"completed"},"hasFinalAssistantText":true});
     if delivery {
         end["deliverables"] = json!([{"path":"raw/a.rs","description":"Label"}]);
     } else {
@@ -500,6 +500,11 @@ fn minimal_delivery_tree_uses_the_same_print_once_block_live_and_after_replay() 
 fn orca_keys_preserve_preview_and_fork() {
     for delivery in [false, true] {
         let mut m = tail(true, delivery);
+        control(
+            &mut m,
+            "status_snapshot",
+            json!({"revision":1, "values":{"forkAllowed":true}}),
+        );
         file(&press(&mut m, Enter), "raw/a.rs", "diff", None);
         file(&press(&mut m, Char('o')), "raw/a.rs", "open", None);
         assert!(press(&mut m, Right).is_empty());

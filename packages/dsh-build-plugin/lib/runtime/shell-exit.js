@@ -1,6 +1,7 @@
 import { pluginRecordOf } from '@deepseek-ai/dsh-session-store';
 import { isSettledShellCarrierMessage } from '../shell.js';
 import { SHELL_EXIT_RECORD } from '../types.js';
+import { foldDelivery } from './delivery.js';
 export function hasShellRecord(events) {
     return events.some(({ type, data }) => type === 'agent/inbox/spliced'
         && data !== null && typeof data === 'object' && 'inserted' in data
@@ -13,5 +14,28 @@ export function pendingShellCheckpoint(events, inheritedEventCount) {
         if (record?.type === SHELL_EXIT_RECORD)
             return record;
     }
+}
+/** A recorded execution is history. Only this session's carrier and Inbox
+ * can prove delivery. A legacy checkpoint is never an instruction to send. */
+export function shellDeliveries(events, inherited, inbox) {
+    const statuses = new Map();
+    const checkpoint = pendingShellCheckpoint(events, inherited)?.data;
+    if (Array.isArray(checkpoint)) {
+        for (const id of checkpoint)
+            if (typeof id === 'string' && id)
+                statuses.set(id, 'unknown');
+    }
+    const { results } = foldDelivery(events, (item, _event, index) => index >= inherited && isSettledShellCarrierMessage(item));
+    for (const [id, status] of results) {
+        statuses.set(id, status === 'queued' ? 'unknown' : status === 'withdrawn' ? 'withdrawn' : 'claimed');
+    }
+    if (statuses.size) {
+        for (const message of [...inbox.nextStep, ...inbox.nextTurn]) {
+            if (isSettledShellCarrierMessage(message) && statuses.has(message.id) && statuses.get(message.id) !== 'withdrawn') {
+                statuses.set(message.id, 'queued');
+            }
+        }
+    }
+    return statuses;
 }
 //# sourceMappingURL=shell-exit.js.map

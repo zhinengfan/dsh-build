@@ -23,19 +23,20 @@ type PickerApply = Extract<TuiAction, { type: 'model-apply' }>;
 /** A newer intent supersedes a read even when the model changed away and back. */
 function selectionIntent(state: RuntimeState) {
   const owner = deliveryToken(state);
-  const entry = owner.entry;
-  if (!entry) return;
-  const agent = entry.handle.agent;
+  const expectedEntry = owner.entry;
+  if (!expectedEntry) return;
+  const agent = expectedEntry.handle.agent;
   const previous = agent.model.current();
-  const intent = ++entry.modelSelectionIntent;
-  const current = () => deliveryAllowed(state, owner) && entry.modelSelectionIntent === intent
+  const intent = ++expectedEntry.modelSelectionIntent;
+  const modelSelectionIntentHeld = () => expectedEntry.modelSelectionIntent === intent;
+  const current = () => deliveryAllowed(state, owner) && modelSelectionIntentHeld()
     && sameModelSelection(previous, agent.model.current());
-  return { owner, entry, agent, previous, intent, current };
+  return { owner, entry: expectedEntry, agent, previous, intent, current };
 }
 
 type Intent = NonNullable<ReturnType<typeof selectionIntent>>;
 
-function queuedImages(state: RuntimeState, { agent }: Intent): string[] {
+function queuedImages({ entry, agent }: Intent): string[] {
   const ids = new Set<string>();
   const inbox = agent.inbox;
   if (inbox) {
@@ -43,7 +44,7 @@ function queuedImages(state: RuntimeState, { agent }: Intent): string[] {
       if (isUserQueueRow(message) && messageTextParts(message).images) ids.add(messageId(message) ?? '?');
     }
   }
-  for (const item of state.submitLane.snapshot()) if (item.hasImages) ids.add(item.id);
+  for (const item of entry.submitLane.snapshot()) if (item.hasImages) ids.add(item.id);
   return [...ids];
 }
 
@@ -119,7 +120,7 @@ export function applyModelSelection(
     fail(t('model.expired'), 'warning');
     return false;
   };
-  state.submitLane.enqueue(
+  entry.submitLane.enqueue(
     current,
     async () => {
       if (!valid()) return;
@@ -143,7 +144,7 @@ export function applyModelSelection(
           return fail(t('model.effort_removed'));
         }
         if (info.capability !== 'supported' && (previous?.provider !== provider || previous.model !== model)) {
-          const queued = queuedImages(state, action);
+          const queued = queuedImages(action);
           if (queued.length || drafts.length) {
             pushModelPickerResult(state, { stage: 'image', requestId, provider, model, capability: info.capability, drafts, queued });
             return;

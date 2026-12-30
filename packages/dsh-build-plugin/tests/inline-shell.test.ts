@@ -4,7 +4,7 @@ import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import { testSession } from './helpers/session.js';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
-import { hasShellRecord, pendingShellCheckpoint } from '../src/runtime/shell-exit.js';
+import { hasShellRecord, pendingShellCheckpoint, shellDeliveries } from '../src/runtime/shell-exit.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ShellExecRequest, ShellExecSpec, ShellRunResult } from '@deepseek-ai/dsh-shell';
 import {
@@ -222,7 +222,9 @@ for (const duringTeardown of [false, true]) {
     await stopped;
     assert.equal(drained, duringTeardown);
     assert.deepEqual(h.specs, []);
-    assert.deepEqual(h.records().map((record) => record.state), ['running', 'cancelled']);
+    assert.deepEqual(h.records().map((record) => record.state), duringTeardown ? ['running'] : ['running', 'cancelled']);
+    assert.equal(h.injected.length, 1);
+    assert.partialDeepStrictEqual(h.injected[0], { meta: { 'dsh-build/shell': { state: 'cancelled' } } });
   });
 }
 
@@ -251,6 +253,36 @@ test('an old checkpoint protects a Shell draft without authorizing a new deliver
   const history = session.snapshotEvents();
   assert.equal(hasShellRecord(history), true);
   assert.deepEqual(pendingShellCheckpoint(history, 0)?.data, [message.id]);
+  assert.deepEqual([...shellDeliveries(history, 0, { nextTurn: [], nextStep: [] })], [[message.id, 'withdrawn']]);
   assert.equal(pendingShellCheckpoint(history, history.length), undefined);
   assert.equal(session.seq, history.length);
+});
+
+test('reopening reads the original shell message and never replays the command or checkpoint', async t => {
+  const h = makeHarness();
+  await h.run('once');
+  const message = h.injected[0]!;
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const session = await testSession(ctx, 'shell-reopen');
+  const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[] };
+  const read = (inherited = 0) => shellDeliveries(session.snapshotEvents(), inherited, inbox);
+  appendPluginRecord(session, 'plugin:dsh-build/pending-shell', ['legacy', message.id]);
+  assert.equal(read().get('legacy'), 'unknown');
+  assert.equal(read().get(message.id), 'unknown');
+  session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [message] });
+  inbox.nextStep.push(message);
+  assert.equal(read().get(message.id), 'queued');
+  inbox.nextStep.pop();
+  session.append('agent/inbox/spliced', { target: 'next-step', start: 0, removedCount: 1, inserted: [] });
+  assert.equal(read().get(message.id), 'claimed');
+  session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [message] });
+  inbox.nextTurn.push(message);
+  assert.equal(read().get(message.id), 'queued');
+  inbox.nextTurn.pop();
+  session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' });
+  assert.equal(read().get(message.id), 'withdrawn');
+  assert.equal(read(session.snapshotEvents().length).size, 0);
+  assert.equal(h.specs.length, 1);
+  assert.equal(h.injected.length, 1);
 });

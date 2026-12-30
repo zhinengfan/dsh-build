@@ -88,7 +88,10 @@ impl TimelineModel {
             draft.attachments == attachments
                 && !matches!(
                     draft.phase,
-                    Delivery::Unknown | Delivery::Shell | Delivery::QueueEdit { .. }
+                    Delivery::Unknown
+                        | Delivery::Detached
+                        | Delivery::Shell
+                        | Delivery::QueueEdit { .. }
                 )
                 && self.restore_owner_is_current(
                     draft.session_id.as_deref(),

@@ -38,8 +38,6 @@ import {
 } from '../src/runtime/session-startup.js';
 import { advanceSessionWatermark, clearSessionWatermark, sessionWatermark } from '../src/runtime/state.js';
 import { pushCommandResult } from '../src/lifecycle.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { withSessionAddress, RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { NativeBinding, PresentationEvent } from '../src/types.js';
 import type { RuntimeState } from '../src/index.js';
@@ -166,8 +164,6 @@ function controlHarness(options?: { sessionId?: string }): {
     modelCatalogRevision: 0,
     permissionCatalogRevision: 0,
     transitionCoordinator: new AgentTransitionCoordinator(),
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     thinkingCollapsed: true,
     restartBusy: false,
@@ -382,8 +378,6 @@ function makeE2eHarness(agent: FakeAgent): E2eHarness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;

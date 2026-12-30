@@ -17,6 +17,11 @@ export interface SelectedFile {
     path: string;
     order: number;
 }
+export declare function currentCommand(session: Session): {
+    session: Session;
+    submissionId?: string;
+    drafts?: ExitDrafts & ModelDrafts;
+} | undefined;
 export declare function commandExitDrafts(session: Session): (ExitDrafts & ModelDrafts) | undefined;
 export declare function withCommandSubmission<T>(session: Session, submissionId: string | undefined, execute: () => Promise<T>, drafts?: ExitDrafts & ModelDrafts): Promise<T>;
 export declare class CommandFileReceipts {

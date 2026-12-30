@@ -10,6 +10,7 @@ import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
 import { bindHostShutdown } from './runtime/teardown.js';
+import { bindSessionRelease } from './runtime/session-release.js';
 
 /**
  * dsh-build — Cordis bundle entry (composition root).
@@ -39,9 +40,7 @@ import { SideChats } from './runtime/side-chat.js';
 import { UserTerminalBridge } from './runtime/user-terminal.js';
 import { bindPresentSetting } from './runtime/deliverables.js';
 import { pushControlNew } from './runtime/session-startup.js';
-import { SubmitLane } from './runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from './runtime/agent-transition.js';
-import { SubmissionQueueProjection } from './runtime/submission-queue.js';
 import type { PluginConfig, TuiAction } from './types.js';
 import { DisplaySectionSchema, StatusSectionSchema, LanguageSettingSchema, StartupModeSettingSchema, JobOutputThrottleSettingSchema } from './config/schema.js';
 import { ThinkingSetting } from './config/thinking-setting.js';
@@ -152,6 +151,7 @@ export const Config = z.object({
     missingSince: z.number().min(0).max(Number.MAX_SAFE_INTEGER).step(1),
   })).default({}) as Schemastery<SessionListState>).volatile(),
   resumeSessionId: z.string(),
+  workspaceId: z.string().min(1),
   provider: z.string(),
   model: z.string(),
   // Keep transport batching below one visible TUI frame: a fast model still
@@ -275,8 +275,6 @@ function makeWindowState(thinkingSetting: RuntimeState['thinkingSetting']): Runt
     tuiReady: false,
     modelCatalogRevision: 0,
     permissionCatalogRevision: 0,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     session: null,
@@ -355,6 +353,7 @@ export function apply(ctx: Context, config: PluginConfig): void {
   thinkingSetting.setOnChange(() => currentLiveEntryOf(state)?.recomputeConfigs?.());
 
   state.callbacks = composeRuntimeCallbacks(ctx, config, state, logger);
+  bindSessionRelease(ctx, state, logger);
   state.persistenceLookup = () => {
     try {
       return (ctx.get('sessionPersistence') as SessionPersistenceLike | undefined) ?? null;

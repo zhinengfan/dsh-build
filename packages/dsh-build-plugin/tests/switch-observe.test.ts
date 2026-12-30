@@ -11,8 +11,7 @@
  * - teardown 语义不回归：fatal 统一 teardown；进程退出 cancel 全部活会话
  *   句柄并逐会话 flush。
  *
- * 驱动形态：假宿主缝（input-lock.test.ts 同族 harness）—— 时点忙碌切换
- * 仍被守卫拦（resume-guard 六臂不动， 才放开），本片机制经单测缝直达。
+ * 使用可控制的宿主事件和真实切换协调器验证重绑期间的归属。
  */
 import { projectionRead } from './helpers/projections.js';
 import { test } from 'node:test';
@@ -20,7 +19,7 @@ import assert from 'node:assert/strict';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
-import { composeRuntimeCallbacks, switchIntoSession } from '../src/index.js';
+import { composeRuntimeCallbacks, handleAction, switchIntoSession } from '../src/index.js';
 import { enterChat } from '../src/lifecycle.js';
 import { ensureLiveEntry, unbindChatWindow } from '../src/runtime/live-entry.js';
 import { teardown } from '../src/runtime/teardown.js';
@@ -30,8 +29,7 @@ import { liveTableOf, type LiveSessionEntry } from '../src/runtime/state.js';
 import { sessionWatermark } from '../src/runtime/state.js';
 import { setUiLocale } from '../src/i18n.js';
 import { pushModelDetail } from '../src/pickers.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { CLAIM_RECEIPT_MS, SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
+import { CLAIM_RECEIPT_MS } from '../src/runtime/submission-queue.js';
 import { pushQueueSnapshot, sendNowQueueItem } from '../src/runtime/queue-actions.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, PluginConfig } from '../src/types.js';
@@ -235,8 +233,6 @@ function makeHarness(): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
@@ -404,13 +400,54 @@ for (const kind of ['user', 'disposed'] as const) {
       h.fire('agent/status', { agent });
       pushQueueSnapshot(h.state);
       assert.deepEqual(queueFrames(h), []);
-      assert.deepEqual(h.state.queueProjection.claimReceipts(), []);
+      assert.deepEqual(windowOf(h.state)!.queueProjection.claimReceipts(), []);
     } finally {
       await done;
     }
     assert.equal(h.busCounts().get('agent/inbox/claimed'), 0);
   });
 }
+
+test('a live switch keeps staged work, edits and receipts on the exact source until it rebinds', async () => {
+  const h = makeHarness();
+  await bindInitial(h);
+  const a = windowOf(h.state)!;
+  const queued = [{ id: 'host-A', content: [{ type: 'text', text: 'first' }] }];
+  Object.assign(a.handle.agent, {
+    inbox: { nextTurn: queued, nextStep: [] },
+    followup: (message: typeof queued[number]) => queued.push(message),
+  });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  a.submitLane.enqueue(() => true, () => gate, e => assert.fail(String(e)));
+  handleAction(h.ctx, h.config, h.state, h.logger, {
+    type: 'submit', text: 'original', submissionId: 'second', attempt: 1,
+  });
+  const pending = a.submitLane.snapshot()[0]!;
+  assert.equal(a.submitLane.editText(pending.id, 'revised'), true);
+  await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-b');
+  const b = windowOf(h.state)!;
+  assert.equal(b.sessionId, 'session-b');
+  assert.deepEqual(queueFrames(h).at(-1), []);
+  assert.equal(b.submitLane.cancel(pending.id), false);
+  h.pushed.length = 0;
+  release();
+  await a.submitLane.whenIdle();
+  assert.deepEqual(queued.map(item => item.content[0]?.text), ['first', 'revised']);
+  assert.deepEqual(h.pushed.filter(e => e.kind === 'submission-receipt' || e.kind === 'submission_queue'), []);
+  assert.equal(a.submissions.deferred.size, 1);
+  queued.shift();
+  await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-a');
+  assert.equal(windowOf(h.state), a);
+  assert.deepEqual(queueFrames(h).at(-1), [pending.id]);
+  const receipts = h.pushed.filter(e => e.kind === 'submission-receipt');
+  assert.equal(receipts.length, 1);
+  assert.partialDeepStrictEqual(receipts[0]!.payload, {
+    submissionId: 'second', instance: a.instance, recipient: a.sessionId, messageId: pending.id, acceptance: 'accepted',
+  });
+  assert.equal(a.submissions.deferred.size, 0);
+  assert.deepEqual(h.disposedHandles, []);
+});
 
 test('queue watch: a claim during source flush cannot appear in the next session', async t => {
   const h = makeHarness();
@@ -453,7 +490,7 @@ test('queue watch: unbind, same-handle rebind and same-id replacement retire old
   h.pushed.length = 0;
   for (const listener of delayed) listener({ agent: handle.agent, message: { id: 'late' } });
   assert.deepEqual(queueFrames(h), [], 'a captured callback cannot regain ownership');
-  assert.deepEqual(h.state.queueProjection.claimReceipts().map(row => row.id), ['same-id']);
+  assert.deepEqual(windowOf(h.state)!.queueProjection.claimReceipts().map(row => row.id), ['same-id']);
   const replacement = h.handleOf(h.makeAgent('recovered', 'session-a'));
   await enterChat(h.ctx, h.config, h.state, h.logger, replacement, true);
   assert.deepEqual(queueFrames(h), [[]]);
@@ -473,7 +510,7 @@ test('queue watch: direct rebind retires the old watch before replay and resets 
   const handle = h.state.handle!;
   claim(h, 'again');
   const binding = enterChat(h.ctx, h.config, h.state, h.logger, handle, true);
-  assert.deepEqual(h.state.queueProjection.claimReceipts(), []);
+  assert.deepEqual(windowOf(h.state)!.queueProjection.claimReceipts(), []);
   await binding;
   claim(h, 'again');
   t.mock.timers.tick(200);
@@ -1222,7 +1259,7 @@ test('per-session model ownership: A/B keep their own selections and handles; ch
   // Change B in place. A's ref is not reconfigured.
   const ctxB = llmCtx(h, async (route) => ({ provider: route.provider, model: route.model }));
   applyModelSelection(ctxB, h.state, h.logger, 'provider-b', 'model-z', undefined, h.state.modelCatalogRevision);
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.deepEqual(refB.current, { provider: 'provider-b', model: 'model-z' });
   assert.deepEqual(refA.current, { provider: 'provider-a', model: 'model-x' });
 
@@ -1263,7 +1300,7 @@ test('pending model apply admitted in A is dropped at delivery after switching t
   await flush();
   const before = h.pushed.length;
   release();
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   await flush();
 
   assert.deepEqual(refA.current, { provider: 'provider-a', model: 'model-x' }, 'stale A apply never writes A ref');
