@@ -777,6 +777,7 @@ export function buildDisplayPickerPayload(
  * thinking 默认态是用户级 `/thinking on|off`，不再是本面板字段。 */
 export type SettingsFieldId =
   | 'model'
+  | 'aux-model'
   | 'display'
   | 'status'
   | 'language'

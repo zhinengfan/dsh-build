@@ -9,8 +9,9 @@ import { sameModelSelection } from './state.js';
 export type ModelIssue = 'removed' | 'unauthorized' | 'unavailable' | 'effort';
 export type Capability = 'supported' | 'unsupported' | 'unknown';
 export type Effort = { id: string; name: string; description?: string };
-export type RouteInfo = { capability: Capability; efforts: Effort[]; issue?: ModelIssue };
-type ProviderModels = { provider: string; models: readonly LlmModelInfo[]; issue?: ModelIssue };
+export type RouteInfo = { capability: Capability; efforts: Effort[]; defaultEffort?: string; issue?: ModelIssue };
+type ProviderModels = { provider: string; models: readonly LlmModelInfo[]; issue?: ModelIssue;
+  listed: readonly { id: string }[] | null };
 
 export function modelIssue(error: unknown): ModelIssue {
   const facts = error instanceof LlmError ? error.failure : error;
@@ -52,6 +53,7 @@ export async function resolveRouteInfo(
       capability: modes === undefined ? 'unknown' : modes.includes('image') ? 'supported' : 'unsupported',
       efforts: (info.reasoning?.efforts ?? []).map(({ id, name, description }) =>
         ({ id, name: name || id, ...(description === undefined ? {} : { description }) })),
+      ...(info.reasoning?.defaultEffort !== undefined && { defaultEffort: info.reasoning.defaultEffort }),
     };
   } catch (error) {
     return failed(modelIssue(error));
@@ -68,7 +70,7 @@ async function credentialMissing(ctx: Context, provider: string, route: LlmConfi
   const settings = ctx.get('settings');
   const credentials = ctx.get('credentials');
   if (empty && provider === 'deepseek-official' && settings && credentials) {
-    const { ref } = readOfficialKeyRef(settings, DEEPSEEK_OFFICIAL_NS);
+    const { ref } = readOfficialKeyRef({ describe: () => settings.describe({ redactSecrets: true }) }, DEEPSEEK_OFFICIAL_NS);
     if (ref) return !(await credentials.describe(credentialRef(ref))).configured;
   }
   if (!route || (!empty && !route.nativeAuth)) return false;
@@ -99,17 +101,21 @@ export function modelDirectory(ctx: Context) {
 type Provider = ReturnType<typeof modelDirectory>[number];
 
 export async function listProviderModels(ctx: Context, { id: provider, route }: Provider): Promise<ProviderModels> {
+  // Automatic follows listModels, including a successful empty list. Auth diagnostics
+  // can restrict the picker without changing what the host saw in that directory.
+  let listed: ProviderModels['listed'] = null;
   try {
     const llm = ctx.get('llm');
-    if (!llm) return { provider, models: [], issue: 'unavailable' };
+    if (!llm) return { provider, models: [], listed, issue: 'unavailable' };
     const models = await llm.listModels(provider);
+    listed = models;
     if (await credentialMissing(ctx, provider, route, models.length === 0)) {
-      return { provider, models: [], issue: 'unauthorized' };
+      return { provider, models: [], listed, issue: 'unauthorized' };
     }
-    if (models.length === 0 && route?.error) return { provider, models, issue: 'unavailable' };
-    return { provider, models };
+    if (models.length === 0 && route?.error) return { provider, models, listed, issue: 'unavailable' };
+    return { provider, models, listed };
   } catch (error) {
-    return { provider, models: [], issue: modelIssue(error) };
+    return { provider, models: [], listed, issue: modelIssue(error) };
   }
 }
 
@@ -143,14 +149,14 @@ export async function readSelectableRoute(ctx: Context, provider: string, model:
 }
 
 async function loadProvider(ctx: Context, entry: Provider, signal: AbortSignal) {
-  if (signal.aborted) return { provider: entry.id, models: [], issue: undefined };
-  const { provider, models, issue } = await listProviderModels(ctx, entry);
-  if (signal.aborted) return { provider, issue, models: [] };
+  signal.throwIfAborted();
+  const { provider, models, issue, listed } = await listProviderModels(ctx, entry);
+  signal.throwIfAborted();
   const rows = await Promise.all(models.map(async ({ id, name, description }) => ({
     provider, id, name, ...(description === undefined ? {} : { description }),
     ...await resolveRouteInfo(ctx, provider, id, signal),
   })));
-  return { provider, issue, models: rows };
+  return { provider, issue, listed, models: rows };
 }
 
 /** A provider notification replaces only that provider's work. Concurrent changes to other
@@ -170,7 +176,7 @@ export class ModelCatalog {
         // A listing may synchronously notify its observers. Install the whole frame before loading it.
         const work = Promise.resolve().then(() => loadProvider(ctx, entry, controller.signal));
         const result = waitForModelRead(work, controller.signal)
-          .catch(error => ({ provider: entry.id, issue: modelIssue(error), models: [] }));
+          .catch(error => ({ provider: entry.id, issue: modelIssue(error), listed: null, models: [] }));
         next.set(entry.id, { controller, result });
       }
     }

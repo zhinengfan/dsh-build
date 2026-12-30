@@ -566,6 +566,10 @@ impl TimelineModel {
                 self.dirty = true;
                 true
             }
+            None if ev.kind == kind::AUXILIARY_PICKER => {
+                self.update_auxiliary(&ev.payload);
+                true
+            }
             None if ev.kind == kind::MODEL_PICKER => {
                 let payload = &ev.payload;
                 let stage = payload["stage"].as_str();

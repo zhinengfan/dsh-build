@@ -179,12 +179,14 @@ test('resolveStartupSessionAtBoot：user 层来自 resolved 配置，project 层
 
 test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.update(dsh-build, expectedRevision)', async () => {
   const updates: Array<{ ns: string; patch: object; expectedRevision?: number }> = [];
-  // （②）：describe 现读条目 revision 作 expectedRevision 传入
-  // （宿主邀请的守卫面）；条目缺失时 update 不带 expected。
-  let hostRevision = 4;
+  // 每次提交都要拿到对应条目的 revision。
+  let hostRevision: number | undefined = 4;
   const ctx = {
     settings: {
-      describe: () => [{ ns: 'dsh-build', revision: hostRevision }],
+      describe: (options: unknown) => {
+        assert.deepEqual(options, { redactSecrets: true });
+        return hostRevision === undefined ? [] : [{ ns: 'dsh-build', revision: hostRevision }];
+      },
       update: async (ns: string, patch: object, expectedRevision?: number) => {
         updates.push({ ns, patch, expectedRevision });
       },
@@ -223,6 +225,9 @@ test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.updat
     [{ ns: 'dsh-build', patch: { sessionStartup: 'new' }, expectedRevision: 4 }],
     'update() 寻址 dsh-build profile 条目并携带 describe 的 revision（M4-②）',
   );
+  hostRevision = undefined;
+  await assert.rejects(layer.update({ sessionStartup: 'claim' }), /revision is unavailable/);
+  assert.equal(updates.length, 1);
 });
 
 function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn' | 'unknown'

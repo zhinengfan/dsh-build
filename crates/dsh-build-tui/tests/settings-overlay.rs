@@ -89,6 +89,8 @@ fn open_model(payload: serde_json::Value) -> TimelineModel {
 
 #[path = "support/active_tab.rs"]
 mod active_tab;
+#[path = "support/auxiliary.rs"]
+mod auxiliary;
 
 fn assert_user_scope(frame: &ratatui::buffer::Buffer) {
     for label in ["当前会话", "当前项目", "用户默认"] {

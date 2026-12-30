@@ -25,6 +25,7 @@ export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
   'undo',
   'jump',
   'model',
+  'aux-model',
   'preset',
   'effort',
   'settings',
@@ -212,6 +213,7 @@ export interface CommandBridgeOptions {
    * 异步读目录可为 Promise（已有的同步构造方保持兼容——union 类型）。
    */
   modelPickerEvent: () => PresentationEvent | Promise<PresentationEvent | undefined>;
+  openAuxiliary?: () => void;
   /**
    * `/model <name> [effort]` 直切。两词参数的解析在 bridge（本文件
    * execute 拦截臂）。目录成员、精确档位与实际调用配置由动作侧统一校验。结算
@@ -244,13 +246,8 @@ export interface CommandBridgeOptions {
    * ModalSheet / Minimal inline block).
    */
   todoEvent?: () => PresentationEvent;
-  /**
-   * open the Tasks surface (`/tasks`). Minimal has no Ctrl+G —
-   * the slash command is the discoverable entry (Rust renders the read-only
-   * list overlay there; Fullscreen behaves like Ctrl+G).
-   */
+  /** Open the workbench without changing the root's Team selection. */
   tasksEvent?: () => PresentationEvent;
-  enableTeam?: () => Promise<void>;
   /** ask Rust to copy the latest Assistant block.
    * `turn` ≠ undefined copies that completed turn in
    * full (`/copy <N>`); the Rust projection owns the turn text fold. */

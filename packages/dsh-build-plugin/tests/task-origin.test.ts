@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import { PresentationProjector } from '../src/projection.js';
 import { WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
 import { TaskOriginTracker } from '../src/runtime/task-origin.js';
@@ -99,7 +100,6 @@ function harness(initialSessionEvents: readonly unknown[]) {
     jobs: [runningJob('j1')],
     descendants: [] as Array<Record<string, unknown>>,
     listCalls: 0,
-    onChange: undefined as ((id: string) => void) | undefined,
   };
   let jobListener: ((event: unknown) => void) | undefined;
   const jobs = {
@@ -126,10 +126,6 @@ function harness(initialSessionEvents: readonly unknown[]) {
         return state.descendants as never;
       },
       interrupt: () => undefined,
-    },
-    subscribeSubagents: (callback) => {
-      state.onChange = callback;
-      return () => undefined;
     },
     projector: () => new PresentationProjector(),
     push: (event) => pushed.push(event),
@@ -174,7 +170,8 @@ test('bridge: subagent/start refresh before the catalog append is healed by the 
   // The host publishes `subagent/start` BEFORE the parent catalog row is
   // appended. A refresh from that edge alone sees no child (the real bug).
   state.descendants = [];
-  state.onChange?.('child');
+  bridge.noteEdge({ id: SessionId('child'), runId: SubagentRunId('a'), provider: 'spawn',
+    parentSessionId: SessionId('parent'), local: true });
   await tick();
   assert.equal(
     (lastSnapshot(pushed).payload as { subagents: unknown[] }).subagents.length,
@@ -251,7 +248,7 @@ test('bridge: output pulses feed C5 only and never enumerate descendants', async
   bridge.dispose();
 });
 
-test('bridge: recursive descendant watchers discover a grandchild catalog and its end', async () => {
+test('bridge: the child catalog discovers a grandchild and the root lifecycle supplies its result', async () => {
   const pushed: PresentationEvent[] = [];
   let descendants: Array<Record<string, unknown>> = [{
     kind: 'child', id: 'child', parentId: 'parent', depth: 1,
@@ -280,6 +277,7 @@ test('bridge: recursive descendant watchers discover a grandchild catalog and it
     agent,
     agents: { get: (id: never) => (String(id) === 'child' ? childAgent as never : undefined) },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => {
         listCalls += 1;
         return descendants as never;
@@ -292,10 +290,15 @@ test('bridge: recursive descendant watchers discover a grandchild catalog and it
   });
   await bridge.start();
   assert.ok(listeners.get('session/event')?.length, 'the running child session is watched');
-  assert.ok(listeners.get('subagent/start')?.length, 'the child lifecycle is watched');
+  assert.equal(listeners.has('subagent/start'), false);
+  assert.equal(listeners.has('subagent/end'), false);
+  const nested = { id: SessionId('grand'), parentSessionId: SessionId('child'), provider: 'spawn',
+    local: true, runId: SubagentRunId('run-grand') };
+  bridge.noteEdge(nested);
+  await tick();
 
   // The grandchild's own catalog append on the CHILD session is the
-  // authoritative discovery fact (its start edge is parent-scoped, not root).
+  // authoritative discovery fact after the earlier root-scoped start.
   descendants = [
     ...descendants,
     { kind: 'child', id: 'grand', parentId: 'child', depth: 2, activity: 'running', hasChildren: false, mode: 'continuable', label: 'grand' },
@@ -326,18 +329,17 @@ test('bridge: recursive descendant watchers discover a grandchild catalog and it
   await tick();
   assert.equal(listCalls, beforeForeign, 'a foreign session catalog never refreshes this bridge');
 
-  // The grandchild's end edge is observed on the parent child and flips the row.
+  // RC.2 dispatches the end to the same tree root that received the start.
   descendants = descendants.map((row) =>
     row.id === 'grand' ? { ...row, activity: 'inactive' } : row,
   );
-  for (const listener of listeners.get('subagent/end') ?? []) {
-    (listener as (info: { id: string }) => void)({ id: 'grand' });
-  }
+  bridge.noteEdge({ ...nested, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'nested result' }] });
   await tick();
   await tick();
   const grand = (lastSnapshot(pushed).payload as {
-    subagents: Array<{ id: string; activity: string }>;
+    subagents: Array<{ id: string; activity: string; result?: unknown }>;
   }).subagents.find((row) => row.id === 'grand');
   assert.equal(grand?.activity, 'inactive');
+  assert.deepEqual(grand?.result, { stopReason: 'completed', hasOutput: true, text: 'nested result' });
   bridge.dispose();
 });

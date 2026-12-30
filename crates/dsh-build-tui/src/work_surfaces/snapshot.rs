@@ -66,7 +66,21 @@ impl JobSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MemberResult {
+    pub stop_reason: String,
+    pub has_output: Option<bool>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubagentSnapshot {
+    pub provider: Option<String>,
+    pub result: Option<MemberResult>,
+    #[serde(default)]
+    pub can_send: bool,
+    #[serde(default)]
+    pub can_stop: bool,
     pub kind: String,
     pub id: String,
     /// Child 条目携带官方 `activity`（running|inactive）；diagnostic 条目在

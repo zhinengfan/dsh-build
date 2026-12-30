@@ -11,12 +11,16 @@ export type Effort = {
 export type RouteInfo = {
     capability: Capability;
     efforts: Effort[];
+    defaultEffort?: string;
     issue?: ModelIssue;
 };
 type ProviderModels = {
     provider: string;
     models: readonly LlmModelInfo[];
     issue?: ModelIssue;
+    listed: readonly {
+        id: string;
+    }[] | null;
 };
 export declare function modelIssue(error: unknown): ModelIssue;
 export declare function issueMessage(issue: ModelIssue, model: string): string;
@@ -43,9 +47,13 @@ export declare class ModelCatalog {
     read(ctx: Context, changed?: string | null): Promise<{
         provider: string;
         issue: ModelIssue | undefined;
+        listed: readonly {
+            id: string;
+        }[] | null;
         models: {
             capability: Capability;
             efforts: Effort[];
+            defaultEffort?: string;
             issue?: ModelIssue;
             description?: string | undefined;
             provider: string;

@@ -191,6 +191,10 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
+    if (options.openAuxiliary) registerCommand({
+      name: 'aux-model', description: t('cmd.aux-model.desc'), submitBare: true,
+      handler: () => { options.openAuxiliary?.(); return { kind: 'success' }; },
+    });
     // `/model [name] [effort]` —— 无参推扁平列表
       // picker（全目录条目 + provider 行元数据）；带参在 execute 拦截臂
       // 直切（与 /jump /fork 同款， registry 语义不变：解析/补全仍
@@ -321,14 +325,11 @@ export function registerTuiCommands(
     if (options.tasksEvent !== undefined) registerCommand({
         name: 'team',
         description: t('cmd.tasks.desc'),
-        input: { hint: 'on' },
         submitBare: true,
         takesOverInput: true,
-        handler: async invocation => {
-          const input = invocation?.rawInput.trim() ?? '';
-          if (input !== '' && input !== 'on') return { kind: 'error', text: t('team.usage') };
+        handler: invocation => {
+          if (invocation?.rawInput.trim()) return { kind: 'error', text: t('team.usage') };
           pushControl(options.tasksEvent!());
-          if (input === 'on') await options.enableTeam?.();
           return { kind: 'success' };
         },
       });

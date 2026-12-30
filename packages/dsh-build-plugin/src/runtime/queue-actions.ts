@@ -1,4 +1,5 @@
-import { readTeamProjection, type TeamSurface } from './team-session.js';
+import { MemberRuns, readTeamProjection, subscribeMemberRuns, type TeamSurface } from './team-session.js';
+import { TeamMode } from './team-mode.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
 import { pushControlNew } from './window-control.js';
@@ -13,7 +14,7 @@ import {
 } from './submission-queue.js';
 import { RESYNC_CONTROL_SEQ, withSessionAddress, type JsonValue, type PresentationEvent } from '../types.js';
 import { t } from '../i18n.js';
-import { MemberRuns, WorkSurfaceBridge, type JobsSurface, type SessionQuerySurface, type SubagentSurface } from './work-surfaces.js';
+import { WorkSurfaceBridge, type JobsSurface, type SessionQuerySurface, type SubagentSurface } from './work-surfaces.js';
 import { currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type RuntimeState } from './state.js';
 import {
   deliveryEvidence, deliverSubmission, observeSubmissionAcceptance, type SubmissionSource,
@@ -30,18 +31,13 @@ export function startWorkSurfaces(
   entry.workSurfaces?.dispose();
   const generation = state.transitionCoordinator.generation;
   const sessionId = agent.session.id;
-  const rootSessionId = String(sessionId);
   const scoped = agent.ctx;
   const memberRuns = entry.memberRuns ??= new MemberRuns();
-  if (!entry.disposeMemberRuns && scoped.on) {
-    const disposers = (['subagent/start', 'subagent/end'] as const).map(name =>
-      scoped.on(name, (info: { id: string; runId: string }) => {
-        const kind = name === 'subagent/start' ? 'start' : 'end';
-        if (entry.workSurfaces) entry.workSurfaces.noteEdge(info.id, kind, info.runId);
-        else memberRuns.record(info.id, kind, info.runId);
-      }),
-    );
-    entry.disposeMemberRuns = () => { for (const dispose of disposers) dispose(); };
+  if (!entry.disposeMemberRuns) {
+    entry.disposeMemberRuns = subscribeMemberRuns(scoped, edge => {
+      if (entry.workSurfaces) entry.workSurfaces.noteEdge(edge);
+      else memberRuns.record(edge);
+    });
   }
   const bridge = new WorkSurfaceBridge({
     memberRuns,
@@ -53,6 +49,7 @@ export function startWorkSurfaces(
     jobs: scoped.get('jobs') as JobsSurface | undefined,
     subagents: scoped.get('subagents') as SubagentSurface | undefined,
     team: scoped.get('agentTeams') as TeamSurface | undefined,
+    teamMode: entry.teamMode ??= new TeamMode(rootCtx ?? scoped),
     teamProjection: () => readTeamProjection(agent),
     sessionQuery: scoped.get('sessionQuery') as SessionQuerySurface | undefined,
     observeMemberTheme: (member, cwd) => {

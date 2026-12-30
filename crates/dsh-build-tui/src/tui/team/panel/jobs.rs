@@ -424,7 +424,7 @@ impl TeamPanel {
                     } else {
                         label("Members", "成员")
                     },
-                    self.board.work.subagents.len(),
+                    self.board.member_count(),
                 ),
                 (label("Tasks", "任务"), self.board.team.tasks.len()),
                 (

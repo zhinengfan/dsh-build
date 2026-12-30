@@ -191,6 +191,7 @@ export function buildSettingsPickerControlEvent(
   payload.fields.push({ id: 'presetDefault', label: t('preset.settings'), labels: settingsLabels('preset.settings'), kind: 'action', value: '', saveScope: 'user' });
   payload.fields.push(
     { id: 'model', label: t('model.settings'), labels: settingsLabels('model.settings'), kind: 'action', value: '', saveScope: 'user' },
+    { id: 'aux-model', label: t('aux.settings'), labels: settingsLabels('aux.settings'), kind: 'action', value: '', saveScope: 'user' },
     { id: 'display', label: t('settings.display'), labels: settingsLabels('settings.display'), kind: 'action', value: '' },
     { id: 'status', label: t('settings.status'), labels: settingsLabels('settings.status'), kind: 'action', value: '' },
   );

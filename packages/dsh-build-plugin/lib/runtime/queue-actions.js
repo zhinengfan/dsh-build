@@ -1,4 +1,5 @@
-import { readTeamProjection } from './team-session.js';
+import { MemberRuns, readTeamProjection, subscribeMemberRuns } from './team-session.js';
+import { TeamMode } from './team-mode.js';
 import { pushCommandResult } from '../lifecycle.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
 import { pushControlNew } from './window-control.js';
@@ -7,26 +8,22 @@ import { PresentationProjector } from '../projection.js';
 import { clearableRows, inferKind, isOrdinaryRow, isPlainTextMessage, isUserQueueRow, messageId, messageSummary, messageTextParts, projectionFor, } from './submission-queue.js';
 import { RESYNC_CONTROL_SEQ, withSessionAddress } from '../types.js';
 import { t } from '../i18n.js';
-import { MemberRuns, WorkSurfaceBridge } from './work-surfaces.js';
+import { WorkSurfaceBridge } from './work-surfaces.js';
 import { currentLiveEntryOf, liveTableOf } from './state.js';
 import { deliveryEvidence, deliverSubmission, observeSubmissionAcceptance, } from './submission-receipt.js';
 export function startWorkSurfaces(state, entry, agent, logger, rootCtx) {
     entry.workSurfaces?.dispose();
     const generation = state.transitionCoordinator.generation;
     const sessionId = agent.session.id;
-    const rootSessionId = String(sessionId);
     const scoped = agent.ctx;
     const memberRuns = entry.memberRuns ??= new MemberRuns();
-    if (!entry.disposeMemberRuns && scoped.on) {
-        const disposers = ['subagent/start', 'subagent/end'].map(name => scoped.on(name, (info) => {
-            const kind = name === 'subagent/start' ? 'start' : 'end';
+    if (!entry.disposeMemberRuns) {
+        entry.disposeMemberRuns = subscribeMemberRuns(scoped, edge => {
             if (entry.workSurfaces)
-                entry.workSurfaces.noteEdge(info.id, kind, info.runId);
+                entry.workSurfaces.noteEdge(edge);
             else
-                memberRuns.record(info.id, kind, info.runId);
-        }));
-        entry.disposeMemberRuns = () => { for (const dispose of disposers)
-            dispose(); };
+                memberRuns.record(edge);
+        });
     }
     const bridge = new WorkSurfaceBridge({
         memberRuns,
@@ -38,6 +35,7 @@ export function startWorkSurfaces(state, entry, agent, logger, rootCtx) {
         jobs: scoped.get('jobs'),
         subagents: scoped.get('subagents'),
         team: scoped.get('agentTeams'),
+        teamMode: entry.teamMode ??= new TeamMode(rootCtx ?? scoped),
         teamProjection: () => readTeamProjection(agent),
         sessionQuery: scoped.get('sessionQuery'),
         observeMemberTheme: (member, cwd) => {

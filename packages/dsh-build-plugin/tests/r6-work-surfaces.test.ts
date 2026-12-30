@@ -8,7 +8,10 @@ import { ConfigStore } from '../src/config/scopes.js';
 import { updateWorkspaceSection, workspaceSettingsPath } from '../src/config/workspace.js';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { PresentationProjector } from '../src/projection.js';
-import { MemberRuns, WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
+import { Context } from '@deepseek-ai/cordis';
+import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
+import { MemberRuns, subscribeMemberRuns } from '../src/runtime/team-session.js';
+import { WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
 import { handleWorkSurfaceAction } from '../src/actions/surfaces.js';
 import type { PresentationEvent } from '../src/types.js';
 
@@ -74,6 +77,7 @@ test('R6 snapshot forwards complete jobs/descendants without consuming output', 
       { kind: 'child', id: 'child', parentId: 'parent', depth: 1, activity: 'running', hasChildren: false, mode: 'continuable', label: '研究' },
       { kind: 'diagnostic', id: 'old', parentId: 'parent', depth: 1, reason: 'corrupt' },
     ],
+    counts: { members: 1, oneShot: 0, external: 0 },
     team: { enabled: false, available: false, saving: false, tasks: [] },
   });
   bridge.dispose();
@@ -226,12 +230,16 @@ test('R6 external subagent opens only its official settlement notice from the pa
       observeSession: async (id) => {
         observed.push(id);
         return {
-          header: { id },
+          header: { id }, inheritedEventCount: 1,
           events: [
-            { seq: 0, time: 1, type: 'user/message', data: { content: [{ type: 'text', text: 'unrelated' }], source: { kind: 'user' } } },
-            { seq: 1, time: 2, type: 'user/message', data: {
+            { seq: 0, time: 0, type: 'user/message', data: {
+              content: [{ type: 'text', text: 'inherited receipt' }],
+              source: { kind: 'subagent-settled', senderSessionId: 'external-child', stopReason: 'completed' },
+            } },
+            { seq: 1, time: 1, type: 'user/message', data: { content: [{ type: 'text', text: 'unrelated' }], source: { kind: 'user' } } },
+            { seq: 2, time: 2, type: 'user/message', data: {
               content: [{ type: 'text', text: 'External receipt marker' }],
-              source: { kind: 'subagent-settled', senderSessionId: 'external-child' },
+              source: { kind: 'subagent-settled', senderSessionId: 'external-child', stopReason: 'aborted', form: 'notice', summary: 'Stopped' },
             } },
           ] as never,
           [Symbol.dispose]: () => undefined,
@@ -251,7 +259,8 @@ test('R6 external subagent opens only its official settlement notice from the pa
   assert.deepEqual(observed, ['parent']);
   const cut = pushed.find(event => event.kind === 'subagent_transcript')!;
   assert.match(JSON.stringify(cut.payload), /External receipt marker/);
-  assert.doesNotMatch(JSON.stringify(cut.payload), /unrelated/);
+  assert.match(JSON.stringify(cut.payload), /aborted/);
+  assert.doesNotMatch(JSON.stringify(cut.payload), /unrelated|inherited receipt/);
   const errors = pushed.filter((event) => event.kind === 'work_surface_error');
   assert.deepEqual(
     errors.map((event) => (event.payload as { operation: string }).operation),
@@ -276,15 +285,16 @@ test('R6 stale actions fail closed and remain non-durable', async () => {
   assert.ok(errors.every((event) => event.control === true && event.seq === 0xffffffff));
 });
 
-test('R6 subagent/end lifecycle edge re-enumerates descendants without a job change', async () => {
+function runInfo(id: string, runId: string) {
+  return { id: SessionId(id), parentSessionId: SessionId('parent'), runId: SubagentRunId(runId), provider: 'spawn', local: true };
+}
+
+test('R6 subagent/end lifecycle edge re-enumerates descendants without a job change', async t => {
   const pushed: PresentationEvent[] = [];
-  // A foreground one-shot subagent registers no `kind: 'subagent'` job, so
-  // the jobs event stream never announces it. `subscribeSubagents` supplies
-  // the DSH parent-scoped lifecycle edge as the refresh driver instead.
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
   let descendants: Array<Record<string, unknown>> = [];
   let listCalls = 0;
-  let subscribeDisposed = 0;
-  let onChange: ((childSessionId: string) => void) | undefined;
   const bridge = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 3, agent,
     subagents: {
@@ -294,38 +304,43 @@ test('R6 subagent/end lifecycle edge re-enumerates descendants without a job cha
       },
       interrupt: () => undefined,
     },
-    subscribeSubagents: (callback) => {
-      onChange = callback;
-      return () => { subscribeDisposed += 1; };
-    },
     projector: () => new PresentationProjector(),
     push: (event) => pushed.push(event), live: () => true,
   });
   await bridge.start();
+  const unsubscribe = subscribeMemberRuns(root, edge => bridge.noteEdge(edge));
   // initial snapshot: no descendants yet.
   assert.equal(listCalls, 1);
   assert.deepEqual(pushed[0]?.payload && (pushed[0]!.payload as { subagents: unknown[] }).subagents, []);
   // DSH emits 'subagent/end' for the child; bridge must re-enumerate and emit a
   // fresh snapshot containing the child row without any job change.
   descendants = [{ kind: 'child', id: 'child', mode: 'one-shot', label: 'check', activity: 'inactive', hasChildren: false, parentId: 'parent', depth: 1 }];
-  onChange?.('child');
+  root.emit('subagent/end', { ...runInfo('child', 'a'), stopReason: 'completed' });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(listCalls, 2, 'a subagent lifecycle edge re-enumerates descendants');
   const last = pushed[pushed.length - 1]!;
   assert.equal(last.kind, 'work_surface_snapshot');
   assert.deepEqual((last.payload as { subagents: unknown[] }).subagents, [
-    { kind: 'child', id: 'child', parentId: 'parent', depth: 1, activity: 'inactive', hasChildren: false, mode: 'one-shot', label: 'check' },
+    { kind: 'child', id: 'child', parentId: 'parent', depth: 1, activity: 'inactive', hasChildren: false, mode: 'one-shot', label: 'check',
+      provider: 'spawn', residency: 'exited', result: { stopReason: 'completed', hasOutput: false } },
   ]);
+  unsubscribe();
+  root.emit('subagent/start', runInfo('child', 'b'));
+  root.emit('subagent/end', { ...runInfo('child', 'b'), stopReason: 'aborted' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(listCalls, 2, 'disposing the root subscription balances both listeners');
   bridge.dispose();
-  assert.equal(subscribeDisposed, 1, 'dispose balances the subagent subscription');
 });
 
 test('R6 interrupt passes the official SubagentInterruptAuthority (ancestor agent)', async () => {
   const pushed: PresentationEvent[] = [];
   const calls: Array<{ id: unknown; authority: unknown }> = [];
+  const child = { session: { id: 'child' }, status: 'running' } as never;
   const bridge = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 5, agent,
+    agents: { get: id => id === 'parent' ? agent : child },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => [
         { kind: 'child', id: 'child', mode: 'continuable', label: '研究', activity: 'running', hasChildren: false, parentId: 'parent', depth: 1 },
       ],
@@ -436,7 +451,6 @@ test('R6 subagent/start and subagent/end edges each re-enumerate so mid-session 
   const pushed: PresentationEvent[] = [];
   let descendants: Array<Record<string, unknown>> = [];
   let listCalls = 0;
-  let onChange: ((childSessionId: string) => void) | undefined;
   const bridge = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 3, agent,
     subagents: {
@@ -446,7 +460,6 @@ test('R6 subagent/start and subagent/end edges each re-enumerate so mid-session 
       },
       interrupt: () => undefined,
     },
-    subscribeSubagents: (callback) => { onChange = callback; return () => undefined; },
     projector: () => new PresentationProjector(),
     push: (event) => pushed.push(event), live: () => true,
   });
@@ -456,14 +469,14 @@ test('R6 subagent/start and subagent/end edges each re-enumerate so mid-session 
   // DSH 'subagent/start' fires the moment the child is delegated; the bridge
   // must surface it as running immediately, not only after it ends.
   descendants = [{ kind: 'child', id: 'child', mode: 'one-shot', label: 'check', activity: 'running', hasChildren: false, parentId: 'parent', depth: 1 }];
-  onChange?.('child');
+  bridge.noteEdge(runInfo('child', 'a'));
   await tick();
   assert.equal(listCalls, 2, 'a subagent/start edge re-enumerates descendants');
   const started = pushed[pushed.length - 1]!;
   assert.equal((started.payload as { subagents: Array<{ activity: string }> }).subagents[0]!.activity, 'running');
   // DSH 'subagent/end' refreshes the same child to its settled activity.
   descendants = [{ kind: 'child', id: 'child', mode: 'one-shot', label: 'check', activity: 'inactive', hasChildren: false, parentId: 'parent', depth: 1 }];
-  onChange?.('child');
+  bridge.noteEdge({ ...runInfo('child', 'a'), stopReason: 'completed' });
   await tick();
   assert.equal(listCalls, 3, 'a subagent/end edge re-enumerates descendants');
   const ended = pushed[pushed.length - 1]!;
@@ -516,6 +529,7 @@ test('R6 child transcript subscribes to the child session and streams durable ap
     sessionId: 'parent', generation: 2, agent,
     agents: { get: (id: never) => (String(id) === 'child' ? child.agent : undefined) },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => descendants as never,
       interrupt: () => undefined,
     },
@@ -594,6 +608,7 @@ test('R6 child transcript buffers events across the snapshot await and drops the
     sessionId: 'parent', generation: 1, agent,
     agents: { get: (id: never) => (String(id) === 'child' ? child.agent : undefined) },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => [{
         kind: 'child', id: 'child', parentId: 'parent', depth: 1,
         activity: 'running', hasChildren: false, mode: 'continuable', label: 'scout',
@@ -644,6 +659,7 @@ test('R6 opening another child releases the previous transcript subscription', a
     sessionId: 'parent', generation: 1, agent,
     agents: { get: (id: never) => children.get(String(id))?.agent },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => descendants as never,
       interrupt: () => undefined,
     },
@@ -695,6 +711,7 @@ test('R6 closing a running transcript releases the child stream before it settle
     sessionId: 'parent', generation: 1, agent,
     agents: { get: (id: never) => (String(id) === 'child' ? child.agent : undefined) },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => [{
         kind: 'child', id: 'child', parentId: 'parent', depth: 1,
         activity: 'running', hasChildren: false, mode: 'continuable', label: 'scout',
@@ -750,8 +767,9 @@ test('Team transcripts adopt the member project theme and follow only its live s
   let member: ConfigStore | undefined;
   const bridge = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 9, agent,
-    agents: { get: (id: never) => (String(id) === 'child' ? child.agent : undefined) },
+    agents: { get: id => id === 'child' ? child.agent : agent },
     subagents: {
+      rootOf: () => agent,
       listDescendants: async () => [{
         kind: 'child', id: 'child', parentId: 'parent', mode: 'continuable',
         activity: 'inactive', hasChildren: false, depth: 1,
@@ -769,8 +787,10 @@ test('Team transcripts adopt the member project theme and follow only its live s
           bufferOnOpen = false;
         }
         return {
-          header: { id: 'child', cwd: dir }, cursor: 3,
-          events: (initialCut ? [] : [moved(1, dir), moved(3, memberDir)]) as never,
+          header: { id: 'child', cwd: dir, parentSession: 'parent' }, cursor: 3, inheritedEventCount: 0,
+          events: [{ seq: 0, time: 1, type: 'subagent/descriptor',
+            data: { version: 3, provider: 'spawn', mode: 'continuable', label: 'member' } },
+            ...(initialCut ? [] : [moved(1, dir), moved(3, memberDir)])] as never,
           projections: missingProjection ? undefined : initialCut ? projectionRead({ workingDirectory: projectedCwd }, 3) : {
             ...projectionRead({ workingDirectory: dir }, 3),
             meta: { workingDirectory: { registered: true, seq: 1, error: true } },
@@ -843,7 +863,6 @@ test('Team transcripts adopt the member project theme and follow only its live s
 
 test('Team capacity follows the root pool and an old end cannot retire a restarted member', async () => {
   const pushed: PresentationEvent[] = [];
-  let edge: (id: string, kind: 'start' | 'end', runId: string) => void = () => assert.fail();
   let running = 2;
   const memberRuns = new MemberRuns();
   const host = {
@@ -857,7 +876,6 @@ test('Team capacity follows the root pool and an old end cannot retire a restart
   };
   const bridge = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 1, agent, memberRuns, subagents: host,
-    subscribeSubagents: callback => { edge = callback; return () => {}; },
     projector: () => new PresentationProjector(), push: event => pushed.push(event), live: () => true,
   });
   await bridge.start();
@@ -865,11 +883,11 @@ test('Team capacity follows the root pool and an old end cannot retire a restart
   assert.deepEqual(latest().team.capacity, { running: 2, limit: 8 });
   assert.equal(latest().subagents[0].residency, undefined);
   for (let i = 0; i < 12; i++) {
-    edge(String(i), 'start', 'a');
-    if (i >= 2) edge(String(i), 'end', 'a');
+    bridge.noteEdge(runInfo(String(i), 'a'));
+    if (i >= 2) bridge.noteEdge({ ...runInfo(String(i), 'a'), stopReason: 'completed' });
   }
-  edge('0', 'start', 'b');
-  edge('0', 'end', 'a');
+  bridge.noteEdge(runInfo('0', 'b'));
+  bridge.noteEdge({ ...runInfo('0', 'a'), stopReason: 'error' });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(latest().subagents.map((m: { residency: string }) => m.residency),
     ['resident', 'resident', ...Array(10).fill('exited')]);
@@ -877,7 +895,7 @@ test('Team capacity follows the root pool and an old end cannot retire a restart
   await bridge.refresh();
   assert.deepEqual(latest().team.capacity, { running: 9, limit: 8 });
   bridge.dispose();
-  memberRuns.record('0', 'end', 'b');
+  memberRuns.record({ ...runInfo('0', 'b'), stopReason: 'completed' });
   const resumed = new WorkSurfaceBridge({
     sessionId: 'parent', generation: 3, agent, memberRuns, subagents: host,
     projector: () => new PresentationProjector(), push: event => pushed.push(event), live: () => true,

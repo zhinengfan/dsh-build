@@ -109,7 +109,8 @@ function requireUnchanged(patch, before, after) {
 }
 export function isSettingsConflict(error) {
     return typeof error === 'object' && error !== null
-        && 'code' in error && error.code === 'SETTINGS_CONFLICT';
+        && (('code' in error && error.code === 'SETTINGS_CONFLICT')
+            || ('name' in error && error.name === 'SettingsConflictError'));
 }
 export function settingsSurfaceToken(state, address) {
     const token = deliveryToken(state);

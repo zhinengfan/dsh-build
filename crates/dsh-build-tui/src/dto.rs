@@ -351,6 +351,7 @@ pub mod kind {
     /// `{ provider?, model?, reasoningEffort? }` and is the composer-gate
     /// baseline.
     pub const MODEL_PICKER: &str = "model_picker";
+    pub const AUXILIARY_PICKER: &str = "auxiliary_picker";
     /// Control-only kind: the current exact-route capability for the
     /// composer gate + status. Payload `{ provider: string, model: string,
     /// reasoningEffort?: string, capability: 'supported'|'unsupported'|'unknown',

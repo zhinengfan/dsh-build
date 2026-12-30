@@ -43,6 +43,17 @@ export function handleWorkSurfaceAction(ctx, state, logger, action) {
             void handleTuiFatal(ctx, state, logger, action);
             return true;
         case 'team-mode':
+        case 'subagent-interrupt': {
+            const entry = currentLiveEntryOf(state);
+            if (state.inputStopped || state.sideParent || action.sideWindow || !entry || !acceptsNativeAction(state, action)
+                || action.sessionId !== entry.sessionId || action.generation !== state.transitionCoordinator.generation)
+                return true;
+            if (action.type === 'team-mode')
+                void entry.workSurfaces?.memberAction(action);
+            else
+                entry.workSurfaces?.interrupt(action.childSessionId);
+            return true;
+        }
         case 'member-submit':
         case 'member-cancel':
         case 'member-rename': {
@@ -69,10 +80,6 @@ export function handleWorkSurfaceAction(ctx, state, logger, action) {
                 entry.workSurfaces?.kill(action.jobId);
             else
                 entry.workSurfaces?.follow(action.jobId, action.requestId);
-            return true;
-        }
-        case 'subagent-interrupt': {
-            currentLiveEntryOf(state)?.workSurfaces?.interrupt(action.childSessionId);
             return true;
         }
         case 'subagent-transcript-open': {

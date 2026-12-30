@@ -1,5 +1,6 @@
 import type { ReceiptSink } from './submission-receipt.js';
-import { type TeamProjection, type TeamSurface } from './team-session.js';
+import { MemberRuns, type MemberEdge, type SubagentSurfaceEntry, type TeamProjection, type TeamSurface } from './team-session.js';
+import { TeamMode } from './team-mode.js';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { JobRegistry, JobView } from '@deepseek-ai/dsh-jobs';
@@ -11,36 +12,6 @@ import type { OriginEventLike } from './task-origin.js';
 import type { ThemeSetting } from '../config/theme.js';
 /** The observer cannot consume the model's cursor or the producer's final result. */
 export type JobsSurface = Pick<JobRegistry, 'list' | 'get' | 'readAt' | 'kill' | 'events' | 'attachController'>;
-/**
- * One `listDescendants` row, mirroring the 0.2.1-rc.5 host shape
- * (`SubagentDescendantListEntry`). The host catalog vocabulary has three
- * reachable child modes: local `'one-shot'`/`'continuable'` entries and
- * `'external'` executions. An external entry is a leaf with no local child
- * Session (`packages/subagent/subagent/src/list-children.ts` skips
- * `readChildren` for it), so it is shown as a child row but cannot offer a
- * local transcript and is not interruptible. The `{ mode: 'unknown' }` catalog
- * arm never reaches this seam: `listDescendants` resolves it into a
- * `{ kind: 'diagnostic', reason: 'unsupported' }` row before the plugin sees
- * it, so the diagnostic union still carries `'unsupported'` (pinned in
- * tests/r6-work-surfaces.test.ts).
- */
-export type SubagentSurfaceEntry = {
-    readonly kind: 'child';
-    readonly id: string;
-    readonly activity: 'running' | 'inactive';
-    readonly hasChildren: boolean;
-    readonly mode: 'one-shot' | 'continuable' | 'external';
-    readonly label?: string;
-    readonly name?: string;
-    readonly parentId: string;
-    readonly depth: number;
-} | {
-    readonly kind: 'diagnostic';
-    readonly id: string;
-    readonly reason: 'corrupt' | 'unsupported' | 'unavailable';
-    readonly parentId: string;
-    readonly depth: number;
-};
 type MemberAction = Extract<TuiAction, {
     type: 'member-submit' | 'member-cancel' | 'member-rename' | 'team-mode';
 }>;
@@ -67,9 +38,6 @@ export interface SubagentSurface {
     }, signal: AbortSignal): Promise<{
         messageId: string;
     }>;
-    interruptByUser?(childSessionId: ReturnType<typeof SessionId>): {
-        accepted: true;
-    };
     listDescendants(rootSessionId: ReturnType<typeof SessionId>, signal?: AbortSignal): Promise<readonly SubagentSurfaceEntry[]>;
     interrupt(targetSessionId: ReturnType<typeof SessionId>, authority: SubagentInterruptAuthority): void;
 }
@@ -78,7 +46,9 @@ export interface SessionObservationLike {
         id: string;
         origin?: string;
         cwd?: string;
+        parentSession?: string;
     };
+    readonly inheritedEventCount?: number;
     readonly events: readonly import('@deepseek-ai/dsh-session').SessionEvent[];
     /** Last observed durable seq, or -1 for an empty log (host `cursor`). */
     readonly cursor?: number;
@@ -107,6 +77,7 @@ export interface WorkSurfaceBridgeOptions {
     jobs?: JobsSurface;
     subagents?: SubagentSurface;
     team?: TeamSurface;
+    teamMode?: TeamMode;
     teamProjection?: () => TeamProjection | undefined;
     sessionQuery?: SessionQuerySurface;
     observeMemberTheme?: (childSessionId: string, cwd?: string) => (() => ThemeSetting | undefined) | undefined;
@@ -122,18 +93,6 @@ export interface WorkSurfaceBridgeOptions {
      * `ingestSessionEvent`/`reseed`.
      */
     initialSessionEvents?: readonly OriginEventLike[];
-    /**
-     * Optional subscription to process-live subagent changes (DSH emits
-     * `subagent/start` and `subagent/end` as parent-scoped lifecycle edges). The
-     * bridge re-enumerates descendants on each change so a foreground one-shot
-     * child (which does not register a `kind: 'subagent'` job and therefore
-     * never fires a jobs event) still appears in the Tasks pane. Returns a
-     * disposer that the bridge calls on dispose/swap to keep the host listener
-     * balanced.
-     *
-     * RC4 dispatches all runs in this tree to the root context.
-     */
-    subscribeSubagents?: (onChange: (childSessionId: string, kind?: 'start' | 'end', runId?: string) => void) => () => void;
     /**
      * Live registry for per-agent status and nested catalog changes.
      */
@@ -153,16 +112,6 @@ export interface WorkSurfaceBridgeOptions {
      */
     jobOutputThrottleMs?: () => number;
 }
-type MemberRun = {
-    runId: string;
-    residency: 'resident' | 'exited';
-};
-export declare class MemberRuns {
-    private readonly runs;
-    private readonly retired;
-    get(id: string): MemberRun | undefined;
-    record(id: string, kind: 'start' | 'end', runId: string): boolean;
-}
 /**
  * Session-bound controller for process-live jobs/subagents and read-only child
  * transcripts. Its snapshots are presentation controls only; durable events
@@ -174,21 +123,22 @@ export declare class WorkSurfaceBridge {
     private disposed;
     private refreshing;
     private readonly memberQueue;
-    private teamSaving;
-    private teamSaveError;
+    private readonly mode?;
     private refreshOwed;
     private readonly abort;
     private readonly disposers;
     private jobs;
     private readonly runs;
     private readonly streams;
-    private subagents;
+    private roster;
+    private catalogReady;
+    private readonly providers;
+    private readonly readOnly;
+    private readonly settlements;
+    private get subagents();
     private readonly origins;
     private readonly output?;
     private readonly stops;
-    /** Known descendant ids (start edge or a recursive catalog). Only used to
-     * route lifecycle refresh; never a task state authority. */
-    private readonly descendants;
     /** Per-live-descendant disposers for its own edge/catalog watchers. */
     private readonly descendantWatchers;
     /** The currently open read-only child transcript, if any. */
@@ -199,11 +149,11 @@ export declare class WorkSurfaceBridge {
     /** the notification throttle window in ms (0 = notifications disabled). */
     private throttleWindowMs;
     start(): Promise<void>;
+    private recordSettlement;
     ingestSessionEvent(event: OriginEventLike): void;
-    noteEdge(childSessionId: string, kind: 'start' | 'end', runId?: string): void;
-    /**
-     * Child catalogs can become durable after the root receives the start.
-     */
+    noteEdge(edge: MemberEdge): void;
+    private ownedAgent;
+    /** Child catalogs can become durable after the root receives the start. */
     private watchDescendant;
     private unwatchDescendant;
     /**
@@ -217,6 +167,7 @@ export declare class WorkSurfaceBridge {
     private lastCapacity?;
     refreshCapacity(): void;
     private capacity;
+    private controls;
     private member;
     refresh(initial?: boolean): Promise<void>;
     private publish;

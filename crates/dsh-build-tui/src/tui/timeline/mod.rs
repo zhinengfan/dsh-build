@@ -225,6 +225,7 @@ impl TimelineModel {
             crate::tui::modal_sheet::ModalLayer::Config => "config",
             crate::tui::modal_sheet::ModalLayer::Settings => "settings",
             crate::tui::modal_sheet::ModalLayer::Model => "model",
+            crate::tui::modal_sheet::ModalLayer::Auxiliary => "auxiliary",
             crate::tui::modal_sheet::ModalLayer::Workspace => "workspace",
             crate::tui::modal_sheet::ModalLayer::DeleteSession => "delete-session",
             crate::tui::modal_sheet::ModalLayer::Preset => "preset",

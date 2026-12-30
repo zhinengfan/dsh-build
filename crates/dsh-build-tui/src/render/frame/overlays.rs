@@ -432,6 +432,7 @@ fn render_selection_modal_content(
         ModalLayer::Diff => model.render_diff_picker(frame, area),
         ModalLayer::Jump => render_jump_picker_overlay(frame, model, area),
         ModalLayer::Model => render_model_picker_overlay(frame, model, area),
+        ModalLayer::Auxiliary => super::pages::auxiliary::render(frame, model, area),
         ModalLayer::Workspace => super::pages::workspace(frame, model, area),
         ModalLayer::DeleteSession => super::pages::delete_session(frame, model, area),
         ModalLayer::Permission => render_permission_picker_overlay(frame, model, area),
@@ -488,65 +489,28 @@ fn render_team_sheet(
         return;
     }
 
-    let (confirm_off, detail, confirm_msg) = {
-        let team = model.team_panel.as_ref().unwrap();
-        (
-            team.is_confirm_off(),
-            team.detail_text(area.width)
-                .map(|text| (text, team.detail_scroll())),
-            team.confirm_off_message().to_string(),
-        )
-    };
-
-    if confirm_off {
-        let doc = StaticDocSource {
-            title: tr(k::SHEET_TEAM_TITLE).to_string(),
-            lines: vec![Line::from(confirm_msg)],
-            scroll: 0,
-            buttons: vec![
-                DocButton {
-                    label: tr(k::SHEET_TEAM_CONFIRM).to_string(),
-                    selected: true,
-                },
-                DocButton {
-                    label: tr(k::SHEET_BACK).to_string(),
-                    selected: false,
-                },
-            ],
-            footer: Some(format!(
-                "Enter {} · Esc {}",
-                tr(k::SHEET_TEAM_CONFIRM),
-                tr(k::SHEET_BACK)
-            )),
-        };
-        let (layout, _btns) = DocDialog::render(frame, area, &doc);
-        model.sheet.layout = layout.clone();
-        model.sheet.panel = layout.panel;
-        model.sheet.more = layout.footer.unwrap_or_default();
-        let more = model.sheet.more;
-        model.sheet.runtime.sheet(
-            frame.buffer_mut(),
-            area,
-            layout.panel,
-            ModalLayer::Team,
-            |ctx| {
-                UiLeaf::help().declare(ctx, "team-help", more);
-            },
-        );
-        return;
-    }
-
-    if let Some((detail, requested_scroll)) = detail {
-        let team = model.team_panel.as_mut().unwrap();
+    let team = model.team_panel.as_mut().unwrap();
+    let mode = team.mode_document();
+    let is_mode = mode.is_some();
+    let detail = mode.or_else(|| {
+        team.detail_text(area.width).map(|text| {
+            (
+                tr(k::SHEET_TEAM_TITLE).to_string(),
+                text,
+                format!("Esc {}", tr(k::SHEET_BACK)),
+            )
+        })
+    });
+    if let Some((title, detail, footer)) = detail {
         let layout =
             if let Some(page) = team.render_job_detail(frame, area, model.screen_mode, &detail) {
                 page
             } else {
                 let doc = TeamDetailDoc {
-                    title: tr(k::SHEET_TEAM_TITLE).to_string(),
+                    title,
                     text: detail,
-                    scroll: requested_scroll,
-                    footer: format!("Esc {}", tr(k::SHEET_BACK)),
+                    scroll: team.detail_scroll(),
+                    footer,
                 };
                 let (layout, _) = DocDialog::render(frame, area, &doc);
                 // Measure the same wrapped document at the actually painted body width
@@ -572,7 +536,9 @@ fn render_team_sheet(
                 UiLeaf::default()
                     .scrolling()
                     .declare(ctx, "team-detail-scroll", layout.panel);
-                UiLeaf::help().declare(ctx, "team-help", more);
+                if !is_mode {
+                    UiLeaf::help().declare(ctx, "team-help", more);
+                }
             },
         );
         return;

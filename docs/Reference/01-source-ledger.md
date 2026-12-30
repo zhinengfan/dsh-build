@@ -12,7 +12,7 @@
 
 [宿主入口](../../scripts/host/run)用 mise 定位指定的 Node。首次使用或工具缺失、版本输入改变时，它用 Node 随附的 npm 在 `scripts/host/` 运行 `npm ci`。npm 12 由宿主清单的 `allowScripts` 精确放行 `pnpm@12.21.0` 的安装脚本，生成供 DSH 安装插件时直接执行的 pnpm。后续启动和构建复用同一工作树的安装。`scripts/host/run dsh --version` 显示该安装的版本。
 
-插件声明了 48 个可选 peer，包括与宿主同版的 46 个 DSH 包、`@deepseek-ai/cordis@4.3.0` 和 `@deepseek-ai/schemastery@3.21.0`。[插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)单独锁定 `yaml` 和开发依赖。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
+插件声明了 49 个可选 peer，包括与宿主同版的 47 个 DSH 包、`@deepseek-ai/cordis@4.3.0` 和 `@deepseek-ai/schemastery@3.21.0`。[插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)单独锁定 `yaml` 和开发依赖。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
 
 下列命令的工作目录为 `packages/dsh-build-plugin/`。
 

@@ -154,7 +154,8 @@ function requireUnchanged(patch: SettingsPatch, before: Record<string, unknown> 
 
 export function isSettingsConflict(error: unknown): boolean {
   return typeof error === 'object' && error !== null
-    && 'code' in error && error.code === 'SETTINGS_CONFLICT';
+    && (('code' in error && error.code === 'SETTINGS_CONFLICT')
+      || ('name' in error && error.name === 'SettingsConflictError'));
 }
 
 export function settingsSurfaceToken(

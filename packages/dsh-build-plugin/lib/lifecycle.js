@@ -3,6 +3,7 @@ import { openWorkspace, releaseWorkspace } from './runtime/workspace-panel.js';
 import { explicitResume, verifyExplicitResume } from './runtime/team-session.js';
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { refreshModelPanel, watchModelCatalog } from './runtime/model-panel.js';
+import { openAuxiliaryPanel, refreshAuxiliaryPanel } from './runtime/auxiliary-panel.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
 import { SNAPSHOT_PUSH_INTERVAL_MS, projectionFor, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
@@ -407,6 +408,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // 阶段）；带参直切与 `/effort` 经 actions 的 TS 侧实现（effort
             // 枚举校验在动作侧，Rust 不持策略）。
             modelPickerEvent: () => buildModelPickerFlatEvent(ctx, state),
+            openAuxiliary: () => openAuxiliaryPanel(ctx, state),
             modelDirectSwitch: (name, effort) => callbacks.modelDirectSwitch(name, effort),
             effortCommand: (arg) => callbacks.effortCommand(arg),
             // 用户级 `/thinking on|off`。TS 动作侧只写
@@ -442,20 +444,12 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                     control: true,
                 };
             },
-            // `/tasks` 打开 Tasks 工作面（Minimal 只读浮层 / Fullscreen
-            // 与 Ctrl+G 同义；快照由 WorkSurfaceBridge 按订阅推送，事件只带开关）。
             tasksEvent: () => ({
                 seq: RESYNC_CONTROL_SEQ,
                 kind: 'tasks_pane_open',
                 payload: {},
                 control: true,
             }),
-            enableTeam: async () => {
-                await entry.workSurfaces?.memberAction({
-                    type: 'team-mode', scope: 'enable', sessionId: String(agent.id),
-                    generation: state.transitionCoordinator.generation,
-                });
-            },
             // `/copy` 复制最近 Assistant：带 N 时复制
             // 第 N 回合全文（scope/turn 经 copy_request 载荷交 Rust 投影折取）。
             copyEvent: (turn) => ({
@@ -1023,12 +1017,16 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // Covered by the replay snapshot taken after the bind's only await.
             if (entry.rebindActive)
                 return;
-            if (event.type === 'model/selection') {
+            // Optional permission presets extend the host's core event union.
+            const type = event.type;
+            if (type === 'model/selection' || type === 'permission/preset') {
                 // The host updates its session projection synchronously after append.
                 const applied = entry.modelSelectionAppliedIntent;
                 queueMicrotask(() => {
-                    if (entry !== currentLiveEntryOf(state) || state.disposed || entry.rebindActive
-                        || entry.disposeListener === null || entry.modelSelectionAppliedIntent !== applied)
+                    if (entry !== currentLiveEntryOf(state) || state.disposed || entry.rebindActive || entry.disposeListener === null)
+                        return;
+                    refreshAuxiliaryPanel(state, null);
+                    if (event.type !== 'model/selection' || entry.modelSelectionAppliedIntent !== applied)
                         return;
                     refreshModelPanel(ctx, state, null);
                     const selected = agent.model.current();
@@ -1106,6 +1104,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         if (!chatSurfaceOwnershipHeld(state, catalogWatchOwnership))
             return;
         refreshPermissionCatalogSurfaces(ctx, state);
+        refreshAuxiliaryPanel(state, null);
     }));
     // Start the TUI (native may be null in degraded mode), or hand the folded
     // history to the already-running picker TUI (control tier delivers

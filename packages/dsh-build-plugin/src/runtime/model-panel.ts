@@ -8,6 +8,7 @@ import { commandExitDrafts } from './command-attachments.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
 import { activeModelSelectionOf, currentLiveEntryOf, sameModelSelection, type RuntimeState } from './state.js';
 import { pushControlNew } from './window-control.js';
+import { closeAuxiliaryPanel, refreshAuxiliaryPanel } from './auxiliary-panel.js';
 
 interface ModelPanel {
   snapshotId: number;
@@ -169,6 +170,7 @@ export function watchModelCatalog(ctx: Context, state: RuntimeState): () => bool
   let live = true;
   const changed = (provider?: string) => inWindowLocale(state, () => {
     if (!live || state.disposed || !entry || currentLiveEntryOf(state) !== entry) return;
+    refreshAuxiliaryPanel(state, provider);
     const panel = panels.get(state);
     const catalog = panel && ownsModelPanel(state, panel.snapshotId) ? panel.catalog : undefined;
     if (catalog) refreshModelPanel(ctx, state, provider);
@@ -187,20 +189,28 @@ export function watchModelCatalog(ctx: Context, state: RuntimeState): () => bool
   const adapters = ctx.on('llm/adapters-updated', () => changed());
   const models = ctx.on('llm/models-updated', provider => changed(provider));
   const settings = ctx.on('settings/document-updated', ns => {
-    if (live && entry && currentLiveEntryOf(state) === entry && String(ns) === 'agent-default-model') {
-      inWindowLocale(state, () => refreshModelPanel(ctx, state, null));
-    }
+    if (!live || !entry || currentLiveEntryOf(state) !== entry) return;
+    const id = String(ns);
+    if (id === 'agent-default-model') inWindowLocale(state, () => refreshModelPanel(ctx, state, null));
+    if (id.startsWith('auxiliary-model') || id === 'timeline-experimental' || id === 'cot-translation'
+        || id === 'agent-default-model' || id.startsWith('llm-')) refreshAuxiliaryPanel(state, id.startsWith('llm-') ? undefined : null);
+  });
+  const auxiliary = ctx.on('auxiliary-model/changed', () => {
+    if (live && entry && currentLiveEntryOf(state) === entry) refreshAuxiliaryPanel(state);
   });
   return () => {
     if (!live) return false;
     live = false;
+    closeAuxiliaryPanel(state, entry);
     if (panels.get(state)?.owner.entry === entry) closeModelPanel(state);
     if (currentLiveEntryOf(state) === entry) {
       details.get(state)?.abort();
       details.delete(state);
     }
     try { adapters?.(); } finally {
-      try { models?.(); } finally { settings?.(); }
+      try { models?.(); } finally {
+        try { settings?.(); } finally { auxiliary?.(); }
+      }
     }
     return true;
   };

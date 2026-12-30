@@ -138,7 +138,10 @@ impl PresentationModel {
             &applied.mutation,
             PresentationMutation::Info { item, .. } if item == "unknownFallback"
         ) && self.is_paired_timeline_companion(event);
-        let agent_completed = matches!(&applied.mutation, PresentationMutation::Info { item, .. } if item == "user")
+        // Only the parent timeline groups completed delegations. A reader
+        // opened for one external result must show its actual receipt body.
+        let agent_completed = !expand_info
+            && matches!(&applied.mutation, PresentationMutation::Info { item, .. } if item == "user")
             && event
                 .display
                 .as_ref()
