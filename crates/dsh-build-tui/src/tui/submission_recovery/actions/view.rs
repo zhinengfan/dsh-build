@@ -7,6 +7,8 @@ impl PendingDraft {
             Delivery::Preparing => k::INPUT_PREPARING,
             Delivery::Rejected { .. } | Delivery::Shell => k::INPUT_NOT_ACCEPTED,
             Delivery::Unknown => k::INPUT_UNKNOWN,
+            Delivery::QueueEdit { write: Some(_), .. } => k::INPUT_QUEUE_SAVING,
+            Delivery::QueueEdit { write: None, .. } => k::INPUT_QUEUE_EDIT,
             Delivery::ImagesOnly => k::INPUT_ONLY_IMAGES,
         })
     }
@@ -181,7 +183,11 @@ impl TimelineModel {
             return vec![Line::from(tr(k::INPUT_CHANGED))];
         };
         let p = self.operation(&menu.target);
-        let label = p.map_or(tr(k::INPUT_COMPOSER), PendingDraft::label);
+        let label = if p.is_none() && !self.has_draft_stash() && self.image_chips.is_empty() {
+            tr(k::INPUT_QUEUE)
+        } else {
+            p.map_or(tr(k::INPUT_COMPOSER), PendingDraft::label)
+        };
         let mut title = format!("{}/{}  {label}", index + 1, targets.len());
         let mut detail = String::new();
         let mut notice = String::new();

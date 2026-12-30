@@ -155,9 +155,9 @@ pub(super) fn handle_work_surfaces_and_queue(
             // returns to the chat composer while the pane stays visible, so
             // the ordinary composer draft (text + chips) is immediately
             // usable again. A refusal/claimed receipt changes nothing here.
-            let dispatched = action
-                .as_ref()
-                .is_some_and(|action| action.r#type == "queue-send-now");
+            let dispatched = action.as_ref().is_some_and(|action| {
+                matches!(action.r#type.as_str(), "queue-send-now" | "queue-steer")
+            });
             if let Some(mut action) = action {
                 // The two paused-queue operations act on the WHOLE remaining
                 // queue, so they carry the producing window's exact
@@ -172,7 +172,7 @@ pub(super) fn handle_work_surfaces_and_queue(
                 shared.sink.lock().unwrap().push(action);
             }
             if dispatched {
-                model.queue_blur();
+                model.return_from_queue_dispatch();
             }
             model.dirty = true;
         }

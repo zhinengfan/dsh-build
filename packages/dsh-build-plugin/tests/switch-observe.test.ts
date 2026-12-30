@@ -516,13 +516,14 @@ test('queue watch: a dispatch claim witnessed only by the agent scope still expi
   const local = makeHarness();
   Object.assign(agent, {
     ctx: local.ctx,
+    status: 'running',
     inbox: { nextStep: [], nextTurn, remove: () => nextTurn.pop() !== undefined },
-    followup() {
+    steer() {
       local.fire('agent/inbox/claimed', { agent, message: row });
       throw new Error('after claim');
     },
   });
-  assert.deepEqual(sendNowQueueItem(h.state, row.id), { status: 'sent', mode: 'followup' });
+  assert.deepEqual(sendNowQueueItem(h.state, row.id), { status: 'sent', mode: 'steer' });
   assert.deepEqual(nextTurn, []);
   assert.deepEqual(queueFrames(h).at(-1), [row.id]);
   h.pushed.length = 0;

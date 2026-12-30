@@ -22,7 +22,7 @@ import { t } from '../i18n.js';
  * capability gating, queue projection and accepted/rejected receipts cannot
  * diverge.
  */
-export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source, admitted = agent ? state.submitLane.stopEpoch(agent) : 0, receipt = event => pushControlNew(source?.state ?? state, event)) {
+export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, images, actionSubmissionId, scope, files = [], source, admitted = agent ? state.submitLane.stamp(agent) : undefined, receipt = event => pushControlNew(source?.state ?? state, event)) {
     // A switch can freeze input after Rust has handed off a draft. Reject
     // through its original receipt so only that pending copy can be restored.
     if (source && (!source.current() || state.disposed || state.inputStopped || !agent)) {
@@ -37,13 +37,13 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
             : { kind: 'text', text, submissionId: actionSubmissionId }, receipt);
         return;
     }
-    if (agent === null) {
+    if (agent === null || !admitted) {
         emitComposerReceipt(receipt, actionSubmissionId, images.length + files.length > 0, 'not-accepted', 'no active agent');
         return;
     }
     // Preserve the user's exact text. `trim()` is only a blank-input check;
     // leading/trailing whitespace is meaningful for code, prose and tests.
-    const deliveryMode = scope === 'steer' && agent.status === 'running' ? 'steer' : 'queue';
+    const deliveryMode = scope === 'steer' ? 'steer' : 'queue';
     if (text.trim().length === 0 && images.length === 0 && files.length === 0) {
         emitComposerReceipt(receipt, actionSubmissionId, false, 'not-accepted');
         return;
@@ -173,9 +173,13 @@ export function submitOrdinaryUserMessage(ctx, state, logger, agent, text, image
                         return false;
                     }
                     probe.accepted();
+                    acceptance = probe.acceptance();
+                }
+                catch (error) {
+                    acceptance = probe.acceptance(true);
+                    throw error;
                 }
                 finally {
-                    acceptance = probe.acceptance();
                     if (acceptance !== 'accepted')
                         projectionFor(state).forget(message.id);
                     probe.dispose();
@@ -443,7 +447,7 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
                 return true;
             }
             const token = deliveryToken(state);
-            const admitted = state.submitLane.stopEpoch(agent);
+            const admitted = state.submitLane.stamp(agent);
             // The turn that an explicitly refused /steer addressed may have ended.
             // An operation-row retry joins the queue like other composer retries.
             const mode = (action.attempt ?? 1) === 1 && agent.status === 'running' ? 'steer' : 'queue';

@@ -877,7 +877,9 @@ pub(crate) fn render_submission_queue_overlay(
     base: Rect,
 ) -> Option<Rect> {
     let (layout, spec) = minimal_queue_layout(model, base, model.composer_block_rect())?;
-    let lines = model.queue_mut().overlay_lines(layout.body.width as usize);
+    let lines = model
+        .queue_mut()
+        .overlay_window(layout.body.width as usize, layout.body.height as usize);
     model.queue_mut().bind_overlay(layout.body);
     paint_sheet_frame(frame, &layout, &spec);
     frame.render_widget(Paragraph::new(lines), layout.body);

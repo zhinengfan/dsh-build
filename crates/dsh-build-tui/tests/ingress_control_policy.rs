@@ -183,7 +183,9 @@ fn queue_edit_sync_results_use_the_real_ingress_and_drop_stale_sequences() {
 
     // A real write failure warns; a newer success clears it.
     textarea.set_text("row changed");
-    let first = model.take_queue_edit_sync(&textarea).expect("sync");
+    let first = model
+        .finish_queue_edit(&mut textarea)
+        .expect("explicit save");
     let failed_seq = first.revision.expect("seq");
     assert_eq!(
         ingress.push(
@@ -205,8 +207,21 @@ fn queue_edit_sync_results_use_the_real_ingress_and_drop_stale_sequences() {
         .collect::<String>();
     assert!(text.contains("未保存"), "got {text:?}");
 
+    ingress.push(
+        PresentationEvent::new(
+            u32::MAX,
+            kind::QUEUE_EDIT_LOAD,
+            json!({ "id": "p1", "text": "row" }),
+        )
+        .with_control(true),
+    );
+    pump(&mut ingress, &mut model);
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(textarea.text(), "row changed");
     textarea.set_text("row changed again");
-    let second = model.take_queue_edit_sync(&textarea).expect("sync");
+    let second = model
+        .finish_queue_edit(&mut textarea)
+        .expect("explicit save");
     let seq = second.revision.expect("seq");
     assert_eq!(
         ingress.push(

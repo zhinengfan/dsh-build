@@ -87,6 +87,13 @@ impl TimelineModel {
             return None;
         }
         let result = self.submission_queue.handle_pointer(kind, target);
+        if result
+            .action
+            .as_ref()
+            .is_some_and(|action| action.r#type == "queue-send-now")
+        {
+            self.return_from_queue_dispatch();
+        }
         if let Some((title, body)) = self.submission_queue.take_view_request() {
             self.presentation.open_text_viewer(title, body);
         }
@@ -97,47 +104,22 @@ impl TimelineModel {
         None
     }
 
-    /// Dynamic focused-queue hint: only capabilities the selected row really
-    /// has are named. Empty/absent selections fall back to plain navigation.
+    pub(crate) fn return_from_queue_dispatch(&mut self) {
+        self.queue_blur();
+        if self.screen_mode() == ScreenMode::Fullscreen {
+            self.fullscreen_mut().set_focus(FullscreenFocus::Composer);
+        }
+    }
+
     pub fn queue_focused_hint(&self) -> String {
-        let (editable, steerable, cancellable, viewable) =
-            self.submission_queue.selected_capabilities();
         let compact = self
             .terminal_area
             .is_some_and(|area| SubmissionQueue::compact_at(area.width.saturating_sub(2) as usize));
-        // On a narrow terminal the one-row bar clips its tail. The compact
-        // menu is the primary pointer/touch path there, so name it before the
-        // per-row accelerators instead of after them. An open menu already
-        // carries its own navigation footer.
-        let mut parts = if self.submission_queue.menu_open() {
-            vec![tr(k::QUEUE_FOOTER_MENU).to_string()]
-        } else {
-            let mut base = vec![tr(k::KEYS_QUEUE_FOCUSED).to_string()];
-            if compact {
-                base.push(tr(k::KEYS_QUEUE_MENU).to_string());
-            }
-            base
-        };
-        if viewable {
-            parts.push(tr(k::KEYS_QUEUE_VIEW).to_string());
-        }
-        if editable {
-            parts.push(tr(k::KEYS_QUEUE_EDIT).to_string());
-        }
-        if steerable {
-            parts.push(tr(k::KEYS_QUEUE_STEER).to_string());
-        }
-        if cancellable {
-            parts.push(tr(k::KEYS_QUEUE_CANCEL).to_string());
-        }
-        parts.join(" · ")
+        self.submission_queue.focused_hint(false, compact)
     }
 
-    /// Bottom-bar entry while the queue is visible but the composer/Timeline
-    /// still owns input. Stage 4 retired the Ctrl+; / Ctrl+4 chords, so
-    /// `/queue` is the one (and only) named entry.
     pub fn queue_entry_hint(&self) -> Option<String> {
-        if !self.submission_queue.is_open() || self.submission_queue.items().is_empty() {
+        if !self.submission_queue.is_open() || self.submission_queue.active_len() == 0 {
             return None;
         }
         if self.queue_has_keyboard() {
@@ -145,7 +127,7 @@ impl TimelineModel {
         }
         Some(tw!(
             k::KEYS_QUEUE_ENTRY,
-            "n" => self.submission_queue.items().len()
+            "n" => self.submission_queue.active_len()
         ))
         .map(|text: String| text.to_string())
     }
@@ -156,279 +138,126 @@ impl TimelineModel {
         self.queue_editing.as_ref()
     }
 
-    /// Capture the composer before queue editing, including an empty draft.
-    fn capture_queue_edit_restore(&mut self, textarea: &TextArea) {
-        self.queue_edit_restore = Some(self.capture_editor_draft(textarea));
+    pub(super) fn queue_edit_current(&self, edit: &QueueEditState) -> bool {
+        self.submission_queue
+            .items()
+            .iter()
+            .any(|row| row.id == edit.id && row.editable && row.revision == edit.revision)
     }
 
-    /// 编辑取消/退出时无条件还原编辑前 composer 状态（空 → 清空）。
-    /// 返回是否还原（有快照即 true，无论快照是否为空）。
-    fn restore_queue_edit_restore(&mut self, textarea: &mut TextArea) -> bool {
-        let Some(stash) = self.queue_edit_restore.take() else {
-            return false;
-        };
-        self.apply_draft_stash(textarea, stash);
-        true
-    }
-
-    /// 帧循环顶部消费 `queue_edit_load`：保存编辑前快照 → 回装条目全文 → 进入
-    /// 编辑态。面板转 visible-only（编辑期间键盘归 composer，Grok
-    /// set_active_pane(Prompt) 同义）。返回是否进入编辑。
+    /// Capture the normal composer only after the host has returned a current
+    /// editable target. The pre-edit draft and the manual stash remain distinct.
     pub fn consume_queue_edit_load(&mut self, textarea: &mut TextArea) -> bool {
-        // one edit at a time. While an edit is
-        // active, a second target is refused (the apply arm already showed the
-        // visible hint). Before the first consume, the composer has not been
-        // captured, so the pending slot always holds the user's LAST `e`.
-        if self.queue_editing.is_some() {
-            self.pending_queue_edit_load.clear();
+        let loads = std::mem::take(&mut self.pending_queue_edit_load);
+        if self.queue_editing.is_some() || loads.is_empty() {
             return false;
         }
-        if self.pending_queue_edit_load.is_empty() {
-            return false;
-        }
-        // Revalidate against the CURRENT snapshot and use the LAST target that
-        // is still editable. A later target that was claimed between `e` and
-        // the TS round-trip must not discard the earlier valid intent.
-        let chosen = std::mem::take(&mut self.pending_queue_edit_load)
+        let Some(edit) = loads
             .into_iter()
             .rev()
-            .find(|(id, _)| {
-                self.submission_queue
-                    .items()
-                    .iter()
-                    .find(|item| &item.id == id)
-                    .is_some_and(|item| item.editable)
-            });
-        let Some((id, text)) = chosen else {
+            .find(|edit| self.queue_edit_current(edit))
+        else {
             self.command_hint = Some(CommandHint::new(
                 tr(k::INFO_QUEUE_EDIT_UNAVAILABLE),
                 HintOutcome::Warning,
             ));
             return false;
         };
-        // A stale latch/receipt from a previous edit must never cancel this new
-        // edit or clear its warning later.
         self.pending_queue_edit_exit = false;
-        self.queue_edit_receipt = None;
-        self.clear_queue_edit_warnings();
-        self.capture_queue_edit_restore(textarea);
-        textarea.set_text(&text);
-        textarea.clear_history();
-        textarea.set_cursor(text.len());
-        // Set the edit state BEFORE recomputing composer menus: a loaded row
-        // whose text starts with `/`, `!` or `@` must not open a popup.
-        // Reserve a gap when starting a new edit so a late result from the
-        // previous edit (ending at the current global sequence) can never match
-        // this edit before its first write.
-        if self.queue_edit_seq > 0 {
-            self.queue_edit_seq = self.queue_edit_seq.saturating_add(1);
+        self.clear_queue_edit_notice();
+        self.queue_edit_restore = Some(self.capture_editor_draft(textarea));
+        let parked = self.take_parked_edit(&edit);
+        if parked.is_none() {
+            textarea.set_text(&edit.original);
+            textarea.clear_history();
+            textarea.set_cursor(edit.original.len());
         }
-        let seq_base = self.queue_edit_seq;
-        self.queue_editing = Some(QueueEditState {
-            id,
-            original: text.clone(),
-            last_synced: text,
-            last_seq: seq_base,
-            unavailable_frames: 0,
-        });
-        self.sync_composer_after_edit(textarea);
-        // 面板降为 visible-only：编辑期间不再劫持键盘。
-        self.submission_queue.make_visible_only();
-        // visible-only 只解决「面板不夺键」——键盘
-        // 所有权真正归 composer 还需要焦点在场（`composer_owns_text_input`
-        // 是焦点判定）。焦点若停在 Timeline（用户回读期间 Tab 过去），Esc 会
-        // 落进 busy-Esc 取消臂误杀回合、再经 DSH cancel 默认清掉队列。照
-        // Grok enter_queue_edit 的 set_active_pane(Prompt) 把焦点一并归还
-        // （Minimal 无焦点概念，跳过）。
-        if self.screen_mode() == ScreenMode::Fullscreen {
-            self.fullscreen_mut().set_focus(FullscreenFocus::Composer);
+        self.queue_editing = Some(edit);
+        if let Some(draft) = parked {
+            self.apply_draft_stash(textarea, draft);
+        } else {
+            self.sync_composer_after_edit(textarea);
         }
+        self.return_from_queue_dispatch();
         true
     }
 
-    /// 帧循环顶部消费「编辑条目已消失」：退出编辑、还原编辑前 composer
-    /// （Grok cancel_editing_queued_for_lost_row 同语义：无条件还原）。
-    /// 条目的消费可能是回合结束的正常 claim，也可能是 host 取消；无论哪种，
-    /// 用户已经看到它离开队列，因此安静退出：不重述内部写回状态、不声称
-    /// 投递结果。 明确要求正常发出场景不要文字提醒；未写回
-    /// 的编辑文本丢失已被接受，只有编辑前草稿必须还原。
-    ///
-    /// a latch must be revalidated against the LATEST
-    /// snapshot and bound to the current edit. A staged handoff briefly shows
-    /// the row as `preparing` and then re-inserts the same id as editable; a
-    /// present-but-not-editable row therefore needs two consecutive frame-top
-    /// checks before it is treated as lost (a missing row still exits at once).
-    /// Finishing an edit clears the latch, so a stale flag can never cancel the
-    /// next edit.
+    /// A changed revision, claim or disappearance ends the old edit. It never
+    /// authorizes a replacement or turns the unsaved copy into a new message.
     pub fn consume_queue_edit_exit(&mut self, textarea: &mut TextArea) -> bool {
-        if !self.pending_queue_edit_exit {
+        if !std::mem::take(&mut self.pending_queue_edit_exit) {
             return false;
         }
-        let Some(edit) = self.queue_editing.as_ref() else {
-            self.pending_queue_edit_exit = false;
+        let Some(edit) = self.queue_editing.take() else {
             return false;
         };
-        let row = self
-            .submission_queue
-            .items()
-            .iter()
-            .find(|item| item.id == edit.id);
-        if row.is_some_and(|item| item.editable) {
-            self.pending_queue_edit_exit = false;
-            if let Some(edit) = self.queue_editing.as_mut() {
-                edit.unavailable_frames = 0;
-            }
-            return false;
-        }
-        if row.is_some() {
-            let frames = {
-                let edit = self.queue_editing.as_mut().expect("edit checked above");
-                edit.unavailable_frames = edit.unavailable_frames.saturating_add(1);
-                edit.unavailable_frames
-            };
-            if frames < 2 {
-                return false;
-            }
-        }
-        self.queue_editing.take();
-        self.pending_queue_edit_exit = false;
-        self.queue_edit_receipt = None;
-        self.restore_queue_edit_restore(textarea);
-        // a row consumed at a turn boundary is the
-        // normal send the user already saw. Exit quietly: no LOST recap, no
-        // delivery claim, no internal write details. The pre-edit composer
-        // draft is still restored; losing the in-progress edit text is the
-        // accepted behavior.
-        self.clear_queue_edit_warnings();
+        self.remember_queue_edit(&edit, self.capture_editor_draft(textarea), None);
+        self.leave_queue_edit(textarea, false);
         true
     }
 
-    /// Show a concise real write error while the edit is still open. The user
-    /// needs to know their live save is not landing; the message names no host
-    /// internals and makes no delivery claim.
-    pub(super) fn show_queue_edit_warning(&mut self, status: &str) {
-        let message = match status {
-            "unavailable" => tr(k::INFO_QUEUE_EDIT_WRITE_UNAVAILABLE),
-            "invalid" => tr(k::INFO_QUEUE_EDIT_WRITE_INVALID),
-            _ => tr(k::INFO_QUEUE_EDIT_WRITE_FAILED),
-        };
-        self.command_hint = Some(CommandHint::new(message, HintOutcome::Warning));
-    }
-
-    /// The edit ended normally but the final write really failed (the row was
-    /// not consumed; it could not be saved). One concise line, no internal
-    /// reasons and no invented recovery.
-    pub(super) fn show_queue_edit_final_failure(&mut self) {
-        self.command_hint = Some(CommandHint::new(
-            tr(k::INFO_QUEUE_EDIT_FINAL_FAILED),
-            HintOutcome::Warning,
-        ));
-    }
-
-    /// Clear notices produced by the queue edit flow only; unrelated command
-    /// feedback must survive.
-    pub(super) fn clear_queue_edit_warnings(&mut self) {
-        let is_edit_notice = self.command_hint.as_ref().is_some_and(|hint| {
-            matches!(
-                hint.text.as_str(),
-                text if text == tr(k::INFO_QUEUE_EDIT_WRITE_FAILED)
-                    || text == tr(k::INFO_QUEUE_EDIT_WRITE_UNAVAILABLE)
-                    || text == tr(k::INFO_QUEUE_EDIT_WRITE_INVALID)
-                    || text == tr(k::INFO_QUEUE_EDIT_FINAL_FAILED)
-                    || text == tr(k::INFO_QUEUE_EDIT_EMPTY)
-            )
-        });
-        if is_edit_notice {
-            self.command_hint = None;
-        }
-    }
-
-    /// test/诊断面：lost-row 退出是否已排定（loop-top 前观察）。
     #[doc(hidden)]
     pub fn queue_edit_exit_pending(&self) -> bool {
         self.pending_queue_edit_exit
     }
 
-    /// Frame-loop live sync: while a queue row is being edited, every composer
-    /// change is written back to that same real queue row (staged lane draft /
-    /// Inbox next-turn). Empty text is deliberately NOT written: the queue keeps
-    /// its last non-empty content instead of receiving an empty pending turn.
-    /// Called after `consume_queue_edit_load/exit`, before the action drain.
-    pub fn take_queue_edit_sync(&mut self, textarea: &TextArea) -> Option<TuiAction> {
-        let (id, text) = {
-            let edit = self.queue_editing.as_ref()?;
-            let text = textarea.text();
-            if text.trim().is_empty() || text == edit.last_synced {
-                return None;
-            }
-            (edit.id.clone(), text.to_string())
-        };
-        self.queue_edit_seq = self.queue_edit_seq.saturating_add(1);
-        let seq = self.queue_edit_seq;
-        if let Some(edit) = self.queue_editing.as_mut() {
-            edit.last_seq = seq;
-            edit.last_synced = text.clone();
+    fn clear_queue_edit_notice(&mut self) {
+        if self.command_hint.as_ref().is_some_and(|hint| {
+            hint.text == tr(k::INFO_QUEUE_EDIT_FINAL_FAILED)
+                || hint.text == tr(k::INFO_QUEUE_EDIT_EMPTY)
+        }) {
+            self.command_hint = None;
         }
-        Some(TuiAction::queue_edit_sync(id, text, seq))
     }
 
-    /// 编辑态收尾（Esc/Enter 同义）：修改已经逐键写回真实队列，这里总是把
-    /// 当前文本作为最后一笔发给 host（同文本由 host 去重），然后无条件还原
-    /// 编辑前草稿。成功/失败的反馈只由 host 对这次真实写回的回执决定 ——
-    /// Rust 不预判「已更新」；同文本回执为 `unchanged`，不会弹成功提示。
-    /// 空文本不写回（队列保留上一次非空内容），并给中性安全提示。正常消费
-    /// （taken/gone）安静；只有真实写回错误给一行简洁提示。
+    fn leave_queue_edit(&mut self, textarea: &mut TextArea, refocus: bool) {
+        self.pending_queue_edit_exit = false;
+        if let Some(stash) = self.queue_edit_restore.take() {
+            self.apply_draft_stash(textarea, stash);
+        }
+        self.clear_queue_edit_notice();
+        if refocus && !self.submission_queue.items().is_empty() {
+            self.open_queue();
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn park_queue_edit(&mut self, textarea: &mut TextArea) {
+        if let Some(edit) = self.queue_editing.take() {
+            let changed = textarea.text() != edit.original;
+            self.remember_queue_edit(&edit, self.capture_editor_draft(textarea), None);
+            self.leave_queue_edit(textarea, true);
+            if changed {
+                self.set_paste_notice(tr(k::INFO_QUEUE_EDIT_PARKED));
+            }
+        }
+    }
+
+    /// Enter/Esc write once. Between the write and its matching receipt Ctrl+L
+    /// still owns a recoverable copy, even if the Inbox has already changed.
     pub fn finish_queue_edit(&mut self, textarea: &mut TextArea) -> Option<TuiAction> {
         let edit = self.queue_editing.take()?;
-        // Finishing owns the end of this edit: a stale lost-row latch from the
-        // same frame must not warn or cancel anything afterwards.
-        self.pending_queue_edit_exit = false;
-        let text = textarea.text().to_string();
-        let empty_dropped = text.trim().is_empty();
-        let sync = if empty_dropped {
-            // No text to write: the queue keeps its previous non-empty
-            // content. No receipt is retained — no write was sent, so a late
-            // result belongs to an older attempt and must not rewrite anything.
-            self.queue_edit_receipt = None;
-            None
+        let empty = textarea.text().trim().is_empty();
+        let seq = if !empty && self.queue_edit_current(&edit) {
+            self.queue_edit_seq.checked_add(1)
         } else {
-            // Always retry the final text, even when it equals `last_synced`:
-            // a prior per-keystroke write may have failed and only this final
-            // attempt is toasted by the host.
-            self.queue_edit_seq = self.queue_edit_seq.saturating_add(1);
-            let seq = self.queue_edit_seq;
-            self.queue_edit_receipt = Some(QueueEditReceipt {
-                id: edit.id.clone(),
-                seq,
-            });
-            let mut action = TuiAction::queue_edit_sync_final(edit.id.clone(), text.clone(), seq);
-            // A final write can be host-deduped (`unchanged`) when the last
-            // keystroke already landed. Only a net change from the row's
-            // original text may show the success receipt; an untouched edit
-            // stays silent.
-            if text != edit.original {
-                action.scope = Some("final-changed".into());
-            }
-            Some(action)
+            None
         };
-        self.restore_queue_edit_restore(textarea);
-        // finishing an edit hands the keyboard back to the still-visible
-        // queue, not to the composer — the next `x`/`e`/Enter belongs to the
-        // queue the user is looking at. An emptied queue has no keyboard by
-        // construction, and the composer keeps its restored draft.
-        self.submission_queue.open();
-        // A per-keystroke failure warning described an edit that is now over
-        // ("typing again writes it again" is no longer true). Clear it; the
-        // final receipt either lands silently (consumed/saved) or reports one
-        // concise real failure.
-        self.clear_queue_edit_warnings();
-        if empty_dropped {
+        let action = seq.map(|seq| {
+            self.queue_edit_seq = seq;
+            TuiAction::queue_edit_sync(&edit, textarea.text().to_owned(), seq)
+        });
+        if !empty {
+            self.remember_queue_edit(&edit, self.capture_editor_draft(textarea), seq);
+        }
+        self.leave_queue_edit(textarea, true);
+        if empty {
             self.command_hint = Some(CommandHint::new(
                 tr(k::INFO_QUEUE_EDIT_EMPTY),
                 HintOutcome::Neutral,
             ));
         }
-        sync
+        action
     }
 
     pub fn work_surface_error(&self) -> Option<&WorkSurfaceError> {

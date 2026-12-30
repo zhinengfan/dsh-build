@@ -787,7 +787,7 @@ test('English resume guard and queue feedback use the chosen locale', async () =
       runningBackgroundJobs:2,queueSize:0,pendingApprovals:1,pendingQuestions:1,
       transitionInProgress:false}) ?? '', /^$/, 'busy inputs alone yield null in en too');
     const h=makeHarness();
-    handleAction(h.ctx,h.config,h.state,h.logger,{type:'queue-edit',submissionId:'gone'});
+    handleAction(h.ctx,h.config,h.state,h.logger,{type:'queue-edit',submissionId:'gone',snapshotId:1});
     const text=h.pushed.filter(e => e.kind==='command_result')
       .map(e => (e.payload as {text?:string}).text).join(' ');
     assert.match(text,/cannot be edited/);

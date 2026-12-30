@@ -55,7 +55,7 @@ test('停止只取消本轮，未自动继续或改写混排队列，用户请�
   assert.deepEqual(calls.slice(1), ['wake']);
   assert.equal(agent.inbox.nextTurn.length, rows.length);
   rows.forEach((item, i) => assert.strictEqual(agent.inbox.nextTurn[i], item));
-  assert.ok(events.some(e => e.kind === 'command_result' && (e.payload as { text: string }).text === '已请求继续'));
+  assert.ok(events.some(e => e.kind === 'submission_queue' && (e.payload as { wake?: string }).wake === 'requested'));
 });
 
 test('仅有下一步输入仍可继续，空队、只有上下文或未结束的回合不唤醒', () => {
@@ -93,4 +93,84 @@ test('准备慢项时合并继续请求，交接前重查实例、停止代次�
         && (event.payload as { text: string }).text === expected), change);
     }
   }
+});
+
+test('wake 在维护期返回后仍锁定，同一请求不重复唤醒', () => {
+  const { agent, calls, act, events } = harness();
+  agent.status = 'idle';
+  agent.wake = () => { calls.push('wake'); };
+  act(resume);
+  act(resume);
+  assert.deepEqual(calls, ['wake']);
+  const queues = events.filter(event => event.kind === 'submission_queue');
+  assert.equal((queues.at(-1)?.payload as { wake?: string })?.wake, 'requested');
+});
+
+test('停止收尾中只记一次明确请求，复核前恢复工作或再次停止均不补唤醒', async () => {
+  for (const change of ['none', 'empty', 'new stop', 'invalid window', 'external turn'] as const) {
+    const { state, agent, calls, act, events } = harness();
+    let resolve!: () => void;
+    const idle = new Promise<void>(finish => { resolve = finish; });
+    agent.whenIdle = () => idle;
+    act({ type: 'cancel' });
+    act(resume);
+    act(resume);
+    assert.equal(calls.includes('wake'), false);
+    assert.ok(events.some(event => event.kind === 'submission_queue'
+      && (event.payload as { activity?: string }).activity === 'stopping'));
+    if (change === 'empty') agent.inbox.nextTurn.length = 0;
+    if (change === 'new stop') act({ type: 'cancel' });
+    if (change === 'invalid window') state.deliveredWindow = null;
+    if (change === 'external turn') state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+    agent.status = 'idle';
+    resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(call => call === 'wake').length, change === 'none' ? 1 : 0, change);
+  }
+});
+
+test('stop aborts the inline shell owned by this agent only and simultaneous wake errors do not retry', () => {
+  const { state, agent, act, calls, events } = harness();
+  const shell = new AbortController();
+  const other = new AbortController();
+  state.inlineShells = new Map([
+    ['current', { sessionId: agent.id, controller: shell }],
+    ['other', { sessionId: 'other', controller: other }],
+  ]) as NonNullable<RuntimeState['inlineShells']>;
+  act({ type: 'cancel', sessionId: 'other' });
+  assert.equal(calls.length, 0);
+  act({ type: 'cancel', sessionId: agent.id });
+  assert.deepEqual(calls.slice(), [['cancel', { kind: 'user' }, { keepInbox: true }]]);
+  assert.ok(shell.signal.aborted && !other.signal.aborted);
+  agent.status = 'idle';
+  agent.wake = () => { calls.push('wake'); throw new Error('notification failed'); };
+  act(resume);
+  act(resume);
+  assert.equal(calls.filter(c => c === 'wake').length, 1);
+  assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
+    { activity: 'stopped', wake: 'unknown' });
+  agent.status = 'running';
+  state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+  agent.status = 'idle';
+  act(resume);
+  assert.equal(calls.filter(c => c === 'wake').length, 2, 'a new turn releases the previous request');
+});
+
+test('synchronous turn start acknowledges the wake on the queue and an idle transition releases it', () => {
+  const { state, agent, act, events, calls } = harness();
+  agent.status = 'idle';
+  agent.wake = () => {
+    calls.push('wake');
+    agent.status = 'running';
+    state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+  };
+  act(resume);
+  act(resume);
+  assert.deepEqual(calls.slice(), ['wake']);
+  assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
+    { activity: 'running', wake: 'requested' });
+  assert.equal(events.filter(e => e.kind === 'command_result').length, 0);
+  agent.status = 'idle';
+  act(resume);
+  assert.deepEqual(calls, ['wake', 'wake']);
 });

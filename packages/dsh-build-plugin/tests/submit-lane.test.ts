@@ -595,6 +595,68 @@ function gateForTest() {
   return { promise, resolve };
 }
 
+for (const next of ['continue', 'new message', 'external turn'] as const) {
+  test('a wake requested during slow image preparation rechecks the queue after ' + next, async () => {
+    const store = gateForTest();
+    const started = gateForTest();
+    const calls: string[] = [];
+    const inbox: unknown[] = [];
+    const agent = {
+      id: 'session-test', status: 'running', inbox: { nextStep: [], nextTurn: inbox },
+      cancel() { this.status = 'idle'; },
+      send(message: { content: { type: string }[] }, position: string, wake: boolean) {
+        calls.push([message.content[0]?.type, position, wake].join('/'));
+        inbox.push(message);
+      },
+      steer() { assert.fail('a stop expired this steer'); },
+      wake() { calls.push('wake'); this.status = 'running'; },
+      followup(message: unknown) { calls.push('followup'); inbox.push(message); this.status = 'running'; },
+    };
+    const state = stateWithAgent(agent);
+    const entry = windowOf(state)!;
+    state.deliveredWindow = { sessionId: entry.sessionId, instance: entry.instance, generation: 0 };
+    state.tuiReady = true;
+    const events: PresentationEvent[] = [];
+    state.native = { pushEvents: batch => events.push(...batch), dispose() {}, startTui() {} };
+    const attachments = { saveImages: async () => {
+      started.resolve();
+      await store.promise;
+      return [REF_A];
+    } };
+    const ctx = { get: (name: string) => name === 'attachments' ? attachments
+      : name === 'llm' ? llmStub : undefined } as unknown as Context;
+    const act = (action: Parameters<typeof handleAction>[4]) =>
+      handleAction(ctx, { batchDelayMs: 0 }, state, loggerStub(), action);
+
+    act({ type: 'submit', text: '[Image #1] B', attempt: 1, submissionId: 'image',
+      images: [{ mediaType: 'image/png', data: 'aGk=' }] });
+    await started.promise;
+    act({ type: 'submit', text: 'C', attempt: 1, submissionId: 'prompt' });
+    act({ type: 'submit', scope: 'steer', text: 'old steer', attempt: 1, submissionId: 'expired' });
+    act({ type: 'cancel' });
+    const resume = { type: 'queue-resume-unclaimed', sessionId: entry.sessionId, generation: 0 } as const;
+    act(resume);
+    act(resume);
+    assert.equal(calls.length, 0);
+    assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
+      { activity: 'stopped', wake: 'pending' });
+    if (next === 'new message') act({ type: 'submit', text: 'D', attempt: 1, submissionId: 'fresh' });
+    if (next === 'external turn') {
+      agent.status = 'running';
+      state.submitLane.turnStarted(entry.handle.agent);
+    }
+    store.resolve();
+    await state.submitLane.whenIdle();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const extra = next === 'continue' ? ['wake'] : next === 'new message' ? ['followup'] : [];
+    assert.deepEqual(calls, ['image/next-turn/false', 'text/next-turn/false', ...extra]);
+    assert.equal(inbox.length, next === 'new message' ? 3 : 2);
+    assert.ok(events.some(e => e.kind === 'submission-receipt'
+      && (e.payload as { submissionId: string }).submissionId === 'expired'
+      && (e.payload as { acceptance: string }).acceptance === 'not-accepted'));
+  });
+}
+
 for (const change of ['session', 'generation', 'instance', 'model', 'applied-model-revision', 'cancel'] as const) {
   test('late image capability results cannot save or send after ' + change, async () => {
     const calls: string[] = [];

@@ -177,6 +177,7 @@ impl TimelineModel {
                 | kind::QUEUE_EDIT_LOAD
                 | kind::QUEUE_EDIT_SYNC_RESULT
                 | kind::QUEUE_VIEW_LOAD
+                | kind::QUEUE_CLEAR_RESULT
                 | kind::DIFF_PICKER | kind::DIFF_PREVIEW
                 | kind::FILE_REFERENCE_RESULTS
                 | kind::COPY_REQUEST

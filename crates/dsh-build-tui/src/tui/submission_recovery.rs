@@ -61,9 +61,16 @@ struct PendingDraft {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Preparing,
-    Rejected { can_send_text: bool },
+    Rejected {
+        can_send_text: bool,
+    },
     Unknown,
     ImagesOnly,
+    /// A parked or unconfirmed edit is recoverable but never a retryable prompt.
+    QueueEdit {
+        revision: Option<u32>,
+        write: Option<u32>,
+    },
     // A refused shell command may be edited, never replayed as a prompt.
     Shell,
 }
@@ -543,6 +550,76 @@ impl TimelineModel {
         matches_receipt(self.instance.as_deref(), expected, receipt)
     }
 
+    pub(super) fn remember_queue_edit(
+        &mut self,
+        edit: &QueueEditState,
+        draft: DraftStash,
+        write: Option<u32>,
+    ) {
+        if draft.text == edit.original {
+            return;
+        }
+        self.recovery.text_submit_restore.push(PendingDraft {
+            submission_id: crate::dto::next_submission_id("edit"),
+            session_id: self.session_id.clone(),
+            instance: self.instance.clone(),
+            attempt: crate::dto::INITIAL_ATTEMPT,
+            draft_instance: self.draft_instance,
+            submitted_at: self.recovery.draft_edit_revision,
+            command: false,
+            attachments: false,
+            phase: Delivery::QueueEdit {
+                revision: edit.revision,
+                write,
+            },
+            reason: String::new(),
+            recipient: None,
+            message_id: Some(edit.id.clone()),
+            text_only: false,
+            draft,
+        });
+    }
+
+    pub(super) fn take_parked_edit(&mut self, edit: &QueueEditState) -> Option<DraftStash> {
+        let i = self.recovery.text_submit_restore.iter().rposition(|row| {
+            row.session_id == self.session_id
+                && row.instance == self.instance
+                && row.message_id.as_deref() == Some(edit.id.as_str())
+                && row.phase
+                    == (Delivery::QueueEdit {
+                        revision: edit.revision,
+                        write: None,
+                    })
+        })?;
+        Some(self.take_input_row(i).draft)
+    }
+
+    pub(super) fn settle_queue_edit(&mut self, id: &str, seq: u32, status: &str) {
+        let Some(i) = self.recovery.text_submit_restore.iter().position(|row|
+            row.session_id == self.session_id && row.instance == self.instance
+                && row.message_id.as_deref() == Some(id)
+                && matches!(row.phase, Delivery::QueueEdit { write: Some(write), .. } if write == seq)
+        ) else { return };
+        if matches!(status, "updated" | "unchanged") {
+            self.take_input_row(i);
+        } else {
+            if let Delivery::QueueEdit { write, .. } =
+                &mut self.recovery.text_submit_restore[i].phase
+            {
+                *write = None;
+            }
+            if self.queue_editing.is_none()
+                && seq == self.queue_edit_seq
+                && !matches!(status, "taken" | "gone")
+            {
+                self.command_hint = Some(CommandHint::new(
+                    tr(k::INFO_QUEUE_EDIT_FINAL_FAILED),
+                    HintOutcome::Warning,
+                ));
+            }
+        }
+    }
+
     /// Snapshot the current editor context for a normal text submission.
     pub(super) fn remember_submission(&mut self, action: &TuiAction, draft: DraftStash) {
         if self
@@ -786,6 +863,8 @@ impl TimelineModel {
                     Some("withdrawn") => tr(k::INPUT_WITHDRAWN),
                     Some("queued") => tr(k::INPUT_QUEUED),
                     Some("user") => tr(k::INPUT_DELIVERED),
+                    Some("claimed") => tr(k::INPUT_CLAIMED),
+                    Some("ended") => tr(k::INPUT_RECORDED_TURN),
                     _ => tr(k::SUBMIT_ALREADY_ACCEPTED),
                 };
                 self.command_hint = Some(CommandHint::new(

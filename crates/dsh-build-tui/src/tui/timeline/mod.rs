@@ -156,7 +156,6 @@ impl TimelineModel {
             brand_cwd: None,
             submission_queue: SubmissionQueue::default(),
             queue_editing: None,
-            queue_edit_receipt: None,
             queue_edit_seq: 0,
             queue_edit_restore: None,
             pending_queue_edit_load: Vec::new(),

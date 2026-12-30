@@ -54,6 +54,9 @@ export declare function claimSubmission(state: RuntimeState, action: Pick<TuiAct
     submissionId?: string;
 }): ReceiptSink | undefined;
 export declare function flushSubmissionReceipts(state: RuntimeState, entry: LiveSessionEntry): void;
+/** Look up the original message only. Never infer a refusal from an empty
+ * Inbox: the host may already have claimed or withdrawn the message. */
+export declare function deliveryEvidence(agent: Agent, id: string, from?: number): "user" | "queued" | "claimed" | "withdrawn" | "ended" | undefined;
 export declare function checkSubmission(state: RuntimeState, action: Extract<TuiAction, {
     type: 'submission-check' | 'submission-cancel';
 }>): void;
@@ -64,16 +67,22 @@ export interface SubmissionSource {
     current(): boolean;
 }
 /** Return false before handing off an expired steer so the composer keeps its original draft. */
-export declare function deliverSubmission(state: RuntimeState, agent: Agent, admitted: number, mode: 'queue' | 'steer', message: UserMessage): boolean;
+export declare function deliverSubmission(state: RuntimeState, agent: Agent, admitted: {
+    stopEpoch: number;
+    turn: number;
+}, mode: 'queue' | 'steer', message: UserMessage): boolean;
 export type SubmissionAcceptance = 'accepted' | 'not-accepted' | 'unknown';
-/** Observe the official post-commit append boundary for one synchronous
- * handoff. A receipt fact only; no message copy, log rewrite, or retry.
- * Session.append invokes these observers synchronously after its log push.
- * The observer remains decisive even if the Inbox has already been claimed.
- */
+/** A synchronous RC2 send appends its splice before waking the driver.
+ * On a throw, refusal requires an unchanged, readable log length across that
+ * exact call. A silent listener, timer or missing row is never enough. */
 export declare function observeSubmissionAcceptance(agent: Agent, id: string): {
+    before: number | undefined;
+    readonly inserted: boolean;
+    readonly claimed: boolean;
+    readonly discarded: boolean;
+    readonly location: "next-step" | "next-turn" | undefined;
     accepted: () => void;
-    acceptance: () => SubmissionAcceptance;
-    dispose: () => void | undefined;
+    acceptance: (threw?: boolean) => SubmissionAcceptance;
+    dispose: () => void;
 };
 export {};

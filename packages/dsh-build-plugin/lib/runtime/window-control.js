@@ -27,6 +27,11 @@ export function acceptsNativeAction(state, action) {
     if (member && (!action.childSessionId || (!sideWindow && (action.sessionId !== window.sessionId
         || action.generation !== window.generation))))
         return false;
+    if (action.type === 'queue-edit' || action.type === 'queue-edit-sync' || action.type === 'queue-view'
+        || action.type === 'queue-cancel' || action.type === 'queue-steer' || action.type === 'queue-send-now') {
+        return !!action.submissionId && Number.isSafeInteger(action.snapshotId) && action.snapshotId > 0
+            && (action.type !== 'queue-edit-sync' || (Number.isSafeInteger(action.revision) && action.revision > 0));
+    }
     if (action.type === 'shell-execute' && !sideWindow && action.sessionId !== window.sessionId)
         return false;
     if (action.type === 'submit' || action.type === 'command-submit' || action.type === 'shell-execute'

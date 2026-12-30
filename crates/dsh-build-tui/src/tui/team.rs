@@ -1014,8 +1014,11 @@ mod tests {
         let root_key = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
         super::super::handle_key(&root_key, &shared, &mut editor, &mut root);
         let revised_row = editor.text().to_owned();
-        let live_edit = root.take_queue_edit_sync(&editor).unwrap();
-        assert_eq!(live_edit.text.as_deref(), Some(revised_row.as_str()));
+        super::super::runtime::reconcile_editor(&mut root, &mut editor);
+        assert!(
+            shared.sink.lock().unwrap().drain().is_empty(),
+            "uncommitted edits stay local"
+        );
 
         open_reader(
             &mut workspace,

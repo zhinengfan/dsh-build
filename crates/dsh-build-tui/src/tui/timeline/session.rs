@@ -901,9 +901,6 @@ impl TimelineModel {
         // 编辑中的 composer 文本保留为普通草稿；stash 保留供 Ctrl+S。
         // 编辑前快照同属旧会话的编辑流，一并丢弃。
         self.queue_editing = None;
-        // No recovery slot: the pre-edit composer draft is
-        // what survives; a lost final write is reported, not replayed.
-        self.queue_edit_receipt = None;
         self.queue_edit_restore = None;
         self.pending_queue_edit_load.clear();
         self.pending_queue_edit_exit = false;

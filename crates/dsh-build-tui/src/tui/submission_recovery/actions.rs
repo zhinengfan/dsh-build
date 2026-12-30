@@ -57,6 +57,7 @@ enum Choice {
     Check,
     Cancel,
     Stash,
+    Queue,
     Images,
     Model,
     Preview,
@@ -77,6 +78,7 @@ impl Choice {
             Check => k::INPUT_CHECK,
             Cancel => k::INPUT_CANCEL,
             Stash => k::INPUT_SWAP,
+            Queue => k::INPUT_QUEUE,
             Images => k::INPUT_IMAGES,
             Model => k::INPUT_MODEL,
             Preview => k::INPUT_PREVIEW,
@@ -96,6 +98,7 @@ impl Choice {
             Check | Preview => 'v',
             Cancel | Discard => 'x',
             Stash => 's',
+            Queue => 'q',
             Images => 'i',
             Model => 'm',
             Replace => 'p',
@@ -153,7 +156,7 @@ impl InputActions {
                     }
                 }
                 Delivery::ImagesOnly => choices.push(Edit),
-                Delivery::Shell => choices.extend([Edit, Discard]),
+                Delivery::Shell | Delivery::QueueEdit { .. } => choices.extend([Edit, Discard]),
             }
             if matches!(p.phase, Delivery::Rejected { .. } | Delivery::ImagesOnly) {
                 if !p.draft.chips.is_empty() {
@@ -167,6 +170,9 @@ impl InputActions {
             }
             if !model.image_chips.is_empty() {
                 choices.extend([Images, Model]);
+            }
+            if model.queue().active_len() > 0 && model.can_open_queue() {
+                choices.push(Queue);
             }
         }
         choices
@@ -224,7 +230,10 @@ impl TimelineModel {
             .into_iter()
             .map(|p| Target::Submission(p.submission_id.clone(), p.attempt))
             .collect::<Vec<_>>();
-        if self.has_draft_stash() || !self.image_chips.is_empty() {
+        if self.has_draft_stash()
+            || !self.image_chips.is_empty()
+            || (self.queue().active_len() > 0 && self.can_open_queue())
+        {
             targets.push(Target::Composer);
         }
         targets
@@ -310,6 +319,9 @@ impl TimelineModel {
                     } else {
                         edit.draft.update(&edit.area);
                         original.draft = edit.draft;
+                        if let Delivery::QueueEdit { write, .. } = &mut original.phase {
+                            *write = None;
+                        }
                         menu.notice = Some(
                             tr(if matches!(original.phase, Delivery::Rejected { .. }) {
                                 k::INPUT_SAVED
@@ -417,6 +429,10 @@ impl TimelineModel {
                 menu.editor = Some(RowEditor::new(
                     self.recovery.text_submit_restore[i].draft.clone(),
                 ));
+            }
+            Queue => {
+                self.open_queue();
+                return true;
             }
             Stash => {
                 self.restore_draft_stash(editor);

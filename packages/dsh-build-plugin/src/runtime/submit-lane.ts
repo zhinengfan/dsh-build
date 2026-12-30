@@ -2,6 +2,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 
 export type SubmitLaneState = 'queued' | 'running';
 
+interface AdmissionState {
+  stopEpoch: number;
+  turn: number;
+  stop?: 'stopping' | 'stopped';
+  wake?: { phase: 'pending' | 'requested' | 'unknown'; started?: boolean };
+}
+
 export interface SubmitLaneTrackedItem {
   id: string;
   state: SubmitLaneState;
@@ -20,15 +27,13 @@ export interface SubmitLaneTracking {
   /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
   onSettled?: () => void;
   /**
-   * Mutable text of a staged prompt. Queue-row live editing updates this value
+   * The staged prompt occupies a fixed slot. Saving a queue edit updates it
    * in place: the staged task reads it when its lane turn arrives, so the row
    * and the delivered message cannot diverge and the FIFO position is kept.
    */
   text?: string;
   /**
-   * Receives every in-place text update. The owner uses it to update the task
-   * closure AND refresh the queue snapshot, so a text edit produces exactly one
-   * presentation refresh (no separate `onChange` churn per keystroke).
+   * Keep the pending payload and its presentation in sync.
    */
   onTextEdit?: (text: string) => void;
 }
@@ -40,14 +45,49 @@ export interface SubmitLaneTracking {
  */
 export class SubmitLane {
   private tail: Promise<void> = Promise.resolve();
-  private readonly stops = new WeakMap<Agent, number>();
+  private readonly admissions = new WeakMap<Agent, AdmissionState>();
+
+  /** Stop and wake intent belong to one live driver, never to a session ID. */
+  admission(agent: Agent): AdmissionState {
+    let state = this.admissions.get(agent);
+    if (!state) {
+      state = { stopEpoch: 0, turn: 0 };
+      this.admissions.set(agent, state);
+    }
+    if (agent.status === 'idle' && state.stop === 'stopping') state.stop = 'stopped';
+    // Maintenance is publicly idle. Only unlock an invoked wake on idle
+    // if we observed its turn start, or a newer turn replaces it below.
+    if (agent.status === 'idle' && state.wake?.started) delete state.wake;
+    if (agent.status === 'running' && state.stop === 'stopped') delete state.stop;
+    return state;
+  }
+
+  stamp(agent: Agent) {
+    const { stopEpoch, turn } = this.admission(agent);
+    return { stopEpoch, turn };
+  }
 
   stopEpoch(agent: Agent): number {
-    return this.stops.get(agent) ?? 0;
+    return this.admission(agent).stopEpoch;
   }
 
   markStopped(agent: Agent): void {
-    this.stops.set(agent, this.stopEpoch(agent) + 1);
+    const state = this.admission(agent);
+    state.stopEpoch++;
+    state.stop = agent.status === 'running' ? 'stopping' : 'stopped';
+    delete state.wake;
+  }
+
+  /** A subsequent turn may start without an intermediate idle notification. */
+  turnStarted(agent: Agent): void {
+    const state = this.admission(agent);
+    state.turn++;
+    delete state.stop;
+    delete state.wake;
+  }
+
+  canSteer(agent: Agent): boolean {
+    return agent.status === 'running' && this.admission(agent).stop === undefined;
   }
 
   private readonly tracked = new Map<

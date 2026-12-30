@@ -5,12 +5,46 @@
  */
 export class SubmitLane {
     tail = Promise.resolve();
-    stops = new WeakMap();
+    admissions = new WeakMap();
+    /** Stop and wake intent belong to one live driver, never to a session ID. */
+    admission(agent) {
+        let state = this.admissions.get(agent);
+        if (!state) {
+            state = { stopEpoch: 0, turn: 0 };
+            this.admissions.set(agent, state);
+        }
+        if (agent.status === 'idle' && state.stop === 'stopping')
+            state.stop = 'stopped';
+        // Maintenance is publicly idle. Only unlock an invoked wake on idle
+        // if we observed its turn start, or a newer turn replaces it below.
+        if (agent.status === 'idle' && state.wake?.started)
+            delete state.wake;
+        if (agent.status === 'running' && state.stop === 'stopped')
+            delete state.stop;
+        return state;
+    }
+    stamp(agent) {
+        const { stopEpoch, turn } = this.admission(agent);
+        return { stopEpoch, turn };
+    }
     stopEpoch(agent) {
-        return this.stops.get(agent) ?? 0;
+        return this.admission(agent).stopEpoch;
     }
     markStopped(agent) {
-        this.stops.set(agent, this.stopEpoch(agent) + 1);
+        const state = this.admission(agent);
+        state.stopEpoch++;
+        state.stop = agent.status === 'running' ? 'stopping' : 'stopped';
+        delete state.wake;
+    }
+    /** A subsequent turn may start without an intermediate idle notification. */
+    turnStarted(agent) {
+        const state = this.admission(agent);
+        state.turn++;
+        delete state.stop;
+        delete state.wake;
+    }
+    canSteer(agent) {
+        return agent.status === 'running' && this.admission(agent).stop === undefined;
     }
     tracked = new Map();
     /**
