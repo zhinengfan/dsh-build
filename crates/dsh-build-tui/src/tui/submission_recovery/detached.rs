@@ -146,7 +146,19 @@ impl TimelineModel {
             self.keep_local_copy(id, draft);
         }
         if current {
+            // The host can release this writer before its deletion settles.
+            // Keep only the receipt reader, never an actionable confirmation.
+            let receipt = self
+                .sheet
+                .delete
+                .take()
+                .filter(|prompt| prompt.can_refresh());
+            let previous = std::mem::take(&mut self.sheet.runtime);
             self.reset_session_projection();
+            if receipt.is_some() {
+                self.sheet.delete = receipt;
+                self.sheet.runtime.inherit_key_guard(&previous);
+            }
             self.image_chips.clear();
             editor.set_text("");
             editor.clear_history();

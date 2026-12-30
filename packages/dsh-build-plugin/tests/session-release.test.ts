@@ -104,6 +104,11 @@ test('a host deadline leaves the current window read-only until a separate delet
   assert.equal(acceptsNativeAction(state, { type: 'quit', origin }), true);
   assert.equal(acceptsNativeAction(state, { type: 'resume-apply', origin, sessionId: 'other' }), true);
   assert.equal(acceptsNativeAction(state, { type: 'resume-archive', origin, sessionId: 'other' }), false);
+  const deletion = { type: 'resume-delete', origin, sessionId: 'main', requestId: 'request' } as const;
+  assert.equal(acceptsNativeAction(state, { ...deletion, scope: 'refresh' }), true);
+  assert.equal(acceptsNativeAction(state, { ...deletion, scope: 'confirm' }), false);
+  assert.equal(acceptsNativeAction(state, { ...deletion, scope: 'prepare', snapshotId: 1, revision: 1 }), false);
+  assert.equal(acceptsNativeAction(state, { ...deletion, scope: 'refresh', origin: { ...origin, generation: 3 } }), false);
   gate.resolve();
   await stopped;
   await gone('foreign');

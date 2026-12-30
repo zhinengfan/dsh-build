@@ -320,7 +320,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * Ctrl+D includes other drafts in the current scope. Unclassified rows
  * stay visible. The picker sends the selected id and open-life tokens.
  */
- | 'resume_picker' | 'workspace_panel' | 'resume_workspace'
+ | 'resume_picker' | 'resume_delete' | 'workspace_panel' | 'resume_workspace'
 /**
  * Control-only kind: open the `/settings` overlay.
  * Payload `{ fields: [{ id, label, kind: 'bool'|'enum', value, options? }],
@@ -654,7 +654,18 @@ export type MessageQuote = {
         endByte: number;
     };
 };
-type PaneAction = {
+type PaneAction = ({
+    type: 'resume-delete';
+    sessionId: string;
+    requestId: string;
+    values?: ExitDrafts;
+} & ({
+    scope: 'prepare';
+    snapshotId: number;
+    revision: number;
+} | {
+    scope: 'confirm' | 'cancel' | 'refresh';
+})) | {
     type: 'workspace';
     scope: 'read' | 'stage' | 'preview' | 'save' | 'create' | 'close';
     snapshotId: number;

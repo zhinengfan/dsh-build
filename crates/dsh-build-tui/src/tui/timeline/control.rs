@@ -743,6 +743,10 @@ impl TimelineModel {
                 }
                 true
             }
+            None if ev.kind == kind::RESUME_DELETE => {
+                self.apply_delete_frame(&ev.payload);
+                true
+            }
             None if ev.kind == kind::RESUME_PICKER => {
                 // TS 解析 `/resume`（守卫通过）后回推的候选会话
                 // 行 —— 打开就地浮层（阻塞弹层环同层）。守卫失败 TS 只发中性

@@ -1,4 +1,4 @@
-export type LeaveReason = 'switch' | 'archive' | 'restore' | 'replace' | 'preset' | 'close-side' | 'quit';
+export type LeaveReason = 'switch' | 'archive' | 'restore' | 'delete' | 'replace' | 'preset' | 'close-side' | 'quit';
 export type LeaveLoss = {
     id: string;
     kind: 'turn' | 'queue' | 'claimed' | 'draft' | 'form' | 'shell' | 'shell_result' | 'terminal' | 'request' | 'pending' | 'unknown' | 'job' | 'unreadable';

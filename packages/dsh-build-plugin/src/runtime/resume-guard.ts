@@ -1,6 +1,6 @@
 import { t } from '../i18n.js';
 
-export type LeaveReason = 'switch' | 'archive' | 'restore' | 'replace' | 'preset' | 'close-side' | 'quit';
+export type LeaveReason = 'switch' | 'archive' | 'restore' | 'delete' | 'replace' | 'preset' | 'close-side' | 'quit';
 export type LeaveLoss = {
   id: string;
   kind: 'turn' | 'queue' | 'claimed' | 'draft' | 'form' | 'shell' | 'shell_result' | 'terminal'
@@ -26,8 +26,13 @@ export function decideLeave(reason: LeaveReason, {
     return true;
   });
   if (!affected.length) return { kind: 'keep' };
-  const items = [...new Set(affected.map(({ id, kind }) => [id, t('cmd.exit.' + kind)].filter(Boolean).join(' · ')))].join(' · ');
-  if (reason === 'quit' || reason === 'close-side') {
+  // The delete prompt already names the single selected session. Keep its
+  // warning short, but retain every owner and version in the confirmation.
+  const items = [...new Set(affected.map(({ id, kind }) => {
+    const label = t('cmd.exit.' + kind);
+    return reason === 'delete' || !id ? label : id + ' · ' + label;
+  }))].join(' · ');
+  if (reason === 'quit' || reason === 'close-side' || reason === 'delete') {
     return { kind: 'confirm', items, key: JSON.stringify(affected) };
   }
   return { kind: 'block', hint: t('resume.guard.protected', { items }) };

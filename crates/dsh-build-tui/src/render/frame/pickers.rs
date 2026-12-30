@@ -282,6 +282,7 @@ pub fn render_resume_picker_overlay(
                 ("Ctrl+X ×2", tr(k::SHEET_RESUME_ARCHIVE_ACTION)),
                 ("Ctrl+R", tr(k::SHEET_RESUME_UNARCHIVE)),
                 ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+                ("Ctrl+O → d", tr(k::RESUME_DELETE_HELP)),
                 ("Ctrl+Y", tr(k::SHEET_RESUME_COPY_ID)),
                 ("● / !N", tr(k::SHEET_RESUME_LEGEND)),
             ],
@@ -303,6 +304,7 @@ pub fn render_resume_picker_overlay(
     }
 
     let mode = model.screen_mode;
+    let released = model.released_notice().is_some();
     if let Some(picker) = model.resume_picker_mut()
         && let Some(lines) = picker.open_details_lines()
     {
@@ -315,7 +317,20 @@ pub fn render_resume_picker_overlay(
         picker.detail_last = total - picker.detail_page;
         picker.detail_scroll = picker.detail_scroll.min(picker.detail_last);
         let visible = picker.detail_scroll..picker.detail_scroll + picker.detail_page;
-        let footer = super::pages::details_keys(usize::from(body.width), tr(k::WS_RESUME_KEYS));
+        let width = usize::from(body.width);
+        let footer = if released {
+            super::pages::key_hints(width, &[tr(k::HINT_BACK), tr(k::HINT_SCROLL)])
+        } else {
+            super::pages::key_hints(
+                width,
+                &[
+                    tr(k::RESUME_DELETE_ACTION),
+                    tr(k::WS_RESUME_KEYS),
+                    tr(k::HINT_BACK),
+                    tr(k::HINT_SCROLL),
+                ],
+            )
+        };
         layout.paint_page(frame, tr(k::RESUME_DETAILS_TITLE), "", &footer, false);
         frame.render_widget(Paragraph::new(rows[visible.clone()].to_vec()), body);
         layout.scrollbar =

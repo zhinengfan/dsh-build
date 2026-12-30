@@ -508,7 +508,7 @@ fn narrow_delete_paints_and_accepts_both_choices_at_the_declared_minimum() {
                 p.keys(&[Enter, Enter]);
                 assert_eq!(
                     p.model.take_delete_decision(),
-                    Some(DeleteDecision::Confirm)
+                    Some(("s-3388".into(), DeleteDecision::Confirm))
                 );
                 p.assert_local();
             }
@@ -528,7 +528,7 @@ fn ignored_enter_on_return_is_visible_and_clears_without_sending_the_draft() {
         assert!(p.keys(&[Enter]).contains(&feedback));
         assert_eq!(
             p.model.take_delete_decision(),
-            Some(DeleteDecision::Confirm)
+            Some(("s-3388".into(), DeleteDecision::Confirm))
         );
         assert!(!p.keys(&[Left]).contains(&feedback));
         p.assert_local();
@@ -557,7 +557,7 @@ fn delete_needs_a_new_press_after_paint_and_never_forwards_the_tail() {
     );
     assert_eq!(
         p.model.take_delete_decision(),
-        Some(DeleteDecision::Confirm)
+        Some(("s-3388".into(), DeleteDecision::Confirm))
     );
     p.event(press(Enter));
     p.event(KeyEvent::new_with_kind(
@@ -599,7 +599,10 @@ fn delete_mouse_only_selects_and_back_or_resize_restores_cancel() {
     p.height = 16;
     p.draw();
     p.keys(&[Enter]);
-    assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+    assert_eq!(
+        p.model.take_delete_decision(),
+        Some(("s-3388".into(), DeleteDecision::Cancel))
+    );
     p.assert_local();
 }
 
@@ -628,7 +631,10 @@ fn delayed_events_cannot_edit_the_picker_behind_a_confirmation() {
     assert_eq!(p.model.take_delete_decision(), None);
     p.draw();
     p.keys(&[Enter, Enter]);
-    assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+    assert_eq!(
+        p.model.take_delete_decision(),
+        Some(("s-3388".into(), DeleteDecision::Cancel))
+    );
     assert!(p.model.model_picker().unwrap().pending_pick.is_none());
     p.assert_local();
 }
@@ -659,7 +665,10 @@ fn delete_keeps_both_choices_through_long_wrapped_identity_and_help() {
                 }
             }
             p.keys(&[Esc, Enter]);
-            assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+            assert_eq!(
+                p.model.take_delete_decision(),
+                Some((format!("s-{}-B42", "1".repeat(100)), DeleteDecision::Cancel))
+            );
             p.assert_local();
         }
     }
@@ -861,3 +870,5 @@ fn delete_fields_and_armed_button_share_the_danger_frame_without_reversing_the_g
 }
 
 mod workspace;
+
+mod delete;

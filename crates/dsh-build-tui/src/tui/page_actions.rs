@@ -76,6 +76,9 @@ impl TimelineModel {
 
     pub(super) fn handle_page_key(&mut self, sheet: ModalLayer, key: &KeyEvent) -> bool {
         self.sheet.page_click.clear();
+        if sheet == ModalLayer::DeleteSession && !self.sheet_can_open_help(sheet) {
+            return false;
+        }
         if sheet == ModalLayer::Workspace
             && self
                 .sheet

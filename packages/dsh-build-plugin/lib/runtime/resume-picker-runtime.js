@@ -15,6 +15,32 @@ import { pushControlNew } from './window-control.js';
 /** 进程内仓库身份缓存（TTL 60s；按 cwd 去重、8 路并发、2s soft deadline）。 */
 const resumeRepoResolver = new RepoIdentityResolver();
 const resumeSnapshots = new WeakMap();
+// A read already in flight (including the deferred corpus) must not restore
+// a row the host just removed. A new open starts with a fresh inventory.
+const removedByOpen = new WeakMap();
+export function removeResumeSessions(state, ids) {
+    const removed = removedByOpen.get(state);
+    if (!removed)
+        return;
+    const size = removed.size;
+    for (const id of ids)
+        removed.add(id);
+    if (removed.size === size)
+        return;
+    const life = liveResumeSnapshot(state);
+    if (!life?.lastPayload || !(ids.some(id => life.records.has(id)) || life.lastCandidates.some(row => removed.has(row.sessionId))))
+        return;
+    const keep = (row) => !removed.has(row.sessionId);
+    life.lastRows = life.lastRows.filter(keep);
+    life.lastCandidates = life.lastCandidates.filter(keep);
+    life.records = new Map([...life.records].filter(([id]) => !removed.has(id)));
+    life.frameRevision = ++state.resumePickerFrameRevision;
+    life.lastPayload = {
+        ...life.lastPayload, frameRevision: life.frameRevision, sessions: life.lastRows,
+    };
+    pushControlNew(state, { seq: RESYNC_CONTROL_SEQ, kind: 'resume_picker', payload: life.lastPayload, control: true });
+    requestResumePickerRefresh(state, 'full');
+}
 /** The live (non-destroyed) snapshot for this state, if one is registered. */
 export function liveResumeSnapshot(state) {
     const snapshot = resumeSnapshots.get(state);
@@ -28,6 +54,7 @@ export function liveResumeSnapshot(state) {
  * Idempotent; no session, preference or host-entity state is touched.
  */
 export function releaseResumeSnapshot(state) {
+    removedByOpen.delete(state);
     state.resumeFrameRead?.abort();
     delete state.resumeFrameRead;
     const snapshot = resumeSnapshots.get(state);
@@ -44,6 +71,7 @@ export function releaseResumeSnapshot(state) {
 /** Build the initial Resume picker control event. */
 export async function buildResumePickerControlEvent(ctx, state, notice, logger) {
     releaseResumeSnapshot(state);
+    removedByOpen.set(state, new Set());
     const event = await buildResumePickerFrame(ctx, state, notice, undefined, logger);
     const snapshot = liveResumeSnapshot(state);
     const payload = event?.payload;
@@ -222,6 +250,9 @@ async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger
         if (retained.length > 0)
             candidates = [...candidates, ...retained.map((row) => ({ ...row }))];
     }
+    const removed = removedByOpen.get(state);
+    if (removed?.size)
+        candidates = candidates.filter(row => !removed.has(row.sessionId));
     // 近似清理（裁「时间戳近似」）：只在**完整**列表
     // 同步（persistence.list 成功）且宿主 pin/archive 两个读面都可用时触发 ——
     // 部分/失败同步会把仍然存在的条目读成「缺席」；pin 不可知就算不出 90 天窗口
@@ -308,7 +339,7 @@ async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger
         }
         updateLiveMetadata(ctx, assembled.rows);
     }
-    const rows = applySessionListBadges(assembled.rows, {
+    let rows = applySessionListBadges(assembled.rows, {
         activitySeq: mergedActivity,
         lastSeenSeq: seenCursors(state),
         ...(currentId === undefined ? {} : { currentSessionId: currentId }),
@@ -355,6 +386,13 @@ async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger
     // this refresh's life during that window: never register or push its frame.
     if (!active())
         return undefined;
+    // The final activity read can overlap a deletion or release notification.
+    if (removed?.size) {
+        for (const id of removed)
+            recordById.delete(id);
+        candidates = candidates.filter(row => !removed.has(row.sessionId));
+        rows = rows.filter(row => !removed.has(row.sessionId));
+    }
     if (refresh !== undefined && (!state.tuiReady || resumeSnapshots.get(state) !== refresh.life || previous?.destroyed === true))
         return undefined;
     // 帧接受判定（A）：
@@ -476,6 +514,7 @@ async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger
     // 轻量刷新的一层呈现缓存：最后一次推送的行 + 静态载荷 + 活动 seq。只服务
     // 本次打开的 1s 轻量重推（标题/未读/运行），不写回、不构成第二份会话事实。
     snapshot.activitySeq = mergedActivity;
+    snapshot.inventory = gather.complete ? gather.sessionIds : undefined;
     snapshot.lastRows = rows;
     snapshot.lastPayload = { ...payload };
     delete snapshot.lastPayload.notice;

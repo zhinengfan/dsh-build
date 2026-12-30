@@ -356,6 +356,7 @@ export type PresentationKind =
    * stay visible. The picker sends the selected id and open-life tokens.
    */
   | 'resume_picker'
+  | 'resume_delete'
   | 'workspace_panel'
   | 'resume_workspace'
   /**
@@ -724,6 +725,15 @@ export type MessageQuote = {
 };
 
 type PaneAction =
+  | ({
+      type: 'resume-delete';
+      sessionId: string;
+      requestId: string;
+      values?: ExitDrafts;
+    } & (
+      | { scope: 'prepare'; snapshotId: number; revision: number }
+      | { scope: 'confirm' | 'cancel' | 'refresh' }
+    ))
   | {
       type: 'workspace';
       scope: 'read' | 'stage' | 'preview' | 'save' | 'create' | 'close';

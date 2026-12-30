@@ -41,7 +41,10 @@ fn workspace_cannot_cover_an_unconsumed_delete_decision() {
     assert!(!p.model.open_workspace(Default::default()));
     apply(&mut p, snapshot());
     assert!(p.model.sheet.workspace.is_none());
-    assert_eq!(p.model.take_delete_decision(), Some(DeleteDecision::Cancel));
+    assert_eq!(
+        p.model.take_delete_decision(),
+        Some(("s-3388".into(), DeleteDecision::Cancel))
+    );
     assert!(p.model.open_workspace(Default::default()));
     assert!(!p.model.open_session_delete("s".into(), "title".into()));
 }

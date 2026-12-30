@@ -1,4 +1,5 @@
 import { runWorkspaceAction } from '../runtime/workspace-panel.js';
+import { runSessionDelete } from '../runtime/session-delete.js';
 import { switchIntoSession, transitionToFork } from '../runtime/session-transition.js';
 import { buildRewindPickerControlEvent } from '../pickers.js';
 import { pushCommandResult } from '../lifecycle.js';
@@ -35,6 +36,9 @@ export function handleForkAction(ctx, config, state, logger, action) {
 }
 export function handleResumeOrRewindAction(ctx, config, state, logger, action) {
     switch (action.type) {
+        case 'resume-delete':
+            void runSessionDelete(ctx, state, logger, action).catch(error => logger.error(`[dsh-build-tui] delete response failed: ${String(error)}`));
+            return true;
         case 'resume-workspace':
         case 'workspace':
             void runWorkspaceAction(ctx, config, state, logger, action).catch(error => logger.error(`[dsh-build-tui] workspace request failed: ${String(error)}`));

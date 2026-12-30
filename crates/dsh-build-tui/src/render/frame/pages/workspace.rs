@@ -765,6 +765,7 @@ pub(in crate::render::frame) fn render(
                 tail,
                 labels,
                 panel.discard,
+                theme::primary_text(),
                 (amber, theme::selected_button_style()),
             ));
             body = layout.body;

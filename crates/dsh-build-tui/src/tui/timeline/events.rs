@@ -192,6 +192,7 @@ impl TimelineModel {
                 | kind::JOB_DETAIL_OUTPUT
                 | kind::RESUME_PICKER
                 | kind::RESUME_WORKSPACE
+                | kind::RESUME_DELETE
                 | kind::WORKSPACE_PANEL
                 | kind::RESUME_SEARCH_RESULTS
                 | kind::CONFIG_SAVE_RESULT

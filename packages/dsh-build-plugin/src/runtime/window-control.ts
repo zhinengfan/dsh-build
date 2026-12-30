@@ -18,6 +18,7 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
     return action.type === 'quit' || action.type === 'selection-copy' || action.type === 'copy'
       || action.type === 'resume-apply' || action.type === 'resume-hover' || action.type === 'resume-search'
       || action.type === 'resume-load-all' || action.type === 'resume-close'
+      || (action.type === 'resume-delete' && (action.scope === 'refresh' || action.scope === 'cancel'))
       || (action.type === 'command-submit' && !action.images?.length && !action.files?.length
         && /^\/(?:resume|sessions|new|clear|quit|exit)$/.test(action.line.trim()));
   }
