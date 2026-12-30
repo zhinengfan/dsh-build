@@ -677,6 +677,7 @@ test('resume 失败 → rollback 重绑**活的** source 句柄（零 persistenc
     ),
     'rollback feedback (locale-aware)',
   );
+  assert.ok(results.some(text => text?.includes('session-target')), 'the original ID stays visible');
 });
 
 

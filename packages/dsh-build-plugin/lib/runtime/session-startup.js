@@ -7,6 +7,7 @@ import { pushCommandResult } from '../lifecycle.js';
 import { switchIntoSession } from './session-transition.js';
 import { randomUUID } from 'node:crypto';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { directWorkspace, SessionCreationError, sessionWasStored, WorkspaceHost } from './workspace.js';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { liveSettingsOf } from '../config/user-settings.js';
@@ -63,15 +64,13 @@ export function planStartupSession(options) {
 class DraftChanged extends Error {
 }
 /** The registry owns the write lease and unwinds an unpublished Agent on failure. */
-async function restoreCleanDraft(ctx, config, cwd, id, signal) {
+async function restoreCleanDraft(ctx, config, cwd, id, bindingCurrent, signal) {
     const sessionId = SessionId(id);
     const agents = ctx.get('agents');
     const sessions = ctx.get('sessions');
-    const registry = ctx.get('workspaceRegistry');
-    if (!agents || !sessions || !registry || sessions.get(sessionId)
-        || archivedSessionIdsOf(ctx)?.has(id) !== false)
+    if (!agents || !sessions || sessions.get(sessionId)
+        || archivedSessionIdsOf(ctx)?.has(id) !== false || !bindingCurrent())
         return;
-    const workspace = registry.resolveBySession(sessionId)?.id;
     const preset = agentSetup(ctx, 'resume');
     try {
         return await agents.resume({
@@ -95,7 +94,7 @@ async function restoreCleanDraft(ctx, config, cwd, id, signal) {
                             || sessions.get(sessionId) !== session || session.seq !== events.length
                             || header.cwd !== cwd || header.origin !== undefined
                             || archivedSessionIdsOf(ctx)?.has(id) !== false
-                            || registry.resolveBySession(sessionId)?.id !== workspace
+                            || !bindingCurrent()
                             || liveBlank(ctx, session) !== true || boundary.openTurnStartSeq !== null
                             || boundary.lastTurn !== 0 || boundary.lastStepBoundary !== null
                             || agent.inbox.nextStep.length || agent.inbox.nextTurn.length)
@@ -116,15 +115,24 @@ async function restoreCleanDraft(ctx, config, cwd, id, signal) {
 /** Explicit resume bypasses this path. Automatic startup tries each eligible
  * draft in LRU order and creates only after all candidates settled. */
 export async function claimOrCreateAgent(ctx, config, state, logger, cwd, mode) {
+    const workspaceId = config.workspaceId;
+    const workspace = new WorkspaceHost(ctx, state, {
+        create: main => createOrResumeAgent(ctx, config, logger, undefined, main),
+    });
+    if (workspaceId !== undefined)
+        cwd = workspace.mainDirectory(workspaceId);
     if (mode === 'claim') {
         const controller = state.claimController = new AbortController();
         const { signal } = controller;
         try {
-            const candidates = await gatherClaimCandidates(ctx, state, cwd, signal);
+            const candidates = await gatherClaimCandidates(ctx, state, cwd, signal, workspaceId);
             signal.throwIfAborted();
-            const outcome = await claimDraft(candidates, async ({ sessionId, stillCurrent }) => {
-                if (await stillCurrent())
-                    return restoreCleanDraft(ctx, config, cwd, sessionId, signal);
+            const outcome = await claimDraft(candidates, async ({ sessionId, stillCurrent, workspace: original }) => {
+                if (!await stillCurrent())
+                    return;
+                const bindingCurrent = () => directWorkspace(ctx, SessionId(sessionId))?.id === original
+                    && (workspaceId === undefined || workspace.mainDirectory(workspaceId) === cwd);
+                return restoreCleanDraft(ctx, config, cwd, sessionId, bindingCurrent, signal);
             }, signal);
             if (outcome.status === 'claimed') {
                 logger.info(`[dsh-build-tui] claimed draft ${outcome.sessionId}`);
@@ -140,9 +148,11 @@ export async function claimOrCreateAgent(ctx, config, state, logger, cwd, mode) 
         }
     }
     logger.info(`[dsh-build-tui] sessionStartup=${mode} — creating a fresh session`);
-    return createOrResumeAgent(ctx, config, logger, undefined);
+    return workspaceId === undefined
+        ? createOrResumeAgent(ctx, config, logger, undefined, cwd)
+        : workspace.createIn(workspaceId);
 }
-export async function gatherClaimCandidates(ctx, state, cwd, signal) {
+export async function gatherClaimCandidates(ctx, state, cwd, signal, workspaceId) {
     const archivedSessionIds = archivedSessionIdsOf(ctx);
     try {
         const eligible = new Map();
@@ -162,7 +172,17 @@ export async function gatherClaimCandidates(ctx, state, cwd, signal) {
         await catalog.flush();
         return claimCandidates(gathered.sessions, cwd).flatMap(row => {
             const record = eligible.get(row.sessionId);
-            return record ? [{ ...row, stillCurrent: () => catalog.stillCurrent(row.sessionId, record, opened) }] : [];
+            if (!record)
+                return [];
+            try {
+                const workspace = directWorkspace(ctx, SessionId(row.sessionId))?.id;
+                if (workspaceId !== undefined && workspaceId !== workspace)
+                    return [];
+                return [{ ...row, workspace, stillCurrent: () => catalog.stillCurrent(row.sessionId, record, opened) }];
+            }
+            catch {
+                return []; // Unknown ownership is not evidence of an unbound session.
+            }
         });
     }
     catch {
@@ -248,28 +268,6 @@ export async function resolveSessionLineage(ctx, parentSession) {
         return lineage(undefined);
     }
 }
-/**
- * the `session_reset` control event. Emitted BEFORE the child's initial
- * events when `tuiAlreadyStarted=true` (in-process fork/rewind rebind). Rust
- * clears ALL session-derived state (presentation nodes, live viewport, tools,
- * approval/question, shell handshake, pickers, status snapshot, watermark)
- * while preserving process/UI preferences (screen mode, display/status config,
- * visibility, command registry, multiline, image limits). Replay rebuilds
- * the input history from the target session's log.
- *
- * The new session's initial events ride the SAME `pushEvents` batch after this
- * control (ingress drains control tier first), so the presentation model is
- * rebuilt from the child's prefix in one drain cycle.
- *
- * Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
- * draftPrefill?: string }` — presentation identity only.
- * `sessionSwitch: true` marks the resume-existing switch: Rust swaps
- * the composer draft with its per-session stash (auto-stash at resume-apply,
- * restored on switch-back). Fork/rewind rebinds omit the flag — the draft
- * deliberately survives them. `draftPrefill` rides the fork
- * rebind: Rust writes it into the composer as a real, editable, UNSENT draft
- * from `/fork <directive>` only if the draft is empty.
- */
 export function bootstrapSeedSelection(defaultModel, config) {
     const base = defaultModel?.currentSelection() ?? { provider: 'deepseek-official', model: 'deepseek-v4-flash' };
     const provider = config.provider ?? base.provider;
@@ -282,7 +280,7 @@ export function bootstrapSeedSelection(defaultModel, config) {
             : {}),
     };
 }
-function agentSetup(ctx, mode) {
+export function agentSetup(ctx, mode) {
     const preset = composePreset(ctx, mode);
     return {
         id: preset.id,
@@ -291,52 +289,6 @@ function agentSetup(ctx, mode) {
             return preset.setup(...args);
         },
     };
-}
-/** The data service writes the seed once. The caller owns it until createFromData,
- * which closes it on failure or when the returned handle is disposed. */
-export async function prepareAgentFork(ctx, config, source, at, origin) {
-    const agents = ctx.get('agents');
-    if (!agents)
-        throw new Error('agents service unavailable');
-    const agentPreset = ctx.get('agentPresets')?.presetForSession(source) ?? source.header.agentPreset;
-    const options = {
-        agentOptions: bootstrapSeedSelection(ctx.get('agentDefaultModel'), config),
-        setup: agentSetup(ctx, 'resume').setup,
-    };
-    const id = SessionId(`session-${randomUUID()}`);
-    const data = await source.readonlyView().fork(id, {
-        at,
-        meta: {
-            ...(origin === 'side' ? { origin, parentSession: source.id } : {}),
-            ...(agentPreset === undefined ? {} : { agentPreset }),
-        },
-    });
-    return { id, close: () => data.close(), create: () => agents.createFromData(data, options) };
-}
-export async function attachForkWorkspace(ctx, source, child) {
-    const registry = ctx.get('workspaceRegistry');
-    if (!registry) {
-        if (child.header.origin === 'side')
-            throw new Error(t('side.unavailable'));
-        return;
-    }
-    let workspace = registry.resolveBySession(source.id);
-    if (!workspace && source.header.parentSession) {
-        const query = ctx.get('sessionQuery');
-        if (!query) {
-            if (child.header.origin === 'side')
-                throw new Error(t('side.unavailable'));
-            return;
-        }
-        const lineage = await query.traceSession(source.id);
-        for (const ancestor of lineage.ancestors) {
-            workspace = registry.resolveBySession(ancestor.header.id);
-            if (workspace)
-                break;
-        }
-    }
-    if (workspace && !workspace.sessionIds.includes(child.id))
-        await workspace.attachSession(child.id);
 }
 export async function createOrResumeAgent(ctx, config, logger, resumeSessionId, cwd) {
     const agents = ctx.get('agents');
@@ -350,16 +302,28 @@ export async function createOrResumeAgent(ctx, config, logger, resumeSessionId, 
             agentOptions,
             setup: agentSetup(ctx, 'resume').setup,
         });
+        if (handle.agent.session.id !== resumeSessionId || handle.agent.session.header.id !== resumeSessionId) {
+            await handle.dispose();
+            throw new Error(`Unexpected session returned for ${resumeSessionId}`);
+        }
         logger.info(`[dsh-build-tui] resumed session ${resumeSessionId}`);
         return handle;
     }
     const preset = agentSetup(ctx, 'new');
-    return agents.create({
-        sessionId: SessionId(`session-${randomUUID()}`),
-        meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
-        agentOptions,
-        setup: preset.setup,
-    });
+    const sessionId = SessionId(`session-${randomUUID()}`);
+    try {
+        return await agents.create({
+            sessionId,
+            meta: { cwd: cwd ?? process.cwd(), ...(preset.id === undefined ? {} : { agentPreset: preset.id }) },
+            agentOptions,
+            setup: preset.setup,
+        });
+    }
+    catch (error) {
+        if (await sessionWasStored(ctx, sessionId))
+            throw new SessionCreationError(ctx, sessionId, error);
+        throw error;
+    }
 }
 /**
  * the `chat_start` control payload carries the session cwd as an
@@ -377,12 +341,14 @@ export async function createOrResumeAgent(ctx, config, logger, resumeSessionId, 
  * parent's Session Log when resolvable) — so the TUI can show a dim
  * 「从 <title> 分支」 header marker. A root session carries neither.
  */
-export function chatStartEvent(agentId, cwd, imageLimits, lineage, startupScreenMode, title, branchSource, replayThroughSeq, generation, instance) {
+export function chatStartEvent(agentId, cwd, imageLimits, lineage, startupScreenMode, title, branchSource, replayThroughSeq, generation, instance, forkAllowed) {
     const payload = { sessionId: agentId };
     if (generation !== undefined)
         payload.generation = generation;
     if (instance !== undefined)
         payload.instance = instance;
+    if (forkAllowed !== undefined)
+        payload.forkAllowed = forkAllowed;
     if (cwd)
         payload.cwd = cwd;
     // 会话标题（退出摘要面；TS 折自 Session Log 的
@@ -431,11 +397,8 @@ export function chatStartEvent(agentId, cwd, imageLimits, lineage, startupScreen
         control: true,
     };
 }
-/**
- * 启动模式 → `chat_start.startupScreenMode` 折算。
- * `fullscreen`/`minimal` 原样携带；`remember` 取本进程最后一次显式切换，
- * 无记录 = 省略字段（Rust 保持 fullscreen 出厂默认）。
- */
+/** A session switch restores the target's own draft. A fork directive is
+ * an editable, unsent prefill delivered with the child's replay only. */
 export function sessionResetEvent(sessionId, generation, options) {
     const payload = { sessionId };
     if (generation !== undefined)

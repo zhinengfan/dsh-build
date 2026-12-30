@@ -49,6 +49,7 @@ export declare const inject: string[];
 export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     sessionList: z<NoInfer<SessionListState>, NoInfer<SessionListState>, "volatile">;
     resumeSessionId: z<string, string, "plain">;
+    workspaceId: z<string, string, "plain">;
     provider: z<string, string, "plain">;
     model: z<string, string, "plain">;
     batchDelayMs: z<number, number, "defined">;
@@ -86,6 +87,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
 }>>, Schemastery.ObjectT<NoInfer<{
     sessionList: z<NoInfer<SessionListState>, NoInfer<SessionListState>, "volatile">;
     resumeSessionId: z<string, string, "plain">;
+    workspaceId: z<string, string, "plain">;
     provider: z<string, string, "plain">;
     model: z<string, string, "plain">;
     batchDelayMs: z<number, number, "defined">;

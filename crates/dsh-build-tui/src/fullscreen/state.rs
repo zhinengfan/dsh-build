@@ -69,6 +69,7 @@ impl PresentationModel {
             scrollbar_drag: false,
             shell_nodes: HashMap::new(),
             shell_notice_message_ids: HashSet::new(),
+            fork_allowed: false,
             turn_ends: HashMap::new(),
             turn_starts: Vec::new(),
             turn_outcomes: HashMap::new(),
@@ -664,54 +665,35 @@ impl PresentationModel {
         self.tz_offset_minutes
     }
 
-    /// contextual fork, armed: the
-    /// selected node only has to BELONG to a completed turn — it no longer
-    /// has to be the `Turn` group header itself. Returns the owning turn's
-    /// boundary node (the `Turn` header whose `seq` is the authoritative
-    /// inclusive `pply` boundary), or `None` when the focus is not
-    /// Timeline, nothing is selected, or the owning turn has not completed.
-    /// An un-armed `f` is NOT intercepted — it reflows into the composer as
-    /// an ordinary letter (§6.5 规则①).
-    ///
-    /// Membership: a turn envelope pushes a `Turn` header at start AND at
-    /// end (the end header carries the completed reason and the inclusive
-    /// boundary seq), so the nodes between two headers belong to the turn
-    /// CLOSED by the nearest header at or after them. A selected completed
-    /// header arms directly. 回合导航：start 侧组头变为可见可选 —— 它
-    /// 属于它自己的回合，闭合头是它的 end 头；选中 start 头时跳过它本身向
-    /// 前找闭合头（`turn_closed` 区分两侧）。
-    pub(crate) fn armed_fork_turn_node(&self) -> Option<&FullscreenNode> {
-        if self.focus != FullscreenFocus::Timeline {
+    /// The selected tool group, answer and failure row all belong to the
+    /// same turn scope. A later open turn cannot borrow the previous tail.
+    pub(crate) fn selected_branch(&self) -> Option<Result<&TurnEnd, BranchUnavailable>> {
+        if !self.fork_allowed || self.focus != FullscreenFocus::Timeline || self.viewer.is_some() {
             return None;
         }
-        let id = self.selected_id?;
-        let index = self.nodes.iter().position(|node| node.id == id)?;
-        let closing = self.nodes[index..].iter().find(|node| {
-            node.kind == FullscreenNodeKind::Turn && (node.id != id || node.turn_closed)
-        })?;
-        if self.turn_end(closing.id)?.reason != "completed" {
+        let node = self.source_node(source_id_for_selection(self.selected_id?))?;
+        // File rows are separate actions attached after the turn's closing
+        // header. Their shortcuts never take over ordinary text input.
+        if node.change.is_some() {
             return None;
         }
-        Some(closing)
+        let end = self.turn_ends.get(&node.turn_scope)?;
+        Some(end.timeline_branch().map(|_| end))
     }
 
-    /// if the currently selected node belongs to a completed turn and
-    /// the focus is on Timeline, return that turn's boundary seq (the
-    /// authoritative boundary for `pply`). Returns `None` otherwise.
     pub fn fork_selected_turn(&self) -> Option<u32> {
-        Some(self.turn_end(self.armed_fork_turn_node()?.id)?.boundary)
+        Some(self.selected_branch()?.ok()?.boundary)
     }
 
-    /// ④: the armed fork target's turn number for the hint
-    /// bar's live landing point (「f 从第 N 回合分支」); `None` = un-armed,
-    /// the bar shows no `f` entry at all.
     pub fn fork_selected_turn_number(&self) -> Option<u64> {
-        let node = self.armed_fork_turn_node()?;
-        Some(self.turn_end(node.id)?.turn)
+        Some(self.selected_branch()?.ok()?.turn)
     }
 
     pub fn turn_end(&self, closing_node_id: u64) -> Option<&TurnEnd> {
-        self.turn_ends.get(&closing_node_id)
+        let node = self.source_node(closing_node_id)?;
+        self.turn_ends
+            .get(&node.turn_scope)
+            .filter(|end| node.turn_closed && node.seq == end.boundary)
     }
 
     pub(crate) fn minimal_live_snapshot(&self) -> MinimalLiveSnapshot {

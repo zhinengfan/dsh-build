@@ -1,6 +1,6 @@
 import { t } from '../i18n.js';
-/** Switches keep the live handle and its editors. Archive and replacement
- * must not discard work. Only an explicit discard can end a pane or process. */
+/** Switches keep the live handle and its editors. Archiving must not
+ * discard work. Only an explicit discard can end a pane or process. */
 export function decideLeave(reason, { transitionInProgress, losses = [], }) {
     if (transitionInProgress)
         return { kind: 'block', hint: t('resume.guard.transition') };

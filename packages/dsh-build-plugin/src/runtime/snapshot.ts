@@ -73,6 +73,7 @@ export type OtherSessionStatusSnapshot = {
 export type StatusSnapshotValues = NotificationStatus & Partial<import('./account-balance.js').BalanceDisplay> & {
   /** 界面 locale（language 设置的解析结果；TS 单一事实源，Rust 只消费）。 */
   locale?: 'zh' | 'en';
+  forkAllowed?: boolean;
   workdir?: string;
   gitBranch?: string;
   worktree?: string;
@@ -187,6 +188,7 @@ export interface GitInfoCacheLike {
 export interface RuntimeSnapshotDeps {
   /** 当前会话（enterChat 后非空）。 */
   session: () => SessionLike | null;
+  forkAllowed?: () => boolean;
   /** 当前（live）模型选择。 */
   currentSelection: () => ModelSelection | null;
   /** live 生效权限（preset 名 + 解析后的 sandbox； 起 sandbox/name
@@ -499,6 +501,7 @@ export class RuntimeSnapshotBuilder {
     const seq = ++this.refreshSeq;
     try {
       const values = await this.buildValues();
+      if (this.deps.forkAllowed) values.forkAllowed = this.deps.forkAllowed();
       // await 后、推送前复核所有权 —— buildValues 经 git
       // 缓存异步（不在一个事件循环内），dispose（重绑/卸载）落在此窗口
       // 时，旧 builder 不得再向 Rust 推送（dispose 后严格零推送）。同一窗口

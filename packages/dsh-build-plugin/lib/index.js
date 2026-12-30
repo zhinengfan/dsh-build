@@ -67,6 +67,7 @@ export const Config = z.object({
         missingSince: z.number().min(0).max(Number.MAX_SAFE_INTEGER).step(1),
     })).default({}).volatile(),
     resumeSessionId: z.string(),
+    workspaceId: z.string().min(1),
     provider: z.string(),
     model: z.string(),
     // Keep transport batching below one visible TUI frame: a fast model still

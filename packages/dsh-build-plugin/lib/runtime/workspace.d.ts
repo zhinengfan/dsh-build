@@ -1,7 +1,16 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import type { EnvironmentId } from '@deepseek-ai/dsh-workspace';
 import { type RuntimeState } from './state.js';
+/** An absent membership is meaningful only after a successful lookup. */
+export declare function directWorkspace(ctx: Context, id: SessionId): import("@deepseek-ai/dsh-workspace").Workspace | undefined;
+export declare function sessionWasStored(ctx: Context, id: SessionId): Promise<boolean>;
+/** A failed attach can still have committed. Report only what a fresh
+ * lookup confirms and never undo a host write on the user's behalf. */
+export declare class SessionCreationError extends Error {
+    constructor(ctx: Context, id: SessionId, cause: unknown);
+}
 export interface SessionLocation {
     sessionId: string;
     binding: 'bound' | 'unbound' | 'unknown';
@@ -67,7 +76,9 @@ export declare class WorkspaceHost {
     private read;
     /** Enumerate identities, but inspect the filesystem for the selected one only. */
     listWorkspaces(selectedId?: string): Promise<WorkspaceReview>;
-    /** Called inside the input-locked new-session transition, before enterChat. */
+    /** A requested workspace chooses the startup directory. Never infer an ID from a path. */
+    mainDirectory(id: string): string;
+    /** Called before enterChat, with the composer still locked or not yet mounted. */
     createIn(workspaceId: string): Promise<AgentHandle>;
     saveResources(workspaceId: string, before: WorkspaceSnapshot, next: readonly WorkspaceDirectory[]): Promise<SaveResult>;
 }

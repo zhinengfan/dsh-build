@@ -929,12 +929,11 @@ impl PresentationModel {
                         self.keep_following_after_growth();
                     }
                     self.turn_start_time = None;
-                    if let Some(node_id) = turn_node_id
-                        && let Some(turn) = *turn
+                    if let Some(turn) = *turn
                         && let Some(kind) = reason["kind"].as_str().filter(|s| !s.is_empty())
                     {
                         self.turn_ends.insert(
-                            node_id,
+                            self.turn_scope_counter,
                             TurnEnd {
                                 turn,
                                 boundary: event.seq,

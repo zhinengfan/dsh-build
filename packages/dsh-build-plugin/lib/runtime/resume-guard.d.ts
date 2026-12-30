@@ -1,4 +1,4 @@
-export type LeaveReason = 'switch' | 'archive' | 'restore' | 'replace' | 'preset' | 'close-side' | 'quit';
+export type LeaveReason = 'switch' | 'archive' | 'restore' | 'preset' | 'close-side' | 'quit';
 export type LeaveLoss = {
     id: string;
     kind: 'turn' | 'queue' | 'claimed' | 'draft' | 'form' | 'shell' | 'shell_result' | 'terminal' | 'request' | 'pending' | 'unknown' | 'job' | 'unreadable';
@@ -14,8 +14,8 @@ export type LeaveDecision = {
     items: string;
     key: string;
 };
-/** Switches keep the live handle and its editors. Archive and replacement
- * must not discard work. Only an explicit discard can end a pane or process. */
+/** Switches keep the live handle and its editors. Archiving must not
+ * discard work. Only an explicit discard can end a pane or process. */
 export declare function decideLeave(reason: LeaveReason, { transitionInProgress, losses, }: {
     transitionInProgress?: boolean;
     losses?: readonly LeaveLoss[];

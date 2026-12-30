@@ -23,10 +23,9 @@ export function inspectLeave(
 ) {
   const source = currentLiveEntryOf(state);
   const command = source && currentCommand(source.session);
-  // Side editors participate in the native side-decision handshake. The
-  // replacement coordinator itself owns the lock during its second check.
+  // Side editors participate in the native side-decision handshake.
   const drafts = local ?? (reason === 'close-side' ? undefined : command?.drafts);
-  const transitionInProgress = reason !== 'replace' && state.transitionCoordinator?.inProgress;
+  const transitionInProgress = state.transitionCoordinator?.inProgress;
   const losses: LeaveLoss[] = [];
   const add = (id: string, kind: LeaveLoss['kind'], identity?: unknown) => {
     losses.push({ id, kind, ...(identity === undefined ? {} : { version: JSON.stringify(identity) }) });

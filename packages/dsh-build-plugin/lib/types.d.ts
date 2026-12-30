@@ -200,7 +200,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * including aborted and failed turns. An active turn has no row.
  * The boundary includes the selected `turn/end` event. Confirmation
  * returns the boundary via `rewind-apply`. The separate Timeline `f`
- * shortcut uses `pply` and requires a successful turn.
+ * shortcut additionally requires a saved reply and excludes crash repair.
  */
  | 'rewind_picker'
 /**
@@ -1007,25 +1007,15 @@ type PaneAction = {
         showTimeline: boolean;
     };
 }
-/**
- * Timeline `f` selects a successful turn's inclusive `turn/end` sequence.
- * With no boundary, use the latest `turn/end` regardless of reason, as
- * `/fork` does. The host creates a child with `readonlyView().fork(childId, { at })`.
- * （外部）：`sessionId` + `generation` 是 Rust 构造点
- * 盖上的 surface identity（模型当前持有的 session id 与从 session_reset /
- * 快照学到的 generation）。TS admission（admitForkBoundary →
- * admitBranchIdentity）按合同对 exact active session / 当前 generation
- * 做 fail-closed 重验证；缺章仅容忍于「从未发过 session_reset 且 generation
- * 仍为 0」的直启窗口。
- */
+/** The timeline always names an inclusive turn/end and its source window.
+ * Slash commands and rewind select their own cuts. */
  | {
     type: 'fork-apply';
     values?: ExitDrafts;
-    /** Explicit timeline cut. Slash commands and rewind have their own selection rules. */
-    scope?: 'timeline';
-    boundary?: number;
-    sessionId?: string;
-    generation?: number;
+    scope: 'timeline';
+    boundary: number;
+    sessionId: string;
+    generation: number;
     /** Durable Session Log seq represented by the Rust projection. */
     projectionRevision?: number;
 }
@@ -1040,11 +1030,6 @@ type PaneAction = {
 /**
  * Confirm the selected turn's inclusive `turn/end` sequence. The turn
  * may have succeeded, been aborted, or ended in an error.
- * The host uses the same transition as `pply` to create and enter
- * the child. The original session and its history remain available.
- *
- * 同 `pply` —— Rust 构造点盖 session id + generation 章，TS
- * admission fail-closed 重验证。
  */
  | {
     type: 'rewind-apply';
@@ -1664,6 +1649,8 @@ export interface PluginConfig {
     sessionList?: Volatile<import('./config/user-settings.js').SessionListState | undefined>;
     /** Resume this persisted session id instead of creating a fresh session. */
     resumeSessionId?: string;
+    /** Optional startup workspace ID. Never derived from the current directory. */
+    workspaceId?: string;
     /** Explicit provider route override (default: `agentDefaultModel.currentSelection()`). */
     provider?: string;
     /** Explicit model id override (default: `agentDefaultModel.currentSelection()`). */

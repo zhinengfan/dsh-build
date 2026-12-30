@@ -1,6 +1,6 @@
 import { t } from '../i18n.js';
 
-export type LeaveReason = 'switch' | 'archive' | 'restore' | 'replace' | 'preset' | 'close-side' | 'quit';
+export type LeaveReason = 'switch' | 'archive' | 'restore' | 'preset' | 'close-side' | 'quit';
 export type LeaveLoss = {
   id: string;
   kind: 'turn' | 'queue' | 'claimed' | 'draft' | 'form' | 'shell' | 'shell_result' | 'terminal'
@@ -12,8 +12,8 @@ export type LeaveDecision =
   | { kind: 'block'; hint: string }
   | { kind: 'confirm'; items: string; key: string };
 
-/** Switches keep the live handle and its editors. Archive and replacement
- * must not discard work. Only an explicit discard can end a pane or process. */
+/** Switches keep the live handle and its editors. Archiving must not
+ * discard work. Only an explicit discard can end a pane or process. */
 export function decideLeave(reason: LeaveReason, {
   transitionInProgress, losses = [],
 }: { transitionInProgress?: boolean; losses?: readonly LeaveLoss[] }): LeaveDecision {

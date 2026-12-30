@@ -313,14 +313,18 @@ test('guard 拒绝路径（already_current）：一锁一放，绝不留死锁',
 
 test('fork 无 turn/end：可见拒绝发生在冻结之前，零 lock', () => {
   const harness = makeHarness({ sessionEvents: [{ type: 'permission/preset' }] });
+  const { sessionId, instance } = windowOf(harness.state)!;
+  const window = { sessionId, generation: 1, instance };
+  harness.state.deliveredWindow = window;
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'fork-apply',
-    boundary: 1,
-  } as TuiAction);
+    type: 'fork-apply', scope: 'timeline', sessionId, generation: 1,
+    origin: { ...window, pane: 'main' }, boundary: 0, projectionRevision: 0,
+  });
   assert.equal(lockEvents(harness).length, 0, '拒绝路径不冻结输入');
   assert.equal(unlockEvents(harness).length, 0);
   const results = harness.pushed.filter((e) => e.kind === 'command_result');
-  assert.equal(results.length, 1, 'fork.no_boundary 可见拒绝');
+  assert.equal(results.length, 1);
+  assert.equal((results[0]!.payload as { text: string }).text, t('fork.stale_boundary'));
 });
 
 

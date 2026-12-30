@@ -8,7 +8,7 @@ import { ReadonlyArraySessionData, type ReadonlySessionData } from '@deepseek-ai
 import { foldPickerLog, type PersistedSessionRecord, type PickerGatherOptions, type PickerLogFold } from '../session-picker.js';
 import { maxActivitySeqOf } from '../types.js';
 import { hasShellRecord, pendingShellCheckpoint } from './shell-exit.js';
-import { currentProjection } from './projection-read.js';
+import { currentProjection, inboxIsEmpty } from './projection-read.js';
 import type { CatalogSnapshot, SessionCatalog } from './session-catalog.js';
 import { fileRevision, CURRENT_SESSION_FORMAT_VERSION } from './resume-log-index.js';
 
@@ -135,9 +135,7 @@ export function inputIsClear(
     // A blank session has no turn to account for a claim.
     if (events.some(event => event.type === 'agent/inbox/spliced'
       && (event.data.removedCount ?? 0) > 0 && event.data.outcome !== 'canceled')) return false;
-    const cut = ctx.get('sessionProjections')?.getProjections(data, ['inbox']);
-    const inbox = currentProjection(cut, 'inbox');
-    return inbox && inbox['next-step'].length === 0 && inbox['next-turn'].length === 0;
+    return inboxIsEmpty(ctx, data);
   } catch { return undefined; }
 }
 

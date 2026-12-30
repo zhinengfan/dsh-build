@@ -1,7 +1,7 @@
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
 import { SIDE_CLOSED_RECORD, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
+import { sideBoundary } from './session-fork.js';
 import { type RuntimeState } from './state.js';
 import { type ReceiptSink } from './submission-receipt.js';
 declare module '@deepseek-ai/dsh-session/types' {
@@ -21,7 +21,7 @@ export interface OwnedSide {
         failures: unknown[];
     } | undefined>;
 }
-export declare function sideBoundary(events: readonly SessionEvent[]): SessionSeq | undefined;
+export { sideBoundary };
 export declare class SideChats {
     private ctx;
     private config;
@@ -42,9 +42,9 @@ export declare class SideChats {
     private challenge;
     decide(parent: Agent, id: string, choice: 'apply' | 'cancel' | 'confirmed'): void;
     private snapshot;
+    private existingChild;
     private restore;
     private mount;
-    private create;
     private preparePane;
     recipient(parent: Agent, opening: string): import("./state.js").LiveSessionEntry | null | undefined;
     /** A main draft sent with /btw must change the receiving model, never

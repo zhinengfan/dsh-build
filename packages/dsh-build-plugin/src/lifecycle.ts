@@ -3,6 +3,8 @@ import { openWorkspace, releaseWorkspace } from './runtime/workspace-panel.js';
 import { explicitResume, verifyExplicitResume } from './runtime/team-session.js';
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
+import { directWorkspace } from './runtime/workspace.js';
+import { canFork } from './runtime/session-fork.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
 import { SNAPSHOT_PUSH_INTERVAL_MS, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
 //! Moved out of `index.ts` (lifecycle.ts).
@@ -15,7 +17,7 @@ import { McpDiagnostics } from './runtime/mcp-diagnostics.js';
 import { readOrcaHooks } from './runtime/orca-hooks.js';
 import { readDoctorReport } from './runtime/doctor.js';
 import { AccountBalance, type BalanceAccount } from './runtime/account-balance.js';
-import type { Session, SessionEvent, SessionHeader, SessionStore } from '@deepseek-ai/dsh-session';
+import { SessionId, type Session, type SessionEvent, type SessionStore } from '@deepseek-ai/dsh-session';
 import type { Agent, AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent';
 import { UserSettingsLayer, watchUserSettings } from './config/user-settings.js';
 import { EventBatcher } from './batcher.js';
@@ -793,6 +795,7 @@ export async function enterChat(
     entry.snapshotBuilder = new RuntimeSnapshotBuilder(
       {
         session: () => entry.session as SessionLike | null,
+        forkAllowed: () => !state.sideParent && canFork(ctx, entry.session.id),
         // current 从持久 ref 读；permission/sessionName 为 live 派生值
         // （status_snapshot 生产者合同，runtime/snapshot.ts）。
         currentSelection: () => agent.model.current() ?? null,
@@ -1323,6 +1326,7 @@ export async function enterChat(
             replayThroughSeq,
             generation,
             entry.instance,
+            !state.sideParent && canFork(ctx, entry.session.id),
           ),
         ],
         initialEvents,
@@ -1387,6 +1391,7 @@ export async function enterChat(
           replayThroughSeq,
           candidate.generation,
           entry.instance,
+          !state.sideParent && canFork(ctx, entry.session.id),
         ),
         ...configControlEvents(state, chatSessionId),
       ],
@@ -1680,7 +1685,17 @@ export async function bootstrap(ctx: Context, config: PluginConfig, state: Runti
   if (plan.kind === 'resume') {
     const handle = await (async () => {
       await verifyExplicitResume(ctx, plan.sessionId);
-      return createOrResumeAgent(ctx, config, logger, plan.sessionId);
+      const matches = () => config.workspaceId === undefined
+        || directWorkspace(ctx, SessionId(plan.sessionId))?.id === config.workspaceId;
+      if (!matches()) throw new Error(t('fork.workspace_changed'));
+      const resumed = await createOrResumeAgent(ctx, config, logger, plan.sessionId);
+      try {
+        if (!matches()) throw new Error(t('fork.workspace_changed'));
+        return resumed;
+      } catch (cause) {
+        await resumed.dispose();
+        throw cause;
+      }
     })().catch((error: unknown) => {
       throw new Error(`Cannot resume session ${JSON.stringify(plan.sessionId)}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     });
@@ -1694,7 +1709,7 @@ export async function bootstrap(ctx: Context, config: PluginConfig, state: Runti
     // bootstrap that cannot commit.
     const entered = await enterChat(ctx, config, state, logger, handle, false);
     if (!entered) {
-      logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+      logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
       await disposeLateBootstrapHandle(handle, state, logger);
     }
   } else {
@@ -1705,7 +1720,7 @@ export async function bootstrap(ctx: Context, config: PluginConfig, state: Runti
     }
     const entered = await enterStartupSession(ctx, config, state, logger, handle);
     if (!entered) {
-      logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+      logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
       await disposeLateBootstrapHandle(handle, state, logger);
     }
   }

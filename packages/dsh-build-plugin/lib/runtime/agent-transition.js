@@ -1,39 +1,5 @@
-export const AGENT_TRANSITION_PHASES = [
-    'freeze-input',
-    'quiesce-source',
-    'flush-source',
-    'fork-child',
-    'dispose-source-handle',
-    'create-child',
-    'rebind-child',
-    'commit-child',
-    'restore-input',
-];
-/**
- * （保活切换状态机）：switch-observe 相位序。切走不再取消源回合、
- * 不再拆源句柄——句柄与会话绑定活进「活会话表」，切换从「拆了重来」变成
- * 「只换我在看哪一个」
- *
- *   freeze → flush source（落盘合同不变）→ register source（观察
- *   面卸下、句柄+绑定整组活进活会话表）→ 观察重绑 target（表内活会话 =
- *   重绑现有句柄，**不调 `agents.resume`**；冷目标 = 既有
- *   `createOrResumeAgent`）→ commit → restore input。
- *
- * 与 的 resume-existing 序（`quiesce-source` + `dispose-source-handle`
- * 两相位、post-dispose 从 persistence resume 回 source）的机制差：那两相位
- * **退役**（切走零 cancel、零 dispose、零 `clear()`）；`submitLane.whenIdle`
- * 不再出现在相位序里属相位序删步，不是改 lane 语义。失败分层随 dispose 相位
- * 消失而重定义（合同 6「回滚与失败语义不变」——三句逐字保留，机制改写）：
- * register 完成前失败 = 什么都没换，仅恢复输入；register 之后、commit 之前
- * 失败 = rollback = **重绑活的 source 句柄** + 重放批（不再从 persistence
- * `agents.resume` 回 source）；重绑 source 自身失败 = fatal fail closed →
- * 统一 teardown。recoveryGeneration 结构与 / 相同。
- *
- * `transitionToExisting`（resume-existing 八相位机）已
- * 随 被本方法取代并删除——仓库内零生产调用、冷目标臂折在 `rebindTarget`
- * 相位内，且现行合同（session-branching-transition「忙时切换与活会话表」）
- * 只认本相位序。
- */
+/** Session switches and branches retain the source handle. Only the
+ * observation changes, after the source flush and target preparation. */
 export const SWITCH_OBSERVE_PHASES = [
     'freeze-input',
     'flush-source',
@@ -145,11 +111,6 @@ export class TransitionInProgressError extends Error {
         this.name = 'TransitionInProgressError';
     }
 }
-/**
- * Coordinates the public DSH single-active-agent transition sequence.
- * Generation changes invalidate old async delivery before any durable handle is
- * replaced; post-dispose recovery receives a second fresh generation.
- */
 export class AgentTransitionCoordinator {
     generationValue = 0;
     running = false;
@@ -180,91 +141,8 @@ export class AgentTransitionCoordinator {
             && token.identity.sessionId === current.sessionId
             && token.identity.agentRef === current.agentRef;
     }
-    async transition(deps) {
-        if (this.running)
-            throw new TransitionInProgressError();
-        this.running = true;
-        const generation = ++this.generationValue;
-        let fork;
-        let child;
-        let sourceDisposed = false;
-        let sourceDisposeStarted = false;
-        const phase = async (name, operation) => {
-            deps.onPhase?.(name, this.generationValue);
-            return await operation();
-        };
-        try {
-            await phase('freeze-input', () => deps.freezeInput());
-            await phase('quiesce-source', () => deps.quiesceSource());
-            await phase('flush-source', () => deps.flushSource());
-            fork = await phase('fork-child', () => deps.forkChild());
-            await phase('dispose-source-handle', () => {
-                deps.assertCurrent(false);
-                sourceDisposeStarted = true;
-                return deps.disposeSourceHandle();
-            });
-            sourceDisposed = true;
-            child = await phase('create-child', () => {
-                // Ownership transfers at the call, even when agent creation rejects.
-                deps.assertCurrent(true);
-                const pending = fork;
-                fork = undefined;
-                return pending.create();
-            });
-            const binding = await phase('rebind-child', () => deps.rebindChild(child, generation));
-            await phase('commit-child', () => deps.commitChild(binding, generation));
-            await phase('restore-input', () => deps.restoreInput());
-            return { status: 'committed', generation };
-        }
-        catch (error) {
-            try {
-                if (fork !== undefined)
-                    await fork.close();
-                else if (child !== undefined)
-                    await deps.cleanupChild(child);
-            }
-            catch (cleanupError) {
-                error = new AggregateError([error, cleanupError], 'Branch transition and cleanup failed');
-            }
-            if (sourceDisposeStarted && !sourceDisposed) {
-                // Binding teardown may already have happened, and handle ownership is
-                // uncertain. Never restore input or publish a replacement agent.
-                await deps.failClosed(error);
-                return { status: 'fatal', generation, error, recoveryError: error };
-            }
-            if (!sourceDisposed) {
-                await deps.restoreInput();
-                return { status: 'rolled-back', generation, error };
-            }
-            const recoveryGeneration = ++this.generationValue;
-            try {
-                const parent = await deps.resumeParent(recoveryGeneration);
-                const binding = await deps.rebindParent(parent, recoveryGeneration);
-                await deps.commitParent(binding, recoveryGeneration);
-                await deps.restoreInput();
-                return { status: 'rolled-back', generation: recoveryGeneration, error };
-            }
-            catch (recoveryError) {
-                await deps.failClosed(recoveryError);
-                return { status: 'fatal', generation: recoveryGeneration, error, recoveryError };
-            }
-        }
-        finally {
-            this.markIdle();
-        }
-    }
-    /**
-     * 保活切换：switch-observe 相位序（SWITCH_OBSERVE_PHASES）。
-     * 与 `transition`（fork/rewind）共用同一条 generation/rollback 机制；失败
-     * 分层随 dispose 相位消失而重定义（合同 6 三句逐字保留、机制改写）：
-     *
-     * - `registerSource` 完成前失败：什么都没换（source 仍是当前窗口）——仅
-     *   恢复输入，rolled-back（旧序 pre-dispose 分层的对应物）；
-     * - register 之后、commit 之前失败：rollback = `rebindSource` 重绑**活的**
-     *   source 句柄 + 重放批，新 recoveryGeneration（旧序 post-dispose 分层的
-     *   对应物；不再有 persistence resume）；
-     * - 重绑 source 自身失败：fatal → `failClosed` → 统一 teardown。
-     */
+    /** Until registerSource succeeds the original window remains installed.
+     * Later failures rebind the same living source in a fresh generation. */
     async transitionObserve(deps) {
         if (this.running)
             throw new TransitionInProgressError();

@@ -7,13 +7,10 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { agentLoopContext } from './helpers/agent-loop.js';
 import { test } from 'node:test';
-import { Context } from '@deepseek-ai/cordis';
-import SessionStore from '@deepseek-ai/dsh-session-store';
-import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import type { Context } from '@deepseek-ai/cordis';
 import SessionQueryEngine from '@deepseek-ai/dsh-session-query';
 import { SessionId, buildSessionHeader } from '@deepseek-ai/dsh-session';
 import { gatherClaimCandidates } from '../src/runtime/session-startup.js';
@@ -45,16 +42,9 @@ async function harness(cwd: string, cacheFile: string) {
     stat: async () => record,
     open: async () => { opens += 1; return handle; },
   };
-  const ctx = new Context();
-  await ctx.plugin(SessionStore);
-  await ctx.plugin(PersistedSessionDataService);
-  await ctx.plugin(SessionProjectionRegistry);
+  const ctx = await agentLoopContext();
   await ctx.plugin(ListOnlyQuery);
-  const host = createRequire(resolve('../../scripts/host/package.json'));
-  for (const name of ['llm', 'system-prompt', 'tools', 'tool-registry-native', 'agent', 'agent-loop']) {
-    const plugin = host('@deepseek-ai/dsh-' + name);
-    await ctx.plugin(plugin.default ?? plugin, {});
-  }
+  ctx.provide('workspaceRegistry', { resolveBySession: () => undefined, archivedSessionIds: [] });
   ctx.provide('sessionPersistence', persistence);
   const state = { sessionCatalog: new SessionCatalog({ cacheFile }) } as RuntimeState;
   return { ctx, state, record, opens: () => opens };

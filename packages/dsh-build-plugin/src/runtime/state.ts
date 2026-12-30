@@ -334,7 +334,7 @@ export interface RuntimeState {
    */
   activeSessionId: string | null;
   /** one shared single-active-agent transition coordinator. */
-  transitionCoordinator: AgentTransitionCoordinator<AgentHandle, AgentHandle>;
+  transitionCoordinator: AgentTransitionCoordinator;
   /** Last window accepted by native. A preparing bind can change activeSessionId first. */
   deliveredWindow: BoundWindow | null;
   /** True while an in-process session switch (resume-apply) is running. */

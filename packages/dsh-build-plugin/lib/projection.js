@@ -419,11 +419,21 @@ function projectInboxShellEvent(event, base) {
 }
 /** RC2 keeps the last finalized message for each step. A retry clears that
  * step only. Later tool calls cannot change an earlier step's answer. */
-function finalAssistantText(events, turn) {
+export function finalAssistantText(events, endIndex) {
+    const end = events[endIndex];
+    if (end?.type !== 'turn/end' || !Number.isSafeInteger(end.data?.turn)
+        || typeof end.data.reason?.kind !== 'string' || !end.data.reason.kind)
+        return;
+    const turn = end.data.turn;
+    let hasText = false;
     const seen = new Set();
-    for (let i = events.length - 1; i >= 0; i--) {
+    for (let i = endIndex - 1; i >= 0; i--) {
         const item = events[i];
-        if (!item)
+        if (!item || item.type === 'turn/end')
+            return;
+        if (item.type === 'turn/start')
+            return item.data?.turn === turn ? hasText : undefined;
+        if (hasText)
             continue;
         const kind = item.type; // llm/retry comes from an optional host extension.
         if (kind !== 'assistant/message' && kind !== 'llm/retry')
@@ -437,9 +447,8 @@ function finalAssistantText(events, turn) {
         if (item.type === 'assistant/message' && Array.isArray(item.data.message?.content)
             && item.data.message.content.some(block => block?.type === 'text'
                 && typeof block.text === 'string' && block.text.trim() !== ''))
-            return true;
+            hasText = true;
     }
-    return false;
 }
 /**
  * Per-turn decode duration (ms) and output token count derived strictly from
@@ -846,10 +855,7 @@ export class PresentationProjector {
         if (this.session && !changes && typeof payload.turn === 'number') {
             this.changeTargets.set(payload.turn, { targetSeq: event.seq, files });
         }
-        const start = events[0];
-        const hasFinalAssistantText = start?.type === 'turn/start' && typeof payload.turn === 'number'
-            && start.data.turn === payload.turn && event.data.reason?.kind
-            ? finalAssistantText(events, payload.turn) : undefined;
+        const hasFinalAssistantText = finalAssistantText(events, events.length - 1);
         if (hasFinalAssistantText === undefined && usage === undefined && decode === undefined && files.length === 0 && !changes)
             return projected;
         return {

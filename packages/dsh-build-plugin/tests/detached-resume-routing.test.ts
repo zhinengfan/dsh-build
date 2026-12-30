@@ -17,7 +17,10 @@ const defaultSelection = {
 };
 
 function handleFor(selection?: ModelSelection): AgentHandle {
-  return { agent: { model: testAgentModel({ current: selection }) } } as unknown as AgentHandle;
+  const id = 'session-detached';
+  return { agent: {
+    id, session: { id, header: { id } }, model: testAgentModel({ current: selection }),
+  } } as unknown as AgentHandle;
 }
 
 function harness(resume: AgentRegistry['resume']) {

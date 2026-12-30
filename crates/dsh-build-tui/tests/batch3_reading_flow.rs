@@ -348,21 +348,13 @@ fn wheel_step_is_three_lines_per_tick() {
 
 
 #[test]
-fn fork_apply_constructor_defaults_to_unstamped_identity_and_revision() {
-    // fork picker 浮层已删；`pply` 动作由 Timeline
-    // contextual `f` 承接。裸 constructor 只初始化 action shape；surface
-    // identity 与 projection revision 必须由构造点 stamp 再写入。
-    let whole = dsh_build_tui::dto::TuiAction::fork_apply(None);
-    assert_eq!(whole.r#type, "fork-apply");
-    assert_eq!(whole.boundary, None);
-    assert_eq!(whole.text, None);
-    assert_eq!(whole.session_id, None);
-    assert_eq!(whole.generation, None);
-    assert_eq!(whole.projection_revision, None);
-    assert_eq!(whole.scope, None);
-    assert_eq!(whole.origin, None);
-
-    let turn = dsh_build_tui::dto::TuiAction::fork_apply(Some(5));
+fn fork_apply_requires_a_timeline_cut_before_the_window_stamps_it() {
+    let turn = dsh_build_tui::dto::TuiAction::fork_apply(5);
     assert_eq!(turn.r#type, "fork-apply");
+    assert_eq!(turn.scope.as_deref(), Some("timeline"));
     assert_eq!(turn.boundary, Some(5));
+    assert_eq!(turn.session_id, None);
+    assert_eq!(turn.generation, None);
+    assert_eq!(turn.projection_revision, None);
+    assert_eq!(turn.origin, None);
 }

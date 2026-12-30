@@ -154,9 +154,13 @@ Minimal 直接写入终端历史，无法凭日志序号推断已经打印的行
 
 ### 分支、模型和推理档位
 
-`/fork`、`/rewind`、`/undo` 和双 Esc 以已结束回合的 `turn/end` 为截点，包含该事件。时间线 `f` 另要求回合成功结束。回退切到独立的普通分支，原会话保留在恢复列表中。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
+`/fork` 取最近的 `turn/end`。`/rewind`、`/undo` 和双 Esc 取用户选中的 `turn/end`。时间线 `f` 取所选回合的 `turn/end.seq`，包含该事件。三者都切到独立的普通分支。[侧栏对话](Reference/sessions.md#侧栏对话)还保留回合结束至下次输入前的独立事件，单独记录父 ID 和 `side` 来源。
 
-[创建分支](../packages/dsh-build-plugin/src/runtime/session-startup.ts)时，`session.readonlyView().fork` 负责复制并保存前缀。若来源在交接前失效，插件关闭子数据。调用 `agents.createFromData` 后，宿主负责清理创建失败的数据，创建成功后由 Agent 句柄负责释放。普通分支可在没有工作区服务时创建。已找到工作区但挂接失败时，[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)报告失败并尝试恢复原会话。[侧栏对话](Reference/sessions.md#侧栏对话)单独记录父 ID 和 `side` 来源。
+[回合投影](../packages/dsh-build-plugin/src/projection.ts)只从已追加的正式 `assistant/message` 读取非空白正文。实时显示、历史回放、快捷键说明与 `f` 使用同一个 `TurnEnd.timeline_branch()` 结果。崩溃修复的 `interrupted` 禁用。有正文的用户中止、报错、输出达上限均可选。窗口权限单独读取，历史缓存不能授权。
+
+[创建分支](../packages/dsh-build-plugin/src/runtime/session-fork.ts)前先刷盘，再对所选截点调用 `buildForkCreation`。宿主校验种子日志后，插件在内存中读 `inbox` 投影。投影必须已注册、无错误、覆盖到种子末尾，且 `next-turn` 和 `next-step` 均为空。再次核对窗口、活实例、日志版本和 `session/fork` 权限后，才调用同一只读视图的 `fork`。交接前失效由插件关闭子数据。调用一次 `agents.createFromData` 后由宿主接管。
+
+[切换流程](../packages/dsh-build-plugin/src/runtime/session-transition.ts)保留原句柄和草稿。工作区只按 `resolveBySession` 的直接登记核实。来源有归属时，子项登记并回读后才能进入。切换失败时回到原窗口，已保存的子项保留并报告 ID 和登记状态。创建来源提示只随当次切换投递。已有的 `origin: 'rewind'` 仍按普通会话读取。
 
 `/model` 与 `/effort` 共用选择和保存逻辑。保存到 profile 时，Cordis 先更新当前会话，再交给宿主保存完整默认组合。新会话应用启动配置覆盖。只有供应商和模型都匹配时才继承已保存档位。恢复时，宿主 Agent 从日志取回模型和显式推理档位。选**自动**时省略档位，由供应商适配器逐步决定默认值。
 

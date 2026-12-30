@@ -16,7 +16,7 @@
  * Race model (deterministic, no timing):
  *   1. Admit the async action — the lane task holds its slot on a deferred
  *      promise (saveImages / resolveCallConfig / tools.execute).
- *   2. Trigger a REAL transition via `coordinator.transition()` with fake
+ *   2. Trigger a REAL transition via `coordinator.transitionObserve()` with fake
  *      deps that DO NOT await the lane (avoiding a deadlock: the transition's
  *      production `quiesce-source` awaits `lane.whenIdle()`, which would block
  *      until the lane task completes). The fake deps immediately commit the
@@ -190,30 +190,13 @@ function loggerStub(): Logger {
   return stub as unknown as Logger;
 }
 
-/** Trigger a REAL transition by calling `coordinator.transition()` with fake
- * deps that immediately commit (generation bumps, state rebinds to child).
- * This avoids the deadlock where the production `quiesce-source` awaits
- * `lane.whenIdle()` (which blocks until the in-flight lane task completes).
- * The fake deps simulate the production commit: generation bumps, state is
- * rebound to the child agent (a NEW object), and the coordinator's
- * `accepts` guard fails for the old generation. */
+// Stage an immediate replacement while a source callback is still in flight.
 async function triggerTransition(harness: Harness): Promise<void> {
   const { state, childAgent } = harness;
-  const coordinator = state.transitionCoordinator as unknown as AgentTransitionCoordinator<unknown, unknown>;
-
-  await coordinator.transition({
-    freezeInput: () => {
-      state.inputStopped = true;
-    },
-    quiesceSource: async () => {},
+  await state.transitionCoordinator.transitionObserve({
+    freezeInput: () => { state.inputStopped = true; },
     flushSource: async () => {},
-    forkChild: async () => ({
-      id: childAgent.id,
-      close: async () => {},
-      create: async () => ({ agent: childAgent }),
-    }),
-    assertCurrent: () => {},
-    disposeSourceHandle: async () => {
+    registerSource: () => {
       clearTestWindow(state);
       harness.clearedState = {
         activeSessionId: state.activeSessionId,
@@ -223,17 +206,16 @@ async function triggerTransition(harness: Harness): Promise<void> {
         modelSelection: activeModelSelectionOf(state),
       };
     },
-    rebindChild: async (child): Promise<AgentHandle> => {
-      const childHandle = child as AgentHandle;
+    rebindTarget: async (): Promise<AgentHandle> => {
+      const childHandle = { agent: childAgent } as unknown as AgentHandle;
       bindTestWindow(state, { handle: childHandle });
       bindTestWindow(state, { session: childAgent.session as unknown as RuntimeState['session'] });
       return childHandle;
     },
-    commitChild: () => {},
-    cleanupChild: async () => {},
-    resumeParent: async () => { throw new Error('not used'); },
-    rebindParent: async () => { throw new Error('not used'); },
-    commitParent: () => {},
+    commitTarget: () => {},
+    cleanupTarget: async () => {},
+    rebindSource: async () => { throw new Error('not used'); },
+    commitSource: () => {},
     restoreInput: () => { state.inputStopped = false; },
     failClosed: async (error) => { throw error; },
   });

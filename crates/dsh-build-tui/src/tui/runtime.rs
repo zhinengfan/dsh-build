@@ -611,6 +611,16 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
         if let TuiMode::Chat(model) = &mut mode {
             for ev in controls {
+                // A branch has no resume picker to capture the editor. Stash
+                // only when the reset actually arrives, before it clears chips
+                // and references. A refused fork leaves the editor untouched.
+                if ev.kind == kind::SESSION_RESET
+                    && ev.payload["sessionSwitch"] == true
+                    && ev.payload["awaitResumeCommit"] != true
+                    && !model.resume_pending
+                {
+                    model.capture_session_draft(&textarea);
+                }
                 if ev.kind == kind::SESSION_RELEASED {
                     model.release_window(&ev, &mut textarea, &mut team);
                 } else if let Some(receipt) = ev.selection_receipt() {

@@ -1,96 +1,26 @@
-import { stopInlineShells } from './inline-shell.js';
-import { enterChat, pushCommandResult } from '../lifecycle.js';
-//! Moved out of `index.ts` (runtime/session-transition.ts).
-
-import type { ReceiptSink } from './submission-receipt.js';
-import { inputLockSeq, pushControlNew } from './window-control.js';
-import { recordSessionOpened } from './session-badges.js';
-import { disposeChatBindings, disposeChatWindowForSwitch, unbindChatWindow } from './live-entry.js';
-import { teardown } from './teardown.js';
-import { activeSessionOf, clearSessionWatermark, currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type OpenCommittedReceipt } from './state.js';
-import { attachForkWorkspace, createOrResumeAgent, prepareAgentFork, resolveStartupScreenModePayload } from './session-startup.js';
-import { resumeGuardHint } from './resume-picker-runtime.js';
-import { inspectLeave } from './leave.js';
-import { randomUUID } from 'node:crypto';
-import { appendFileSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import z from '@deepseek-ai/schemastery';
-import { createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
-import { admitEncodedImages } from '@deepseek-ai/dsh-attachment';
+import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
-import type { Session, SessionEvent, SessionHeader, SessionStore } from '@deepseek-ai/dsh-session';
-import type { Agent, AgentCancelCause, AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent';
-import type { AgentDefaultModelConfig } from '@deepseek-ai/dsh-agent-default-model';
-import { EventBatcher } from '../batcher.js';
-import { foldTurnCopyText, PresentationProjector } from '../projection.js';
-import { attachmentImageLimits, submitWithImages } from '../attachments.js';
-import type { AdmitEncodedImages, AttachmentStoreLike, ImageLimitsPayload } from '../attachments.js';
-import { AgentTransitionCoordinator, describeTransitionError } from '../runtime/agent-transition.js';
-import { RESYNC_CONTROL_SEQ } from '../types.js';
-import type { ExitDrafts, JsonValue, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../types.js';
-import {
-  SettingsNamespaceSchema,
-  normalizeLanguageSection,
-  normalizeSettingsScope,
-  normalizeStartupModeSection,
-  buildDisplayConfigPayload,
-  buildStatusConfigPayload,
-  normalizeVisibilityPatch,
-  resolveVisibilitySettings,
-  legacyVisibilityToDisplayItems,
-} from '../config/schema.js';
-import type { StartupModeSetting } from '../config/schema.js';
-import {
-  displayPresetItems,
-  resolveDisplayEffective,
-} from '../config/display-catalog.js';
-import type { DisplayEffective } from '../config/display-catalog.js';
-import {
-  resolveLanguageEffective,
-  languageSettingLabel,
-  resolveSessionStartupEffective,
-  resolveStartupModeEffective,
-} from '../config/scopes.js';
-import { resolveStatusEffective } from '../config/status-catalog.js';
-import { localeForSetting } from '../config/language.js';
-import type { LanguageSetting } from '../config/language.js';
-import { setUiLocale, uiLocale, t } from '../i18n.js';
-import type { StatusItemId } from '../config/status-catalog.js';
-import {
-  ConfigStore,
-  SCOPE_IDS,
-  SCOPE_LABELS,
-  buildDisplayPickerPayload,
-  buildSettingsPickerPayload,
-  buildStatusPickerPayload,
-} from '../config/scopes.js';
-import type { DisplayLayer, ScopeId } from '../config/scopes.js';
-import { loadWorkspaceSettings } from '../config/workspace.js';
-import { normalizeSessionStartupSection } from '../config/schema.js';
-import type { SessionStartupLayer, SessionStartupSetting } from '../config/schema.js';
+import { buildForkPickerPayload, type ForkSourceSessionLike, type ForkTurnPayload } from '../fork.js';
+import { t } from '../i18n.js';
+import { enterChat, pushCommandResult } from '../lifecycle.js';
 import { latestSessionTitle, persistedHeaderOf, type PersistedSessionRecord } from '../session-picker.js';
-import { buildForkPickerPayload } from '../fork.js';
-import type { ForkSourceSessionLike, ForkTurnPayload } from '../fork.js';
-import { ToolPresenter } from '../tools.js';
-import type { ToolRegistryLike } from '../tools.js';
-import { ApprovalAnswerer } from '../approval.js';
-import { QuestionBridge } from '../questions.js';
-import { CommandBridge } from '../commands.js';
-import type { CommandOutcome, CommandRuntimeLike } from '../commands.js';
-import { GitInfoCache } from '../runtime/git-info.js';
-import { RuntimeSnapshotBuilder, RUNNING_JOB_STATUSES } from '../runtime/snapshot.js';
-import type { JobsLike, ProjectionsLike, SessionLike } from '../runtime/snapshot.js';
+import { RESYNC_CONTROL_SEQ, type ExitDrafts, type JsonValue, type PluginConfig } from '../types.js';
+import { describeTransitionError } from './agent-transition.js';
+import { disposeChatWindowForSwitch, unbindChatWindow } from './live-entry.js';
+import { resumeGuardHint } from './resume-picker-runtime.js';
+import { dropViewportCheckpoint, readViewportPreview, type ViewportPreview } from './resume-viewport-runtime.js';
+import { recordSessionOpened } from './session-badges.js';
+import { attachForkWorkspace, canFork, createAgentFork, ForkRefused, type ForkTarget } from './session-fork.js';
+import { createOrResumeAgent, resolveStartupScreenModePayload } from './session-startup.js';
 import {
-  dropViewportCheckpoint,
-  readViewportPreview,
-} from '../runtime/resume-viewport-runtime.js';
-import type { ViewportPreview } from '../runtime/resume-viewport-runtime.js';
-import { WorkSurfaceBridge } from '../runtime/work-surfaces.js';
-import type { JobsSurface, SessionQuerySurface, SubagentSurface } from '../runtime/work-surfaces.js';
-import type { RuntimeState } from '../runtime/state.js';
+  activeSessionOf, clearSessionWatermark, currentLiveEntryOf, liveTableOf,
+  type LiveSessionEntry, type OpenCommittedReceipt, type RuntimeState,
+} from './state.js';
+import type { ReceiptSink } from './submission-receipt.js';
+import { teardown } from './teardown.js';
+import { inputLockSeq, pushControlNew } from './window-control.js';
+import { SessionCreationError } from './workspace.js';
 
 /** 一次日志读取确定的分支截点与可选回合。 */
 export interface ForkAdmission {
@@ -104,6 +34,7 @@ export interface ForkAdmission {
 
 /** 时间线和回退选择器确认时的会话、窗口代次与日志位置。 */
 export interface ForkActionIdentity {
+  scope?: 'timeline';
   values?: ExitDrafts;
   sessionId?: string;
   generation?: number;
@@ -213,127 +144,48 @@ export async function transitionToFork(
   const admission = opts?.admission ?? admitForkBoundary(state, requestedBoundary, opts?.identity);
   if (admission === null) return;
   const { boundary } = admission;
-  const draftPrefill = opts?.directive?.trim() || undefined;
   const parentId = source.id;
   const sourceSettings = sourceEntry.configStore;
   const window = state.deliveredWindow;
-  const checkSource = () => inspectLeave(ctx, state, 'replace', sourceEntry.sessionId, opts?.identity?.values);
-  const decision = checkSource();
-  if (decision.kind === 'block') {
-    pushCommandResult(state, decision.hint, 'warning');
-    return;
-  }
-  const assertCurrent = (released: boolean) => {
-    if (state.disposed || state.deliveredWindow !== window ||
-        currentLiveEntryOf(state) !== (released ? null : sourceEntry)) throw new Error(t('submit.expired'));
-    if (!released) {
-      const current = checkSource();
-      if (current.kind === 'block') throw new Error(current.hint);
+  const generation = window?.generation;
+  const instance = sourceEntry.instance;
+  const current = () => !state.disposed && !state.sideParent && !state.releasedWindow
+    && state.deliveredWindow === window && window?.generation === generation
+    && (!window || (window.sessionId === parentId && window.instance === instance))
+    && currentLiveEntryOf(state) === sourceEntry && sourceEntry.instance === instance
+    && sourceEntry.handle === sourceHandle && sourceEntry.session === source
+    && sourceHandle.agent.session === source && !state.releases?.has(sourceHandle);
+  const title = latestSessionTitle(source.snapshotEvents());
+  const entry = opts?.entry ?? 'fork';
+  const kind = opts?.identity?.scope === 'timeline' ? 'timeline' : entry;
+  const prepare = async () => {
+    let target: ForkTarget | undefined;
+    let handle: AgentHandle | undefined;
+    try {
+      handle = await createAgentFork(ctx, config, source, SessionSeq(boundary), kind, current, child => {
+        target = child;
+        if (!sourceSettings) return;
+        void Promise.resolve()
+          .then(() => sourceSettings.writeSessionForkSource({ childId: child.id, sourceId: parentId }))
+          .then(recorded => {
+            if (!recorded) logger.warn(`[dsh-build-tui] Fork source preference unavailable for ${child.id}`);
+          })
+          .catch(error => logger.warn(`[dsh-build-tui] Fork source preference failed for ${child.id}: ${String(error)}`));
+      });
+      if (!target) throw new ForkRefused(t('fork.stale_identity'));
+      await attachForkWorkspace(ctx, source, target, current);
+      if (!canFork(ctx, parentId, boundary)) throw new ForkRefused(t('fork.denied'));
+      return handle;
+    } catch (error) {
+      if (handle) await handle.dispose().catch(cause => logger.error(describeTransitionError(cause)));
+      if (target && !(error instanceof SessionCreationError)) throw new SessionCreationError(ctx, target.id, error);
+      throw error;
     }
   };
-  const title = latestSessionTitle(source.snapshotEvents());
-  const branchSource = { id: String(parentId), ...(title === undefined ? {} : { title }) };
-  const coordinator = state.transitionCoordinator;
-  let openedTargetId: string | undefined;
-  const outcome = await coordinator.transition({
-    freezeInput: () => {
-      state.inputStopped = true;
-      // the blocking control the freeze contract mandates —
-      // Rust locks input (draft kept on Enter) from this moment, covering the
-      // whole visible transition window.
-      acquireInputLock(state, 'fork');
-      pushCommandResult(state, t('fork.switching'));
-    },
-    quiesceSource: async () => {
-      assertCurrent(false);
-      state.userTerminal?.hideFor(sourceHandle.agent);
-      sourceHandle.agent.cancel({ kind: 'user' }, { keepInbox: true });
-      await stopInlineShells(state, sourceEntry.sessionId);
-      await sourceHandle.agent.whenIdle();
-      await sourceEntry.submitLane.whenIdle();
-    },
-    flushSource: () => sessions.flush(source).then(() => undefined),
-    forkChild: async () => {
-      assertCurrent(false);
-      const fork = await prepareAgentFork(ctx, config, source, SessionSeq(boundary));
-      // The child is already durable even if publication or binding fails.
-      const childId = fork.id;
-      void Promise.resolve()
-        .then(() => sourceSettings?.writeSessionForkSource({ childId, sourceId: String(parentId) }))
-        .then((recorded) => {
-          if (!recorded) logger.warn(`[dsh-build-tui] Fork source preference unavailable for ${childId}`);
-        })
-        .catch((error: unknown) => {
-          logger.warn(`[dsh-build-tui] Fork source preference failed for ${childId}: ${String(error)}`);
-        });
-      return fork;
-    },
-    assertCurrent,
-    disposeSourceHandle: async () => {
-      const cleanupFailures = disposeChatBindings(state);
-      logSwitchCleanupFailures(logger, 'branch source cleanup failed', cleanupFailures);
-      await sourceHandle.dispose();
-    },
-    rebindChild: async (childHandle) => {
-      assertCurrent(true);
-      await attachForkWorkspace(ctx, source, childHandle.agent.session);
-      assertCurrent(true);
-      // 预填只随 child rebind 走 —— rollback 回父会话的 rebindParent
-      // 不带，父 composer 绝不残留子会话的草稿。
-      if (!await enterChat(ctx, config, state, logger, childHandle, true, { draftPrefill, branchSource })) {
-        throw new Error('fork target did not enter the TUI');
-      }
-      openedTargetId = String(childHandle.agent.session.id);
-      return childHandle;
-    },
-    commitChild: () => undefined,
-    cleanupChild: async (child) => {
-      if (currentLiveEntryOf(state)?.handle === child) {
-        logSwitchCleanupFailures(logger, 'branch child cleanup failed', disposeChatBindings(state));
-      }
-      await child.dispose();
-    },
-    resumeParent: () => {
-      if (state.disposed) throw new Error(t('submit.expired'));
-      return createOrResumeAgent(ctx, config, logger, parentId);
-    },
-    rebindParent: async (parent: AgentHandle) => {
-      if (!await enterChat(ctx, config, state, logger, parent, true, { restoreSettings: sourceSettings ?? undefined })) {
-        throw new Error('fork rollback did not restore the source window');
-      }
-      return parent;
-    },
-    commitParent: () => undefined,
-    restoreInput: () => {
-      state.inputStopped = false;
-      // close THIS transition's lock (commit and rollback both
-      // pass here; the rebind's session_reset/chat_start already self-healed
-      // the Rust side, making this unlock a harmless idempotent no-op there).
-      releaseInputLock(state);
-    },
-    failClosed: async (error) => {
-      logger.error(`[dsh-build-tui] fatal branch transition failure: ${describeTransitionError(error)}`);
-      // Teardown waits for this transition to settle (whenIdle), so awaiting
-      // it here would deadlock. Hand off and let the transition reach finally.
-      if (state.disposed) return;
-      void teardown(state, { kind: 'disposed' }, logger);
-    },
-    onPhase: (phase, generation) => logger.info(`[dsh-build-tui] transition g${generation}: ${phase}`),
+  return switchIntoSession(ctx, config, state, logger, undefined, prepare, opts?.identity?.values, {
+    entry, current, draftPrefill: opts?.directive?.trim() || undefined,
+    branchSource: { id: parentId, ...(title === undefined ? {} : { title }) },
   });
-  if (outcome.status === 'committed') {
-    pushCommandResult(state, t('fork.entered', { id: activeSessionOf(state)?.id ?? '' }), 'success', true);
-    if (openedTargetId !== undefined) {
-      const receipt: OpenCommittedReceipt = {
-        status: 'committed', targetSessionId: openedTargetId,
-        generation: outcome.generation, entry: opts?.entry ?? 'fork',
-      };
-      recordSessionOpened(state, logger, receipt);
-      return receipt;
-    }
-  } else if (outcome.status === 'rolled-back') {
-    logTransitionRollback(logger, outcome, 'fork');
-    pushCommandResult(state, t('fork.rolled_back'), 'error', true);
-  }
 }
 
 /**
@@ -380,6 +232,12 @@ export async function switchIntoSession(
   targetSessionId: string | undefined,
   createNew?: () => Promise<AgentHandle>,
   local?: ExitDrafts,
+  branch?: {
+    entry: 'fork' | 'rewind';
+    current: () => boolean;
+    branchSource: { id: string; title?: string };
+    draftPrefill?: string;
+  },
 ): Promise<OpenCommittedReceipt | undefined> {
   const sourceEntry = currentLiveEntryOf(state);
   const source = sourceEntry?.session ?? null;
@@ -400,7 +258,9 @@ export async function switchIntoSession(
   // async persistence admission awaits. Every rejection return below passes
   // through the `finally`, which releases the lock, so no guard arm can
   // leave Rust locked without a transition.
-  acquireInputLock(state, 'switch');
+  acquireInputLock(state, branch ? 'fork' : 'switch');
+  let prepared: AgentHandle | undefined;
+  let createdId: SessionId | undefined;
   try {
     // Bind a cold preview to this switch's observation of the on-disk
     // revision, even if a later inventory scan updates the shared cache.
@@ -418,7 +278,7 @@ export async function switchIntoSession(
         sessions.get(SessionId(targetSessionId)) !== undefined &&
         !liveTableOf(state).has(String(targetSessionId))
       ) {
-        pushCommandResult(state, t('resume.target_live'), 'error');
+        pushCommandResult(state, `${t('resume.target_live')} (${targetSessionId})`, 'error');
         return;
       }
       // A target already held in the live table needs NO persistence read at
@@ -503,7 +363,9 @@ export async function switchIntoSession(
       `[dsh-build-tui] in-process switch into session: ${targetSessionId ?? 'new session'} (from ${sourceId})`,
     );
     state.inputStopped = true;
-    pushCommandResult(state, t('resume.switching'));
+    // A preparation may be refused before any session_reset. Use the same
+    // feedback surface for progress and its outcome so no stale hint remains.
+    pushCommandResult(state, t(branch ? 'fork.switching' : 'resume.switching'), undefined, !!createNew);
     let openedTargetId: string | undefined;
     // 目标分臂在 rebindTarget 相位内折算 —— 表内活会话走重绑
     // （零 createOrResumeAgent/agents.resume），否则冷目标走既有 strict
@@ -563,14 +425,22 @@ export async function switchIntoSession(
         // never leave the screen on the target while the input/source model
         // still belong to the source session.
       },
-      // 落盘合同不变：flush 在登记之前 —— source 落盘后旧会话
-      // 才可被 resume（回滚兜底也依赖已 flush 的日志）。
-      flushSource: () => source ? sessions.flush(source).then(() => undefined) : undefined,
+      // Prepare a branch or explicit workspace while the original window is
+      // still intact. A refused cut or attach leaves even the focus unchanged.
+      flushSource: async () => {
+        if (source) await sessions.flush(source);
+        if (targetSessionId === undefined && createNew) {
+          prepared = await createNew();
+          createdId = prepared.agent.session.id;
+        }
+      },
       // 仅解绑源窗口。活会话仍持有句柄、队列和订阅。
       registerSource: () => {
         // source flush succeeded (this phase only runs after it), so the
         // optimistic target paint can no longer strand a source that was never
         // flushed. Rust stashes the source prefix before replacing the window.
+        if (state.disposed || currentLiveEntryOf(state) !== sourceEntry || state.releasedWindow !== released
+          || (branch && !branch.current())) throw new ForkRefused(t('fork.stale_identity'));
         if (!sourceEntry) return;
         showPreview();
         // never drop this array. A source-side cleanup failure must be an
@@ -603,9 +473,9 @@ export async function switchIntoSession(
           liveTargetEntry = existing;
         } else {
           try {
-            coldTargetHandle = targetSessionId === undefined && createNew
-              ? await createNew()
-              : await createOrResumeAgent(ctx, config, logger, targetSessionId);
+            coldTargetHandle = prepared ?? await createOrResumeAgent(ctx, config, logger, targetSessionId);
+            prepared = undefined;
+            if (targetSessionId === undefined) createdId = coldTargetHandle.agent.session.id;
           } catch (error) {
             // The host refused the open (`agents.resume`/migration/write
             // lease): the checkpoint's identity is now suspect, so drop both
@@ -621,7 +491,10 @@ export async function switchIntoSession(
         // session_reset so Rust swaps the composer draft from its per-session
         // stash (auto-stash at resume-apply, restored on switch-back).
         try {
-          if (!await enterChat(ctx, config, state, logger, targetHandle, true, { sessionSwitch: true, awaitResumeCommit: targetSessionId !== undefined })) {
+          if (!await enterChat(ctx, config, state, logger, targetHandle, true, {
+            sessionSwitch: true, awaitResumeCommit: targetSessionId !== undefined,
+            draftPrefill: branch?.draftPrefill, branchSource: branch?.branchSource,
+          })) {
             throw new Error('resume target did not enter the TUI');
           }
         } catch (error) {
@@ -765,15 +638,14 @@ export async function switchIntoSession(
     if (outcome.status === 'committed' && openedTargetId !== undefined) {
       const receipt: OpenCommittedReceipt = {
         status: 'committed', targetSessionId: openedTargetId,
-        generation: outcome.generation, entry: targetSessionId === undefined ? 'new' : 'resume',
+        generation: outcome.generation, entry: branch?.entry ?? (targetSessionId === undefined ? 'new' : 'resume'),
       };
       recordSessionOpened(state, logger, receipt);
       try {
         pushCommandResult(
           state,
-          targetSessionId !== undefined
-            ? t('resume.switched', { id: targetSessionId })
-            : t('resume.switched_new'),
+          branch ? t('fork.entered', { id: openedTargetId })
+            : targetSessionId !== undefined ? t('resume.switched', { id: targetSessionId }) : t('resume.switched_new'),
           'success',
           true,
         );
@@ -782,8 +654,14 @@ export async function switchIntoSession(
       }
       return receipt;
     } else if (outcome.status === 'rolled-back') {
-      logTransitionRollback(logger, outcome, 'in-process switch');
-      pushCommandResult(state, t('resume.rolled_back'), 'error', true);
+      logTransitionRollback(logger, outcome, branch?.entry ?? 'in-process switch');
+      const { error } = outcome;
+      const message = error instanceof SessionCreationError ? error.message
+        : createdId ? new SessionCreationError(ctx, createdId, error).message
+        : error instanceof ForkRefused ? error.message
+        : targetSessionId ? `${t('resume.rolled_back')} (${targetSessionId})`
+        : t(branch ? 'fork.rolled_back' : 'resume.rolled_back');
+      pushCommandResult(state, message, 'error', true);
     } else if (outcome.status === 'fatal') {
       // keep the original transition failure visible as the primary cause
       // on the fatal path; `failClosed` already reports the recovery failure
@@ -799,6 +677,8 @@ export async function switchIntoSession(
     );
     pushCommandResult(state, t('resume.crashed'), 'error', true);
   } finally {
+    // A preparation that never reached rebindTarget is still ours to close.
+    if (prepared) await prepared.dispose().catch(error => logger.error(describeTransitionError(error)));
     state.restartBusy = false;
     // every guard-rejection return (already_current /
     // target_live / target_missing / guard hints) releases the lock acquired

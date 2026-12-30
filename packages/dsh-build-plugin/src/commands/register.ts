@@ -132,7 +132,7 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       })
-      // /fork 取最近的 turn/end，结束原因不限。时间线 f 只允许成功回合。
+      // /fork 取最近的 turn/end，结束原因不限。时间线 f 另查正文和中断恢复状态。
       // 命令参数由 execute 传给子会话作为可编辑、未发送的草稿。
       // `/fork` 裸 Enter 立即执行。fork 只带
       // input hint 时，菜单 Enter 走 grok 带参链（token 补全尾随空格 → 菜单

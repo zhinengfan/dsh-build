@@ -3,6 +3,8 @@ import { openWorkspace, releaseWorkspace } from './runtime/workspace-panel.js';
 import { explicitResume, verifyExplicitResume } from './runtime/team-session.js';
 import { buildDisplayPickerControlEvent, buildJumpPickerControlEvent, buildRewindPickerControlEvent, buildStatusPickerControlEvent, buildUsageControlEvent } from './pickers.js';
 import { buildModelPickerFlatEvent, buildPermissionPickerEvent, buildPermissionPresetsEvent, buildResyncEvent, buildSettingsPickerControlEvent, computeCurrentPermission, pushModelDetail, projectSettingsPicker, refreshPermissionCatalogSurfaces, requestQuit } from './pickers.js';
+import { directWorkspace } from './runtime/workspace.js';
+import { canFork } from './runtime/session-fork.js';
 import { admitForkBoundary, transitionToFork } from './runtime/session-transition.js';
 import { SNAPSHOT_PUSH_INTERVAL_MS, pushQueueSnapshot, queuePayload, startWorkSurfaces } from './runtime/queue-actions.js';
 //! Moved out of `index.ts` (lifecycle.ts).
@@ -13,6 +15,7 @@ import { McpDiagnostics } from './runtime/mcp-diagnostics.js';
 import { readOrcaHooks } from './runtime/orca-hooks.js';
 import { readDoctorReport } from './runtime/doctor.js';
 import { AccountBalance } from './runtime/account-balance.js';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { UserSettingsLayer, watchUserSettings } from './config/user-settings.js';
 import { EventBatcher } from './batcher.js';
 import { shellDeliveries } from './runtime/shell-exit.js';
@@ -700,6 +703,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             : null;
         entry.snapshotBuilder = new RuntimeSnapshotBuilder({
             session: () => entry.session,
+            forkAllowed: () => !state.sideParent && canFork(ctx, entry.session.id),
             // current 从持久 ref 读；permission/sessionName 为 live 派生值
             // （status_snapshot 生产者合同，runtime/snapshot.ts）。
             currentSelection: () => agent.model.current() ?? null,
@@ -1211,7 +1215,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 ...configControlEvents(state, chatSessionId),
                 chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state),
                 // 当前会话标题（退出摘要面）。
-                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance),
+                latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance, !state.sideParent && canFork(ctx, entry.session.id)),
             ], initialEvents, logger);
             publishWindow();
             finishBind(`[dsh-build-tui] chat started with ${initialEvents.length} initial events (session_reset g${generation})`);
@@ -1258,7 +1262,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // ingress drains the control tier first, then the durable replay (via the
             // dedicated history-batch transport when the log is large).
             initialEvents: [
-                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation, entry.instance),
+                chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state), latestSessionTitle(agent.session.snapshotEvents()), undefined, replayThroughSeq, candidate.generation, entry.instance, !state.sideParent && canFork(ctx, entry.session.id)),
                 ...configControlEvents(state, chatSessionId),
             ],
             onAction: callbacks.onAction,
@@ -1494,7 +1498,20 @@ export async function bootstrap(ctx, config, state, logger) {
     if (plan.kind === 'resume') {
         const handle = await (async () => {
             await verifyExplicitResume(ctx, plan.sessionId);
-            return createOrResumeAgent(ctx, config, logger, plan.sessionId);
+            const matches = () => config.workspaceId === undefined
+                || directWorkspace(ctx, SessionId(plan.sessionId))?.id === config.workspaceId;
+            if (!matches())
+                throw new Error(t('fork.workspace_changed'));
+            const resumed = await createOrResumeAgent(ctx, config, logger, plan.sessionId);
+            try {
+                if (!matches())
+                    throw new Error(t('fork.workspace_changed'));
+                return resumed;
+            }
+            catch (cause) {
+                await resumed.dispose();
+                throw cause;
+            }
         })().catch((error) => {
             throw new Error(`Cannot resume session ${JSON.stringify(plan.sessionId)}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         });
@@ -1508,7 +1525,7 @@ export async function bootstrap(ctx, config, state, logger) {
         // bootstrap that cannot commit.
         const entered = await enterChat(ctx, config, state, logger, handle, false);
         if (!entered) {
-            logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+            logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
             await disposeLateBootstrapHandle(handle, state, logger);
         }
     }
@@ -1520,7 +1537,7 @@ export async function bootstrap(ctx, config, state, logger) {
         }
         const entered = await enterStartupSession(ctx, config, state, logger, handle);
         if (!entered) {
-            logger.error('[dsh-build-tui] bootstrap entry refused; releasing the bootstrap handle');
+            logger.error(`[dsh-build-tui] bootstrap entry refused for ${handle.agent.session.id}; releasing the bootstrap handle`);
             await disposeLateBootstrapHandle(handle, state, logger);
         }
     }

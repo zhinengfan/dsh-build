@@ -57,7 +57,7 @@ fn multi_turn_model() -> TimelineModel {
         model.apply(&ev(
             seq,
             kind::TURN,
-            json!({ "turn": turn, "reason": { "kind": "completed" } }),
+            json!({ "turn": turn, "reason": { "kind": "completed" }, "hasFinalAssistantText": true }),
         ));
         seq += 1;
     }
@@ -102,6 +102,12 @@ fn top_text(model: &mut TimelineModel, width: u16, height: u16) -> String {
 #[test]
 fn visible_turn_headers_are_gone_but_anchors_and_completion_markers_remain() {
     let mut model = multi_turn_model();
+    model.apply(&control(
+        "status_snapshot",
+        json!({
+            "revision": 1, "values": {"forkAllowed": true}
+        }),
+    ));
     let rows = model.fullscreen_mut().viewport(80, 40).rows;
     assert!(
         !rows.iter().any(|line| line.to_string().contains("回合 2")),

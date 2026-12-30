@@ -1,10 +1,9 @@
-import type { ReceiptSink } from './submission-receipt.js';
-import { type LiveSessionEntry, type OpenCommittedReceipt } from './state.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
-import type { ExitDrafts, PluginConfig } from '../types.js';
-import type { ForkTurnPayload } from '../fork.js';
-import type { RuntimeState } from '../runtime/state.js';
+import { type ForkTurnPayload } from '../fork.js';
+import { type ExitDrafts, type PluginConfig } from '../types.js';
+import { type LiveSessionEntry, type OpenCommittedReceipt, type RuntimeState } from './state.js';
+import type { ReceiptSink } from './submission-receipt.js';
 /** 一次日志读取确定的分支截点与可选回合。 */
 export interface ForkAdmission {
     /** 所选回合的 `turn/end` 序号，复制时包含该事件。 */
@@ -16,6 +15,7 @@ export interface ForkAdmission {
 }
 /** 时间线和回退选择器确认时的会话、窗口代次与日志位置。 */
 export interface ForkActionIdentity {
+    scope?: 'timeline';
     values?: ExitDrafts;
     sessionId?: string;
     generation?: number;
@@ -51,7 +51,15 @@ export declare function logTransitionRollback(logger: Logger, outcome: {
  * 目标若已在表内就重绑，冷目标交给宿主打开。窗口控制事件和重放交付后
  * 才提交代次。失败时恢复原实例，或回到原来的只读列表。
  */
-export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined, createNew?: () => Promise<AgentHandle>, local?: ExitDrafts): Promise<OpenCommittedReceipt | undefined>;
+export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined, createNew?: () => Promise<AgentHandle>, local?: ExitDrafts, branch?: {
+    entry: 'fork' | 'rewind';
+    current: () => boolean;
+    branchSource: {
+        id: string;
+        title?: string;
+    };
+    draftPrefill?: string;
+}): Promise<OpenCommittedReceipt | undefined>;
 /** A presentation token never owns the outcome of a host submission. */
 export declare function deliveryToken(state: RuntimeState): {
     generation: number;
@@ -62,7 +70,7 @@ export declare function deliveryToken(state: RuntimeState): {
 } | {
     entry: LiveSessionEntry;
     generation: number;
-    identity: import("../runtime/agent-transition.js").DeliveryIdentity;
+    identity: import("./agent-transition.js").DeliveryIdentity;
     window: import("../types.js").BoundWindow | null;
     ownerWindow: import("../types.js").BoundWindow | null | undefined;
 };

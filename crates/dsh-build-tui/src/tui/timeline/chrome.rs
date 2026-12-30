@@ -638,6 +638,7 @@ impl TimelineModel {
             multiline: self.multiline,
             focus,
             timeline_enter: self.timeline_enter(),
+            timeline_fork: self.presentation.fork_selected_turn().is_some(),
             has_stash: self.has_draft_stash(),
             question_scroll: self
                 .questions
@@ -1012,7 +1013,15 @@ impl TimelineModel {
             Some(self.queue_focused_hint())
         } else if self.fullscreen_focus() == FullscreenFocus::Timeline {
             use crate::shortcuts::TimelineEnter;
-            Some(match self.timeline_enter() {
+            let branch = self.presentation.selected_branch();
+            if matches!(
+                branch,
+                Some(Err(crate::fullscreen::BranchUnavailable::Interrupted))
+            ) {
+                return vec![Line::styled(tr(k::FORK_INTERRUPTED), crate::theme::muted())];
+            }
+            let fork = matches!(branch, Some(Ok(_)));
+            let detail = match self.timeline_enter() {
                 TimelineEnter::OrcaFile => {
                     crate::diff_picker::file_hint(width, &[k::KEYS_ORCA_FILE])
                 }
@@ -1035,11 +1044,16 @@ impl TimelineModel {
                             copy: !view.reading_selection && view.can_copy_timeline(),
                             details: node.is_some() && !view.selected_is_group(),
                             collapsed: view.selected_fold_state(),
-                            fork: view.fork_selected_turn().is_some(),
+                            fork,
                         };
                         return vec![crate::shortcuts::quote_hint_line(width, context)];
                     }
                 }
+            };
+            Some(if fork {
+                format!("f {}   {detail}", tr(k::HINT_FORK))
+            } else {
+                detail
             })
         } else if self.history_browsing() {
             Some(tr(k::KEYS_HISTORY_BROWSING).to_string())

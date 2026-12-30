@@ -1,5 +1,5 @@
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import { type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig, PresentationEvent, TuiAction } from './types.js';
 import { ConfigStore } from './config/scopes.js';

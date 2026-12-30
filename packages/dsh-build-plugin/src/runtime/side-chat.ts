@@ -2,7 +2,7 @@ import { parseCommand } from '@deepseek-ai/dsh-commands';
 import { randomUUID } from 'node:crypto';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
-import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store';
 import type {} from '@deepseek-ai/dsh-session-query';
 import { submitOrdinaryUserMessage } from '../actions/composer.js';
@@ -14,7 +14,9 @@ import { inspectLeave } from './leave.js';
 import { stopInlineShells } from './inline-shell.js';
 import { disposeChatBindings } from './live-entry.js';
 import { RESYNC_CONTROL_SEQ, SIDE_CLOSED_RECORD, type JsonValue, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
-import { attachForkWorkspace, createOrResumeAgent, prepareAgentFork } from './session-startup.js';
+import { attachForkWorkspace, createAgentFork, sideBoundary, type ForkTarget } from './session-fork.js';
+import { createOrResumeAgent } from './session-startup.js';
+import { SessionCreationError } from './workspace.js';
 import { currentLiveEntryOf, liveTableOf, type RuntimeState } from './state.js';
 import { pushControlNew } from './window-control.js';
 import { ownsSubmission, type ReceiptSink } from './submission-receipt.js';
@@ -32,6 +34,7 @@ interface Side {
   handle?: AgentHandle;
   pane?: RuntimeState;
   lastLocalReceipt?: LocalReceipt;
+  target?: ForkTarget;
   attached?: boolean;
 }
 
@@ -43,25 +46,7 @@ export interface OwnedSide {
   detach(): Promise<{ pane?: RuntimeState; failures: unknown[] } | undefined>;
 }
 
-// Match the pinned host's omitted-atSeq rule, including standalone events
-// between the last turn/end (any reason) and the next admitted input.
-export function sideBoundary(events: readonly SessionEvent[]) {
-  let boundary: SessionSeq | undefined;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    if (event?.type === 'turn/end') {
-      boundary = event.seq;
-      break;
-    }
-  }
-  if (boundary === undefined) return;
-  for (const next of events.slice(boundary + 1)) {
-    if (next.type === 'turn/start' || next.type === 'agent/inbox/spliced'
-      || (next.type === 'user/message' && next.surfaceOp === 'append')) break;
-    boundary = next.seq;
-  }
-  return boundary;
-}
+export { sideBoundary };
 
 export class SideChats {
   private readonly sides = new Map<Agent, Side>();
@@ -102,7 +87,8 @@ export class SideChats {
     const child = this.sides.get(parent)?.handle;
     if (child && this.state.releases?.has(child)) return;
     return !this.state.disposed && !this.state.inputStopped && window?.sessionId === parent.id
-      && entry?.handle.agent === parent && entry.instance === window.instance ? window : undefined;
+      && entry?.handle.agent === parent && entry.session === parent.session && !this.state.releases?.has(entry.handle)
+      && entry.instance === window.instance ? window : undefined;
   }
 
   accepts(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): boolean {
@@ -140,8 +126,11 @@ export class SideChats {
       if (this.window(parent) !== window || this.sides.get(parent) !== side) return;
       await this.restore(parent, side);
       if (this.window(parent) !== window) return;
-      this.snapshot(parent, side);
-      if (side.handle) await this.mount(parent, side);
+      if (side.handle && !side.pane) {
+        await this.preparePane(parent, side, [], () => this.window(parent) === window && this.sides.get(parent) === side);
+      } else {
+        this.snapshot(parent, side);
+      }
     }).catch(error => {
       if (this.window(parent) === window) this.push(parent, 'side_notice', { message: String(error) });
     });
@@ -240,8 +229,7 @@ export class SideChats {
     });
   }
 
-  private async restore(parent: Agent, side: Side) {
-    if (side.handle) return;
+  private async existingChild(parent: Agent) {
     const query = this.ctx.get('sessionQuery');
     if (!query) throw new Error(t('side.unavailable'));
     const closed = new Set(parent.session.snapshotEvents().slice(parent.session.inheritedEventCount)
@@ -251,10 +239,28 @@ export class SideChats {
         const data = record.data as { child?: unknown } | null;
         return typeof data?.child === 'string' ? [data.child] : [];
       }));
-    const existing = (await query.listSessions())
+    return (await query.listSessions())
       .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id))
-      .sort((a, b) => b.header.createdAt - a.header.createdAt)[0];
-    if (existing) side.handle = await createOrResumeAgent(this.ctx, this.config, this.logger, existing.header.id);
+      .sort((a, b) => b.header.createdAt - a.header.createdAt)[0]?.header.id;
+  }
+
+  private async restore(parent: Agent, side: Side) {
+    if (side.handle) return;
+    // A failed handoff may not be listed yet. Resume only its exact ID.
+    const id = side.target?.id ?? await this.existingChild(parent);
+    if (!id) return;
+    try {
+      const handle = await createOrResumeAgent(this.ctx, this.config, this.logger, id);
+      const header = handle.agent.session.header;
+      if (header.origin !== 'side' || header.parentSession !== parent.id) {
+        await handle.dispose();
+        throw new Error(t('fork.stale_identity'));
+      }
+      side.handle = handle;
+    } catch (cause) {
+      if (side.target) throw new SessionCreationError(this.ctx, id, cause);
+      throw cause;
+    }
   }
 
   private async mount(parent: Agent, side: Side) {
@@ -282,37 +288,37 @@ export class SideChats {
     });
   }
 
-  private async create(parent: Agent, prefix: readonly SessionEvent[], current: () => boolean) {
-    if (parent.session.header.origin === 'subagent') throw new Error(t('side.subagent'));
-    if (parent.session.header.origin === 'side') throw new Error(t('side.main_action'));
-    const cut = sideBoundary(prefix);
-    if (cut === undefined) throw new Error(t('side.no_turn'));
-    await this.ctx.sessions.flush(parent.session);
-    if (!current()) throw new Error(t('submit.expired'));
-    const fork = await prepareAgentFork(this.ctx, this.config, parent.session, cut, 'side');
-    if (!current()) {
-      await fork.close();
-      throw new Error(t('submit.expired'));
-    }
-    return fork.create();
-  }
-
   private async preparePane(parent: Agent, side: Side, prefix: readonly SessionEvent[], current: () => boolean) {
-    if (!current()) throw new Error(t('submit.expired'));
-    if (!side.handle) side.handle = await this.create(parent, prefix, current);
-    if (!current()) throw new Error(t('submit.expired'));
-    const child = side.handle.agent;
-    if (!side.attached) {
-      await attachForkWorkspace(this.ctx, parent.session, child.session);
-      side.attached = true;
+    try {
+      if (!current()) throw new Error(t('submit.expired'));
+      if (!side.handle) {
+        if (parent.session.header.origin === 'subagent') throw new Error(t('side.subagent'));
+        if (parent.session.header.origin === 'side') throw new Error(t('side.main_action'));
+        const cut = sideBoundary(prefix);
+        if (cut === undefined) throw new Error(t('side.no_turn'));
+        await this.ctx.sessions.flush(parent.session);
+        if (!current()) throw new Error(t('submit.expired'));
+        side.handle = await createAgentFork(this.ctx, this.config, parent.session, cut, 'side', current,
+          target => { side.target = target; });
+      }
+      if (!current()) throw new Error(t('submit.expired'));
+      if (side.target && !side.attached) {
+        await attachForkWorkspace(this.ctx, parent.session, side.target, current);
+        side.attached = true;
+      }
+      if (!current()) throw new Error(t('submit.expired'));
+      if (!side.pane) {
+        this.snapshot(parent, side);
+        await this.mount(parent, side);
+      }
+      if (!current()) throw new Error(t('submit.expired'));
+      return side.handle.agent;
+    } catch (cause) {
+      if (side.target && !side.pane && !(cause instanceof SessionCreationError)) {
+        throw new SessionCreationError(this.ctx, side.target.id, cause);
+      }
+      throw cause;
     }
-    if (!current()) throw new Error(t('submit.expired'));
-    if (!side.pane) {
-      this.snapshot(parent, side);
-      await this.mount(parent, side);
-    }
-    if (!current()) throw new Error(t('submit.expired'));
-    return child;
   }
 
   recipient(parent: Agent, opening: string) {

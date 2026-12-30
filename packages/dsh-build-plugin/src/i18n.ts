@@ -181,6 +181,15 @@ const STRINGS: Record<string, [string, string]> = {
     '确认已失效：权限目录已变化，列表已刷新，请重新确认',
     'Confirmation expired: the permission catalog changed — the list was refreshed, please confirm again',
   ],
+  'fork.pending': ['这里仍有待发消息，请换一个截点', 'Messages may still be queued here. Choose another point.'],
+  'fork.interrupted': ['中断恢复的结尾不能分支', 'Cannot fork a crash-recovered turn.'],
+  'fork.no_text': ['此回合没有已定稿的文字回答', 'This turn has no finalized text reply.'],
+  'fork.denied': ['没有此会话的分支权限', 'You cannot fork this session.'],
+  'fork.workspace_changed': ['无法核实工作区关联，请重新查看会话详情', 'Could not verify the workspace. Check session details again.'],
+  'session.created_failed': ['会话 {id} 已创建，{binding}。{reason}', 'Session {id} was created. {binding}. {reason}'],
+  'session.bound': ['已登记到工作区 {id}', 'Registered in workspace {id}'],
+  'session.unbound': ['未登记到工作区', 'No workspace registration'],
+  'session.binding_unknown': ['工作区登记状态未知', 'Workspace registration unknown'],
   'fork.no_boundary': ['首个回合结束后即可创建分支', 'Cannot fork until a turn ends in this session.'],
   // （外部）：显式 boundary / action 盖章的
   //    fail-closed 拒绝文案（合同：unknown/stale boundary、过期确认
