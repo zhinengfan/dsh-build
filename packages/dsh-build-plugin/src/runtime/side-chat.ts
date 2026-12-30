@@ -276,10 +276,46 @@ export class SideChats {
     return child;
   }
 
+  recipient(parent: Agent, opening: string) {
+    const side = this.sides.get(parent);
+    return side?.opening === opening && side.pane && !side.pane.disposed ? currentLiveEntryOf(side.pane) : undefined;
+  }
+
+  /** A main draft sent with /btw must change the receiving model, never
+   * the main one. Reuse the ordinary side command and its claim chain. */
+  openRecipientModel(parent: Agent, action: Extract<TuiAction, { type: 'submission-model' }>): boolean {
+    const window = this.window(parent);
+    const side = this.sides.get(parent);
+    const owner = currentLiveEntryOf(this.state);
+    const cursor = owner?.submissions.lookup(action.submissionId);
+    const address = cursor?.side;
+    if (!window || !side || side.pending || !side.pane?.callbacks || side.pane.inputStopped
+        || !address?.entry || side.opening !== address.opening || cursor?.settled !== action.attempt
+        || cursor.pending || (cursor.result?.acceptance !== 'not-accepted' && !cursor.result?.retainedImages)
+        || !action.requestId || !owner?.submissions.canBegin(action.requestId, 1)) return false;
+    const entry = this.recipient(parent, address.opening);
+    if (!entry || entry.instance !== address.entry.instance || entry.sessionId !== address.entry.sessionId) return false;
+    this.show(parent, side);
+    this.interact(parent, { type: 'command-submit', line: '/model', submissionId: action.requestId, attempt: 1 },
+      { parent: parent.id, generation: window.generation, opening: address.opening, child: entry.sessionId });
+    return true;
+  }
+
   submitFromMain(parent: Agent, action: Extract<TuiAction, { type: 'submit' }>, receipt?: ReceiptSink): Promise<void> {
     const window = this.window(parent);
+    const { submissionId, attempt } = action;
+    const ledger = currentLiveEntryOf(this.state)?.submissions;
+    const previous = submissionId ? ledger?.lookup(submissionId)?.side : undefined;
+    if (previous && previous.opening !== this.sides.get(parent)?.opening) {
+      return Promise.reject(new Error(t('submit.expired')));
+    }
     const side = this.side(parent);
-    const current = () => !!window && this.window(parent) === window && this.sides.get(parent) === side
+    const bind = (entry?: ReturnType<typeof currentLiveEntryOf>) => attempt === undefined
+      || (!!submissionId && !!ledger?.bindSide(submissionId, attempt, side.opening, entry ?? undefined));
+    if (!bind()) return Promise.reject(new Error(t('submit.expired')));
+    let cancelled = false;
+    receipt?.preparing?.(() => { cancelled = true; return true; });
+    const current = () => !cancelled && !!window && this.window(parent) === window && this.sides.get(parent) === side
       && side.pending?.generation !== window.generation && !side.pane?.inputStopped && !side.pane?.disposed;
     if (!current()) return Promise.reject(new Error(t('submit.expired')));
     const prefix = side.handle ? [] : parent.session.snapshotEvents();
@@ -290,8 +326,10 @@ export class SideChats {
       const child = await this.preparePane(parent, side, prefix, current);
       const pane = side.pane;
       if (!pane) throw new Error(t('side.unavailable'));
+      const recipient = currentLiveEntryOf(pane);
+      if (!recipient || !bind(recipient)) throw new Error(t('submit.expired'));
       submitOrdinaryUserMessage(this.ctx, pane, this.logger, child, action.text, action.images ?? [],
-        action.submissionId, 'queue', action.files, { state: this.state, agent: parent, current }, undefined, receipt);
+        action.submissionId, action.scope === 'text-only' ? 'text-only' : 'queue', action.files, { state: this.state, agent: parent, current }, undefined, receipt);
     });
     side.lane = ready.catch(error => {
       if (current()) this.push(parent, 'side_notice', { message: error instanceof Error ? error.message : String(error) });
@@ -319,7 +357,9 @@ export class SideChats {
     const window = this.window(parent);
     if (!window || window.generation !== address.generation) return;
     const side = this.side(parent);
-    if (address.child && side.handle?.agent.id !== address.child) return;
+    if ((address.child && side.handle?.agent.id !== address.child)
+        || (address.opening && address.opening !== side.opening)) return;
+    const bound = address.child && side.pane ? currentLiveEntryOf(side.pane) : undefined;
     const { sideWindow: _address, ...inner } = action;
     if (inner.type === 'file-reference-query' && !address.child) {
       if (side.pane) return;
@@ -330,6 +370,25 @@ export class SideChats {
           this.push(parent, 'side_update', { child: null, events: [event] as unknown as JsonValue });
         }
       });
+      return;
+    }
+    if (inner.type === 'submission-model') return;
+    if (inner.type === 'submission-check' || inner.type === 'submission-cancel') {
+      const receipt = side.lastLocalReceipt;
+      const cursor = currentLiveEntryOf(this.state)?.submissions.lookup(inner.submissionId);
+      const preparing = cursor?.pending === inner.attempt && cursor.preparation?.opening === side.opening;
+      if (preparing && inner.type === 'submission-cancel' && cursor.preparation?.cancel()) return;
+      if (receipt?.submissionId === inner.submissionId && receipt.attempt === inner.attempt) {
+        this.push(parent, 'side_receipt', receipt);
+      } else if (!preparing && side.pane?.callbacks) {
+        side.pane.callbacks.onAction(this.childAction(side.pane, inner));
+      } else {
+        const instance = side.pane?.deliveredWindow?.instance;
+        this.push(parent, 'side_receipt', {
+          submissionId: inner.submissionId, attempt: inner.attempt, ...(instance ? { instance } : {}),
+          status: preparing ? 'pending' : 'unknown',
+        });
+      }
       return;
     }
     if (inner.type === 'cancel' || inner.type === 'copy') {
@@ -362,12 +421,22 @@ export class SideChats {
         } else if (owner.submissions.hasSettled(operation.submissionId, operation.attempt)) {
           this.push(parent, 'side_receipt', { ...operation, status: 'stale' });
         } else {
-          this.logger.debug?.('[dsh-build-tui] side submission pending');
+          const pendingAttempt = owner.submissions.lookup(operation.submissionId)?.pending;
+          if (pendingAttempt && operation.attempt > pendingAttempt) {
+            this.push(parent, 'side_receipt', { ...operation, status: 'pending', pendingAttempt });
+          }
         }
       });
       return;
     }
     let delegated = false;
+    let cancelled = false;
+    if (operation) {
+      owner.submissions.preparing(operation.submissionId, operation.attempt, () => {
+        cancelled = true;
+        return true;
+      }, side.opening);
+    }
     const forward = (action: TuiAction) => {
       const pane = side.pane;
       const child = pane && currentLiveEntryOf(pane);
@@ -377,6 +446,7 @@ export class SideChats {
         if (!child.submissions.linkParent(operation.submissionId, operation.attempt, finish)) {
           throw new Error(t('submit.expired'));
         }
+        owner.submissions.preparing(operation.submissionId, operation.attempt);
         side.lastLocalReceipt = undefined;
       }
       delegated = true;
@@ -399,8 +469,10 @@ export class SideChats {
         side.lastLocalReceipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
         if (this.sides.get(parent) === side) this.push(parent, 'side_receipt', side.lastLocalReceipt);
       };
-      const current = () => this.window(parent) === window && this.sides.get(parent) === side;
+      const current = () => !cancelled && this.window(parent) === window && this.sides.get(parent) === side
+        && (!bound || (!!side.pane && currentLiveEntryOf(side.pane) === bound));
       try {
+        if (!current()) throw new Error(t('submit.expired'));
         if (copyNow) return forward({ ...inner, sessionId: address.child });
         await this.restore(parent, side);
         if (!current()) throw new Error(t('submit.expired'));
@@ -423,7 +495,7 @@ export class SideChats {
         if (submits) inner.sessionId = child.id;
         forward(inner);
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = cancelled ? t('submit.preparation_cancelled') : error instanceof Error ? error.message : String(error);
         if (operation && delegated) return;
         if (operation) settleLocal({ accepted: false, reason, receiptKind });
         else if (current()) this.push(parent, 'side_notice', { message: reason });

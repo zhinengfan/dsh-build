@@ -206,8 +206,7 @@ impl TimelineModel {
         }
     }
 
-    /// the runtime image limits in effect (DTO-driven; defaults when
-    /// the host did not supply `imageLimits`).
+    /// Only host-supplied limits constrain local preflight.
     pub fn image_limits(&self) -> ImageLimits {
         self.image_limits
     }
@@ -499,6 +498,9 @@ impl TimelineModel {
     /// has priority over the draft-prefix slash/shell menus. `max_rows` is
     /// the render cap the window must respect.
     pub fn completion_menu_rows(&self, max_rows: usize) -> usize {
+        if self.input_actions_open() {
+            return 4.min(max_rows);
+        }
         if self.file_references.is_open() {
             self.file_references.render_lines(max_rows).len()
         } else {
@@ -514,7 +516,9 @@ impl TimelineModel {
     /// mid-description (20261101T071556; same policy as tool
     /// titles).
     pub fn completion_menu_lines(&self, width: usize, max_rows: usize) -> Vec<Line<'static>> {
-        let lines = if self.file_references.is_open() {
+        let lines = if self.input_actions_open() {
+            self.input_action_lines(width, max_rows)
+        } else if self.file_references.is_open() {
             self.file_references.render_lines_width(max_rows, width)
         } else if self.shell_menu.is_some() {
             self.shell_menu_lines_width(width, max_rows)
@@ -949,42 +953,21 @@ impl TimelineModel {
                 .map(|element| element.range.clone())
                 .collect(),
             cursor: textarea.cursor(),
+            selection: textarea.selection_range(),
         }
     }
 
-    /// DraftStash 落地到 composer：set_text 后按占位符原位重建 chip element
-    /// （与 `consume_draft_restore` 同款），光标钳到文本长度内。
-    pub(crate) fn apply_draft_stash(&mut self, textarea: &mut TextArea, stash: DraftStash) {
-        textarea.set_text(&stash.text);
-        // chip element 重建：set_text 后 buffer 是纯文本占位符，原位升级为
-        // atomic element。回装前 `sync_image_chips` 已把失element的 chip 从
-        // 活动列表剪除，这里 push 不会重复。
-        self.image_chips.clear();
-        let mut max_display = 0;
-        for (range, mut chip) in stash.chips {
-            let text = &stash.text[range.clone()];
-            chip.element_id = textarea.replace_range_with_element(
-                range,
-                text,
-                KIND_IMAGE,
-                Some(image_chip_display(chip.display_number)),
-            );
-            max_display = max_display.max(chip.display_number);
-            self.image_chips.push(chip);
-        }
-        self.image_counter = max_display;
-        for range in stash.paste_ranges {
-            let text = &stash.text[range.clone()];
-            textarea.replace_range_with_element(
-                range,
-                text,
-                KIND_PASTE,
-                Some(paste::folded_paste_display(text)),
-            );
-        }
-        self.restore_references(textarea, stash.references);
-        textarea.set_cursor(stash.cursor.min(textarea.text().len()));
-        self.sync_composer_after_edit(textarea);
+    pub(crate) fn apply_draft_stash(&mut self, editor: &mut TextArea, mut draft: DraftStash) {
+        draft.mount(editor);
+        self.image_chips = draft.chips.into_iter().map(|(_, chip)| chip).collect();
+        self.image_counter = self
+            .image_chips
+            .iter()
+            .map(|chip| chip.display_number)
+            .max()
+            .unwrap_or(0);
+        self.reference_chips = draft.references.into_iter().map(|(_, chip)| chip).collect();
+        self.sync_composer_after_edit(editor);
     }
 
     /// grok Ctrl+M multiline input mode (off = Enter sends / Shift+Enter

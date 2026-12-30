@@ -1031,8 +1031,7 @@ pub fn composer_submit_action(
     if model.queue_editing().is_some() {
         return None;
     }
-    let references = model.capture_references(textarea);
-    let raw = textarea.text().to_string();
+    let raw = textarea.text();
     // A `session_reset` can leave the textarea's atomic image elements alive
     // while a genuine identity change has already cleared the model's chip
     // metadata. Never submit those dead elements as literal `[Image #N]`
@@ -1050,7 +1049,7 @@ pub fn composer_submit_action(
         return None;
     }
     if raw.starts_with('!') || raw.trim() == "/shell" {
-        if !references.is_empty() {
+        if !model.capture_references(textarea).is_empty() {
             model.set_paste_notice(tr(k::REFERENCE_SHELL));
             return None;
         }
@@ -1083,23 +1082,18 @@ pub fn composer_submit_action(
             let action = model
                 .user_terminal
                 .open_action(session_id.as_deref(), submission_id.clone());
-            model.note_user_terminal_submit(submission_id, raw, command, chips_to_preserve.clone());
+            model.remember_shell_submission(textarea, submission_id, command, true);
             action
         } else {
             let mut action = TuiAction::shell_execute(submission_id.clone(), command.clone());
             action.session_id = session_id;
-            model.note_shell_submit(
-                submission_id,
-                raw,
-                command,
-                chips_to_preserve.clone(),
-                false,
-            );
+            model.remember_shell_submission(textarea, submission_id, command, false);
             action
         };
         // Clear the composer text.
         model.note_composer_edit();
         textarea.set_text("");
+        textarea.clear_history();
         model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
         // Re-create the chip elements in the now-empty textarea.
         if !chips_to_preserve.is_empty() {
@@ -1117,21 +1111,10 @@ pub fn composer_submit_action(
         }
         return Some(action);
     }
-    let (outgoing, files) = super::composer_references::submitted_references(&raw, &references);
-    if outgoing.trim().is_empty() && files.is_empty() {
-        return None;
-    }
-    // （安全/误耗修复）：命令形草稿（`/` 开头且首 token
-    // 非空，与 的 command_shaped 判定同门）绝不走普通 submit 路径 ——
-    // slash 菜单被 Esc 关闭（或任何菜单不在屏的态）后按 Enter，`/jump` 这类
-    // 输入此前会作为字面 prompt 入 inbox（真实 host 上即真实模型回合）。
-    // Rust 不持任何本地命令子集，本臂只把命令形输入转发
-    // `command-submit` 交 host 裁决（未知命令 → ✗ 未知命令，永不进模型）。
-    // 图片 chip 随动作携带；host 解析为原生技能时走普通提交，否则
-    // accepted/rejected 回执按 submissionId 清理或恢复草稿。
-    let command_shaped = head_command_token(&raw).is_some();
+    let draft = model.capture_editor_draft(textarea);
+    let command_shaped = head_command_token(raw).is_some();
     if command_shaped {
-        if let Some(token) = head_command_token(&raw)
+        if let Some(token) = head_command_token(raw)
             && raw[token.len() + 1..].trim().is_empty()
             && let Some(hint) = model
                 .commands
@@ -1147,50 +1130,43 @@ pub fn composer_submit_action(
             model.dirty = true;
             return None;
         }
-        return submit_composer_command(
-            textarea,
-            model,
-            outgoing.trim().to_owned(),
-            references,
-            files,
-        );
-    }
-    // The first side submission creates its agent. The host checks that child's
-    // selected model before admitting any images.
-    let unbound_side = model.is_side_pane && model.session_id().is_none();
-    if !model.image_chips().is_empty() && !unbound_side && model.model_capability() != "supported" {
+        if matches!(head_command_token(raw), Some("quit" | "exit"))
+            && model.quit_blocked_by_surface()
+        {
+            model.command_hint = Some(CommandHint::new(
+                tr(k::NOTICE_QUIT_CLOSE_SURFACE),
+                HintOutcome::Warning,
+            ));
+            model.dirty = true;
+            return None;
+        }
+    } else if !draft.chips.is_empty()
+        && !(model.is_side_pane && model.session_id().is_none())
+        && model.model_capability() != "supported"
+    {
         model.set_paste_notice(tr(k::PASTE_IMAGE_GATE));
         return None;
     }
-    // 在 drain 之前快照 chips 副本（drain 会消费 element_id 与 base64）。
-    let chips_snapshot: Vec<ImageChip> = model.image_chips().to_vec();
-    let images = model.drain_submit_images(textarea);
+    let action = draft.action(command_shaped, model.session_id(), None)?;
     model.note_composer_edit();
+    model.remember_submission(&action, draft);
     textarea.set_text("");
+    textarea.clear_history();
     model.clear_image_chips();
     model.reference_chips.clear();
     model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
-    if images.is_empty() && files.is_empty() {
-        let submission_id = crate::dto::next_submission_id("text");
-        model.note_text_submit(submission_id.clone(), raw);
-        model.attach_pending_references(&submission_id, references);
-        let mut action = TuiAction::submit(outgoing);
-        action.submission_id = Some(submission_id);
-        action.session_id = model.session_id().map(str::to_owned);
-        return Some(action);
+    if let Some(line) = &action.line {
+        model.menu = None;
+        model.command_hint = None;
+        if let Some(name) = head_command_token(line) {
+            model.record_command_mru(name);
+        }
+        model.arm_pending_input_ownership_if_takes_over(line);
     }
-    // 握手 pending 副本。submissionId 在 DSH 回执里回显，TUI 用它识别
-    // 「这条 ack/reject 是给我这条 pending 的」。
-    let submission_id = crate::dto::next_submission_id("img");
-    model.note_image_submit(submission_id.clone(), raw, chips_snapshot);
-    model.attach_pending_references(&submission_id, references);
-    let mut action = TuiAction::submit_with_images(outgoing, images, Some(submission_id));
-    action.files = (!files.is_empty()).then_some(files);
-    action.session_id = model.session_id().map(str::to_owned);
     Some(action)
 }
 
-fn head_command_token(line: &str) -> Option<&str> {
+pub(super) fn head_command_token(line: &str) -> Option<&str> {
     let token = line.strip_prefix('/')?.split_whitespace().next()?;
     (!token.contains(['/', ':', '\\']) && line[1..].starts_with(token)).then_some(token)
 }
@@ -1269,43 +1245,4 @@ pub fn command_menu_enter(textarea: &mut TextArea, model: &mut TimelineModel) ->
         return None;
     }
     composer_submit_action(textarea, model)
-}
-
-fn submit_composer_command(
-    textarea: &mut TextArea,
-    model: &mut TimelineModel,
-    line: String,
-    references: super::composer_references::SavedReferences,
-    files: Vec<crate::dto::SelectedFile>,
-) -> Option<TuiAction> {
-    let command = line
-        .strip_prefix('/')
-        .and_then(|text| text.split_whitespace().next());
-    if matches!(command, Some("quit" | "exit")) && model.quit_blocked_by_surface() {
-        model.command_hint = Some(CommandHint::new(
-            tr(k::NOTICE_QUIT_CLOSE_SURFACE),
-            HintOutcome::Warning,
-        ));
-        model.dirty = true;
-        return None;
-    }
-    let raw = textarea.text().to_string();
-    model.note_composer_edit();
-    let mut action = TuiAction::command_submit(&line);
-    let submission_id = action.submission_id.as_ref()?;
-    let images =
-        model.note_command_submission(&raw, submission_id.clone(), textarea, !files.is_empty());
-    model.attach_pending_references(submission_id, references);
-    textarea.set_text("");
-    model.reference_chips.clear();
-    model.menu = None;
-    model.command_hint = None;
-    if let Some(name) = command {
-        model.record_command_mru(name);
-    }
-    model.arm_pending_input_ownership_if_takes_over(&line);
-    action.images = images.filter(|images| !images.is_empty());
-    action.files = (!files.is_empty()).then_some(files);
-    action.session_id = model.session_id().map(str::to_owned);
-    Some(action)
 }

@@ -1368,6 +1368,9 @@ fn dispatch_workspace_mouse(
     textarea_state: &TextAreaState,
 ) -> Option<TuiAction> {
     use super::ui_runtime::UiSurface;
+    if model.input_actions_open() && model.sheet.runtime.surface == UiSurface::Workspace {
+        return None;
+    }
     let question = model.screen_mode == ScreenMode::Fullscreen
         && matches!(
             model.sheet.runtime.surface,
@@ -1651,8 +1654,7 @@ pub(super) fn reconcile_editor(
     // 会话内切换的草稿换装（session_reset(sessionSwitch)
     // 落地）最先消费 —— 权威覆盖（含清空），先于一切恢复路径。
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
-    model.consume_draft_restore(textarea);
+    model.consume_host_restore(textarea);
     // 队列行级编辑回装/消失退出（textarea 只在
     // run loop 可达；apply 落 pending，此处消费）。
     // re-: consume the queue load BEFORE any pending input-

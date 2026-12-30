@@ -9,7 +9,7 @@
 //! - 一条 admission 在途时用户可再发含图消息：pending 按 `submissionId`
 //!   多槽，回执各认各的；`draft_restore` 按回执 FIFO 排队。
 //! guard：rejected 回执到达时 composer 若已有新草稿（文本或新 chip），
-//!   旧副本只丢弃、不覆盖新输入。
+//!   旧副本留在原操作上，不覆盖新输入。
 
 use std::sync::Arc;
 
@@ -334,7 +334,7 @@ fn each_pending_resolves_independently_across_two_in_flight_submits() {
     assert_eq!(model.image_chips()[0].display_number, 1);
 
     // 第二条随后 rejected：排入的是它自己的副本，但恢复出的第一条草稿已经
-    // 成为当前输入——合同要求「旧结果只丢弃并保留输入」，不得覆盖。
+    // 成为当前输入——合同要求「原稿和新输入分别保留」，不得覆盖。
     notify(&mut model, false, &sid2, Some("reason-two"));
     assert_eq!(model.paste_notice_text(), Some("reason-two"));
     assert!(
@@ -448,7 +448,7 @@ fn rejected_with_restore_false_settles_pending_without_refilling_the_composer() 
         1,
         "submit parked a pending copy"
     );
-    // 附件服务缺席的已批准降级：文字已按纯文本发送，图片未发送。
+    // 明确标记为无需恢复的回执只结算原槽。
     // host 用 restore:false settle 这条握手，Rust 必须消费 pending 但不得
     // 把已发送的原文/chips 放回 composer（否则再次 Enter 会重复发送）。
     let ev = PresentationEvent {
@@ -568,7 +568,7 @@ fn degraded_chip_only_restore_never_overwrites_new_input() {
         display: None,
     };
     model.apply(&ev);
-    // 用户在回执消费前已经开始新输入：新草稿优先，旧的 chip-only 副本丢弃。
+    // 用户在回执消费前已经开始新输入：新草稿优先，图片仍留在原操作。
     handle_key(&key(KeyCode::Char('n')), &shared, &mut textarea, &mut model);
     handle_key(&key(KeyCode::Char('e')), &shared, &mut textarea, &mut model);
     assert!(
@@ -576,12 +576,13 @@ fn degraded_chip_only_restore_never_overwrites_new_input() {
         "新输入在场时不得覆盖"
     );
     assert_eq!(textarea.text(), "ne", "新输入原样保留");
+    assert_eq!(model.draft_restore_count(), 1, "图片仍可从原操作取回");
     assert_eq!(model.image_chips().len(), 0, "旧 chips 不叠加到新草稿");
     assert!(
         model
             .paste_notice_text()
             .is_some_and(|notice| notice.contains("未回填图片草稿")),
-        "丢弃未发送图片时必须给出本地化提示，不能静默: {:?}",
+        "未回填图片时必须给出本地化提示，不能静默: {:?}",
         model.paste_notice_text()
     );
 }
@@ -634,7 +635,7 @@ fn degraded_chip_only_restore_keeps_whitespace_only_new_input() {
         model
             .paste_notice_text()
             .is_some_and(|notice| notice.contains("未回填图片草稿")),
-        "丢弃未发送图片时仍需本地化提示"
+        "未回填图片时仍需本地化提示"
     );
 }
 
@@ -660,7 +661,7 @@ fn diverged_draft_blocks_restore_and_keeps_new_input() {
     handle_key(&key(KeyCode::Char('e')), &shared, &mut textarea, &mut model);
     assert!(
         !model.consume_draft_restore(&mut textarea),
-        "新草稿在场时必须丢弃旧副本"
+        "新草稿在场时不能覆盖它"
     );
     assert_eq!(textarea.text(), "ne", "新输入原样保留，未被覆盖");
     assert_eq!(
@@ -670,8 +671,14 @@ fn diverged_draft_blocks_restore_and_keeps_new_input() {
     );
     assert!(
         !model.consume_draft_restore(&mut textarea),
-        "副本已丢弃，不可二次消费"
+        "再次尝试仍不能覆盖新草稿"
     );
+    assert_eq!(model.draft_restore_count(), 1);
+    textarea.set_text("");
+    assert!(model.consume_draft_restore(&mut textarea));
+    assert_eq!(textarea.text(), "[Image #1] a");
+    assert_eq!(model.image_chips().len(), 1);
+    assert_eq!(model.draft_restore_count(), 0);
 }
 
 #[test]
@@ -699,8 +706,9 @@ fn new_chip_in_composer_blocks_restore_and_is_kept() {
     assert_eq!(model.image_chips().len(), 1, "新 chip 在场");
     assert!(
         !model.consume_draft_restore(&mut textarea),
-        "chip 在场时必须丢弃旧副本"
+        "新 chip 在场时不能覆盖它"
     );
+    assert_eq!(model.draft_restore_count(), 1, "原稿仍在拒收行");
     assert_eq!(model.image_chips().len(), 1, "新 chip 保留，未被旧副本顶掉");
     // per-draft 编号：submit 后 counter 归零，新贴的 chip 重新从 #1 开始。
     assert_eq!(
@@ -741,7 +749,7 @@ fn queued_restores_drain_in_fifo_arrival_order() {
         "先到者先重建（per-draft 编号）"
     );
     // 首次恢复后 composer 不再为空：后到的副本已成为旧结果，
-    // 「旧结果只丢弃并保留输入」，不得覆盖。
+    // 「原稿和新输入分别保留」，不得覆盖。
     assert!(
         !model.consume_draft_restore(&mut textarea),
         "旧副本不得覆盖已恢复的草稿"

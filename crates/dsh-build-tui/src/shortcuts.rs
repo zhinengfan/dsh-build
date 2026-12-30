@@ -203,6 +203,7 @@ const FIXED_SHORTCUTS: [(&str, &[(&str, &str)]); 8] = [
             ("/team", k::SC_WORK_TASKS),
             ("/queue", k::SC_WORK_QUEUE),
             ("Ctrl+S", k::SC_WORK_STASH),
+            ("Ctrl+L", k::SC_INPUT_ACTIONS),
         ],
     ),
     (

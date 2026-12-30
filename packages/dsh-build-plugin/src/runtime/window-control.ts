@@ -23,6 +23,7 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
     || action.generation !== window.generation)))) return false;
   if (action.type === 'shell-execute' && !sideWindow && action.sessionId !== window.sessionId) return false;
   if (action.type === 'submit' || action.type === 'command-submit' || action.type === 'shell-execute'
+    || action.type === 'submission-model' || action.type === 'submission-check' || action.type === 'submission-cancel'
     || action.type === 'member-submit' || action.type === 'member-rename') {
     return typeof action.submissionId === 'string' && action.submissionId.length > 0
       && typeof action.attempt === 'number' && Number.isSafeInteger(action.attempt) && action.attempt > 0;

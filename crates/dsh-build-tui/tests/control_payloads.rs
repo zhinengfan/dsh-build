@@ -227,7 +227,7 @@ fn malformed_chat_start_fields_degrade_like_the_old_per_field_reads() {
     assert_eq!(
         model.image_limits(),
         ImageLimits::default(),
-        "wrong/non-positive limits keep the store defaults"
+        "wrong/non-positive limits disable preflight"
     );
     assert_eq!(
         model.presentation().tz_offset_minutes(),
@@ -250,7 +250,7 @@ fn malformed_chat_start_fields_degrade_like_the_old_per_field_reads() {
     assert_eq!(
         model.image_limits(),
         ImageLimits::default(),
-        "absent imageLimits falls back to the store defaults"
+        "absent imageLimits disables preflight"
     );
 }
 

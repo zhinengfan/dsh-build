@@ -34,6 +34,7 @@ export class SubmitLane {
             this.tracked.set(trackedId, {
                 state: 'queued',
                 cancelled: false,
+                cancelPreparation: tracking?.cancelPreparation,
                 onChange: tracking?.onChange,
                 text: tracking?.text,
                 onTextEdit: tracking?.onTextEdit,
@@ -75,10 +76,15 @@ export class SubmitLane {
     whenIdle() {
         return this.tail;
     }
-    /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+    /** Disarm local cancellation immediately before giving a message to the host. */
+    handingOff(id) {
+        const item = this.tracked.get(id);
+        if (item)
+            delete item.cancelPreparation;
+    }
     cancel(id) {
         const item = this.tracked.get(id);
-        if (item === undefined || item.state !== 'queued')
+        if (!item || item.cancelled || (item.state === 'running' && !item.cancelPreparation?.()))
             return false;
         item.cancelled = true;
         item.onChange?.();
@@ -117,6 +123,7 @@ export class SubmitLane {
             .map(([id, item]) => ({
             id,
             state: item.state,
+            ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
             ...(item.text === undefined ? {} : { text: item.text }),
         }));
     }

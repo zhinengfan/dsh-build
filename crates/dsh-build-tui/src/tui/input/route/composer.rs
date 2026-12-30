@@ -161,7 +161,7 @@ pub(super) fn handle_composer_submit_keys(
             model.multiline = !model.multiline;
             model.dirty = true;
         }
-        // Restore this session’s stash into a blank composer.
+        // Empty restores, nonempty swaps both complete drafts.
         KeyEvent {
             code: KeyCode::Char('s'),
             modifiers: KeyModifiers::CONTROL,
@@ -171,16 +171,7 @@ pub(super) fn handle_composer_submit_keys(
             && model.queue_editing().is_none()
             && model.has_draft_stash() =>
         {
-            if model.restore_draft_stash(textarea) {
-                model.close_composer_menus();
-                model.shell_mode = textarea.text().starts_with('!');
-                model.transient_notice = None;
-            } else {
-                model.command_hint = Some(CommandHint::new(
-                    tr(k::PASTE_STASH_KEPT),
-                    HintOutcome::Neutral,
-                ));
-            }
+            model.restore_draft_stash(textarea);
             model.dirty = true;
         }
         // queue live edit：编辑态的所有 Enter 变体在
@@ -387,11 +378,16 @@ pub(super) fn clear_composer_draft(textarea: &mut TextArea, model: &mut Timeline
         return;
     }
     if model.queue_editing().is_none() {
+        if model.has_draft_stash() {
+            model.set_transient_notice(tr(k::PASTE_STASH_KEPT));
+            return;
+        }
         model.stash_draft(textarea);
         model.set_transient_notice(tr(k::NOTICE_DRAFT_CLEARED));
     }
     model.history_close();
     textarea.set_text("");
+    textarea.clear_history();
     model.clear_image_chips();
     model.reference_chips.clear();
     model.file_references.dismiss();

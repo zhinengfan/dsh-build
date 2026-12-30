@@ -3,12 +3,15 @@ export type SubmitLaneState = 'queued' | 'running';
 export interface SubmitLaneTrackedItem {
     id: string;
     state: SubmitLaneState;
+    cancellable?: boolean;
     /** Mutable text of a not-yet-delivered prompt submission. */
     text?: string;
 }
 export interface SubmitLaneTracking {
     /** Stable UI identity. Empty ids are intentionally treated as untracked. */
     id: string;
+    /** A running attachment preparation is cancellable until the synchronous handoff. */
+    cancelPreparation?: () => boolean;
     /** Synchronous projection hook after every state change. */
     onChange?: () => void;
     /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
@@ -57,7 +60,8 @@ export declare class SubmitLane {
      * the FIFO so a caller can be sure every enqueued task completed.
      */
     whenIdle(): Promise<void>;
-    /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+    /** Disarm local cancellation immediately before giving a message to the host. */
+    handingOff(id: string): void;
     cancel(id: string): boolean;
     /**
      * Replace the text of one still-queued staged prompt IN PLACE. Returns false

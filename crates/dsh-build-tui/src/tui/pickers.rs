@@ -1675,11 +1675,7 @@ pub(crate) fn transcript_model_label(events: &[PresentationEvent]) -> Option<Str
     label
 }
 
-/// runtime image admission limits (presentation numbers only — red
-/// line 4). Carried by the host in the `chat_start` control payload
-/// (`imageLimits: { maxImageBytes, maxImagesPerMessage }`, read from the
-/// attachment store); `Default` matches the 0.1.5-rc.1 `dsh-attachment-local`
-/// defaults so an absent DTO is never stricter than the host gate.
+/// Only a complete pair of positive, JS-safe integers enables preflight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLimits {
     pub max_bytes: usize,
@@ -1973,32 +1969,29 @@ impl PickerModel {
 }
 
 impl ImageLimits {
-    /// Convert the decoded `chat_start.imageLimits` view; absent/malformed
-    /// fields (and non-positive numbers) keep the defaults (the host gate
-    /// stays authoritative at submit time).
     pub(crate) fn from_chat_start(wire: Option<&ChatStartImageLimits>) -> Self {
-        let mut limits = Self::default();
-        let Some(wire) = wire else {
-            return limits;
+        let limit = |n: u64| {
+            (1..(1u64 << 53))
+                .contains(&n)
+                .then(|| usize::try_from(n).ok())
+                .flatten()
         };
-        if let Some(bytes) = wire.max_image_bytes {
-            if bytes > 0 {
-                limits.max_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-            }
-        }
-        if let Some(count) = wire.max_images_per_message {
-            if count > 0 {
-                limits.max_count = usize::try_from(count).unwrap_or(usize::MAX);
-            }
-        }
-        limits
+        wire.and_then(|w| {
+            Some(Self {
+                max_bytes: limit(w.max_image_bytes?)?,
+                max_count: limit(w.max_images_per_message?)?,
+            })
+        })
+        .unwrap_or_default()
     }
 }
+
 impl Default for ImageLimits {
     fn default() -> Self {
         Self {
-            max_bytes: DEFAULT_IMAGE_MAX_BYTES,
-            max_count: DEFAULT_IMAGE_MAX_COUNT,
+            // With no policy, no representable payload exceeds these bounds.
+            max_bytes: usize::MAX,
+            max_count: usize::MAX,
         }
     }
 }

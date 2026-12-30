@@ -5,8 +5,7 @@
 //!   Enter 照常提交；提交文本 = 完整原文。
 //! - Ctrl+V 粘贴弦 → Rust 剪贴板探针（测试注入 fixture，绝不碰真实剪贴板）
 //!   → `[Image #N]` chip → `TuiAction.images` 载荷（canonical base64）。
-//! - TUI 侧预检：png/jpeg 之外拒绝（TIFF 可见拒绝）、<8px 拒绝、3.5MB/张
-//!   拒绝、20 张/条上限 —— 全部可见（composer notice）。
+//! - 仅有效的宿主限额参与预检。剪贴板和路径共用 DSH 媒体类型。
 //! - chip 生命周期：Ctrl+C / Esc×2 清空随之丢弃；shell 模式退出不吞 chip；
 //!   元素被删除的图片绝不随 submit 出站。
 
@@ -277,7 +276,7 @@ fn ctrl_v_probe_image_creates_image_chip_and_submit_carries_payload() {
     };
     use base64::Engine as _;
     assert_eq!(
-        chip_data,
+        chip_data.as_ref(),
         base64::engine::general_purpose::STANDARD.encode(&png),
         "the payload carries canonical base64 of the encoded bytes"
     );
@@ -293,7 +292,7 @@ fn ctrl_v_probe_image_creates_image_chip_and_submit_carries_payload() {
     let images = actions[0].images.as_ref().expect("submit carries images");
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].media_type, "image/png");
-    assert_eq!(images[0].data, chip_data);
+    assert_eq!(images[0].data, chip_data.as_ref());
     assert_eq!(images[0].name, None);
 }
 
@@ -325,7 +324,7 @@ fn second_image_chip_receives_next_display_number() {
 // 3. TUI 侧预检：限额与拒绝全部可见
 
 #[test]
-fn image_smaller_than_eight_pixels_is_rejected_visibly() {
+fn small_images_are_admitted_by_the_host_without_a_tui_minimum() {
     let mut shared = SharedState::new();
     shared.set_clipboard_source(FixedClipboardSource::new(vec![PasteProbeOutcome::Image(
         ProbeImage {
@@ -336,16 +335,9 @@ fn image_smaller_than_eight_pixels_is_rejected_visibly() {
     let mut model = TimelineModel::new();
     let mut textarea = TextArea::new();
     press_ctrl_v(&shared, &mut textarea, &mut model);
-    assert!(
-        model.image_chips().is_empty(),
-        "the <8px image is not attached"
-    );
-    assert!(textarea.elements().is_empty());
-    let notice = model.paste_notice_text().expect("rejection is visible");
-    assert!(
-        notice.contains("8×8"),
-        "notice states the minimum: {notice}"
-    );
+    assert_eq!(model.image_chips().len(), 1);
+    assert_eq!(textarea.text(), "[Image #1] ");
+    assert!(model.paste_notice_text().is_none());
 }
 
 #[test]
@@ -370,10 +362,15 @@ fn tiff_clipboard_image_is_rejected_visibly() {
 
 #[test]
 fn image_over_deployment_byte_limit_is_rejected_visibly() {
-    // 默认限额 = dsh-attachment-local 的 20 MiB（0.1.5-rc.1 组合不 override；
-    // 3.5 MiB 旧快照已由 chat_start 运行时限额取代，见
-    // chat_start_image_limits_drive_the_tui_preflight）。
     let mut model = TimelineModel::new();
+    model.apply(
+        &dsh_build_tui::dto::PresentationEvent::new(
+            u32::MAX,
+            "chat_start",
+            json!({"imageLimits": {"maxImageBytes": 20 * 1024 * 1024, "maxImagesPerMessage": 1}}),
+        )
+        .with_control(true),
+    );
     let mut textarea = TextArea::new();
     let mut oversized = png_header(32, 16);
     oversized.resize(20 * 1024 * 1024 + 1, 0xFF); // 20 MiB + 1
@@ -394,11 +391,47 @@ fn image_over_deployment_byte_limit_is_rejected_visibly() {
 }
 
 #[test]
+fn long_clipboard_image_without_a_complete_limit_round_trips_verbatim() {
+    use base64::Engine;
+    let mut bytes = png_header(640, 18000);
+    bytes.resize(20 * 1024 * 1024 + 1, 0xab);
+    for limits in [
+        json!(null),
+        json!({"maxImageBytes": 1}),
+        json!({"maxImageBytes": 1, "maxImagesPerMessage": 0}),
+        json!({"maxImageBytes": 1, "maxImagesPerMessage": 1.5}),
+        json!({"maxImageBytes": 1, "maxImagesPerMessage": 9_007_199_254_740_992u64}),
+    ] {
+        let mut model = TimelineModel::new();
+        model.apply(
+            &dsh_build_tui::dto::PresentationEvent::new(
+                u32::MAX,
+                "chat_start",
+                json!({"imageLimits": limits}),
+            )
+            .with_control(true),
+        );
+        let mut textarea = TextArea::new();
+        let mut shared = SharedState::new();
+        shared.set_clipboard_source(FixedClipboardSource::new(vec![PasteProbeOutcome::Image(
+            ProbeImage {
+                media_type: "image/png".into(),
+                data: bytes.clone(),
+            },
+        )]));
+        press_ctrl_v(&shared, &mut textarea, &mut model);
+        assert_eq!(model.image_chips().len(), 1, "{limits}");
+        assert!(
+            base64::engine::general_purpose::STANDARD
+                .decode(model.image_chips()[0].data_b64.as_bytes())
+                .unwrap()
+                == bytes
+        );
+    }
+}
+
+#[test]
 fn chat_start_image_limits_drive_the_tui_preflight() {
-    // 预检限额来自 host 附件 store 的运行时值（经
-    // `chat_start` DTO），不再是将 3.5 MiB 钉死的静态快照——store 无
-    // override 时 0.1.5-rc.1 实际是 20 MiB，旧常量把 host 合法图片挡在官方
-    // admission 之前。
     let mut model = TimelineModel::new();
     model.apply(
         &dsh_build_tui::dto::PresentationEvent::new(
@@ -544,7 +577,7 @@ fn drain_submit_images_records_the_chip_occurrence_when_literal_tokens_precede_i
 }
 
 #[test]
-fn image_cap_is_twenty_per_message() {
+fn host_supplied_twenty_image_cap_is_enforced() {
     let mut shared = SharedState::new();
     let outcomes = (0..21)
         .map(|_| {
@@ -556,6 +589,14 @@ fn image_cap_is_twenty_per_message() {
         .collect();
     shared.set_clipboard_source(FixedClipboardSource::new(outcomes));
     let mut model = TimelineModel::new();
+    model.apply(
+        &dsh_build_tui::dto::PresentationEvent::new(
+            u32::MAX,
+            "chat_start",
+            json!({"imageLimits": {"maxImageBytes": 1024, "maxImagesPerMessage": 20}}),
+        )
+        .with_control(true),
+    );
     set_supported_image_cap(&mut model);
     let mut textarea = TextArea::new();
     for _ in 0..20 {

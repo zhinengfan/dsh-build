@@ -34,6 +34,12 @@ export declare class SideChats {
     private mount;
     private create;
     private preparePane;
+    recipient(parent: Agent, opening: string): import("./state.js").LiveSessionEntry | null | undefined;
+    /** A main draft sent with /btw must change the receiving model, never
+     * the main one. Reuse the ordinary side command and its claim chain. */
+    openRecipientModel(parent: Agent, action: Extract<TuiAction, {
+        type: 'submission-model';
+    }>): boolean;
     submitFromMain(parent: Agent, action: Extract<TuiAction, {
         type: 'submit';
     }>, receipt?: ReceiptSink): Promise<void>;

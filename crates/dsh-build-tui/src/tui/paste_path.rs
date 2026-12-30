@@ -19,7 +19,7 @@
 //! DSH 底座差异（不是自行简化）：
 //! - host 只接受 `image/png|jpeg|webp|gif`；BMP/TIFF 在 Grok 可成 chip，
 //!   这里降级为路径文本，并给一条“当前附件不支持该格式”的提示。
-//! - Grok 对“已识别但 DSH 不能附加”的图片（超数量/超大小/过小）会消费路径；
+//! - Grok 对“已识别但 DSH 不能附加”的图片（超数量/超大小）会消费路径；
 //!   这里一律**保留对应路径文本**（discrepancy：不丢用户原文），
 //!   且一次粘贴最多一条简短原因。
 //! - Grok 的 `~` 只是锚点，并不做 home 展开（`token_to_path` 原样返回），
@@ -36,7 +36,7 @@ use super::*;
 /// 值得逐 token 迭代的日志/代码粘贴之下）。
 const DROP_CLASSIFIER_MAX_BYTES: usize = 10 * 1024 * 1024;
 
-/// Grok `IMAGE_EXTENSIONS`：扩展名先筛，实际 MIME/尺寸再验。HEIC/AVIF/SVG
+/// Grok `IMAGE_EXTENSIONS`：扩展名先筛，实际 MIME 再验。HEIC/AVIF/SVG
 /// 等不在表内，按普通路径文本处理。
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif"];
 
@@ -63,7 +63,7 @@ pub(crate) enum PastePathEntry {
     NonImage { path: PathBuf },
 }
 
-/// 可成为 chip 的图片：编码字节与已解析尺寸，供现有 `insert_image_chip`
+/// 可成为 chip 的图片：原始编码字节，供现有 `insert_image_chip`
 /// 预检/插入链复用；不新增存储，也不复制附件权威。
 #[derive(Debug)]
 pub(crate) struct PastePathImage {
@@ -71,13 +71,11 @@ pub(crate) struct PastePathImage {
     pub bytes: Vec<u8>,
 }
 
-/// 一次粘贴里“图片未能附加”的原因。`SizeUnknown` 不在此列：损坏/不可解析
-/// 的图片按 Grok 静默降级为路径文本，不发噪音提示。
+/// 一次粘贴里“图片未能附加”的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageSkipReason {
     UnsupportedFormat,
     TooLarge,
-    TooSmall,
     Cap,
 }
 
@@ -289,7 +287,6 @@ fn sniff_image(bytes: &[u8]) -> Option<(&'static str, bool)> {
 /// 一个已解析 token 的图片探测结果。
 enum ImageProbe {
     Supported(PastePathImage),
-    TooSmall,
     TooLarge,
     Unsupported,
     NotImage,
@@ -320,9 +317,7 @@ fn read_all(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Grok `read_image_at_path` 的 DSH 版本：扩展名先筛、普通文件、非空、
-/// 实际字节嗅探；host 支持的格式才解析尺寸，<8px 在这里直接降级（与
-/// `preflight_image` 同一最小边契约，不再把可见拒绝留到插 chip 时）。
-/// 超单图上限时只读头部，不整读。
+/// 实际字节嗅探。只有宿主明确提供上限时才提前拒绝超限文件。
 fn read_image_at_path(path: PathBuf, max_image_bytes: usize) -> ImageProbe {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return ImageProbe::NotImage;
@@ -354,18 +349,10 @@ fn read_image_at_path(path: PathBuf, max_image_bytes: usize) -> ImageProbe {
         _ => return ImageProbe::NotImage,
     };
     match sniff_image(&data) {
-        Some((media_type, true)) => match probe_image_dimensions(&data) {
-            Some((width, height)) if width >= MIN_IMAGE_SIDE_PX && height >= MIN_IMAGE_SIDE_PX => {
-                ImageProbe::Supported(PastePathImage {
-                    media_type,
-                    bytes: data,
-                })
-            }
-            Some(_) => ImageProbe::TooSmall,
-            // 损坏/空/不可预检的图片字节：Grok 静默当普通路径文本，
-            // 不发“图坏了”的噪音提示。
-            None => ImageProbe::NotImage,
-        },
+        Some((media_type, true)) => ImageProbe::Supported(PastePathImage {
+            media_type,
+            bytes: data,
+        }),
         Some((_, false)) => ImageProbe::Unsupported,
         None => ImageProbe::NotImage,
     }
@@ -447,12 +434,6 @@ fn try_read_dropped_path(
             *image_slots -= 1;
             return Some(PastePathEntry::Image(image));
         }
-        ImageProbe::TooSmall => {
-            return Some(PastePathEntry::DegradedImage {
-                path,
-                reason: ImageSkipReason::TooSmall,
-            });
-        }
         ImageProbe::TooLarge => {
             return Some(PastePathEntry::DegradedImage {
                 path,
@@ -517,7 +498,7 @@ fn try_apply_path_paste_with(
                     textarea.begin_undo_group();
                     group_open = true;
                 }
-                // 分类器已按同一最小边/格式/单图字节契约验证并占用槽位；
+                // 分类器已按同一格式/单图字节契约验证并占用槽位；
                 // 这里只做无失败的 chip 插入（不再二次预检/读取）。
                 insert_image_chip_preflighted(textarea, model, image.media_type, &image.bytes);
             }
@@ -564,7 +545,6 @@ fn path_paste_notice(reasons: &[ImageSkipReason]) -> Option<String> {
             match first {
                 ImageSkipReason::UnsupportedFormat => tr(k::PASTE_PATH_UNSUPPORTED),
                 ImageSkipReason::TooLarge => tr(k::PASTE_PATH_TOO_LARGE),
-                ImageSkipReason::TooSmall => tr(k::PASTE_PATH_TOO_SMALL),
                 ImageSkipReason::Cap => tr(k::PASTE_PATH_CAP),
             }
             .to_string(),
@@ -664,7 +644,10 @@ mod tests {
         match &entries[0] {
             PastePathEntry::Image(img) => {
                 assert_eq!(img.media_type, "image/png");
-                assert_eq!(probe_image_dimensions(&img.bytes), Some((32, 16)));
+                assert_eq!(
+                    crate::clipboard::probe_image_dimensions(&img.bytes),
+                    Some((32, 16))
+                );
                 assert_eq!(img.bytes, png(32, 16));
             }
             other => panic!("expected image, got {other:?}"),
@@ -830,10 +813,8 @@ mod tests {
             &small.display().to_string(),
             false
         ));
-        assert_eq!(model.toast().unwrap().0.text, tr(k::PASTE_PATH_TOO_SMALL));
-        model.record_toast_clipping(false);
-        let shown = model.toast().unwrap().1;
-        model.dismiss_toast_after(Some(shown));
+        assert!(model.toast().is_none());
+        assert_eq!(model.image_chips().len(), 1);
         let big = scratch.write("big.png", &png(32, 32));
         model.image_limits.max_bytes = 1;
         assert!(try_apply_path_paste_with(
@@ -847,7 +828,7 @@ mod tests {
         let shown = model.toast().unwrap().1;
         model.dismiss_toast_after(Some(shown));
         model.image_limits.max_bytes = CAP;
-        model.image_limits.max_count = 0;
+        model.image_limits.max_count = 1;
         assert!(try_apply_path_paste_with(
             &mut editor,
             &mut model,

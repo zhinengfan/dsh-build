@@ -4,8 +4,7 @@
  *
  * TS 侧覆盖（Rust composer 侧行为由 crates/dsh-build-tui/tests/ux_a5_paste.rs
  * 钉位）：
- * - attachments 句柄获取与未组合降级：`ctx.get('attachments')` 缺失 → 降级为
- *   纯文本提交（grok 同款）+ `command_result` 可见（不阻断提交）；
+ * - 附件服务缺失时保留整份草稿，显式只发文字才拆出正文。
  * - admitEncodedImages 调用参数：EncodedImageAttachment 形状（mediaType/data/
  *   name?，name 缺省不携带）、批次保序；
  * - 消息内容块组装：image 内容块在前、text 块在后；空文本只发 image 块；
@@ -16,9 +15,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { submitWithImages } from '../src/attachments.js';
+import { createRequire } from 'node:module';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
+import { Context } from '@deepseek-ai/cordis';
+import { admitEncodedImages, type AttachmentStore } from '@deepseek-ai/dsh-attachment';
+import { setUiLocale } from '../src/i18n.js';
+import { attachmentImageLimits, submitWithImages } from '../src/attachments.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
 import { PresentationProjector } from '../src/projection.js';
+
+setUiLocale('zh');
 
 const REF: AdmittedImageRefLike = {
   attachmentId: 'sha256:abc',
@@ -41,7 +50,7 @@ function harness() {
   const store: AttachmentStoreLike = {
     saveImages: async (inputs) => {
       calls.storeInputs = inputs;
-      return [REF];
+      return inputs.map(() => REF);
     },
   };
   const admit = async (
@@ -50,7 +59,7 @@ function harness() {
   ) => {
     calls.storeInput = attachments;
     calls.admitInputs = images;
-    return attachments.saveImages([]);
+    return attachments.saveImages(images);
   };
   return {
     calls,
@@ -75,25 +84,20 @@ function sessionEvent(type: string, seq: number, data: unknown) {
   } as Parameters<PresentationProjector['project']>[0];
 }
 
-test('store missing: degrades to a text-only submit and says so', async () => {
+test('store missing: keep the full draft, with no automatic text fallback', async () => {
   const h = harness();
   const outcome = await submitWithImages({
-    store: undefined,
-    admit: h.admit,
-    submit: h.submit,
-    text: '看看这张图',
+    ...h, store: undefined, text: '看看这张图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    notify: h.notify,
-    log: h.log,
   });
-  assert.equal(outcome.kind, 'degraded');
-  assert.equal(outcome.kind === 'degraded' && outcome.textSent, true, 'the text was delivered');
-  assert.equal(h.calls.submittedContent?.length, 1, 'text-only content');
-  assert.deepEqual(h.calls.submittedContent?.[0], { type: 'text', text: '看看这张图' });
-  assert.equal(h.calls.notices.length, 1, 'the downgrade is visible');
-  assert.match(h.calls.notices[0]!, /附件服务未组合/);
-  assert.match(h.calls.notices[0]!, /图片未发送/, 'the notice is about the images, not a false send claim');
-  assert.match(h.calls.notices[0]!, /恢复图片草稿/, 'the unsent chips are kept for the user');
+  assert.equal(outcome.kind, 'unavailable');
+  assert.equal(outcome.kind === 'unavailable' && outcome.canSendText, true);
+  assert.equal(h.calls.submittedContent, undefined);
+  assert.equal(h.calls.admitInputs, undefined);
+  assert.equal(h.calls.notices.length, 1);
+  assert.match(h.calls.notices[0]!, /附件服务不可用/);
+  assert.match(h.calls.notices[0]!, /图片未发送/);
+  assert.match(h.calls.notices[0]!, /整份草稿已保留/);
 });
 
 test('store missing: a declined text hop is dropped and claims no send', async () => {
@@ -102,6 +106,7 @@ test('store missing: a declined text hop is dropped and claims no send', async (
     store: undefined,
     admit: h.admit,
     submit: () => false,
+    textOnly: true,
     text: '看看这张图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
     notify: h.notify,
@@ -122,13 +127,13 @@ test('store missing with an image-only draft: nothing is submitted, still visibl
     notify: h.notify,
     log: h.log,
   });
-  assert.equal(outcome.kind, 'degraded');
-  assert.equal(outcome.kind === 'degraded' && outcome.textSent, false, 'nothing was delivered');
+  assert.equal(outcome.kind, 'unavailable');
+  assert.equal(outcome.kind === 'unavailable' && outcome.canSendText, false, 'nothing was delivered');
   assert.equal(h.calls.submittedContent, undefined, 'no silent text-only message');
   assert.equal(h.calls.notices.length, 1, 'the non-send is visible');
-  assert.match(h.calls.notices[0]!, /附件服务未组合/);
+  assert.match(h.calls.notices[0]!, /附件服务不可用/);
   assert.match(h.calls.notices[0]!, /图片未发送/);
-  assert.match(h.calls.notices[0]!, /恢复图片草稿/);
+  assert.match(h.calls.notices[0]!, /整份草稿已保留/);
   assert.doesNotMatch(h.calls.notices[0]!, /已降级为纯文本提交/, 'no false text-send claim');
 });
 
@@ -145,27 +150,43 @@ test('store missing: real composer image-only text is chip anchors, not prose', 
     notify: h.notify,
     log: h.log,
   });
-  assert.equal(outcome.kind, 'degraded');
-  assert.equal(outcome.kind === 'degraded' && outcome.textSent, false, 'no phantom text message');
+  assert.equal(outcome.kind, 'unavailable');
+  assert.equal(outcome.kind === 'unavailable' && outcome.canSendText, false, 'no phantom text message');
   assert.equal(h.calls.submittedContent, undefined, 'anchors alone are not prose');
   assert.match(h.calls.notices[0]!, /图片未发送/);
   assert.doesNotMatch(h.calls.notices[0]!, /已降级为纯文本提交/, 'no false text-send claim');
 });
 
-test('store missing: anchors plus prose still sends the user text', async () => {
+test('explicit text only strips the exact chip and keeps literal lookalikes', async () => {
   const h = harness();
   const outcome = await submitWithImages({
-    store: undefined,
-    admit: h.admit,
-    submit: h.submit,
-    text: '[Image #1] 看图',
-    images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
-    notify: h.notify,
-    log: h.log,
+    ...h, store: undefined, textOnly: true,
+    text: '[Image #1] is literal. [Image #1]看图',
+    images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 1 }],
   });
-  assert.equal(outcome.kind, 'degraded');
-  assert.equal(outcome.kind === 'degraded' && outcome.textSent, true, 'prose was delivered');
-  assert.deepEqual(h.calls.submittedContent, [{ type: 'text', text: '[Image #1] 看图' }]);
+  assert.equal(outcome.kind, 'text-only');
+  assert.deepEqual(h.calls.submittedContent, [{ type: 'text', text: '[Image #1] is literal. 看图' }]);
+  assert.equal(h.calls.admitInputs, undefined);
+  assert.match(h.calls.notices[0]!, /图片仍在原记录/);
+});
+
+test('even an explicit text choice cannot send a phantom message for an image-only draft', async () => {
+  const h = harness();
+  const outcome = await submitWithImages({ ...h, store: undefined, textOnly: true,
+    text: '[Image #1] ', images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
+  });
+  assert.equal(outcome.kind, 'unavailable');
+  assert.equal(h.calls.submittedContent, undefined);
+});
+
+test('incomplete admission never silently loses one image or sends text', async () => {
+  const h = harness();
+  const outcome = await submitWithImages({ ...h, admit: async () => [REF], text: 'both',
+    images: [1, 2].map(() => ({ mediaType: 'image/png', data: 'aGk=' })),
+  });
+  assert.equal(outcome.kind, 'rejected');
+  assert.equal(h.calls.submittedContent, undefined);
+  assert.match(h.calls.notices[0]!, /未返回全部图片/);
 });
 
 test('admit receives EncodedImageAttachment payloads in chip order (name omitted when absent)', async () => {
@@ -256,6 +277,68 @@ test('an image-only message carries exactly its image blocks', async () => {
     log: h.log,
   });
   assert.deepEqual(h.calls.submittedContent, [{ type: 'image', attachment: REF }]);
+});
+
+function longPng(): Buffer {
+  const chunk = (name: string, data: Buffer) => {
+    const bytes = Buffer.alloc(data.length + 12);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(name, 4, 'ascii');
+    data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  const width = 720, height = 11000;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2], 8);
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.alloc((1 + 3 * width) * height), { level: 0 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+test('RC2 admits and normalizes a long PNG above 20 MiB without published limits and reports a real refusal', async t => {
+  const host = createRequire(resolve('../../scripts/host/package.json'));
+  const { LocalAttachmentStore } = await import(host.resolve('@deepseek-ai/dsh-attachment-local')) as {
+    LocalAttachmentStore: new (ctx: Context, options: { dshHome: string; maxImageBytes?: number }) => AttachmentStore;
+  };
+  const dshHome = await mkdtemp(join(tmpdir(), 'dsh-image-'));
+  t.after(() => rm(dshHome, { recursive: true, force: true }));
+  const source = longPng();
+  assert.ok(source.length > 20 * 1024 * 1024);
+  const images = [{ mediaType: 'image/png', data: source.toString('base64'), displayNumber: 1, tokenOrdinal: 0 }];
+  for (const refuse of [false, true]) {
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    const service = new LocalAttachmentStore(ctx, { dshHome, ...(refuse ? { maxImageBytes: 1024 } : {}) });
+    const store: AttachmentStoreLike = { saveImages: service.saveImages.bind(service) as AttachmentStoreLike['saveImages'] };
+    assert.equal(attachmentImageLimits(store), undefined);
+    const h = harness();
+    const result = await submitWithImages({ ...h, store, images, text: 'before [Image #1] after',
+      admit: admitEncodedImages as unknown as Parameters<typeof submitWithImages>[0]['admit'],
+    });
+    if (refuse) {
+      assert.equal(result.kind, 'rejected');
+      assert.equal(h.calls.submittedContent, undefined);
+      assert.match(result.reason, /IMAGE_TOO_LARGE/);
+      assert.ok(h.calls.notices[0]!.includes(result.reason.split(': ').slice(1).join(': ')));
+      t.diagnostic(result.reason);
+    } else {
+      assert.equal(result.kind, 'submitted');
+      const [image, text] = h.calls.submittedContent!;
+      assert.deepEqual(text, { type: 'text', text: 'before [Image #1] after' });
+      const ref = (image as { attachment: Parameters<AttachmentStore['readImage']>[0] }).attachment;
+      assert.ok(ref.height < 11000 && ref.width > 0 && ref.height > ref.width);
+      assert.ok(ref.bytes < source.length);
+      const path = service.imageHostPath(ref);
+      assert.ok(path && path.startsWith(dshHome));
+      assert.equal((await stat(path)).mode & 0o777, 0o400, 'the committed RC2 object is private and read-only');
+      t.diagnostic(JSON.stringify({ original: source.length, stored: ref.bytes, width: ref.width, height: ref.height }));
+    }
+  }
 });
 
 test('admission refusal is visible and the message is NOT sent', async () => {
@@ -414,4 +497,32 @@ test('a file-only user message keeps its attachment name in the timeline', () =>
   const result = new PresentationProjector().project(event);
   assert.equal(result.kind, 'user_message');
   assert.equal((result.payload as { content: string }).content, '[📎 说明.txt]');
+});
+
+
+test('a missing image reference identifies the original chip, even when the result has a hole', async () => {
+  for (const refs of [[REF], [REF, { ...REF, attachmentId: '' }], [REF, { ...REF, height: 0 }], [REF, ,]]) {
+    const h = harness();
+    const result = await submitWithImages({ ...h, text: 'both [Image #7] [Image #4]',
+      images: [7, 4].map(displayNumber => ({ displayNumber, tokenOrdinal: 0, mediaType: 'image/png', data: 'aGk=' })),
+      admit: async () => refs as AdmittedImageRefLike[],
+    });
+    assert.equal(result.kind, 'rejected');
+    assert.match(result.reason, /#4/);
+    assert.doesNotMatch(result.reason, /#7/);
+    assert.equal(h.calls.submittedContent, undefined);
+  }
+});
+
+test('a structured host refusal preserves its actual code and message without copying the image to logs', async () => {
+  const h = harness();
+  const refusal = { code: 'IMAGE_DIMENSION_TOO_LARGE', message: 'This store accepts up to 16,384 pixels per edge.' };
+  const result = await submitWithImages({ ...h, text: 'long', images: [{ mediaType: 'image/png', data: 'aGk=' }],
+    admit: async () => { throw refusal; },
+  });
+  assert.equal(result.kind, 'rejected');
+  assert.equal(result.reason, refusal.code + ': ' + refusal.message);
+  assert.ok(h.calls.notices[0]?.includes(refusal.message));
+  assert.equal(h.calls.submittedContent, undefined);
+  assert.equal(h.calls.logs.some(line => line.includes('aGk=')), false);
 });

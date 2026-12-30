@@ -957,6 +957,7 @@ fn diagnosis_u6_wraps_long_question_and_option_before_budgeting() {
 
 fn text_submission(model: &mut TimelineModel, textarea: &mut TextArea, text: &str) -> String {
     textarea.set_text(text);
+    textarea.set_cursor(text.len());
     let action = composer_submit_action(textarea, model).unwrap();
     assert_eq!(action.r#type, "submit");
     assert_eq!(action.text.as_deref(), Some(text));
@@ -985,8 +986,19 @@ fn diagnosis_u2_unaccepted_draft_restores_editably_in_the_real_frame_path() {
     let mut terminal = Terminal::new(FrameBackend::new(80, 24)).unwrap();
     let mut state = xai_ratatui_textarea::TextAreaState::default();
     render_frame(&mut terminal, &mut model, &mut textarea, &mut state, true).unwrap();
-    assert_eq!(textarea.text(), " original draft ");
+    assert!(
+        textarea.text().is_empty(),
+        "no failed copy is injected by rendering"
+    );
     assert!(terminal.backend().condensed().contains("未接受"));
+    assert!(terminal.backend().condensed().contains("Ctrl+L"));
+    for event in [
+        key(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        key(KeyCode::Char('e'), KeyModifiers::NONE),
+    ] {
+        handle_key(&event, &shared, &mut textarea, &mut model);
+    }
+    assert_eq!(textarea.text(), " original draft ");
     handle_key(
         &key(KeyCode::Char('x'), KeyModifiers::NONE),
         &shared,
@@ -1827,7 +1839,7 @@ fn prestep_recovery_rebuilds_image_chips_from_the_control_payload() {
     assert_eq!(chips.len(), 1);
     assert_eq!(chips[0].display_number, 1);
     assert_eq!(chips[0].media_type, "image/png");
-    assert_eq!(chips[0].data_b64, "AQID");
+    assert_eq!(chips[0].data_b64.as_ref(), "AQID");
     assert_eq!(chips[0].name.as_deref(), Some("shot.png"));
 }
 

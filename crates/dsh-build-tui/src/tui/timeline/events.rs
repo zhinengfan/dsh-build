@@ -166,6 +166,7 @@ impl TimelineModel {
                 | kind::USAGE
                 | kind::STATUS_SNAPSHOT
                 | kind::SUBMISSION_RECEIPT
+                | kind::SUBMISSION_STATUS
                 | kind::IMAGE_SUBMIT_ACCEPTED
                 | kind::IMAGE_SUBMIT_REJECTED
                 | kind::SHELL_SUBMIT_QUEUED
@@ -856,15 +857,10 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::IMAGE_SUBMIT_ACCEPTED => {
-                // 图片提交握手 ack。清 pending（chip 已在 submit 时随
-                // textarea 清空；admission 成功不需要恢复）。
                 self.resolve_pending_image_submit(&ev.payload);
                 true
             }
             None if ev.kind == kind::IMAGE_SUBMIT_REJECTED => {
-                // 图片提交握手 rejected。把 raw_text + chips 副本放回
-                // composer（best-effort：chip 的 element_id 已失效，重建只
-                // 还元数据 + 文本，textarea 侧元素由 run_tui 帧循环顶部重建）。
                 self.restore_pending_image_submit(&ev.payload);
                 true
             }

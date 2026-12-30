@@ -8,6 +8,9 @@ import { SideChats, sideBoundary } from '../src/runtime/side-chat.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
+import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
+import { SubmitLane } from '../src/runtime/submit-lane.js';
+import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { claimSubmission } from '../src/runtime/submission-receipt.js';
 
 const prefix: SessionEvent[] = [
@@ -232,6 +235,8 @@ test('side delegation reserves the root through child settlement and refuses A a
   assert.equal(root.submissions.canBegin('A', 2), false);
   assert.equal(root.submissions.canBegin('B', 1), false);
   assert.equal(root.submissions.canBegin('B', 2), true);
+  assert.partialDeepStrictEqual(events.find(e => e.kind === 'side_receipt')?.payload,
+    { submissionId: 'A', attempt: 2, status: 'pending', pendingAttempt: 1 });
   const child = windowOf(pane)!;
   clearTestWindow(pane);
   const replacement = bindTestWindow(pane, { sessionId: child.sessionId })!;
@@ -379,4 +384,123 @@ for (const stale of [true, false]) test('side data is closed once by ' + (stale 
   await assert.rejects(chats.submitFromMain(parent, { type: 'submit', text: 'first', submissionId: 'direct' }),
     stale ? /expired|失效|过期|变化|切换/i : /setup refused/);
   assert.deepEqual(calls, stale ? ['fork', 'close'] : ['fork', 'handoff', 'close']);
+});
+
+
+test('a main image keeps its receipt on main, with retry and model selection bound to the original child', async () => {
+  const id = SessionId('parent');
+  const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
+    readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
+  } } as unknown as Agent;
+  const events: PresentationEvent[] = [];
+  const commands: TuiAction[] = [];
+  const delivered: unknown[] = [];
+  const state = { deliveredWindow: { sessionId: id, generation: 2 }, tuiReady: true,
+    native: { pushEvents(batch: PresentationEvent[]) { events.push(...batch); } },
+  } as unknown as RuntimeState;
+  const root = bindTestWindow(state, { handle: { agent: parent } })!;
+  const ctx = {
+    get(name: string) {
+      if (name === 'sessionQuery') return { listSessions: async () => [] };
+      if (name === 'workspaceRegistry') return { resolveBySession: () => undefined };
+      if (name === 'agents') return { createFromData: async (session: { id: string }) =>
+        ({ agent: { id: session.id, session: { ...session, header: { origin: 'side' }, snapshotEvents: () => [] },
+          inbox: { nextTurn: [], nextStep: [] }, followup(message: unknown) { delivered.push(message); } } }) };
+    },
+    sessions: { flush: async () => true },
+  } as unknown as Context;
+  const pane = {
+    sideParent: state, submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
+    transitionCoordinator: new AgentTransitionCoordinator(),
+    callbacks: { onAction(action: TuiAction) {
+      commands.push(action);
+      assert.ok(action.type === 'command-submit');
+      claimSubmission(pane, action)!({ seq: 0, kind: 'submission-receipt', control: true,
+        payload: { submissionId: action.submissionId!, acceptance: 'accepted' } });
+    } },
+  } as unknown as RuntimeState;
+  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+    const { sessionId, instance } = bindTestWindow(pane, { handle })!;
+    pane.deliveredWindow = { sessionId, instance, generation: 1 };
+    return pane;
+  });
+  state.sideChats = chats;
+  const send = (submissionId: string, attempt = 1) => {
+    const action: Extract<TuiAction, { type: 'submit' }> = { type: 'submit', submissionId, attempt, text: 'B [Image #1]',
+      images: [{ data: 'AQ==', mediaType: 'image/png', displayNumber: 1, tokenOrdinal: 0 }],
+      ...(attempt > 1 ? { scope: 'text-only' } : {}) };
+    return chats.submitFromMain(parent, action, claimSubmission(state, action)!);
+  };
+  await send('B');
+  await pane.submitLane.whenIdle();
+  const child = windowOf(pane)!;
+  assert.equal(delivered.length, 0);
+  assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-rejected'), {
+    sessionId: id, payload: { instance: root.instance, submissionId: 'B', attempt: 1, recipient: child.sessionId, canSendText: true },
+  });
+  assert.equal(child.submissions.lookup('B'), undefined);
+  const model = { type: 'submission-model', submissionId: 'B', attempt: 1, requestId: 'picker' } as const;
+  assert.equal(chats.openRecipientModel(parent, { ...model, attempt: 2 }), false);
+  assert.equal(chats.openRecipientModel(parent, model), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, 1);
+  assert.partialDeepStrictEqual(commands[0], { type: 'command-submit', line: '/model', sessionId: child.sessionId,
+    origin: { instance: child.instance, pane: 'side' } });
+  await send('B', 2);
+  await pane.submitLane.whenIdle();
+  assert.equal(delivered.length, 1);
+  assert.partialDeepStrictEqual(delivered[0], { content: [{ type: 'text', text: 'B ' }] });
+  assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-accepted'), {
+    sessionId: id, payload: { instance: root.instance, submissionId: 'B', attempt: 2, retainedImages: true },
+  });
+  const retained = { ...model, attempt: 2, requestId: 'retained-picker' };
+  assert.equal(chats.openRecipientModel(parent, model), false);
+  assert.equal(chats.openRecipientModel(parent, retained), true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, 2);
+  assert.partialDeepStrictEqual(commands[1], { line: '/model', sessionId: child.sessionId });
+  await send('C');
+  await pane.submitLane.whenIdle();
+  clearTestWindow(pane);
+  const next = bindTestWindow(pane, { sessionId: child.sessionId })!;
+  pane.deliveredWindow = { sessionId: next.sessionId, instance: next.instance, generation: 2 };
+  assert.equal(chats.openRecipientModel(parent, { ...model, submissionId: 'C', requestId: 'picker2' }), false);
+  await assert.rejects(send('C', 2), /expired|会话/i);
+  assert.equal(commands.length, 2);
+  assert.equal(delivered.length, 1);
+});
+
+
+test('before child binding, only the owning opening can cancel preparation of the exact side draft', async () => {
+  const id = SessionId('parent');
+  const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix } } as unknown as Agent;
+  const events: PresentationEvent[] = [];
+  const state = { deliveredWindow: { sessionId: id, generation: 1 }, tuiReady: true,
+    native: { pushEvents(batch: PresentationEvent[]) { events.push(...batch); } },
+  } as unknown as RuntimeState;
+  const root = bindTestWindow(state, { handle: { agent: parent } })!;
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  let forks = 0;
+  const ctx = {
+    get: (name: string) => name === 'sessionQuery' ? { listSessions: async () => { await waiting; return []; } } : undefined,
+    sessions: { flush() { forks++; throw Error('must not start a child'); } },
+  } as unknown as Context;
+  const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected pane'); });
+  chats.open(parent);
+  const { opening } = events[0]!.payload as { opening: string };
+  const address = { parent: id, generation: 1, opening };
+  const cancel = { type: 'submission-cancel', attempt: 1, submissionId: 'B' } as const;
+  chats.interact(parent, { ...cancel, type: 'submit', text: 'B' }, address);
+  chats.interact(parent, cancel, { ...address, opening: 'different' });
+  chats.interact(parent, { ...cancel, attempt: 2 }, address);
+  assert.equal(root.submissions.lookup('B')?.pending, 1);
+  chats.interact(parent, cancel, address);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(forks, 0);
+  assert.equal(root.submissions.hasSettled('B', 1), true);
+  const receipt = events.filter(e => e.kind === 'side_receipt').at(-1)!;
+  assert.partialDeepStrictEqual(receipt.payload, { submissionId: 'B', attempt: 1, opening, accepted: false });
+  assert.match((receipt.payload as { reason: string }).reason, /取消|cancel/i);
 });

@@ -483,9 +483,23 @@ pub(super) fn composer_hint_line(model: &TimelineModel) -> Option<Line<'static>>
     {
         return Some(enter_hint(model.terminal_area.unwrap_or_default().width));
     }
+    if (model.input_actions_open() || model.paste_notice_text() == Some(tr(k::PASTE_IMAGE_GATE)))
+        && !model.quit_arm_fresh()
+        && let Some(hint) = model.input_action_hint()
+    {
+        return Some(hint);
+    }
     model
-        .command_hint_line()
+        .notice_line()
+        .filter(|_| model.quit_arm_fresh() || model.transient_notice_text().is_some())
+        .or_else(|| {
+            model
+                .input_action_hint()
+                .filter(|_| model.has_input_operations())
+        })
+        .or_else(|| model.command_hint_line())
         .or_else(|| model.notice_line())
+        .or_else(|| model.input_action_hint())
         .or_else(|| model.composer_context_line())
         .or_else(|| {
             (model.side_chat.can_resume(model.session_id())

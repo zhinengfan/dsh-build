@@ -54,6 +54,10 @@ pub(crate) enum ResultDetail {
 pub struct PendingPasteProbe {
     pub receiver: std::sync::mpsc::Receiver<PasteProbeOutcome>,
     pub(crate) target: PasteProbeTarget,
+    instance: Option<String>,
+    draft_instance: u64,
+    draft_revision: Option<u64>,
+    picker: Option<super::modal_sheet::ModalLayer>,
     pub(crate) session_id: Option<String>,
     pub(crate) generation: Option<u64>,
 }
@@ -61,6 +65,7 @@ pub struct PendingPasteProbe {
 #[derive(Debug)]
 pub(crate) enum PasteProbeTarget {
     ComposerOrPicker,
+    ReplaceImage(Arc<()>),
     ViewerSearch,
     FreeformQuestion(Arc<()>),
 }
@@ -687,7 +692,7 @@ pub struct TimelineModel {
     pub(crate) caret_revision: u64,
     pub(crate) reference_chips: Vec<super::composer_references::ComposerReference>,
     /// runtime image admission limits (`chat_start` `imageLimits`
-    /// DTO; defaults when absent).
+    /// DTO; no preflight when absent).
     pub(crate) image_limits: ImageLimits,
     /// monotonic `[Image #N]` counter (never recycled within one
     /// prompt lifetime; reset when the composer empties on submit/clear).
@@ -991,7 +996,8 @@ pub struct ImageChip {
     pub token_ordinal: Option<usize>,
     pub media_type: String,
     /// Canonical base64 of the encoded image bytes (TuiAction `data`).
-    pub data_b64: String,
+    pub data_b64: Arc<str>,
+    pub(crate) preview: Option<Arc<super::submission_recovery::PreviewFile>>,
     pub name: Option<String>,
 }
 
@@ -1092,6 +1098,10 @@ impl SharedState {
         *self.paste_probe_rx.lock().unwrap() = Some(PendingPasteProbe {
             receiver,
             target,
+            instance: model.instance.clone(),
+            draft_instance: model.draft_instance,
+            draft_revision: model.recovery.edit_revision(),
+            picker: model.keyboard_sheet(),
             session_id: model.session_id.clone(),
             generation: model.generation,
         });
@@ -1105,7 +1115,11 @@ impl PendingPasteProbe {
         model: &mut TimelineModel,
         outcome: PasteProbeOutcome,
     ) {
-        if self.session_id != model.session_id || self.generation != model.generation {
+        if self.session_id != model.session_id
+            || self.generation != model.generation
+            || self.instance != model.instance
+            || self.draft_instance != model.draft_instance
+        {
             return;
         }
         match &self.target {
@@ -1133,7 +1147,26 @@ impl PendingPasteProbe {
                     model.dirty = true;
                 }
             }
+            PasteProbeTarget::ReplaceImage(request) => {
+                if self.draft_revision == model.recovery.edit_revision()
+                    && model.keyboard_sheet().is_none()
+                    && !model.card_keyboard()
+                    && composer_owns_text_input(model)
+                {
+                    model.replace_input_probe(request, outcome);
+                }
+            }
             PasteProbeTarget::ComposerOrPicker => {
+                if model.input_actions_open() {
+                    return;
+                }
+                if self.picker != model.keyboard_sheet() {
+                    return;
+                }
+                if self.picker.is_none() && self.draft_revision != model.recovery.edit_revision() {
+                    model.set_paste_notice(tr(k::PASTE_DRAFT_CHANGED));
+                    return;
+                }
                 if !model.card_keyboard() || model.selection_modal_open() {
                     apply_paste_probe(textarea, model, outcome);
                 }
@@ -1155,16 +1188,15 @@ pub enum CopyRequest {
     Turn(u64),
 }
 
-/// （Grok `StashedPrompt` 同构）：composer 草稿 stash ——
-/// Esc×2 清空与队列编辑回装前自动暂存；Ctrl+S 恢复最近一次（含图片 chip：
-/// 编码字节随 metadata 副本走，恢复时按 `consume_draft_restore` 同款重建
-/// element）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A complete editable draft. The manual stash, queue edit and submission
+/// each own their snapshot independently.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct DraftStash {
     pub text: String,
     pub(crate) references: super::composer_references::SavedReferences,
     pub chips: Vec<(std::ops::Range<usize>, ImageChip)>,
     pub(crate) paste_ranges: Vec<std::ops::Range<usize>>,
+    pub(crate) selection: Option<std::ops::Range<usize>>,
     pub cursor: usize,
 }
 
@@ -1208,7 +1240,6 @@ pub(crate) const PASTE_CHIP_BYTES: usize = 10_000;
 /// 上限化单块缓冲；Grok `insert_committed` 的 per-block 形态对齐）。
 pub(crate) const TRANSCRIPT_CHUNK_LINES: usize = 1024;
 
-pub(crate) const DEFAULT_IMAGE_MAX_COUNT: usize = 20; // store default maxImagesPerMessage.
 /// A paste/composer notice (quota, rejection, probe failure) lives for this
 /// long on the hint row, then disappears lazily.
 pub(crate) const PASTE_NOTICE_TTL: Duration = Duration::from_secs(4);

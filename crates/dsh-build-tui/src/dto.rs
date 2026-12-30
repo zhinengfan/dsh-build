@@ -236,6 +236,7 @@ pub mod kind {
     /// Submission-ID-paired text handoff receipt. Acceptance is accepted,
     /// not-accepted, or unknown; no receipt ever triggers automatic resending.
     pub const SUBMISSION_RECEIPT: &str = "submission-receipt";
+    pub const SUBMISSION_STATUS: &str = "submission-status";
     /// Control-only kind (Phase 2): current status-line values from the
     /// runtime snapshot lane. Payload `{ revision: number, asOfSeq: number,
     /// values: { workdir?, gitBranch?, .. } }` —— 缺失字段 = 数据不可用，

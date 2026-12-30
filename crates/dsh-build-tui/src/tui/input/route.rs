@@ -68,6 +68,9 @@ pub(crate) fn dispatch_chat_key(
         };
         return if handled { Consumed } else { Pass };
     }
+    if surface == UiSurface::Workspace && model.handle_input_actions(key, shared, textarea) {
+        return Consumed;
+    }
     if surface == UiSurface::Reader && model.reader_hidden_by_card() {
         return Consumed;
     }

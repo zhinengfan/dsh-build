@@ -6,7 +6,7 @@ import { deliveryAllowed, deliveryToken, retainInputDuringSwitch } from '../runt
 import { buildPermissionPresetsEvent, requestFileReferences, resolveCapability } from '../pickers.js';
 import { copyTextAndReport, pushCommandResult } from '../lifecycle.js';
 import { projectionFor, pushQueueSnapshot, registerQueuedMessage, submitTextViaLane } from '../runtime/queue-actions.js';
-import { claimSubmission, deliverSubmission, observeSubmissionAcceptance, type ReceiptSink, type SubmissionAcceptance, type SubmissionSource } from '../runtime/submission-receipt.js';
+import { checkSubmission, claimSubmission, deliverSubmission, observeSubmissionAcceptance, type ReceiptSink, type SubmissionAcceptance, type SubmissionSource } from '../runtime/submission-receipt.js';
 import { SIDE_OPERATIONS } from '../commands/catalog.js';
 import { pushControlNew } from '../runtime/window-control.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
@@ -34,7 +34,7 @@ import type { CommandRuntimeLike } from '../commands.js';
 
 /**
  * One ordinary user-message submission funnel (text or images). The `submit`
- * action and 's host-resolved native head-skill branch share this exact
+ * action and the host-resolved native head-skill branch share this exact
  * path so the serialized SubmitLane, image admission,
  * capability gating, queue projection and accepted/rejected receipts cannot
  * diverge.
@@ -47,7 +47,7 @@ export function submitOrdinaryUserMessage(
   text: string,
   images: SubmitImagePayload[],
   actionSubmissionId: string | undefined,
-  scope: 'queue' | 'steer' | undefined,
+  scope: 'queue' | 'steer' | 'text-only' | undefined,
   files: readonly SelectedFile[] = [],
   source?: SubmissionSource,
   admitted = agent ? state.submitLane.stopEpoch(agent) : 0,
@@ -57,7 +57,7 @@ export function submitOrdinaryUserMessage(
   // through its original receipt so only that pending copy can be restored.
   if (source && (!source.current() || state.disposed || state.inputStopped || !agent)) {
     emitComposerReceipt(receipt, actionSubmissionId, images.length + files.length > 0, 'not-accepted',
-      t('submit.expired'), { deferUntilEmpty: true });
+      t('submit.expired'));
     return;
   }
   if (state.disposed) return;
@@ -72,10 +72,8 @@ export function submitOrdinaryUserMessage(
     return;
   }
   if (agent === null) {
-    if (actionSubmissionId !== undefined) receipt({
-      seq: RESYNC_CONTROL_SEQ, kind: 'submission-receipt',
-      payload: { submissionId: actionSubmissionId, acceptance: 'not-accepted', reason: 'no active agent' }, control: true,
-    });
+    emitComposerReceipt(receipt, actionSubmissionId, images.length + files.length > 0,
+      'not-accepted', 'no active agent');
     return;
   }
   // Preserve the user's exact text. `trim()` is only a blank-input check;
@@ -92,17 +90,13 @@ export function submitOrdinaryUserMessage(
   // completion. The lane also drops stale tasks (disposed session /
   // agent replaced) instead of firing at the wrong handle.
   const recipientEntry = currentLiveEntryOf(state);
-  const generation = state.transitionCoordinator.generation;
+  const token = deliveryToken(state);
   const showQueue = () => { if (currentLiveEntryOf(state) === recipientEntry) pushQueueSnapshot(state); };
   const live = (): boolean =>
     (source?.current() ?? true) && !state.disposed && !state.inputStopped && recipientEntry !== null
     && currentLiveEntryOf(state) === recipientEntry && recipientEntry.handle.agent === agent
-    && state.transitionCoordinator.generation === generation;
+    && deliveryAllowed(state, token);
   const laneError = (): void => logger.error('[dsh-build-tui] attachment handoff failed');
-  // a draft with image chips submits image content blocks + text
-  // block together. The admission runs against the official DSH seam;
-  // degradation (store not composed) and admission refusals are visible
-  // `command_result`s (submitWithImages contract in src/attachments.ts).
   if (images.length > 0 || files.length > 0) {
     // Never invent an ID that cannot resolve the origin composer's draft.
     if (!actionSubmissionId) return;
@@ -110,36 +104,27 @@ export function submitOrdinaryUserMessage(
     const target: { recipient: string; messageId?: string } | undefined = recipientEntry
       ? { recipient: recipientEntry.sessionId } : undefined;
     projectionFor(state).register(submissionId, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
-    // one emitter for every image refusal (capability, admission outcome,
-    // and a lane drop that never runs the task) so the id/reason
-    // receipt shape cannot diverge. `restore:false` mirrors the text lane's
-    // explicit-cancel arm (discard, don't re-fill); a liveness drop keeps the
-    // default restore so the source draft/chips come back. Degraded submits
-    // use `restoreText:false` to bring back only the unsent chips, and
-    // `notice:false` because the localized command_result is the single
-    // user-facing explanation (the Rust notice would repeat an internal
-    // reason in English).
+    const preparing = new AbortController();
+    const textOnly = scope === 'text-only';
     const rejectImage = (
       reason: string,
       restore = true,
-      shape: { restoreText?: boolean; notice?: boolean; submitted?: boolean } = {},
+      options: { canSendText?: boolean; notice?: boolean } = {},
     ): void => {
+      const cancelled = preparing.signal.aborted;
       receipt({
         seq: RESYNC_CONTROL_SEQ,
         kind: 'image-submit-rejected',
         payload: {
           submissionId,
           ...target,
-          reason,
-          ...(restore ? {} : { restore: false }),
-          ...(shape.restoreText === false ? { restoreText: false } : {}),
-          ...(shape.notice === false ? { notice: false } : {}),
-          ...(shape.submitted ? { submitted: true } : {}),
+          reason: cancelled ? t('queue.cancelled') : reason,
+          ...(restore && !cancelled ? {} : { restore: false }),
+          ...options,
         },
         control: true,
       });
     };
-    const attachments = (agent.ctx ?? ctx).get('attachments') as AttachmentStoreLike | undefined;
     // The official seam is typed against the full `AttachmentStore`; this
     // module duck-types the store/ref faces for testability (same pattern
     // as the fork seam's ForkSourceSessionLike cast).
@@ -148,35 +133,39 @@ export function submitOrdinaryUserMessage(
     state.submitLane.enqueue(
       live,
       async (): Promise<void> => {
-        // 提交前能力预检 —— 无 current 选路 / 当前模型不支持（或
-        // 无法确认）图片时都拒绝：unsupported 与 unknown 都保留
-        // draft/chips 并明确说明（避免“Session Log 有图、模型实际没看到”
-        // 仍显示成功）。只有 supported 才进入 admission。
-        const cur = recipientEntry?.handle.agent.model.current();
-        if (images.length > 0 && cur === undefined) {
-          rejectImage('当前未选定模型，无法提交图片');
-          return;
+        const context = agent.ctx ?? ctx;
+        const attachments = context.get('attachments') as AttachmentStoreLike | undefined;
+        const useImages = images.length > 0 && !textOnly && typeof attachments?.saveImages === 'function';
+        const route = useImages ? agent.model.current() : undefined;
+        const modelIntent = recipientEntry?.modelSelectionAppliedIntent;
+        const current = () => live() && !preparing.signal.aborted;
+        const sameModel = () => {
+          if (!useImages) return true;
+          const selected = agent.model.current();
+          return route && recipientEntry?.modelSelectionAppliedIntent === modelIntent && selected?.provider === route.provider && selected.model === route.model;
+        };
+        if (useImages && !route) return rejectImage(t('image.no_model'));
+        if (route) {
+          const capability = await resolveCapability(context, route.provider, route.model);
+          if (!current()) return rejectImage(t('submit.expired'));
+          if (!sameModel()) return rejectImage(t('image.model_changed'));
+          if (capability !== 'supported') {
+            const reason = t(capability === 'unknown' ? 'image.capability_unknown' : 'image.unsupported');
+            rejectImage(reason);
+            if (live()) pushCommandResult(state, t('image.not_sent', { reason }), 'warning');
+            return;
+          }
         }
-        const capability = images.length === 0 || cur === undefined
-          ? 'supported' : await resolveCapability(agent.ctx ?? ctx, cur.provider, cur.model);
-        if (!live()) {
-          rejectImage(t('submit.expired'));
-          return;
-        }
-        if (capability !== 'supported') {
-          const reason =
-            capability === 'unknown' ? t('image.capability_unknown') : t('image.unsupported');
-          rejectImage(reason);
-          if (live()) pushCommandResult(state, t('image.not_sent', { reason }), 'warning');
-          return;
+        if (files.length && (textOnly || (images.length && !useImages))) {
+          return rejectImage(t('image.no_store'));
         }
         const fileBlocks: { type: 'file'; attachment: FileAttachmentRef }[] = [];
         if (files.length > 0) {
-          const { signal } = new AbortController();
+          const { signal } = preparing;
           try {
             for (const file of files) fileBlocks.push({
               type: 'file' as const,
-              attachment: await saveSelectedFile(ctx, source?.agent ?? agent, file, signal, live),
+              attachment: await saveSelectedFile(ctx, source?.agent ?? agent, file, signal, () => current() && !!sameModel()),
             });
           } catch (error) {
             const reason = error instanceof Error ? error.message : String(error);
@@ -185,37 +174,40 @@ export function submitOrdinaryUserMessage(
             return;
           }
         }
+        if (!current()) return rejectImage(t('submit.expired'));
+        if (!sameModel()) return rejectImage(t('image.model_changed'));
         let refusal = t('submit.expired');
         const submit = (content: unknown[], meta?: Record<string, unknown>) => {
-            // (teardown/admission race): admission is the one async
-            // window between enqueue and followup — teardown may have run
-            // cancel/whenIdle/flush meanwhile. Re-check liveness HERE,
-            // immediately before `followup`, and decline (return false) so
-            // no new turn starts against a dead session. The lane's slot
-            // start check alone is not enough.
-            if (!live()) return false;
-            const message = createUserMessage({
-              content: [...content, ...fileBlocks] as Parameters<typeof createUserMessage>[0]['content'],
-              source: { kind: 'user' },
-              ...(meta === undefined ? {} : { meta }),
-            });
-            projectionFor(state).forget(submissionId);
-            registerQueuedMessage(state, message, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
-            const probe = observeSubmissionAcceptance(agent, message.id);
-            try {
-              if (!deliverSubmission(state, agent, admitted, deliveryMode, message)) {
-                projectionFor(state).forget(message.id);
-                refusal = t('submit.steer_expired');
-                return false;
-              }
-              probe.accepted();
-            } finally {
-              acceptance = probe.acceptance();
-              if (target && acceptance === 'accepted') target.messageId = message.id;
-              probe.dispose();
+          // The store may have yielded across a cancellation or a model/session change.
+          if (!current()) return false;
+          if (!sameModel()) {
+            refusal = t('image.model_changed');
+            return false;
+          }
+          state.submitLane.handingOff(submissionId);
+          const message = createUserMessage({
+            content: [...content, ...fileBlocks] as Parameters<typeof createUserMessage>[0]['content'],
+            source: { kind: 'user' },
+            ...(meta === undefined ? {} : { meta }),
+          });
+          if (target) target.messageId = message.id;
+          projectionFor(state).forget(submissionId);
+          registerQueuedMessage(state, message, deliveryMode === 'steer' ? 'steer' : 'image', text || '[image]');
+          const probe = observeSubmissionAcceptance(agent, message.id);
+          try {
+            if (!deliverSubmission(state, agent, admitted, deliveryMode, message)) {
+              projectionFor(state).forget(message.id);
+              refusal = t('submit.steer_expired');
+              return false;
             }
-            showQueue();
-            return true;
+            probe.accepted();
+          } finally {
+            acceptance = probe.acceptance();
+            if (acceptance !== 'accepted') projectionFor(state).forget(message.id);
+            probe.dispose();
+          }
+          showQueue();
+          return true;
         };
         if (images.length === 0) {
           const delivered = submit(text.trim() === '' ? [] : [{ type: 'text', text }]);
@@ -223,55 +215,32 @@ export function submitOrdinaryUserMessage(
             delivered ? undefined : refusal, { submitted: delivered, target });
           return;
         }
-        if ((fileBlocks.length > 0 || source || state.sideParent) && typeof attachments?.saveImages !== 'function') {
-          rejectImage('Attachments are unavailable.');
-          return;
-        }
-        await submitWithImages({
+        const outcome = await submitWithImages({
           store: attachments,
-          admit,
-          submit,
-          text,
-          images,
-          notify: (notice) => { if (live()) pushCommandResult(state, notice); },
+          admit, submit, text, images, textOnly,
+          notify: notice => { if (current()) pushCommandResult(source?.state ?? state, notice); },
           log: () => logger.info('[dsh-build-tui] image admission'),
-        }).then((outcome) => {
-          if (outcome.kind === 'rejected') {
-            logger.warn('[dsh-build-tui] image submit rejected');
-          } else if (outcome.kind === 'dropped') {
-            logger.warn('[dsh-build-tui] image submit dropped');
-          }
-          // 握手 ack —— 提交成功推 accepted，其余非 submitted
-          // outcome（rejected/dropped/degraded）推 rejected（同一
-          // submissionId，Rust 侧按 id 对齐）。
-          // 降级不是纯粹的拒绝：store 缺席时文字可能已按批准语义发出，图片
-          // 一定没有。文字已发送时只回填未发送的 chips（`restoreText:false`），
-          // 绝不把已发送原文放回 composer（再次 Enter 会重复发送），也不丢
-          // 掉用户还能处理的图片 chips；图片-only 降级没有发出内容，仍恢复
-          // 整条草稿。两者都已由 attachments 侧推送本地化 command_result，
-          // 因此抑制 Rust 的内部英文 reason notice，避免同一事实提示两遍。
-          if (outcome.kind === 'submitted') {
-            receipt({
-              seq: RESYNC_CONTROL_SEQ,
-              kind: 'image-submit-accepted',
-              payload: { submissionId, ...target, submitted: true },
-              control: true,
-            });
-          } else if (outcome.kind === 'degraded') {
-            rejectImage(outcome.reason, true, {
-              ...(outcome.textSent ? { restoreText: false, submitted: true } : {}),
-              notice: false,
-            });
-          } else {
-            rejectImage(outcome.kind === 'dropped' ? refusal : outcome.reason);
-          }
         });
+        if (outcome.kind === 'submitted' || outcome.kind === 'text-only') {
+          receipt({
+            seq: RESYNC_CONTROL_SEQ,
+            kind: 'image-submit-accepted',
+            payload: { submissionId, ...target, submitted: true, ...(textOnly ? { retainedImages: true } : {}) },
+            control: true,
+          });
+        } else if (outcome.kind === 'unavailable') {
+          rejectImage(outcome.reason, true, { canSendText: outcome.canSendText, notice: false });
+        } else {
+          rejectImage(outcome.kind === 'dropped' ? refusal : outcome.reason);
+        }
       },
       (error) => {
+        if (preparing.signal.aborted) return rejectImage(t('queue.cancelled'), false);
         laneError();
         const reason = error instanceof Error ? error.message : String(error);
         emitComposerReceipt(receipt, submissionId, true, acceptance, reason, {
           restore: acceptance === 'not-accepted', submitted: acceptance === 'accepted', target,
+          retainedImages: textOnly && acceptance === 'accepted',
         });
         if (live()) pushCommandResult(state, reason, 'warning');
       },
@@ -288,6 +257,7 @@ export function submitOrdinaryUserMessage(
       },
       {
         id: submissionId,
+        cancelPreparation: () => { preparing.abort(); return true; },
         onChange: showQueue,
         onSettled: () => {
           projectionFor(state).forget(submissionId);
@@ -295,6 +265,7 @@ export function submitOrdinaryUserMessage(
         },
       },
     );
+    receipt.preparing?.(() => state.submitLane.cancel(submissionId));
     return;
   }
   submitTextViaLane(state, agent, logger, text, deliveryMode, actionSubmissionId, source, admitted, receipt);
@@ -317,14 +288,14 @@ function emitComposerReceipt(
   attachments: boolean,
   acceptance: 'accepted' | 'not-accepted' | 'unknown',
   reason?: string,
-  { restore = true, submitted = false, deferUntilEmpty = false, target }: {
-    restore?: boolean; submitted?: boolean; deferUntilEmpty?: boolean;
+  { restore = true, submitted = false, retainedImages = false, target }: {
+    restore?: boolean; submitted?: boolean; retainedImages?: boolean;
     target?: { recipient: string; messageId?: string };
   } = {},
 ): void {
   if (submissionId === undefined) return;
   const options = {
-    ...(deferUntilEmpty ? { deferUntilEmpty } : {}),
+    ...(retainedImages ? { retainedImages } : {}),
     ...(reason === undefined ? {} : { reason }),
     ...(submitted ? { submitted } : {}),
     ...(restore && (attachments || acceptance === 'accepted') ? {} : { restore }),
@@ -339,10 +310,24 @@ function emitComposerReceipt(
 
 export function handleSubmitAction(ctx: Context, state: RuntimeState, logger: Logger, action: TuiAction, agent: Agent | null): boolean {
   switch (action.type) {
+    case 'submission-model':
+      if (!agent || !state.sideChats?.openRecipientModel(agent, action)) {
+        pushCommandResult(state, t('submit.expired'), 'warning');
+      }
+      break;
+    case 'submission-cancel':
+    case 'submission-check':
+      checkSubmission(state, action);
+      break;
     case 'submit': {
       const receipt = claimSubmission(state, action);
       if (!receipt) break;
       const attachments = (action.images?.length ?? 0) + (action.files?.length ?? 0) > 0;
+      const cursor = action.submissionId ? currentLiveEntryOf(state)?.submissions.lookup(action.submissionId) : undefined;
+      if (cursor?.side || (action.scope === 'text-only' && (!cursor?.result?.canSendText || !action.images?.length))) {
+        emitComposerReceipt(receipt, action.submissionId, attachments, 'not-accepted', t('submit.expired'));
+        break;
+      }
       if (!state.inputStopped && (action.sessionId !== undefined || (action.files?.length ?? 0) > 0)
           && (agent === null || action.sessionId !== agent.session.id)) {
         emitComposerReceipt(receipt, action.submissionId, attachments, 'not-accepted', t('submit.expired'));
@@ -470,16 +455,16 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
       const images = action.images ?? [];
       const files = action.files ?? [];
       const carriesAttachments = images.length + files.length > 0;
-      const settle = (acceptance: SubmissionAcceptance, reason?: string, deferUntilEmpty = false) => {
+      const settle = (acceptance: SubmissionAcceptance, reason?: string) => {
         emitComposerReceipt(receipt, action.submissionId, carriesAttachments, acceptance, reason,
-          { restore: secret === null && acceptance !== 'unknown', deferUntilEmpty });
+          { restore: secret === null && acceptance !== 'unknown' });
       };
       if (state.inputStopped) {
         if (secret !== null) {
           settle('not-accepted', t('submit.expired'));
           retainInputDuringSwitch(state, { kind: 'text', text: secret });
         } else if (!carriesAttachments && action.submissionId !== undefined) {
-          settle('not-accepted', t('submit.expired'), true);
+          settle('not-accepted', t('submit.expired'));
         } else {
           retainInputDuringSwitch(state, carriesAttachments
             ? { kind: 'image', text: action.line, submissionId: action.submissionId }
@@ -495,12 +480,14 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
       if (entry === null || agent === undefined || bridge == null || commands === undefined
           || (action.sessionId !== undefined && action.sessionId !== agent.session.id)
           || (files.length > 0 && (action.submissionId === undefined || action.sessionId === undefined))) {
-        settle('not-accepted', t('submit.expired'), true);
+        settle('not-accepted', t('submit.expired'));
         return true;
       }
       const token = deliveryToken(state);
       const admitted = state.submitLane.stopEpoch(agent);
-      const mode = agent.status === 'running' ? 'steer' : 'queue';
+      // The turn that an explicitly refused /steer addressed may have ended.
+      // An operation-row retry joins the queue like other composer retries.
+      const mode = (action.attempt ?? 1) === 1 && agent.status === 'running' ? 'steer' : 'queue';
       const submitSteer = (text: string) =>
         submitTextViaLane(state, agent, logger, text, mode, action.submissionId, undefined, admitted, receipt);
       const session = agent.session;
@@ -511,10 +498,19 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
       const sideChats = state.sideChats;
       const question = sideChats && bridge.sideOperation(commands, agent, action.line);
       const body = question && stripSubmittedImageAnchors(question, images).trim();
+      const cursor = action.submissionId ? entry.submissions.lookup(action.submissionId) : undefined;
+      if (action.scope === 'text-only' && (!cursor?.result?.canSendText || !images.length)) {
+        settle('not-accepted', t('submit.expired'));
+        return true;
+      }
       if (sideChats && question && body && !SIDE_OPERATIONS.some(operation => operation === body)) {
         void sideChats.submitFromMain(agent, {
-          type: 'submit', text: question, images, files, submissionId: action.submissionId,
-        }, receipt).catch(error => settle('not-accepted', error instanceof Error ? error.message : String(error), true));
+          type: 'submit', text: question, images, files, submissionId: action.submissionId, attempt: action.attempt, scope: action.scope,
+        }, receipt).catch(error => settle('not-accepted', error instanceof Error ? error.message : String(error)));
+        return true;
+      }
+      if (cursor?.side || action.scope === 'text-only') {
+        settle('not-accepted', t('submit.expired'));
         return true;
       }
       const keepPresetImages = images.length > 0 && files.length === 0 && state.presetAvailable
@@ -523,14 +519,23 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
       void (async () => {
         let batch: ReturnType<typeof beginCommandFiles> | undefined;
         const admission = carriesAttachments ? trackCommandAdmission(entry) : undefined;
+        if (admission) receipt.preparing?.(admission.cancel);
         try {
           const outcome = await withCommandSubmission(session, action.submissionId, () =>
             bridge.execute({ commands, submitSteer }, agent, line, carriesAttachments && !keepPresetImages ? async (signal) => {
               if (!live()) throw new Error(t('submit.expired'));
+              const model = images.length ? agent.model.current() : undefined;
+              const modelIntent = entry.modelSelectionAppliedIntent;
+              const sameModel = () => {
+                if (!model) return true;
+                const selected = agent.model.current();
+                return modelIntent === entry.modelSelectionAppliedIntent && selected?.provider === model.provider && selected.model === model.model;
+              };
               if (images.length > 0) {
-                const model = agent.model.current();
                 const capability = model === undefined ? 'unknown' : await resolveCapability(scope, model.provider, model.model);
+                signal.throwIfAborted();
                 if (!live()) throw new Error(t('submit.expired'));
+                if (!sameModel()) throw new Error(t('image.model_changed'));
                 if (capability !== 'supported') {
                   throw new Error(t(capability === 'unknown' ? 'image.capability_unknown' : 'image.unsupported'));
                 }
@@ -542,10 +547,13 @@ export function handleCommandSubmissionAction(ctx: Context, state: RuntimeState,
                 order: image.order ?? index, attachment: commandImage(image),
               }));
               for (const file of files) {
-                const ref = await saveSelectedFile(ctx, agent, file, signal, live);
+                const ref = await saveSelectedFile(ctx, agent, file, signal, () => live() && sameModel());
                 if (batch !== undefined) items.push({ order: file.order, attachment: batch.stage(ref) });
               }
               if (!live()) throw new Error(t('submit.expired'));
+              if (!sameModel()) throw new Error(t('image.model_changed'));
+              signal.throwIfAborted();
+              receipt.preparing?.();
               return items.sort((a, b) => a.order - b.order).map(item => item.attachment);
             } : undefined, admission?.signal), action.values);
           // The FIFO owns the receipt, including draft recovery on a late stop.

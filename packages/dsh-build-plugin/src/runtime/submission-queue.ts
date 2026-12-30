@@ -306,7 +306,7 @@ export class SubmissionQueueProjection {
         state: staged.state === 'queued' ? 'queued' : 'preparing',
         phase: 'staged',
         summary: meta.summary,
-        cancellable: staged.state === 'queued',
+        cancellable: staged.state === 'queued' || staged.cancellable === true,
         steerable: false,
         ...(stagedTextInSnapshot ? { text: stagedText } : {}),
         editable: staged.state === 'queued'

@@ -407,7 +407,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
             // or a blocking card (approval/question) holds the keyboard.
             // The composer owns the keyboard while a card is parked; an
             // *active* card (card_keyboard) owns it, not merely a visible one.
-            let composer_focused = !model.modal_overlay_open() && !model.card_keyboard();
+            let composer_focused = !model.input_actions_open()
+                && !model.modal_overlay_open()
+                && !model.card_keyboard();
             let input = Rect::new(area.x, input_y, area.width, composer_rows);
             let composer = composer::paint_composer_block(
                 frame,
@@ -585,7 +587,6 @@ pub(crate) fn render_frame_reading<B: Backend<Error = io::Error> + std::io::Writ
         crate::tui::cancel_composer_gesture(model, textarea, *textarea_state);
     }
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
     // Phase 2 （重做）: 配置选择器不再走 terminal alternate
     // screen 裸渲染（旧方案整屏接管、minimal 下还要临时 push/pop 副屏，一次
     // 配置操作体感如同模式切换），改在普通渲染管线内以 frame 内浮层呈现
@@ -899,6 +900,7 @@ fn paint_chat_pane(
             );
             let composer_focused = model.fullscreen_focus() == FullscreenFocus::Composer
                 && !model.modal_overlay_open()
+                && !model.input_actions_open()
                 && !model.card_keyboard();
             let composer = composer::paint_composer_block(
                 frame,
@@ -1087,6 +1089,7 @@ fn paint_chat_pane(
     // when the Composer owns the keyboard and no modal covers it.
     let composer_focused = model.fullscreen_focus() == FullscreenFocus::Composer
         && !model.modal_overlay_open()
+        && !model.input_actions_open()
         && !model.card_keyboard();
     let input = Rect::new(area.x, y, area.width, composer_rows);
     let composer = composer::paint_composer_block(

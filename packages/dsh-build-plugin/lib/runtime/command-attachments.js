@@ -75,7 +75,16 @@ export function trackCommandAdmission(entry) {
     }
     const batch = pending;
     batch.add(controller);
-    return { signal: controller.signal, dispose: () => { batch.delete(controller); } };
+    return {
+        signal: controller.signal,
+        cancel: () => {
+            if (controller.signal.aborted || !batch.has(controller))
+                return false;
+            controller.abort(attachmentError('已取消准备', 'Preparation cancelled.'));
+            return true;
+        },
+        dispose: () => { batch.delete(controller); },
+    };
 }
 export function cancelCommandAdmissions(entry) {
     const pending = pendingCommands.get(entry);

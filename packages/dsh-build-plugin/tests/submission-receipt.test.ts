@@ -98,7 +98,8 @@ test('U2: unavailable acceptance seam is explicitly unknown, never guessed succe
     await h.state.submitLane.whenIdle();
     assert.equal(h.calls.length, 1);
     assert.equal(h.receipts()[0]?.acceptance, 'unknown');
-    assert.equal(h.receipts()[0]?.restore, true);
+    assert.equal(h.receipts()[0]?.restore, false);
+    assert.equal(h.receipts()[0]?.messageId, (h.calls[0]?.message as { id: string }).id);
   } finally { await h.ctx.fiber.dispose(); }
 });
 
@@ -209,6 +210,9 @@ test('one outstanding attempt per ID, a monotonic settled watermark and independ
   assert.equal(ledger.begin('a', 2), undefined);
   assert.equal(ledger.begin('b', 1)!(), true);
   assert.equal(first(), true);
+  for (const invalid of [0, -1, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(ledger.hasSettled('a', invalid), false);
+  }
   const next = ledger.begin('a', 3)!;
   assert.equal(first(), false);
   assert.equal(ledger.begin('a', 3), undefined);
@@ -239,6 +243,9 @@ test('native writes require the published view and an attempt, duplicate callbac
   onAction({ ...action, attempt: 2 });
   await h.state.submitLane.whenIdle();
   assert.equal(h.calls.length, 1);
+  assert.partialDeepStrictEqual(h.events.find(e => e.kind === 'submission-status')?.payload, {
+    submissionId: 'op', instance: origin.instance, attempt: 2, acceptance: 'pending', pendingAttempt: 1,
+  });
   onAction(action);
   onAction({ ...action, attempt: 2 });
   await h.state.submitLane.whenIdle();
@@ -411,4 +418,121 @@ test('command results wait for the selected entry to match the published window'
   pushCommandResult(h.state, 'visible', 'success', true);
   assert.deepEqual(h.events.map(e => [e.sessionId, e.kind, e.payload]),
     [[entry.sessionId, 'command_result', { text: 'visible', outcome: 'success', toast: true }]]);
+});
+
+test('a refused attempt joins the current tail with a new message ID', async t => {
+  const h = await harness('before');
+  t.after(() => h.ctx.fiber.dispose());
+  const { onAction, action } = nativeHarness(h);
+  onAction(action);
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
+  onAction({ ...action, text: 'queued later', submissionId: 'another' });
+  onAction({ ...action, text: 'edited', attempt: 2, scope: 'queue' });
+  await h.state.submitLane.whenIdle();
+  const calls = h.calls.map(c => c.message as { id: string; content: Array<{ text: string }> });
+  assert.deepEqual(calls.map(c => c.content[0]?.text), ['prompt', 'queued later', 'edited']);
+  assert.notEqual(calls[0]?.id, calls[2]?.id);
+  assert.deepEqual(h.receipts().map(e => [e.submissionId, e.attempt]), [['op', 1], ['another', 1], ['op', 2]]);
+});
+
+for (const evidence of ['queued', 'withdrawn', 'user'] as const) {
+  test('an unknown handoff checks the original ID without re-entering delivery: ' + evidence, async t => {
+    const h = await harness('unknown');
+    t.after(() => h.ctx.fiber.dispose());
+    const { onAction, action, entry } = nativeHarness(h);
+    const check = { ...action, type: 'submission-check' as const };
+    onAction(action);
+    await h.state.submitLane.whenIdle();
+    const message = h.calls[0]!.message as { id: string };
+    assert.equal(h.receipts()[0]?.messageId, message.id);
+    assert.equal(h.receipts()[0]?.acceptance, 'unknown');
+    assert.equal(entry.submissions.canBegin('op', 2), false);
+    onAction({ ...action, attempt: 2 });
+    onAction({ ...check, attempt: 0 });
+    h.agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0,
+      inserted: [{ ...message, id: 'unrelated' }] } as never);
+    onAction(check);
+    const latest = () => h.events.filter(e => e.kind === 'submission-status').at(-1)?.payload;
+    assert.partialDeepStrictEqual(latest(), { acceptance: 'unknown', messageId: message.id, attempt: 1 });
+    if (evidence === 'user') {
+      h.agent.session.append('user/message', message as never, { surfaceOp: 'append' });
+    } else {
+      h.agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [message] } as never);
+      if (evidence === 'withdrawn') h.agent.session.append('agent/inbox/spliced', {
+        target: 'next-turn', start: 1, removedCount: 1, inserted: [], outcome: 'canceled',
+      });
+    }
+    onAction(check);
+    assert.partialDeepStrictEqual(latest(), { acceptance: 'accepted', evidence, messageId: message.id, attempt: 1 });
+    await h.state.submitLane.whenIdle();
+    assert.equal(h.calls.length, 1);
+  });
+}
+
+test('cancel preparation names the source entry and attempt, never the surrounding queued drafts', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { action, origin, onAction } = nativeHarness(h);
+  const cancel = { type: 'submission-cancel' as const, origin, submissionId: action.submissionId, attempt: 1 };
+  onAction({ ...action, submissionId: 'A', text: 'first' });
+  onAction(action);
+  onAction({ ...action, submissionId: 'C', text: 'last' });
+  onAction({ ...cancel, origin: { ...origin, instance: 'other' } });
+  onAction({ ...cancel, attempt: 2 });
+  assert.equal(h.state.submitLane.snapshot().length, 3);
+  onAction(cancel);
+  assert.equal(h.state.submitLane.snapshot().length, 2);
+  await h.state.submitLane.whenIdle();
+  assert.deepEqual(h.receipts().map(r => [r.submissionId, r.acceptance]), [
+    ['A', 'accepted'], ['op', 'not-accepted'], ['C', 'accepted'],
+  ]);
+  onAction({ ...action, attempt: 2 });
+  onAction(cancel);
+  await h.state.submitLane.whenIdle();
+  assert.equal(h.receipts().at(-1)?.acceptance, 'accepted');
+  assert.equal(h.calls.length, 3);
+});
+
+test('cross-window unknown looks only in the original child instance and settles on its parent', async t => {
+  const main = await harness('success');
+  const side = await harness('unknown');
+  t.after(() => main.ctx.fiber.dispose());
+  t.after(() => side.ctx.fiber.dispose());
+  const { entry, action, onAction } = nativeHarness(main);
+  const receipt = claimSubmission(main.state, action)!;
+  const child = windowOf(side.state)!;
+  const id = action.submissionId;
+  const opening = 'first-opening';
+  assert.ok(entry.submissions.bindSide(id, action.attempt, opening, child));
+  assert.equal(entry.submissions.bindSide(id, action.attempt, 'another', child), false);
+  assert.equal(entry.submissions.bindSide(id, action.attempt, opening, { ...child, instance: 'other' }), false);
+  let visible = { ...child, instance: 'replacement' };
+  main.state.sideChats = { recipient: (parent: Agent, wanted: string) => {
+    assert.equal(parent, main.agent);
+    assert.equal(wanted, opening);
+    return visible;
+  } } as RuntimeState['sideChats'];
+  submitTextViaLane(side.state, side.agent, side.logger, action.text, 'queue', id,
+    { state: main.state, agent: main.agent, current: () => true }, undefined, receipt);
+  await side.state.submitLane.whenIdle();
+  const original = side.calls[0]!.message as { id: string };
+  assert.partialDeepStrictEqual(main.receipts()[0], {
+    instance: entry.instance, attempt: 1, recipient: child.sessionId,
+    acceptance: 'unknown', messageId: original.id,
+  });
+  // Even an exact message ID in the wrong entry is not delivery evidence.
+  main.agent.session.append('user/message', original as never, { surfaceOp: 'append' });
+  side.agent.session.append('user/message', original as never, { surfaceOp: 'append' });
+  const check = { ...action, type: 'submission-check' as const };
+  onAction(check);
+  assert.partialDeepStrictEqual(main.events.at(-1)?.payload, { acceptance: 'unknown', recipient: child.sessionId });
+  visible = child;
+  onAction(check);
+  assert.partialDeepStrictEqual(main.events.at(-1)?.payload, {
+    instance: entry.instance, acceptance: 'accepted', evidence: 'user', recipient: child.sessionId, messageId: original.id,
+  });
+  assert.equal(main.calls.length, 0);
+  assert.equal(side.calls.length, 1);
+  assert.deepEqual(side.receipts(), []);
 });

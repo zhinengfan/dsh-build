@@ -272,9 +272,7 @@ fn media_type_for_class(class: &str) -> &'static str {
 
 /// Minimal ENCODED-image header probe: intrinsic `(width, height)` for PNG
 /// (IHDR), JPEG (SOF markers), GIF (logical screen descriptor) and WebP
-/// (VP8X / VP8 lossy / VP8L lossless). No decode — enough for the composer
-/// preflight (8 px minimum side, grok semantics); the authoritative
-/// validation still happens in DSH admission.
+/// (VP8X / VP8 lossy / VP8L lossless). For preview only. DSH validates the data.
 pub fn probe_image_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() >= 24 && data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);

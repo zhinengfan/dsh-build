@@ -536,7 +536,7 @@ fn session_identity_change_clears_prompt_history_and_browse() {
 }
 
 #[test]
-fn stashed_drafts_stay_with_their_session_and_settle_only_the_matching_stash() {
+fn unrelated_success_never_clears_either_sessions_manual_stash() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
     let mut editor = TextArea::new();
@@ -569,9 +569,12 @@ fn stashed_drafts_stay_with_their_session_and_settle_only_the_matching_stash() {
     assert!(model.consume_switch_draft_restore(&mut editor));
     assert_eq!(editor.text(), "");
     assert!(
-        !model.has_draft_stash(),
-        "successful submission clears its own stash"
+        model.has_draft_stash(),
+        "the successful submission did not own this stash"
     );
+    handle_key(&ctrl_s, &shared, &mut editor, &mut model);
+    assert_eq!(editor.text(), "first stash");
+    assert!(!model.has_draft_stash());
 }
 
 #[test]

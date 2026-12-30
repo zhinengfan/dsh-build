@@ -755,8 +755,10 @@ type PaneAction =
        */
       submissionId?: string;
       /** action-specific delivery scope. Missing preserves queue default. */
-      scope?: 'queue' | 'steer';
+      scope?: 'queue' | 'steer' | 'text-only';
     }
+  | { type: 'submission-model'; submissionId: string; attempt: number; requestId: string }
+  | { type: 'submission-check' | 'submission-cancel'; submissionId: string; attempt: number }
   | ({ type: 'agent-preset-open' } & DisplayWindow & (
     { scope?: never } | { scope: 'default'; requestId: string; revision: number }
   ))
@@ -925,6 +927,7 @@ type PaneAction =
    */
   | {
       type: 'command-submit';
+      scope?: 'text-only';
       values?: ExitDrafts;
       line: string;
       images?: SubmitImagePayload[];
