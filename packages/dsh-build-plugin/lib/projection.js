@@ -68,6 +68,7 @@ import { toPresentationEvent } from './event-fold.js';
 import { classifyDisplayHint } from './display-classification.js';
 import { validateShellEvent } from './shell.js';
 import { ToolPresenter } from './tools.js';
+import { historyFailureView, isModelHistoryTool } from './model-history.js';
 import { RESYNC_CONTROL_SEQ } from './types.js';
 /** Join the visible text of an LLM message content block array (text blocks only). */
 export function textFromContentBlocks(content) {
@@ -564,6 +565,8 @@ export class PresentationProjector {
     sessionAddress;
     session;
     assemblers = new Map();
+    readOnlyHistory;
+    failedHistoryPrograms = new Set();
     constructor(sessionAddress, session) {
         this.sessionAddress = sessionAddress;
         this.session = session;
@@ -976,8 +979,35 @@ export class PresentationProjector {
                 }
                 return base;
             }
+            case 'tool/ptc-dispatch-start':
+            case 'tool/ptc-dispatch': {
+                const data = base.payload;
+                if (!data || typeof data !== 'object' || Array.isArray(data)
+                    || !isModelHistoryTool(data.name) || typeof data.subCallId !== 'string' || !data.subCallId)
+                    return base;
+                // Each settlement is self-contained, including when replay starts
+                // after its start event. Never pair nested calls with the outer call.
+                const program = tools?.forProgram() ?? new ToolPresenter(undefined, undefined);
+                const callId = data.subCallId;
+                const args = JSON.stringify(data.arguments);
+                if (base.kind === 'tool/ptc-dispatch-start') {
+                    const view = program.presentCall(data.name, callId, args);
+                    return { ...base, kind: 'tool_call', payload: { name: data.name, callId, arguments: args, view } };
+                }
+                if (data.isError === true && typeof data.rootCallId === 'string') {
+                    this.failedHistoryPrograms.add(data.rootCallId);
+                }
+                program.rememberCall(data.name, callId, args);
+                return this.projectToolResult(base, {
+                    callId, message: { content: data.content, isError: data.isError }, meta: data.meta, error: data.error,
+                }, program);
+            }
             case 'tool_call': {
-                if (!tools && event.data?.name === 'apply_patch') {
+                const callName = event.data?.name;
+                if (!tools && isModelHistoryTool(callName)) {
+                    tools = this.readOnlyHistory ??= new ToolPresenter(undefined, undefined);
+                }
+                if (!tools && callName === 'apply_patch') {
                     tools = new ToolPresenter(undefined, undefined);
                 }
                 if (tools !== undefined) {
@@ -1007,108 +1037,60 @@ export class PresentationProjector {
                 }
                 return base;
             }
-            case 'tool_result': {
-                if (tools !== undefined) {
-                    const data = event.data;
-                    const extracted = toolResultProjection(event.data);
-                    const { callId: resultCallId, rawIsError, ...result } = extracted;
-                    const callId = typeof data.callId === 'string'
-                        ? data.callId
-                        : typeof data.message?.source?.callId === 'string'
-                            ? data.message.source.callId
-                            : resultCallId;
-                    // `tool/result` has no name in the DSH event contract. Resolve it
-                    // from the earlier call before presentResult consumes that record.
-                    const name = tools.nameForCall(callId);
-                    const payload = {
-                        name,
-                        view: tools.presentResult(name, callId, result),
-                    };
-                    if (callId !== undefined)
-                        payload.callId = callId;
-                    if (result.isError)
-                        payload.error = true;
-                    // the durable result facts beside the presenter view — the
-                    // explicit tri-state error identity, the complete model-facing
-                    // content block array, and the tool-private presentation meta.
-                    // Absence stays absent (never fabricate `isError: false` when the
-                    // host omitted `message.isError` and sent no error).
-                    if (rawIsError !== undefined) {
-                        payload.isError = rawIsError;
-                    }
-                    if (result.content !== undefined) {
-                        payload.rawContent = result.content;
-                    }
-                    if (result.meta !== undefined) {
-                        payload.rawMeta = result.meta;
-                    }
-                    // Host-facts: the raw user-facing deny reason, forwarded for the
-                    // Rust failure card's one reason row. Present ONLY when the host
-                    // sent one (deny path); synthetic failures and successes never
-                    // carry it. Presentation-only: it never enters model-visible
-                    // content (the host already keeps it out of `message.content`).
-                    if (extracted.error?.reason !== undefined)
-                        payload.reason = extracted.error.reason;
-                    if (extracted.error?.name !== undefined)
-                        payload.errorName = extracted.error.name;
-                    if (extracted.error?.code !== undefined)
-                        payload.errorCode = extracted.error.code;
-                    // preserve the paired invocation's raw arguments on the result
-                    // too. A surface replacement may replay the result after the call
-                    // record, and a detail view must not have to guess them.
-                    const argumentsRaw = tools.argumentsForCall(callId);
-                    if (argumentsRaw !== undefined)
-                        payload.arguments = argumentsRaw;
-                    if (typeof data.turn === 'number')
-                        payload.turn = data.turn;
-                    if (typeof data.step === 'number')
-                        payload.step = data.step;
-                    return { ...base, payload: payload };
-                }
-                // No presenter (read-only child transcript): the durable event data
-                // still carries the exact result identity inside the role-'tool'
-                // message. Normalize those identity/failure fields to the same
-                // top-level keys the Rust execution model joins on — never a tool
-                // card, never a guessed name. Without this the child's tool results
-                // lost their callId and every child tool card stayed "running".
-                {
-                    const data = event.data;
-                    const extracted = toolResultProjection(event.data);
-                    const callId = typeof data.callId === 'string'
-                        ? data.callId
-                        : typeof data.message?.source?.callId === 'string'
-                            ? data.message.source.callId
-                            : typeof data.message?.toolCallId === 'string'
-                                ? data.message.toolCallId
-                                : extracted.callId;
-                    const payload = {};
-                    if (callId !== undefined)
-                        payload.callId = callId;
-                    if (extracted.rawIsError !== undefined) {
-                        payload.isError = extracted.rawIsError;
-                    }
-                    if (extracted.isError)
-                        payload.error = true;
-                    if (extracted.content !== undefined)
-                        payload.rawContent = extracted.content;
-                    if (extracted.meta !== undefined)
-                        payload.rawMeta = extracted.meta;
-                    if (extracted.error?.reason !== undefined)
-                        payload.reason = extracted.error.reason;
-                    if (extracted.error?.name !== undefined)
-                        payload.errorName = extracted.error.name;
-                    if (extracted.error?.code !== undefined)
-                        payload.errorCode = extracted.error.code;
-                    if (typeof data.turn === 'number')
-                        payload.turn = data.turn;
-                    if (typeof data.step === 'number')
-                        payload.step = data.step;
-                    return { ...base, payload: payload };
-                }
-            }
+            case 'tool_result':
+                return this.projectToolResult(base, event.data, tools);
             default:
                 return base;
         }
+    }
+    projectToolResult(base, data, tools) {
+        const extracted = toolResultProjection(data);
+        const { callId: resultCallId, rawIsError, ...result } = extracted;
+        const envelope = data && typeof data === 'object' ? data : {};
+        const callId = 'callId' in envelope && typeof envelope.callId === 'string' ? envelope.callId : resultCallId;
+        const payload = {};
+        if (callId !== undefined)
+            payload.callId = callId;
+        if ('turn' in envelope && typeof envelope.turn === 'number')
+            payload.turn = envelope.turn;
+        if ('step' in envelope && typeof envelope.step === 'number')
+            payload.step = envelope.step;
+        if (result.isError)
+            payload.error = true;
+        if (rawIsError !== undefined)
+            payload.isError = rawIsError;
+        // A child transcript never borrows the parent's presenter or invents a
+        // name for a result without a matching call.
+        const historyProgram = callId !== undefined && this.failedHistoryPrograms.has(callId);
+        if (!tools && isModelHistoryTool(this.readOnlyHistory?.nameForCall(callId)))
+            tools = this.readOnlyHistory;
+        if (tools) {
+            const name = tools.nameForCall(callId);
+            const { view, redacted } = tools.resultPresentation(name, callId, result, historyProgram);
+            payload.name = name;
+            payload.view = view;
+            const args = tools.argumentsForCall(callId);
+            if (args !== undefined)
+                payload.arguments = args;
+            if (redacted)
+                return { ...base, kind: 'tool_result', payload };
+        }
+        else {
+            const view = historyFailureView(undefined, result, historyProgram);
+            if (view)
+                return { ...base, kind: 'tool_result', payload: { ...payload, view } };
+        }
+        if (result.content !== undefined)
+            payload.rawContent = result.content;
+        if (result.meta !== undefined)
+            payload.rawMeta = result.meta;
+        if (result.error?.reason !== undefined)
+            payload.reason = result.error.reason;
+        if (result.error?.name !== undefined)
+            payload.errorName = result.error.name;
+        if (result.error?.code !== undefined)
+            payload.errorCode = result.error.code;
+        return { ...base, kind: 'tool_result', payload };
     }
     /** Drop per-block assemblers that settled (their chunks are committed). */
     releaseAssemblers(payload) {

@@ -337,7 +337,12 @@ pub(crate) fn detail_sections(
             });
         }
     }
-    if let Some(raw) = facts.raw_result {
+    // A history tool's single text block is already the exact primary
+    // document. Do not append the same event as escaped JSON a second time.
+    if let Some(raw) = facts.raw_result
+        && !(super::session_history(view).is_some()
+            && view.and_then(|v| v.get("content")) == Some(raw))
+    {
         let mut rows = Vec::new();
         push_raw(&mut rows, &pretty(raw));
         if !rows.is_empty() {

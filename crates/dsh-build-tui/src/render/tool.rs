@@ -543,6 +543,20 @@ fn tool_body_lines_at(
         read: None,
         copy: None,
     };
+    if display == ToolDisplay::Collapsed
+        && let Some(history) = session_history(facts.view)
+    {
+        let mut lines = history_summary(history, inner, indent);
+        if target == ToolTarget::Minimal {
+            push_one_line(
+                &mut lines,
+                indent,
+                &fit(tr(k::TOOL_MINIMAL_COLLAPSED), inner),
+                aux_style(),
+            );
+        }
+        return (lines.into_iter().map(plain).collect(), CardBodyKind::None);
+    }
     if display != ToolDisplay::Expanded
         && let Some(lines) = todo_update_lines(
             facts.fallback_name,
@@ -579,6 +593,36 @@ fn tool_body_lines_at(
         kind
     };
     (body, kind)
+}
+
+pub(crate) fn session_history(view: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    view?
+        .get("sessionHistory")
+        .filter(|value| value.is_object())
+}
+
+/// Compact excerpts are display-only. Expansion and the reader use the
+/// original text blocks, including the host's visibility boundaries.
+pub(crate) fn history_summary(
+    history: &serde_json::Value,
+    width: usize,
+    indent: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(preview) = history["preview"].as_array() {
+        for line in preview.iter().filter_map(serde_json::Value::as_str) {
+            push_one_line(
+                &mut lines,
+                indent,
+                &fit(&single_line(line), width),
+                body_style(),
+            );
+        }
+    }
+    if let Some(notice) = history["notice"].as_str().filter(|text| !text.is_empty()) {
+        push_chrome(&mut lines, notice, width, indent, crate::theme::warning());
+    }
+    lines
 }
 
 /// Successful todo_write replaces the entire list with the items from this
@@ -664,6 +708,7 @@ pub(crate) fn card_is_search(view: Option<&serde_json::Value>) -> bool {
     view.and_then(|view| view.get("card"))
         .and_then(|value| value.as_str())
         == Some("search")
+        || session_history(view).is_some_and(|history| history["preview"].is_array())
 }
 
 /// The per-card preview budget. Terminal/read/search keep their established
@@ -887,6 +932,47 @@ mod tests {
         let preview = tool_card(&f, 80, ToolDisplay::Preview, ToolTarget::Fullscreen, None);
         let full = tool_card(&f, 80, ToolDisplay::Expanded, ToolTarget::Fullscreen, None);
         assert_eq!(preview.lines, full.lines);
+    }
+
+    #[test]
+    fn model_history_minimal_marks_partial_results_in_text_and_reprints_the_original() {
+        let raw =
+            "Session search results (1):\n\n1. Session session-abcd1234 — 重试\n   Snippet: 预算";
+        let title = "检索过往会话 · 命中 1 条";
+        let view = json!({
+            "card":"generic","kind":"other","title":title,
+            "sessionHistory":{
+                "preview":["2026-06-20 · abcd1234 · 重试","12:30:04.000Z · prompt · 预算"],
+                "notice":"索引未齐，可能有遗漏 · 已达上限，请缩小条件"
+            },
+            "content":[{"type":"text","text":raw}]
+        });
+        let f = facts(&view, title, raw);
+        for width in [32, 88] {
+            let compact = tool_card(&f, width, ToolDisplay::Collapsed, ToolTarget::Minimal, None);
+            let rendered = text(&compact.lines);
+            assert!(
+                compact.lines.iter().all(|line| line.width() <= width),
+                "{rendered}"
+            );
+            for token in [
+                "abcd1234",
+                "12:30:04.000Z",
+                "索引未齐",
+                "缩小条件",
+                "/expand",
+            ] {
+                assert!(rendered.contains(token), "{rendered}");
+            }
+        }
+        let full = tool_card(&f, 88, ToolDisplay::Expanded, ToolTarget::Minimal, None);
+        let rendered = text(&full.lines);
+        assert_eq!(
+            rendered.matches("session-abcd1234").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(rendered.contains("Snippet: 预算"), "{rendered}");
     }
 
     #[test]

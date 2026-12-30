@@ -13749,3 +13749,114 @@ fn free_tool_reader_preserves_source_glyphs_indentation_and_blank_line() {
         );
     }
 }
+
+#[test]
+fn model_history_search_keeps_coverage_visible_and_expands_every_returned_hit() {
+    let raw = (1..=22)
+        .map(|index| format!("matched-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut m = PresentationModel::new();
+    m.set_display_preset(Some("default"));
+    m.set_display_items(&preset_items("default"));
+    for id in 1..=2 {
+        let history = if id == 1 {
+            json!({"preview":[],"notice":"索引未齐，可能有遗漏"})
+        } else {
+            json!({"preview":["2026-06-20 · abcd1234 · 重试","prompt · 退避三次"],"notice":"已达上限，请缩小条件"})
+        };
+        let title = if id == 1 {
+            "检索过往会话 · 暂未命中"
+        } else {
+            "检索过往会话 · 命中 22 条"
+        };
+        let text = if id == 1 {
+            "No prior session matches found."
+        } else {
+            &raw
+        };
+        let content = json!([{"type":"text","text":text}]);
+        m.apply(&ev(2*id-1,kind::TOOL_CALL,json!({
+            "name":"session_search","callId":id.to_string(),
+            "view":{"card":"generic","kind":"search","title":"Search prior sessions","rawInput":"retry"}
+        })));
+        m.apply(&ev(2*id,kind::TOOL_RESULT,json!({
+            "name":"session_search","callId":id.to_string(),"isError":false,"rawContent":content,
+            "view":{"card":"generic","kind":"other","title":title,"sessionHistory":history,"content":content}
+        })));
+    }
+    m.jump_end();
+    for width in [36, 100] {
+        let text = render_text(&mut m, width, 48);
+        for expected in [
+            "暂未命中",
+            "索引未齐",
+            "命中 22 条",
+            "abcd1234",
+            "退避三次",
+            "请缩小条件",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("matched-"), "{text}");
+    }
+    m.set_selected_fold(false);
+    let text = render_text(&mut m, 72, 48);
+    assert_eq!(text.matches("matched-").count(), 22, "{text}");
+    m.open_viewer();
+    let reader = m.viewer.as_ref().unwrap().full_document_text().unwrap();
+    assert!(reader.contains(&raw), "{reader}");
+    assert_eq!(reader.matches("matched-").count(), 22, "{reader}");
+    assert!(!reader.contains("abcd1234"), "{reader}");
+}
+
+#[test]
+fn model_history_reader_shows_one_target_json_and_neutral_failure_even_in_debug() {
+    let raw = "Session abc — title\nTarget event seq 4:\n```json\n{\n  \"seq\": 4\n}\n```\n\nAfter:\n- seq 5 | summary";
+    for preset in ["default", "verbose", "debug"] {
+        for failed in [false, true] {
+            let mut m = PresentationModel::new();
+            m.set_display_preset(Some(preset));
+            m.set_display_items(&preset_items(preset));
+            m.apply(&ev(
+                1,
+                kind::TOOL_CALL,
+                json!({
+                    "name":"session_event_read","callId":"r",
+                    "view":{"card":"generic","kind":"read","title":"Read event 4"}
+                }),
+            ));
+            let content = json!([{"type":"text","text":if failed {"目标会话不可用"} else {raw}}]);
+            let result = if failed {
+                json!({"name":"session_event_read","callId":"r","error":true,"isError":true,
+                    "view":{"card":"generic","title":"session_event_read","content":content}})
+            } else {
+                json!({"name":"session_event_read","callId":"r","isError":false,"rawContent":content,
+                    "view":{"card":"generic","kind":"other","title":"读取一条记录 · 相邻记录仅显示摘要","content":content,"sessionHistory":{}}})
+            };
+            m.apply(&ev(2, kind::TOOL_RESULT, result));
+            m.jump_end();
+            let text = render_text(&mut m, 92, 32);
+            let expected = if failed {
+                "目标会话不可用"
+            } else {
+                "读取一条记录"
+            };
+            assert!(text.contains(expected), "{preset}: {text}");
+            assert_eq!(
+                text.matches("Target event seq").count(),
+                usize::from(!failed && preset == "debug"),
+                "{text}"
+            );
+            m.open_viewer();
+            let reader = m.viewer.as_ref().unwrap().full_document_text().unwrap();
+            if failed {
+                assert!(reader.contains("目标会话不可用"), "{reader}");
+                assert!(!reader.contains("seq 4"), "{reader}");
+            } else {
+                assert!(reader.contains(raw), "{reader}");
+                assert_eq!(reader.matches("Target event seq").count(), 1, "{reader}");
+            }
+        }
+    }
+}

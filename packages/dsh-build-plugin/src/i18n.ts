@@ -50,6 +50,20 @@ type Params = Record<string, string | number>;
 
 /** 键表：`[zh, en]`。与 Rust 表不同源（TS 只收自有的命令/反馈文案）。 */
 const STRINGS: Record<string, [string, string]> = {
+  'history.session_search': ['检索过往会话', 'Search prior sessions'],
+  'history.session_event_search': ['检索会话记录', 'Search session events'],
+  'history.before_step': ['本会话当前步骤之前', 'Current session before this step'],
+  'history.session_trace': ['追溯可见会话关系', 'Trace visible session lineage'],
+  'history.session_event_trace': ['追溯记录来源、替换与引用', 'Trace event sources, replacements and references'],
+  'history.session_event_read': ['读取一条记录', 'Read one event'],
+  'history.neighbors': ['相邻记录仅显示摘要', 'Neighbors are summaries'],
+  'history.matches': ['命中 {count} 条', '{count} returned'],
+  'history.partial_empty': ['暂未命中', 'No matches so far'],
+  'history.empty': ['当前范围未命中', 'No matches in scope'],
+  'history.partial': ['索引未齐，可能有遗漏', 'Partial index. Some matches may be missing.'],
+  'history.limit': ['已达上限，请缩小条件', 'Result cap reached. Narrow the query.'],
+  'history.unavailable': ['目标会话不可用', 'Target session unavailable'],
+  'history.search_failed': ['未能完成检索', 'Could not complete the search'],
   'presetStandardDescription': ['处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。', 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.'],
   'presetCordisDescription': ['用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。', 'Customize DSH through conversation. Let the agent write plugins that add features or UI, or combine tools and prompts to create your own mode.'],
   'presetMinimalDescription': ['Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。', 'The agent uses a terminal and image reading, with context compaction. Useful for testing and comparing its basic performance.'],

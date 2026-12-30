@@ -5,8 +5,8 @@
  * `ToolDefinition.presentCall/presentResult` → a stable `ToolCallView` /
  * `ToolResultView` presentation DTO → the renderer (Rust). When the presenter
  * is missing, throws, or the view cannot be JSON-serialized, the bridge falls
- * back to a GENERIC card (title = tool name, raw input / raw result text) —
- * never a hardcoded per-tool-name card, never an interrupted transcript.
+ * back to a generic card. History results keep their host text with a
+ * compact preview. Scope and index failures use a neutral display message.
  *
  * Grok Build is UX/visual reference only; no Grok Tool domain is constructed.
  *
@@ -17,11 +17,13 @@
  */
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
+import { historyFailureView, historyResultView, isModelHistoryTool } from './model-history.js';
 import type { JsonValue } from './types.js';
 
 /** The DSH tool-registry surface the bridge consumes (duck-typed seam). */
 export interface ToolRegistryLike {
   get(name: string, scope?: unknown): ToolDefinitionLike | undefined;
+  getRegistration?(name: string, scope?: unknown): ToolDefinitionLike | undefined;
 }
 
 /** The DSH ToolDefinition surface (presentCall/presentResult only). */
@@ -35,6 +37,7 @@ export interface ToolResultLike {
   content: unknown;
   isError: boolean;
   meta?: JsonValue;
+  error?: { name?: string; code?: string; reason?: string };
 }
 
 /** Extract visible text from a ContentBlock[] (text blocks; images noted). */
@@ -114,6 +117,11 @@ export class ToolPresenter {
     private readonly agent: Agent | undefined,
   ) {}
 
+  /** PTC dispatches name their own binding and carry their own arguments. */
+  forProgram(): ToolPresenter {
+    return new ToolPresenter({ get: (name, scope) => this.tools?.getRegistration?.(name, scope) }, this.agent);
+  }
+
   /** Remember the call identity and raw arguments for result-time pairing. */
   rememberCall(name: string, callId: string | undefined, argsRaw: string | undefined): void {
     if (callId === undefined) return;
@@ -179,9 +187,15 @@ export class ToolPresenter {
     callId: string | undefined,
     result: ToolResultLike,
   ): JsonValue {
+    return this.resultPresentation(name, callId, result).view;
+  }
+
+  resultPresentation(name: string, callId: string | undefined, result: ToolResultLike, historyProgram = false) {
     const call = callId !== undefined ? this.calls.get(callId) : undefined;
     const resolvedName = call?.name ?? name;
     const argsRaw = call?.argsRaw;
+    const failure = historyFailureView(call?.name ?? (name === 'tool' ? undefined : name), result, historyProgram);
+    if (failure) return { view: failure, redacted: true };
     // Keep the pairing record for `surfaceOp: replace` replays. A replacement
     // result may reuse the original callId after the first result settled, so
     // deleting here would silently fall back to the generic `tool` presenter.
@@ -198,6 +212,9 @@ export class ToolPresenter {
         view = null;
       }
     }
-    return view ?? genericResultView(resolvedName, argsRaw, result);
+    if (view === null && isModelHistoryTool(resolvedName)) {
+      view = historyResultView(resolvedName, result, this.agent?.session?.id) ?? null;
+    }
+    return { view: view ?? genericResultView(resolvedName, argsRaw, result), redacted: false };
   }
 }
