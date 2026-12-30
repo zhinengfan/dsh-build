@@ -292,6 +292,10 @@ impl TimelineModel {
             || self.apply_shell_family(ev, mutation)
             || self.apply_fallback_family(ev, mutation, render_minimal, durable);
         self.minimal_emission = None;
+        // A new or newly exposed card must not take Enter from the input menu.
+        if self.input_actions_open() && self.card_unparked() {
+            self.park_blocking_card();
+        }
         // rework FT02: ONE invariant for every selection modal/picker —
         // while an opaque overlay owns the screen the rail is not an
         // interactive surface, so a hover tick/preview must not survive the

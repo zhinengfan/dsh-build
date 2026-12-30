@@ -82,6 +82,52 @@ impl Chat {
 }
 
 #[test]
+fn enter_in_the_input_menu_never_answers_an_arriving_card() {
+    let control = |kind: &str, payload| {
+        PresentationEvent::new(u32::MAX, kind, payload)
+            .with_session_address("source")
+            .with_control(true)
+    };
+    let approval = control(
+        "approval_request",
+        json!({"instance":"owner","requestId":"a","revision":1,"toolName":"bash","callId":"c"}),
+    );
+    let question = control(
+        "question",
+        json!({"instance":"owner","requestId":"q","revision":1,"phase":"blocking",
+            "questions":[{"id":"size","question":"Size?","options":[{"label":"Small"}]}]}),
+    );
+    let settled = control(
+        "question_settled",
+        json!({"instance":"owner","requestId":"q","revision":1,"outcome":"interrupted"}),
+    );
+    for event in [&approval, &question, &settled] {
+        let kind = &event.kind;
+        let mut chat = Chat::new();
+        chat.key(KeyCode::Char('A'));
+        chat.ctrl('c');
+        chat.key(KeyCode::Char('C'));
+        if kind == "question_settled" {
+            // Settling a parked question exposes the approval underneath.
+            chat.model.apply(&approval);
+            chat.model.apply(&question);
+            chat.key(KeyCode::Esc);
+            assert!(chat.model.blocking_parked());
+        }
+        chat.ctrl('l');
+        chat.model.apply(event);
+        chat.key(KeyCode::Enter);
+        assert!(chat.outgoing().is_empty(), "{kind}");
+        assert_eq!(chat.editor.text(), "A", "{kind}");
+        assert!(chat.model.blocking_parked(), "{kind}");
+        chat.ctrl('s');
+        assert_eq!(chat.editor.text(), "C", "{kind}");
+        chat.key(KeyCode::Tab);
+        assert!(chat.model.card_keyboard(), "{kind}");
+    }
+}
+
+#[test]
 fn a_stashed_b_rejected_edit_on_its_row_and_retry_without_overwriting_c() {
     let mut chat = Chat::new();
     let id = chat.prepare("B");
