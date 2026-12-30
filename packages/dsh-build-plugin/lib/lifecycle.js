@@ -13,6 +13,7 @@ import { SNAPSHOT_PUSH_INTERVAL_MS, pushQueueSnapshot, queuePayload, startWorkSu
 import { buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, liveSessionsStatusOf, newSessionFromCommand, noteResumePickerActivity, planStartupSession, pushControlNew, recordSessionSeen, releaseResumeSnapshot, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
 import { recordSessionOpened } from './runtime/session-startup.js';
 import { observeViewportIdentity, refreshViewportCheckpoint } from './runtime/resume-viewport-runtime.js';
+import { diagnosticText } from './runtime/model-diagnostics.js';
 import { McpDiagnostics } from './runtime/mcp-diagnostics.js';
 import { readOrcaHooks } from './runtime/orca-hooks.js';
 import { readDoctorReport } from './runtime/doctor.js';
@@ -49,7 +50,7 @@ import { RuntimeSnapshotBuilder } from './runtime/snapshot.js';
 import { readPlanGoal } from './runtime/plan-goal.js';
 import { installConsoleCapture, releaseConsoleCapture } from './runtime/diagnostics.js';
 import { pushAgentPreset } from './runtime/agent-preset.js';
-import { disposeEntrySurfaces, dropLiveEntry, ensureLiveEntry, isWindowEntry } from './runtime/live-entry.js';
+import { disposeLiveEntry, ensureLiveEntry, isWindowEntry } from './runtime/live-entry.js';
 import { reconcileDispatches, reconcileSubmissions } from './runtime/submission-receipt.js';
 import { advanceSessionWatermark, currentLiveEntryOf, currentSessionIdOf, liveTableOf, sessionWatermark } from './runtime/state.js';
 export function captureChatSurfaceOwnership(state) {
@@ -178,6 +179,17 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     const entryBefore = liveTableOf(state).get(String(agent.session.id));
     const entry = ensureLiveEntry(state, handle);
     const entryCreated = entryBefore !== entry;
+    // A refused or failed direct start must not leave the just-created entry
+    // (its listeners, timers and streams) behind until plugin dispose. A
+    // pre-existing entry (rebind) is never touched here.
+    const unwindCreatedEntry = () => {
+        if (!entryCreated)
+            return;
+        const failures = disposeLiveEntry(state, entry, { clear: true });
+        if (failures.length > 0) {
+            logger.warn(`[dsh-build-tui] failed-entry cleanup: ${failures.join('; ')}`);
+        }
+    };
     const firstBind = entry.projector === null;
     const chatSessionId = entry.sessionId;
     const candidate = { sessionId: chatSessionId, instance: entry.instance, generation: state.transitionCoordinator.generation };
@@ -640,7 +652,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 }
                 catch (error) {
                     if (error instanceof LogoutTargetsUnreadableError) {
-                        logger.warn(`[dsh-build-tui] logout: target state unverifiable: ${error instanceof Error ? error.message : String(error)}`);
+                        logger.warn(`[dsh-build-tui] logout: target state unverifiable: ${diagnosticText(error instanceof Error ? error.message : String(error))}`);
                         return buildLogoutUnreadableEvent();
                     }
                     throw error;
@@ -773,8 +785,10 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     try {
         lineage = await resolveSessionLineage(ctx, agent.session.header.parentSession);
         checkpointObservedKey = await observeViewportIdentity(ctx, chatSessionId);
-        if (state.disposed || currentLiveEntryOf(state) !== entry)
+        if (state.disposed || currentLiveEntryOf(state) !== entry) {
+            unwindCreatedEntry();
             return false;
+        }
         // 投影出口盖本绑定会话址（projector 寿命 = 本绑定）。
         // 重放 = 整卷新折替换条目的 live 折卷状态（后台期间的旧
         // assembler 作废 —— 重放批覆盖全量，投影连续性由权威日志保证）。
@@ -1132,6 +1146,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
     // `chat_start` first, then the durable events — one drain).
     if (state.native === null) {
         logger.error('[dsh-build-tui] TUI not started (native binding unavailable) — plugin remains in degraded mode');
+        unwindCreatedEntry();
         return false;
     }
     // Both TUI-start branches deliver their branch-specific reset/replay or
@@ -1227,18 +1242,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         }
         return true;
     }
-    // A refused or failed direct start must not leave the just-created entry
-    // (its listeners, timers and streams) behind until plugin dispose. A
-    // pre-existing entry (rebind) is never touched here.
-    const unwindCreatedEntry = () => {
-        if (!entryCreated)
-            return;
-        const failures = disposeEntrySurfaces(entry, { clear: true });
-        if (failures.length > 0) {
-            logger.warn(`[dsh-build-tui] failed-entry cleanup: ${failures.join('; ')}`);
-        }
-        dropLiveEntry(state, entry);
-    };
     // check this replay's transport requirement BEFORE taking the console
     // or starting the TUI. An oversized replay cannot fit the bounded live ring;
     // on a binding without the dedicated history transport it can never be

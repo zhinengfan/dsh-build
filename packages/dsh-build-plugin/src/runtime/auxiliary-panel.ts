@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { saveProfileSettings } from '../actions/config.js';
 import { auxiliaryForm, previewAuxiliary, readAuxiliary, type AuxiliaryId, type AuxiliaryView, type Preference } from '../config/auxiliary-model.js';
-import { settingsFailure, type ProfileResult } from '../config/profile-settings.js';
+import { t } from '../i18n.js';
+import { settingsFailure, verifyProfileEdit, type ProfileResult } from '../config/profile-settings.js';
 import { RESYNC_CONTROL_SEQ, type JsonValue, type TuiAction } from '../types.js';
 import { ModelCatalog, waitForModelRead } from './model-catalog.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
@@ -147,10 +148,13 @@ class AuxiliaryPanel {
     const { id, draft } = review;
     const reviewed = this.view.rows.find(row => row.id === id)!.entry;
     if (!isDeepStrictEqual(fresh, this.view)) {
+      const catalogLost = fresh.unavailable && !this.view.unavailable;
       this.view = fresh;
       this.ready = true;
       const entry = fresh.rows.find(row => row.id === id)!.entry;
-      this.receipt(requestId, id, { status: entry.access === 'available' ? 'conflict' : entry.access, reason: entry.reason });
+      this.receipt(requestId, id, catalogLost
+        ? { status: 'unknown', reason: t('aux.catalog_unavailable') }
+        : { status: entry.access === 'available' ? 'conflict' : entry.access, reason: entry.reason });
       return;
     }
     this.writing = true;
@@ -176,7 +180,8 @@ class AuxiliaryPanel {
     if (result.status === 'saved' && !isDeepStrictEqual(visible, result.current)) {
       this.receipt(requestId, id, {
         status: visible.access === 'available' ? 'conflict' : visible.access,
-        reason: visible.reason, fields: result.fields,
+        reason: visible.reason, fields: result.fields, saved: result.saved,
+        effective: visible.profile === reviewed.profile && verifyProfileEdit(visible, draft).effective,
       });
     } else {
       this.receipt(requestId, id, result);

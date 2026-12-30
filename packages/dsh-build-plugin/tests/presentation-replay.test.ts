@@ -727,6 +727,13 @@ test('RC2 turn end facts survive TS live replay, N-API, serde and a Rust warm hi
   check('aborted', [start, step, { ...final, data: { ...final.data as object, interrupted: true } }], true, null);
   check('completed', [start, step, empty], false, 'no-assistant-text');
   check('completed', [start, step, final, retry], false, 'no-assistant-text');
+  const started = { ...retry, type: 'llm/retry-started' };
+  const replacement = { ...empty, seq: 4, surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 } };
+  for (const cleared of [started, replacement]) {
+    check('completed', [start, step, final, cleared], false, 'no-assistant-text');
+    check('completed', [start, step, final, cleared, { ...final, seq: 5 }], true, null);
+    check('completed', [start, step, final, { ...cleared, data: { ...cleared.data, step: 2 } }], true, null);
+  }
   check('completed', [start, step, final, { ...retry, data: { turn: 1, step: 2 } }], true, null);
   check('error', [start, step, { ...final, type: 'assistant/attempt' }], false, 'no-assistant-text');
   check('error', [step, final], null, 'incomplete-projection');

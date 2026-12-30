@@ -171,19 +171,19 @@ impl TeamWorkspace {
             return;
         };
         let next = panel.job_reader();
-        if self.job_reader.as_deref() == next.map(|(_, request)| request) {
+        if self.job_reader.as_deref() == next.map(|(_, _, request)| request) {
             return;
         }
-        let (id, request) = match next {
-            Some((id, request)) => (Some(id.to_owned()), request.to_owned()),
+        let (job, request) = match next {
+            Some((id, key, request)) => (Some((id, key)), request.to_owned()),
             None => (None, self.job_reader.take().expect("reader was open")),
         };
-        self.job_reader = id.as_ref().map(|_| request.clone());
+        self.job_reader = job.map(|_| request.clone());
         shared
             .sink
             .lock()
             .unwrap()
-            .push(panel.stamp(TuiAction::job_follow(id, request)));
+            .push(panel.stamp(TuiAction::job_follow(job, request)));
     }
 
     pub(crate) fn render_parts(

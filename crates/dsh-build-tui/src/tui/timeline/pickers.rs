@@ -574,6 +574,25 @@ mod tests {
     }
 
     #[test]
+    fn held_enter_cannot_submit_the_composer_after_resume_close_or_apply() {
+        use crate::tui::handle_resume_picker_key;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (id, expected) in [("current", "resume-close"), ("other", "resume-apply")] {
+            let mut model = TimelineModel::new();
+            model.apply(&control(json!({
+                "sessions": [{"sessionId": id}], "currentSessionId": "current", "revision": 1
+            })));
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let action = handle_resume_picker_key(&enter, &mut model).pop().unwrap();
+            assert_eq!(action.r#type, expected);
+            assert!(model.resume_picker().is_none());
+            assert!(model.sheet.runtime.transition_tail(&enter));
+            assert!(model.sheet.runtime.enter_quiet_hint());
+        }
+    }
+
+    #[test]
     fn a_held_enter_on_load_more_cannot_activate_a_session_when_the_button_disappears() {
         use crate::tui::handle_resume_picker_key;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

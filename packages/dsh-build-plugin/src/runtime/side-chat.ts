@@ -12,6 +12,7 @@ import { settingsWritePending } from '../config/settings-commit.js';
 import { clearUnclaimedQueue } from './queue-actions.js';
 import { inspectLeave } from './leave.js';
 import { stopInlineShells } from './inline-shell.js';
+import { diagnosticText } from './model-diagnostics.js';
 import { disposeChatBindings } from './live-entry.js';
 import { RESYNC_CONTROL_SEQ, SIDE_CLOSED_RECORD, type JsonValue, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
 import { attachForkWorkspace, createAgentFork, sideBoundary, type ForkTarget } from './session-fork.js';
@@ -202,8 +203,9 @@ export class SideChats {
         appendPluginRecord(parent.session, SIDE_CLOSED_RECORD, { child: handle.agent.id });
         await this.ctx.sessions.flush(parent.session);
         if (side.pane) {
-          disposeChatBindings(side.pane);
           side.pane.disposed = true;
+          const failures = disposeChatBindings(side.pane);
+          if (failures.length) this.logger.warn('[dsh-build-tui] closed side view cleanup: ' + diagnosticText(failures.join('; ')));
         }
         try {
           await handle.dispose();

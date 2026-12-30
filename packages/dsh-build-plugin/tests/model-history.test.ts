@@ -168,8 +168,9 @@ test('session_search excludes self, uses literal cwd and the smaller limit, no f
   assert.match(miss.view.title, /未命中/);
   assert.deepEqual(miss.view.sessionHistory?.preview, []);
   const invalid = await invoke('session_search', { query: 'apple', session_ids: [] });
-  assert.equal(invalid.errorCode, 'SESSION_QUERY_INVALID_FILTER');
-  assert.match(invalid.view.content[0].text, /session_ids must contain at least one/);
+  assert.equal(invalid.error, true);
+  assert.equal(invalid.view.content[0].text, '未能完成检索');
+  assert.doesNotMatch(JSON.stringify(invalid), /SESSION_QUERY_INVALID_FILTER|session_ids must|rawContent/);
   assert.equal(search.mock.callCount(), 2);
   assert.equal(events.mock.callCount(), 0);
   assert.equal(reads.mock.callCount(), 0);
@@ -301,7 +302,8 @@ test('PTC redacts both the binding failure and its matching wrapper, preserving 
   const wrapped = 'Error: code run failed (exception): ToolCallError: ' + reason + '\n    at bindingFailure (private)';
   const outer = (callId: string, text: string) => event(3, 'tool/result', {
     message: { toolCallId: callId, isError: true, content: [{ type: 'text', text }] },
-    error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
+    error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED', reason: 'private cause' },
+    meta: { output: 'private capture' },
   });
   for (const presenter of [undefined, new ToolPresenter(undefined, undefined)]) {
     const projector = new PresentationProjector();
@@ -318,8 +320,32 @@ test('PTC redacts both the binding failure and its matching wrapper, preserving 
       assert.match(JSON.stringify(row), /目标会话不可用/);
       assert.doesNotMatch(JSON.stringify(row), /outside|UNAUTHORIZED|private|rawMeta|errorCode/);
     }
-    assert.match(JSON.stringify(projector.project(outer('root', 'Error: independent failure'), presenter)), /independent failure/);
+    const unknown = projector.project(outer('root', 'Error: code run failed (exception): IOError: private'), presenter);
+    assert.match(JSON.stringify(unknown), /未能完成检索/);
+    assert.doesNotMatch(JSON.stringify(unknown), /private|rawContent|rawMeta|errorCode|errorName|reason/);
     assert.match(JSON.stringify(projector.project(outer('unrelated', wrapped), presenter)), /bindingFailure/);
+  }
+});
+
+test('unknown failures from all history tools suppress raw fields with and without a presenter', () => {
+  for (const tools of [undefined, new ToolPresenter(undefined, undefined)]) {
+    for (const name of MODEL_HISTORY_TOOLS) {
+      for (const code of ['SQLITE_CANTOPEN', undefined]) {
+        const rows = new PresentationProjector().fold([
+          event(1, 'tool/call', { name, callId: 'read', arguments: '{}' }),
+          event(2, 'tool/result', {
+            message: { toolCallId: 'read', isError: true, content: [
+              { type: 'text', text: 'Error: session search index is unavailable: private/index.sqlite' },
+            ] },
+            meta: { path: 'private' }, error: { name: 'FileError', code, reason: 'private cause' },
+          }),
+        ], tools);
+        const failure = rows[1]!.payload as unknown as Result;
+        assert.equal(failure.error, true);
+        assert.equal(failure.view.content[0].text, '未能完成检索');
+        assert.doesNotMatch(JSON.stringify(failure), /private|SQLITE|rawContent|rawMeta|reason|errorCode|errorName/);
+      }
+    }
   }
 });
 

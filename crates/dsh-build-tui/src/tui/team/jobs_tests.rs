@@ -100,7 +100,7 @@ impl Workspace {
         self.model.apply(&control(
             kind::JOB_DETAIL_OUTPUT,
             json!({
-                "sessionId":"parent", "generation":3, "jobId":"job_41f8",
+                "sessionId":"parent", "generation":3, "jobId":"job_41f8","rowKey":"parent/job_41f8",
                 "requestId":request, "earliest":4096, "fromTotal":from, "toTotal":next,
                 "chunks":chunks, "lossy":from == 0,
             }),
@@ -228,6 +228,7 @@ fn reader_is_window_scoped_and_repeated_bytes_do_not_merge_distinct_writes() {
     let start = ws.press(KeyCode::Enter);
     assert_eq!(start[0].r#type, "job-follow");
     assert_eq!(start[0].job_id.as_deref(), Some("job_41f8"));
+    assert_eq!(start[0].row_key.as_deref(), Some("parent/job_41f8"));
     assert_eq!(start[0].origin.as_ref().unwrap().instance, "entry-3");
     assert_eq!(start[0].generation, Some(3));
     let request = start[0].request_id.as_deref().unwrap();
@@ -241,11 +242,18 @@ fn reader_is_window_scoped_and_repeated_bytes_do_not_merge_distinct_writes() {
         ws.model.apply(&control(
             kind::JOB_DETAIL_OUTPUT,
             json!({
-                "sessionId":session, "generation":generation, "jobId":id, "requestId":req,
+                "sessionId":session, "generation":generation, "jobId":id, "rowKey":"parent/job_41f8", "requestId":req,
                 "fromTotal":0, "toTotal":5, "chunks":[{"at":0,"text":"stale"}],
             }),
         ));
     }
+    ws.model.apply(&control(
+        kind::JOB_DETAIL_OUTPUT,
+        json!({
+            "sessionId":"parent", "generation":3, "jobId":"job_41f8", "requestId":request,
+            "rowKey":"unowned/job_41f8", "fromTotal":0, "toTotal":5, "chunks":[{"at":0,"text":"wrong"}],
+        }),
+    ));
     assert!(ws.press(KeyCode::Char('y')).is_empty());
     ws.output(request, 0, 4102, json!([{"at":4096,"text":"甲乙"}]));
     for _ in 0..2 {
@@ -357,7 +365,7 @@ fn stop_failure_is_bound_to_the_selected_job_in_the_published_window() {
                 kind::WORK_SURFACE_ERROR,
                 json!({
                     "sessionId":"parent", "generation":generation, "operation":"kill", "jobId":id,
-                    "message":"permission changed",
+                    "rowKey":format!("parent/{id}"), "message":"permission changed",
                 }),
             ),
             &mut ws.model,
@@ -367,9 +375,53 @@ fn stop_failure_is_bound_to_the_selected_job_in_the_published_window() {
             visible
         );
     }
+    for key in [
+        KeyCode::PageDown,
+        KeyCode::Down,
+        KeyCode::Home,
+        KeyCode::End,
+    ] {
+        ws.press(key);
+        assert!(condensed(&ws.render(44)).contains("permissionchanged"));
+    }
     ws.press(KeyCode::Esc);
     ws.press(KeyCode::Down);
     assert!(!condensed(&ws.render(44)).contains("permissionchanged"));
+}
+
+#[test]
+fn same_id_job_readers_and_stop_errors_stay_on_the_selected_owner() {
+    let mut shared = job("same");
+    shared["owner"] = Value::Null;
+    shared["scope"] = json!("unowned");
+    shared["rowKey"] = json!("unowned/same");
+    let mut ws = Workspace::new(json!([job("same"), shared]));
+    let error = |key: &str| {
+        control(
+            kind::WORK_SURFACE_ERROR,
+            json!({
+                "sessionId":"parent", "generation":3, "operation":"kill", "jobId":"same",
+                "rowKey":key, "message":"stop refused",
+            }),
+        )
+    };
+    ws.team.apply(&error("unowned/same"), &mut ws.model);
+    assert!(!condensed(&ws.render(54)).contains("stoprefused"));
+    ws.team.apply(&error("parent/same"), &mut ws.model);
+    assert!(condensed(&ws.render(54)).contains("stoprefused"));
+    assert_eq!(ws.press(KeyCode::Char('x'))[0].r#type, "job-kill");
+    assert!(!condensed(&ws.render(54)).contains("stoprefused"));
+    ws.team.apply(&error("parent/same"), &mut ws.model);
+    ws.press(KeyCode::Down);
+    let open = ws.press(KeyCode::Enter);
+    assert_eq!(open[0].row_key.as_deref(), Some("unowned/same"));
+    for key in ["parent/same", "unowned/same"] {
+        ws.team.apply(&error(key), &mut ws.model);
+        assert!(!condensed(&ws.render(54)).contains("stoprefused"));
+    }
+    ws.press(KeyCode::Esc);
+    ws.press(KeyCode::Up);
+    assert!(!condensed(&ws.render(54)).contains("stoprefused"));
 }
 
 #[test]
@@ -425,7 +477,7 @@ fn an_evicted_prefix_is_released_even_when_the_total_is_unchanged() {
     ws.model.apply(&control(
         kind::JOB_DETAIL_OUTPUT,
         json!({
-            "sessionId":"parent", "generation":3, "jobId":"job_41f8", "requestId":request,
+            "sessionId":"parent", "generation":3, "jobId":"job_41f8","rowKey":"parent/job_41f8", "requestId":request,
             "fromTotal":4102, "toTotal":4102, "earliest":4099, "chunks":[],
         }),
     ));

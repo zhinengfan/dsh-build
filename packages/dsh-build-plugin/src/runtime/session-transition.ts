@@ -24,6 +24,13 @@ import { SessionCreationError } from './workspace.js';
 
 class SessionReleasing extends Error {}
 
+function releasingSession(state: RuntimeState, sessionId: string): boolean {
+  for (const handle of state.releases?.keys() ?? []) {
+    if (String(handle.agent.session.id) === String(sessionId)) return true;
+  }
+  return false;
+}
+
 /** 一次日志读取确定的分支截点与可选回合。 */
 export interface ForkAdmission {
   /** 所选回合的 `turn/end` 序号，复制时包含该事件。 */
@@ -272,6 +279,10 @@ export async function switchIntoSession(
         pushCommandResult(state, t('resume.already_current'), 'warning');
         return;
       }
+      if (releasingSession(state, targetSessionId)) {
+        pushCommandResult(state, t('resume.releasing', { id: targetSessionId }), 'error');
+        return;
+      }
       // Live collision fail-closed：live 但**不在活会话表内**的目标（外部
       // live，如他方注册会话）没有可重绑的句柄 → 仍拒（fail-closed，无
       // agents.resume 可走——live collision 会被宿主拒绝）。表内活目标放行，
@@ -467,12 +478,12 @@ export async function switchIntoSession(
           // the primary `outcome.error` and reports the recovery separately.
           throw new Error(`source observation cleanup failed: ${sourceCleanupFailures.join('; ')}`);
         }
+        if (targetSessionId !== undefined && releasingSession(state, targetSessionId)) {
+          throw new SessionReleasing(t('resume.releasing', { id: targetSessionId }));
+        }
         const existing =
           targetSessionId !== undefined ? liveTableOf(state).get(String(targetSessionId)) : undefined;
         if (existing !== undefined && existing.handle !== null) {
-          if (state.releases?.has(existing.handle)) {
-            throw new SessionReleasing(t('resume.releasing', { id: existing.sessionId }));
-          }
           // 合同 6a：切回活会话 = 重绑现有句柄（不调 createOrResumeAgent/
           // agents.resume —— live collision 会被宿主拒绝）。
           liveTargetEntry = existing;

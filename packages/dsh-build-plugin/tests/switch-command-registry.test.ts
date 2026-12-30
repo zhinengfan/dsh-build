@@ -23,7 +23,7 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { composeRuntimeCallbacks, switchIntoSession } from '../src/index.js';
 import { enterChat } from '../src/lifecycle.js';
-import { disposeChatBindings, unbindChatWindow } from '../src/runtime/live-entry.js';
+import { disposeChatBindings, disposeChatWindowForSwitch, unbindChatWindow } from '../src/runtime/live-entry.js';
 import type { RuntimeState } from '../src/index.js';
 import { liveTableOf } from '../src/runtime/state.js';
 import type { LiveSessionEntry } from '../src/runtime/state.js';
@@ -435,6 +435,58 @@ test('P1b 对照组：容忍重名的 registry 下同一切换提交（证明重
   assert.ok(h.resumeCalls.includes('session-b'), '冷目标走了 agents.resume');
 });
 
+
+test('a refused or superseded first bind unwinds only the entry it created', async () => {
+  for (const reason of ['degraded', 'superseded']) {
+    const h = makeHarness({ duplicateRefusing: true });
+    h.state.callbacks = composeRuntimeCallbacks(h.ctx, h.config, h.state, h.logger);
+    if (reason === 'degraded') h.state.native = null;
+    const handle = h.handleOf(h.agents.get('session-a')!);
+    const binding = enterChat(h.ctx, h.config, h.state, h.logger, handle, false);
+    const entry = windowOf(h.state)!;
+    assert.ok(entry.disposeSnapshotTimer);
+    if (reason === 'superseded') h.state.activeSessionId = 'session-b';
+    assert.equal(await binding, false);
+    assert.equal(liveTableOf(h.state).has('session-a'), false);
+    assert.equal(h.state.activeSessionId, reason === 'superseded' ? 'session-b' : null);
+    assert.equal(entry.disposeSnapshotTimer, null);
+    assert.equal(entry.disposeApproval, null);
+    assert.equal(entry.disposeQuestions, null);
+    assert.equal(entry.disposeListener, null);
+    assert.deepEqual(h.commandNames(), []);
+  }
+});
+
+test('view cleanup exceptions are returned after removing either kind of window', async () => {
+  for (const dispose of [disposeChatBindings, disposeChatWindowForSwitch]) {
+    const h = makeHarness({ duplicateRefusing: true });
+    await bindInitial(h);
+    h.state.resumeFrameRead = new AbortController();
+    h.state.resumeFrameRead.abort = () => { throw new Error('abort failed'); };
+    const failures = dispose(h.state);
+    assert.ok(failures.some(message => message.includes('resumeFrameRead.abort: abort failed')));
+    assert.equal(h.state.activeSessionId, null);
+    assert.equal(liveTableOf(h.state).size, 0);
+  }
+});
+
+test('a releasing session stays unavailable after leaving the live table, including during source flush', async () => {
+  for (const phase of ['registered', 'unregistered', 'during flush']) {
+    const h = makeHarness({ duplicateRefusing: true });
+    await bindInitial(h);
+    const target = h.handleOf(h.agents.get('session-b')!);
+    const release = () => { h.state.releases = new Map([[target, Promise.resolve()]]); };
+    if (phase === 'registered') h.state.sessions!.get = () => target.agent.session;
+    if (phase === 'during flush') h.state.sessions!.flush = async () => { release(); return true; };
+    else release();
+    assert.equal(await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-b'), undefined);
+    assert.deepEqual(h.resumeCalls, []);
+    assert.equal(h.state.activeSessionId, 'session-a');
+    assert.equal(h.state.inputStopped, false);
+    assert.ok(h.pushed.some(e => e.kind === 'command_result'
+      && (e.payload as { text?: string }).text === t('resume.releasing', { id: 'session-b' })), phase);
+  }
+});
 
 for (const stopSource of [false, true]) test('a stop during source flush prevents live rebind, including rollback: ' + stopSource, async () => {
   const h = makeHarness({ duplicateRefusing: true });

@@ -525,8 +525,13 @@ pub fn handle_resume_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Ve
     };
     finish_resume_input(model);
     if let Some(action) = confirmed {
-        // A held Enter can outlive the button when the last batch arrives.
-        if key.code == KeyCode::Enter && action.r#type == "resume-search" {
+        // A held Enter can outlive both the load-more button and the picker.
+        if key.code == KeyCode::Enter
+            && matches!(
+                action.r#type.as_str(),
+                "resume-search" | "resume-apply" | "resume-close"
+            )
+        {
             model.sheet.runtime.guard_transition(key.code);
         }
         actions.push(action);

@@ -20,7 +20,8 @@ export function historyFailureView(name, result, historyProgram = false) {
     let message;
     if (isModelHistoryTool(name)) {
         message = historyFailureMessage(result.error?.code)
-            ?? historyFailureMessage(resultText(result.content)?.replace(/^Error: /, ''));
+            ?? historyFailureMessage(resultText(result.content)?.replace(/^Error: /, ''))
+            ?? t('history.search_failed');
     }
     else if (historyProgram && result.error?.code === 'CODE_RUN_FAILED') {
         // An unhandled PTC binding rejection also appears in the outer result,
@@ -30,6 +31,7 @@ export function historyFailureView(name, result, historyProgram = false) {
             const reason = /^Error: code run failed \(exception\): ToolCallError: ([^\r\n]+)/.exec(first.text)?.[1];
             message = historyFailureMessage(reason);
         }
+        message ??= t('history.search_failed');
     }
     else if (name === undefined) {
         // A detached result can identify the history service by code alone.

@@ -145,7 +145,7 @@ fn root_line(root: &str, width: usize) -> Line<'static> {
     )
 }
 
-fn notices(panel: &WorkspacePanel, width: usize) -> Vec<Line<'static>> {
+fn notices(panel: &WorkspacePanel, width: usize, max_rows: usize) -> Vec<Line<'static>> {
     let amber = theme::page_warning();
     let mut tail = Vec::new();
     let room = width.saturating_sub(2);
@@ -167,15 +167,26 @@ fn notices(panel: &WorkspacePanel, width: usize) -> Vec<Line<'static>> {
             process = access.into();
         }
         tail.push(callout(&process, width, amber));
+        let other = 1 + usize::from(panel.actual.terminals_unknown);
+        if tail.len() + other > max_rows || display_width(access) > room {
+            tail.clear();
+            tail.push(callout(tr(k::WS_PROCESS_COMPACT), width, amber));
+        }
     }
     if panel.actual.terminals_unknown {
         tail.push(callout(tr(k::WS_TERMINALS_UNKNOWN), width, amber));
     }
+    let policy = fitted_hint(room as u16, k::WS_POLICY, k::WS_POLICY_SHORT);
     tail.push(callout(
-        fitted_hint(room as u16, k::WS_POLICY, k::WS_POLICY_SHORT),
+        if display_width(policy) <= room {
+            policy
+        } else {
+            tr(k::WS_POLICY_COMPACT)
+        },
         width,
         amber,
     ));
+    tail.truncate(max_rows);
     tail
 }
 
@@ -254,10 +265,17 @@ fn overview(
             .as_deref()
             .and_then(status_key)
     });
-    if !root.is_empty() && height > lines.len() + 1 + usize::from(notice.is_some()) {
+    // The directory list scrolls independently. Reserve a row for the
+    // selection and budget the warnings before optional header lines.
+    let room = height.saturating_sub(lines.len() + 1 + usize::from(notice.is_some()));
+    let mut tail = notices(panel, width, room);
+    let root = if !root.is_empty() && room > tail.len() {
         lines.push(root_line(root, width));
-    }
-    if height >= 6 {
+        root
+    } else {
+        ""
+    };
+    if height >= 6 && room > tail.len() + usize::from(!root.is_empty()) {
         lines.push(rule(width));
     }
     if let Some(key) = notice {
@@ -268,11 +286,11 @@ fn overview(
         };
         lines.push(callout(tr(key), width, style));
     }
-    let mut tail = notices(panel, width);
-    if panel
-        .draft
-        .iter()
-        .any(|d| d.state == DirectoryState::Unavailable)
+    if height > lines.len() + 1 + tail.len()
+        && panel
+            .draft
+            .iter()
+            .any(|d| d.state == DirectoryState::Unavailable)
         && display_width(tr(k::WS_MISSING_HINT)) <= width
     {
         tail.push(Line::styled(tr(k::WS_MISSING_HINT), theme::panel_caption()));
@@ -554,7 +572,7 @@ fn preview(panel: &WorkspacePanel, width: usize) -> (Vec<Line<'static>>, Vec<Lin
             lines.push(callout(&line.to_string(), width, theme::page_warning()));
         }
     }
-    lines.extend(notices(panel, width));
+    lines.extend(notices(panel, width, usize::MAX));
     for session in affected {
         lines.extend(wrap_line(
             &Line::styled(single_line(session), theme::panel_caption()),

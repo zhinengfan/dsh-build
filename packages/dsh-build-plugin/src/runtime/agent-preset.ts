@@ -3,6 +3,7 @@ import type { Agent, AgentSetup } from '@deepseek-ai/dsh-agent';
 import { isBuiltInPreset, presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/display';
 import { t } from '../i18n.js';
 import { pushCommandResult } from '../lifecycle.js';
+import { diagnosticText } from './model-diagnostics.js';
 import { liveBlank } from './resume-summary.js';
 import { inspectLeave } from './leave.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
@@ -102,11 +103,11 @@ export async function pushAgentPreset(
         name: presetDisplayText(row, t).name,
         description: presetDisplayText(row, t).description ?? '',
         ...(isBuiltInPreset(row) ? { summary: t(`preset.summary.${row.id}`) } : {}),
-        ...(row.broken === undefined ? {} : { error: row.broken }),
+        ...(row.broken === undefined ? {} : { error: diagnosticText(row.broken) }),
       })),
     });
   } catch (error) {
-    if (live()) unavailable(t('preset.list_failed', { error: String(error) }));
+    if (live()) unavailable(t('preset.list_failed', { error: diagnosticText(String(error)) }));
   }
 }
 
@@ -141,7 +142,7 @@ export function bindDefaultPresetSave(ctx: Context, state: RuntimeState) {
     const row = (await presets.list()).find(row => row.id === id);
     if (timedOut() || !live()) throw new Error(t('preset.settings_missing'));
     if (!row) throw new Error(t('preset.missing', { id }));
-    if (row.broken !== undefined) throw new Error(row.broken);
+    if (row.broken !== undefined) throw new Error(diagnosticText(row.broken));
     await persistDefaultPreset(settings, presets, id, baseline);
     if (live()) {
       publish(state, 'agent_preset_default', { id, explicit: id, name: presetDisplayText(row, t).name, canOpen: true });
@@ -185,7 +186,7 @@ export function applyAgentPreset(
     if (!live()) return;
     const row = rows.find(candidate => candidate.id === action.preset);
     if (row === undefined) throw new Error(t('preset.missing', { id: action.preset }));
-    if (row.broken !== undefined) throw new Error(row.broken);
+    if (row.broken !== undefined) throw new Error(diagnosticText(row.broken));
     const name = presetDisplayText(row, t).name;
     if (action.scope !== 'default') {
       if (started(ctx, agent)) throw new Error(t('preset.started'));
@@ -205,7 +206,7 @@ export function applyAgentPreset(
     if (live()) defaultResult(feedback, true);
   }, error => {
     if (!live()) return;
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = diagnosticText(error instanceof Error ? error.message : String(error));
     defaultResult(feedback.length > 0
       ? t('preset.save_failed_after_switch', { feedback, reason })
       : t(action.scope === 'default' ? 'preset.save_failed' : 'preset.switch_failed', { reason }), false);

@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { sensitiveDiagnostic } from './model-diagnostics.js';
 import { sanitizedGitEnv } from './repo-identity.js';
 export const maxDiffBytes = 2 * 1024 * 1024;
 const exec = promisify(execFile);
@@ -67,6 +68,6 @@ export function previewIssue(file) {
         return 'restricted';
 }
 export function isSensitivePreviewLine(line) {
-    return /-----BEGIN .*PRIVATE KEY-----|(?:password|secret|token|api[_-]?key)["']?\s*[:=]|authorization\s*:\s*(?:bearer|basic)|\b(?:sk-|github_pat_|gh[pousr]_|xox[baprs]-)[\w-]{8,}/iu.test(line);
+    return sensitiveDiagnostic.test(line);
 }
 //# sourceMappingURL=change-safety.js.map

@@ -1163,6 +1163,7 @@ type PaneAction = ({
     type: 'job-follow';
     requestId: string;
     jobId?: string;
+    rowKey?: string;
 } & DisplayWindow) | ({
     type: 'subagent-interrupt';
     childSessionId: string;

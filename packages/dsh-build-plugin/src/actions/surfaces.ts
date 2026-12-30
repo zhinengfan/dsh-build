@@ -68,7 +68,7 @@ export function handleWorkSurfaceAction(ctx: Context, state: RuntimeState, logge
       if (state.inputStopped || !entry || !acceptsNativeAction(state, action)
         || action.sessionId !== entry.sessionId || action.generation !== state.transitionCoordinator.generation) return true;
       if (action.type === 'job-kill') entry.workSurfaces?.kill(action.jobId);
-      else entry.workSurfaces?.follow(action.jobId, action.requestId);
+      else entry.workSurfaces?.follow(action.jobId, action.requestId, action.rowKey);
       return true;
     }
     case 'subagent-transcript-open': {

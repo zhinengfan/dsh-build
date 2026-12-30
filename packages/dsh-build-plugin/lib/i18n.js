@@ -94,6 +94,7 @@ const STRINGS = {
     'model.settings': ['主模型与推理档位', 'Model and reasoning effort'],
     'aux.settings': ['辅助任务与模型', 'Auxiliary tasks and models'],
     'aux.unavailable': ['配置档未提供辅助模型服务', 'Auxiliary models unavailable in this profile'],
+    'aux.catalog_unavailable': ['无法读取模型目录，请按 r 重读。', 'Cannot read the model catalog. Press r to refresh.'],
     'aux.tasks_unknown': ['无法核实已注册任务，请重读。', 'Cannot verify registered tasks. Refresh to check.'],
     'aux.effort_invalid': ['模型不支持该推理档，请重选。', 'Unsupported reasoning effort. Choose another level.'],
     'aux.removed': ['模型已移出目录，请重新选择。', 'This model left the catalog. Choose again.'],

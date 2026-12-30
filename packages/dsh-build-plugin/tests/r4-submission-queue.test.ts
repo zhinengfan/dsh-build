@@ -808,6 +808,38 @@ test('send-now never duplicates a message the host accepted before throwing', ()
   assert.deepEqual(spliced, [], 'a pending identity is never re-inserted');
 });
 
+test('switching views during removal restores the captured Inbox unless the driver is releasing', () => {
+  for (const changed of ['frozen', 'hidden', 'releasing']) {
+    const original = message('a', 'unsent');
+    const nextTurn = [original];
+    const agent = {
+      status: 'running', ctx: quietCtx, session: { seq: 11, snapshotEvents: () => [] },
+      inbox: {
+        nextTurn, nextStep: [],
+        remove() {
+          nextTurn.pop();
+          if (changed === 'frozen') state.inputStopped = true;
+          if (changed === 'hidden') state.activeSessionId = null;
+          if (changed === 'releasing') state.releases = new Map([[entry.handle, Promise.resolve()]]);
+          return true;
+        },
+        splice(target: string, index: number, count: number, rows: typeof nextTurn) {
+          assert.equal(target, 'next-turn');
+          nextTurn.splice(index, count, ...rows);
+        },
+      },
+      steer() { assert.fail('no steer after loss of delivery'); },
+    } as unknown as Agent;
+    const { state } = stateWith(agent);
+    const entry = windowOf(state)!;
+    const result = sendNowQueueItem(state, 'a');
+    const released = changed === 'releasing';
+    assert.partialDeepStrictEqual(result, { status: 'failed', outcome: released ? 'lost' : 'restored' });
+    assert.deepEqual(nextTurn, released ? [] : [original]);
+    assert.deepEqual(entry.queueProjection.uncertainIds(agent), released ? ['a'] : []);
+  }
+});
+
 test('a switch during removal retains the original and the removal boundary without claiming a steer', () => {
   const original = message('queue-switch', 'original');
   const nextTurn = [original];

@@ -1296,6 +1296,14 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                         finish_routed_paste(shared, &textarea, model);
                     }
                 }
+                Event::FocusLost => {
+                    if let TuiMode::Chat(model) = &mut mode {
+                        model.sheet.runtime.transition_key = None;
+                        if let Some((member, _, _)) = team.render_parts() {
+                            member.sheet.runtime.transition_key = None;
+                        }
+                    }
+                }
                 Event::Resize(cols, rows) => {
                     if let TuiMode::Chat(model) = &mut mode {
                         if let Some(q) = model.questions.last_mut() {

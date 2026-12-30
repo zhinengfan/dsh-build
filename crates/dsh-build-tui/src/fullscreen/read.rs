@@ -236,6 +236,62 @@ impl Row {
     }
 }
 
+#[test]
+fn narrow_error_rows_never_copy_badge_or_icon_bytes() {
+    use crate::dto::PresentationEvent;
+    use serde_json::json;
+
+    let reason =
+        json!({"kind":"error","error":{"code":"IMAGE_OFFLOAD_REQUIRED","offloadImages":42}});
+    let block = failure_block(&reason).unwrap();
+    let mono = crate::theme::color_support() == crate::theme::ColorSupport::Mono;
+    for width in 5..=16 {
+        let mut model = PresentationModel::new();
+        model.apply(&PresentationEvent::new(1, "turn", json!({"turn":1})));
+        model.apply(&PresentationEvent::new(
+            2,
+            "turn",
+            json!({"turn":1, "reason":reason}),
+        ));
+        model.viewport(width, 120);
+        let node = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == FullscreenNodeKind::Error)
+            .unwrap();
+        let cache = model
+            .cache
+            .iter()
+            .find(|(key, _)| key.0 == node.id)
+            .unwrap()
+            .1;
+        let mut painted = String::new();
+        let mut selected = String::new();
+        for (line, row) in cache.lines.iter().zip(&cache.read.rows) {
+            if let Some(row) = row.as_ref().filter(|r| r.line == 1) {
+                let text = line.to_string();
+                painted.push_str(&text);
+                selected.push_str(&text[row.bytes.clone()]);
+            }
+        }
+        let badge = if mono { "[ERROR] " } else { "" };
+        assert_eq!(
+            painted,
+            format!("{badge}{}", block.title()),
+            "width {width}"
+        );
+        assert_eq!(
+            selected,
+            if mono {
+                block.head.clone()
+            } else {
+                block.title()
+            },
+            "width {width}"
+        );
+    }
+}
+
 impl ReadRows {
     pub(super) fn title(&self) -> Option<Row> {
         self.rows.first().cloned().flatten()
@@ -279,9 +335,15 @@ impl ReadRows {
         }
     }
 
-    pub(super) fn skip_prefix(&mut self, index: usize, len: usize) {
-        if let Some(Some(row)) = self.rows.get_mut(index) {
-            row.bytes.start = len.min(row.bytes.end);
+    pub(super) fn skip_prefix(&mut self, mut remaining: usize) {
+        for row in self.rows.iter_mut().flatten() {
+            let skip = remaining.min(row.bytes.len());
+            row.bytes.start += skip;
+            row.byte += skip;
+            remaining -= skip;
+            if remaining == 0 {
+                break;
+            }
         }
     }
 

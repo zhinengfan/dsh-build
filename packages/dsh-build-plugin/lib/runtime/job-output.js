@@ -187,7 +187,7 @@ export class JobOutput {
         const { job, requestId, next: from } = reader;
         if (this.reader !== reader || !this.current(reader.key))
             return;
-        const identity = { sessionId: this.caller, generation: this.generation, jobId: job.id, requestId };
+        const identity = { sessionId: this.caller, generation: this.generation, jobId: job.id, rowKey: reader.key, requestId };
         try {
             const fresh = this.registry.get(job.id, this.caller);
             if (fresh.attached || fresh.id !== job.id || fresh.owner !== job.owner || fresh.startedAt !== job.startedAt) {

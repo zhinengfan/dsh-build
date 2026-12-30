@@ -620,10 +620,6 @@ export class WorkSurfaceBridge {
     return !this.disposed && this.options.live();
   }
 
-  private visibleJob(id: string): JobView | undefined {
-    return this.jobs.get(jobKey(this.caller(), id)) ?? this.jobs.get(jobKey(undefined, id));
-  }
-
   /** The status lane consumes the same caller-owned rows as the panel. */
   ownedJobs(): JobView[] {
     return [...this.jobs.values()].filter(job => job.owner === this.caller());
@@ -709,11 +705,11 @@ export class WorkSurfaceBridge {
     return [...current, ...records, ...unowned, ...copied];
   }
 
-  follow(jobId: string | undefined, requestId: string): void {
+  follow(jobId: string | undefined, requestId: string, rowKey?: string): void {
     if (!requestId || !this.isLive()) return;
-    if (jobId === undefined) return this.output?.close(requestId);
-    const job = this.visibleJob(jobId);
-    if (job) this.output?.follow(job, requestId);
+    if (jobId === undefined && rowKey === undefined) return this.output?.close(requestId);
+    const job = rowKey ? this.jobs.get(rowKey) : undefined;
+    if (job && job.id === jobId) this.output?.follow(job, requestId);
   }
 
   kill(jobId: string): void {
@@ -1157,7 +1153,8 @@ export class WorkSurfaceBridge {
     this.options.push({
       seq: RESYNC_CONTROL_SEQ,
       kind: 'work_surface_error',
-      payload: { sessionId: this.options.sessionId, generation: this.options.generation, operation, message, ...(jobId && { jobId }) },
+      payload: { sessionId: this.options.sessionId, generation: this.options.generation, operation, message,
+        ...(jobId && { jobId, rowKey: jobKey(this.caller(), jobId) }) },
       control: true,
     });
   }

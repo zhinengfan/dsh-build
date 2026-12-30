@@ -74,7 +74,6 @@ impl Chat {
         for width in [80, 44] {
             let frame = render(&mut self.model, width, 24);
             let text = frame.frame_text();
-            println!("--- {name} {width}x24 ---\n{text}");
             for needle in needs {
                 assert!(text.contains(needle), "{name} missing {needle}: {text}");
             }
@@ -665,7 +664,6 @@ fn progress_tools_and_final_reply_keep_their_real_order_in_both_modes() {
             } else {
                 render(&mut chat.model, 44, 24).frame_text()
             };
-            println!("--- {mode} with progress={with_progress} ---\n{text}");
 
             let end = text.find("范围已核对").unwrap_or_else(|| panic!("{text}"));
             assert!(!text.contains('%'), "{text}");

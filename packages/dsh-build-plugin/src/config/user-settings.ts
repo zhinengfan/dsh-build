@@ -1,3 +1,4 @@
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import type { ThemeSetting } from "./theme.js";
 /**
  * dsh-build — DSH 0.1.7-rc.2 settings seam adapter.
@@ -389,7 +390,7 @@ export class UserSettingsLayer {
       }
       return Object.fromEntries(entries);
     } catch (error) {
-      this.logger?.warn(`[dsh-build-tui] sessionList read failed: ${String(error)}`);
+      this.logger?.warn(`[dsh-build-tui] sessionList read failed: ${diagnosticText(String(error))}`);
       return undefined;
     }
   }
@@ -456,7 +457,7 @@ export class UserSettingsLayer {
           return remove;
         } catch (error) {
           if (attempt === 0 && (error as { code?: unknown } | null)?.code === 'SETTINGS_CONFLICT') continue;
-          this.logger?.warn(`[dsh-build-tui] sessionList prune failed: ${String(error)}`);
+          this.logger?.warn(`[dsh-build-tui] sessionList prune failed: ${diagnosticText(String(error))}`);
           return [];
         }
       }
@@ -486,7 +487,7 @@ export class UserSettingsLayer {
           return true;
         } catch (error) {
           if (attempt === 0 && (error as { code?: unknown } | null)?.code === 'SETTINGS_CONFLICT') continue;
-          this.logger?.warn(`[dsh-build-tui] sessionList ${fields[0]?.field} write failed: ${String(error)}`);
+          this.logger?.warn(`[dsh-build-tui] sessionList ${fields[0]?.field} write failed: ${diagnosticText(String(error))}`);
           return false;
         }
       }
@@ -530,7 +531,7 @@ export function suppressHostAutoSettingsPage(ctx: Context, logger: Logger): () =
   } catch (error) {
     logger.warn(
       `[dsh-build-tui] settings.configure({ auto: false }) failed — host auto page stays (non-blocking): ${
-        error instanceof Error ? error.message : String(error)
+        diagnosticText(error instanceof Error ? error.message : String(error))
       }`,
     );
     return () => {};

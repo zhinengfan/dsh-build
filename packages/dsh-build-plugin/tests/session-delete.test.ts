@@ -185,6 +185,24 @@ for (const [label, error, status, pattern] of [
   });
 }
 
+test('deletion hides failure details and strips terminal controls from displayed IDs', async t => {
+  const h = await fixture(t);
+  h.registry.result = async () => {
+    throw Object.assign(new Error('partial'), {
+      cause: new Error('private cause\nAuthorization: Digest <sample>'),
+      remainingSessionIds: ['related\x1b[31m-id\u202e'],
+    });
+  };
+  await h.action('prepare');
+  await h.action('confirm');
+  const { status, message } = h.response();
+  assert.equal(status, 'partial');
+  assert.match(message, /已隐藏/);
+  assert.match(message, /related-id/);
+  assert.doesNotMatch(message, /private cause|sample|\x1b|\u202e/);
+  assert.deepEqual(h.calls, [[root]]);
+});
+
 test('stop alone retains the list. Only exact deletion notifications remove rows', async t => {
   const h = await fixture(t);
   await h.ctx.parallel('workspace/session-stop', { sessionIds: [root, related] });

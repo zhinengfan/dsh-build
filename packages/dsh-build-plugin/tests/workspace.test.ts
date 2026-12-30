@@ -388,6 +388,17 @@ test('a missing workspace choice consumes its read scope without replacing the o
   assert.equal(frames.length, 3);
 });
 
+test('close targets the same snapshot even when Esc cancels an unsent scope change', async t => {
+  const { ctx, state, frames, dispatch } = await fixture(t);
+  await openWorkspace(ctx, state);
+  await dispatch('close', 1, { scopeRevision: 1 }, { snapshotId: frames[0]!.snapshotId + 1 });
+  await dispatch('read', 2);
+  assert.equal(frames.length, 2);
+  await dispatch('close', 4, { scopeRevision: 1 });
+  await dispatch('read', 5);
+  assert.equal(frames.length, 2);
+});
+
 test('late responses cannot replace a newer panel, restore a closed row or write after release', async t => {
   const { ctx, state, frames, dispatch, twin, main, other, writes } = await fixture(t);
   await Promise.all([openWorkspace(ctx, state), openWorkspace(ctx, state)]);

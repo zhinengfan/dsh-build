@@ -79,7 +79,7 @@ export function handleWorkSurfaceAction(ctx, state, logger, action) {
             if (action.type === 'job-kill')
                 entry.workSurfaces?.kill(action.jobId);
             else
-                entry.workSurfaces?.follow(action.jobId, action.requestId);
+                entry.workSurfaces?.follow(action.jobId, action.requestId, action.rowKey);
             return true;
         }
         case 'subagent-transcript-open': {

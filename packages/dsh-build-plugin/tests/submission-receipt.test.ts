@@ -296,7 +296,7 @@ test('a hidden window bounds unacknowledged terminal events and publishes each e
   const submit = (i: number, attempt = 1) => {
     const submissionId = `cmd-${process.pid}-${i}`;
     const receipt = claimSubmission(h.state, { ...action, submissionId, attempt });
-    receipt?.({ seq: 0, control: true, kind: 'submission-receipt', payload: { submissionId, accepted: true } });
+    receipt?.({ seq: 0, control: true, kind: 'submission-receipt', payload: { submissionId, acceptance: 'accepted' } });
     return !!receipt;
   };
   entry.rebindActive = true;

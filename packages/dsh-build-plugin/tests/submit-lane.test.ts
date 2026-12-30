@@ -39,17 +39,16 @@ const REF_B: AdmittedImageRefLike = {
   height: 2,
 };
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 test('lane serializes tasks in enqueue order even when the first is slow', async () => {
   const lane = new SubmitLane();
   const events: string[] = [];
+  const started = gateForTest();
+  const release = gateForTest();
   lane.enqueue(
     () => true,
     async () => {
-      await sleep(20);
+      started.resolve();
+      await release.promise;
       events.push('slow');
     },
     () => assert.fail('no error expected'),
@@ -59,17 +58,22 @@ test('lane serializes tasks in enqueue order even when the first is slow', async
     () => { events.push("fast"); },
     () => assert.fail('no error expected'),
   );
-  await sleep(80);
+  await started.promise;
+  release.resolve();
+  await lane.whenIdle();
   assert.deepEqual(events, ['slow', 'fast'], 'the later task waits for the first');
 });
 
 test('lane waits for an async task before releasing the slot', async () => {
   const lane = new SubmitLane();
   const events: string[] = [];
+  const started = gateForTest();
+  const release = gateForTest();
   lane.enqueue(
     () => true,
     async () => {
-      await sleep(20);
+      started.resolve();
+      await release.promise;
       events.push('admitted');
     },
     () => assert.fail('no error expected'),
@@ -79,9 +83,10 @@ test('lane waits for an async task before releasing the slot', async () => {
     () => { events.push("next"); },
     () => assert.fail('no error expected'),
   );
-  await sleep(5);
+  await started.promise;
   assert.deepEqual(events, [], 'the slot is held while the async task runs');
-  await sleep(40);
+  release.resolve();
+  await lane.whenIdle();
   assert.deepEqual(events, ['admitted', 'next']);
 });
 
@@ -95,7 +100,7 @@ test('a task whose session is no longer live is dropped, not fired', async () =>
     () => assert.fail('no error expected'),
   );
   live = false;
-  await sleep(10);
+  await lane.whenIdle();
   assert.deepEqual(fired, [], 'stale tasks never touch the agent');
 });
 
@@ -115,7 +120,7 @@ test('a throwing task is reported and never wedges the lane', async () => {
     () => { fired.push("after"); },
     () => assert.fail('no error expected'),
   );
-  await sleep(10);
+  await lane.whenIdle();
   assert.equal(errors.length, 1, 'the failure is reported');
   assert.deepEqual(fired, ['after'], 'the lane keeps going');
 });
@@ -180,12 +185,15 @@ function loggerStub(): Logger {
   return stub as unknown as Logger;
 }
 
-function slowStore(delayMs: number): AttachmentStoreLike & {
-  saveImages: (inputs: readonly unknown[]) => Promise<readonly AdmittedImageRefLike[]>;
-} {
+function slowStore() {
+  const started = gateForTest();
+  const release = gateForTest();
   return {
+    started: started.promise,
+    release: release.resolve,
     saveImages: async () => {
-      await sleep(delayMs);
+      started.resolve();
+      await release.promise;
       return [REF_A];
     },
   };
@@ -200,9 +208,10 @@ test('a slow image admission is never overtaken by a later text submit', async (
   const followups: unknown[] = [];
   const agent = { followup: (message: unknown) => followups.push(message) };
   const state = stateWithAgent(agent);
+  const store = slowStore();
   const ctx = {
     get: (key: string): unknown =>
-      key === 'attachments' ? slowStore(30) : key === 'llm' ? llmStub : undefined,
+      key === 'attachments' ? store : key === 'llm' ? llmStub : undefined,
   } as unknown as Context;
 
   const config = {} as Parameters<typeof handleAction>[1];
@@ -218,7 +227,10 @@ test('a slow image admission is never overtaken by a later text submit', async (
     type: 'submit',
     text: '第二个问题',
   });
-  await sleep(120);
+  await store.started;
+  assert.equal(followups.length, 0);
+  store.release();
+  await windowOf(state)!.submitLane.whenIdle();
 
   assert.equal(followups.length, 2, `both messages submitted: ${followups.length}`);
   const first = followups[0] as { content: unknown[] };
@@ -235,14 +247,12 @@ test('image submits keep chip order across admission latencies', async () => {
   const followups: unknown[] = [];
   const agent = { followup: (message: unknown) => followups.push(message) };
   const state = stateWithAgent(agent);
+  const firstAdmission = slowStore();
   let admitCalls = 0;
   const store: AttachmentStoreLike = {
     saveImages: async () => {
       admitCalls += 1;
-      // The FIRST admission is the slowest: an un-ordered implementation
-      // would deliver `second` first.
-      await sleep(admitCalls === 1 ? 30 : 5);
-      return admitCalls === 1 ? [REF_A] : [REF_B];
+      return admitCalls === 1 ? firstAdmission.saveImages() : [REF_B];
     },
   };
   const ctx = {
@@ -262,7 +272,10 @@ test('image submits keep chip order across admission latencies', async () => {
     text: '[Image #1] 第二张',
     images: [{ mediaType: 'image/jpeg', data: 'Qg==' }],
   });
-  await sleep(120);
+  await firstAdmission.started;
+  assert.equal(admitCalls, 1);
+  firstAdmission.release();
+  await windowOf(state)!.submitLane.whenIdle();
 
   assert.equal(followups.length, 2);
   const first = followups[0] as { content: unknown[] };
@@ -282,12 +295,13 @@ test('submits after teardown are dropped instead of firing at a stale agent', as
   } as unknown as Context;
   const config = {} as Parameters<typeof handleAction>[1];
 
+  const lane = windowOf(state)!.submitLane;
   state.disposed = true;
   handleAction(ctx, config, state, loggerStub(), {
     type: 'submit',
     text: '晚期消息',
   });
-  await sleep(20);
+  await lane.whenIdle();
   assert.deepEqual(followups, [], 'a disposed session never submits');
 });
 
@@ -299,14 +313,8 @@ test('teardown during admission drops the submit instead of firing at a stale ag
   const followups: unknown[] = [];
   const agent = { followup: (message: unknown) => followups.push(message) };
   const state = stateWithAgent(agent);
-  let admissionStarted = false;
-  const store = {
-    saveImages: async () => {
-      admissionStarted = true;
-      await sleep(40);
-      return [REF_A];
-    },
-  };
+  const lane = windowOf(state)!.submitLane;
+  const store = slowStore();
   const ctx = {
     get: (key: string): unknown => key === 'attachments' ? store : key === 'llm' ? llmStub : undefined,
   } as unknown as Context;
@@ -318,10 +326,10 @@ test('teardown during admission drops the submit instead of firing at a stale ag
     text: '[Image #1] 看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
-  await sleep(5); // admission still in flight
-  assert.equal(admissionStarted, true);
-  state.disposed = true; // teardown during admission
-  await sleep(120);
+  await store.started;
+  state.disposed = true;
+  store.release();
+  await lane.whenIdle();
 
   assert.deepEqual(followups, [], 'no followup may fire after teardown');
 });
@@ -337,7 +345,7 @@ test('onDrop is called exactly once when the task is dropped', async () => {
     () => assert.fail('no error expected'),
     () => { drops.push(Date.now()); },
   );
-  await sleep(10);
+  await lane.whenIdle();
   assert.equal(drops.length, 1, 'onDrop called exactly once');
 });
 
@@ -350,7 +358,7 @@ test('onDrop is NOT called when the task runs normally', async () => {
     () => assert.fail('no error expected'),
     () => { drops.push(Date.now()); },
   );
-  await sleep(10);
+  await lane.whenIdle();
   assert.equal(drops.length, 0, 'onDrop not called for a live task');
 });
 
@@ -369,7 +377,7 @@ test('onDrop does not block subsequent tasks', async () => {
     () => { events.push('next'); },
     () => assert.fail('no error expected'),
   );
-  await sleep(10);
+  await lane.whenIdle();
   assert.deepEqual(events, ['drop', 'next'], 'the lane keeps flowing after a drop');
 });
 
@@ -381,7 +389,7 @@ test('onDrop is optional: 3-arg enqueue still works', async () => {
     () => { events.push('three-arg'); },
     () => assert.fail('no error expected'),
   );
-  await sleep(5);
+  await lane.whenIdle();
   assert.deepEqual(events, ['three-arg']);
 });
 

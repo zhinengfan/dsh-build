@@ -127,9 +127,7 @@ export function disposeChatBindings(state) {
     const entry = currentLiveEntryOf(state);
     if (entry === null)
         return [];
-    const failures = disposeEntrySurfaces(entry, { clear: true });
-    dropLiveEntry(state, entry);
-    return failures;
+    return disposeLiveEntry(state, entry, { clear: true });
 }
 /** 保活切换的失败目标清理：同量拆、零 clear/零 resolve（6 中间态防线；
  * mutation 3 钉在此处）。 */
@@ -137,8 +135,19 @@ export function disposeChatWindowForSwitch(state) {
     const entry = currentLiveEntryOf(state);
     if (entry === null)
         return [];
-    const failures = disposeEntrySurfaces(entry, { clear: false });
-    dropLiveEntry(state, entry);
+    return disposeLiveEntry(state, entry, { clear: false });
+}
+export function disposeLiveEntry(state, entry, opts) {
+    const failures = disposeEntrySurfaces(entry, opts);
+    try {
+        dropLiveEntry(state, entry);
+    }
+    catch (error) {
+        if (error instanceof AggregateError)
+            failures.push(...error.errors.map(String));
+        else
+            failures.push('dropLiveEntry: ' + String(error));
+    }
     return failures;
 }
 /** 窗口判定：该条目当前是否是被投影到屏幕的会话窗口（batcher sink 的投递

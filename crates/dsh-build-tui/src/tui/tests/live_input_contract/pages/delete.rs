@@ -221,7 +221,7 @@ fn current_writer_release_preserves_only_the_receipt_and_enter_guard() {
         Enter,
         std::time::Instant::now() - std::time::Duration::from_secs(2),
     ));
-    assert!(p.model.sheet.runtime.transition_tail(&press(Enter)));
+    assert!(!p.model.sheet.runtime.transition_tail(&press(Enter)));
     assert!(
         !p.model
             .sheet

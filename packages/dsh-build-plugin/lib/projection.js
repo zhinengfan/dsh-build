@@ -420,15 +420,15 @@ export function finalAssistantText(events, endIndex) {
         if (hasText)
             continue;
         const kind = item.type; // llm/retry comes from an optional host extension.
-        if (kind !== 'assistant/message' && kind !== 'llm/retry')
+        if (kind !== 'assistant/message' && kind !== 'llm/retry' && kind !== 'llm/retry-started')
             continue;
         const data = item.data;
         if (!data || typeof data !== 'object' || !('turn' in data) || data.turn !== turn
             || !('step' in data) || typeof data.step !== 'number' || !Number.isSafeInteger(data.step)
-            || seen.has(data.step) || (item.type === 'assistant/message' && item.surfaceOp !== 'append'))
+            || seen.has(data.step))
             continue;
         seen.add(data.step);
-        if (item.type === 'assistant/message' && Array.isArray(item.data.message?.content)
+        if (item.type === 'assistant/message' && item.surfaceOp === 'append' && Array.isArray(item.data.message?.content)
             && item.data.message.content.some(block => block?.type === 'text'
                 && typeof block.text === 'string' && block.text.trim() !== ''))
             hasText = true;

@@ -17,6 +17,7 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Debug)]
 pub(super) struct JobReader {
     id: String,
+    row_key: String,
     request: String,
     next: u64,
     earliest: u64,
@@ -193,6 +194,7 @@ impl TeamPanel {
         }
         Some(JobReader {
             id: job.id.clone(),
+            row_key: job.row_key.clone()?,
             request: NEXT.fetch_add(1, Ordering::Relaxed).to_string(),
             next: 0,
             earliest: output.earliest,
@@ -204,31 +206,42 @@ impl TeamPanel {
         })
     }
 
-    pub(in crate::tui::team) fn job_reader(&self) -> Option<(&str, &str)> {
+    pub(in crate::tui::team) fn job_reader(&self) -> Option<(&str, &str, &str)> {
         let reader = self.reader.as_ref()?;
-        self.open.then_some((&reader.id, &reader.request))
+        self.open
+            .then_some((&reader.id, &reader.row_key, &reader.request))
+    }
+
+    fn owned_job(&self) -> Option<(&str, &str)> {
+        let Row::Job(job) = self.active_row()? else {
+            return None;
+        };
+        (job.owner.as_ref() == Some(&self.board.work.session_id))
+            .then_some((&job.id, job.row_key.as_deref()?))
     }
 
     pub(in crate::tui::team) fn apply_job_error(&mut self, payload: &serde_json::Value) -> bool {
-        let Some(Row::Job(job)) = self.active_row() else {
+        let Some((id, key)) = self.owned_job() else {
             return false;
         };
         if !self.open
             || payload["sessionId"] != self.board.work.session_id
             || payload["generation"] != self.board.work.generation
-            || payload["jobId"] != job.id
+            || payload["jobId"] != id
+            || payload["rowKey"] != key
         {
             return false;
         }
-        self.job_error = payload["message"]
-            .as_str()
-            .map(|message| (job.id.clone(), one_line(message)));
+        let Some(message) = payload["message"].as_str() else {
+            return false;
+        };
+        self.job_error = Some((key.to_owned(), one_line(message)));
         true
     }
 
     fn job_error(&self) -> Option<&str> {
-        let (id, message) = self.job_error.as_ref()?;
-        matches!(self.active_row(), Some(Row::Job(job)) if &job.id == id).then_some(message)
+        let (key, message) = self.job_error.as_ref()?;
+        (self.owned_job()?.1 == key).then_some(message)
     }
 
     pub(crate) fn apply_job_output(&mut self, payload: &serde_json::Value) -> bool {
@@ -241,6 +254,7 @@ impl TeamPanel {
         if batch.session_id != self.board.work.session_id
             || batch.generation != self.board.work.generation
             || batch.job_id != reader.id
+            || batch.row_key != reader.row_key
             || batch.request_id != reader.request
             || batch.to_total < reader.next
             || batch.from_total > batch.to_total

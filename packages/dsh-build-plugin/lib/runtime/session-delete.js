@@ -1,6 +1,7 @@
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
+import { diagnosticText } from './model-diagnostics.js';
 import { inspectLeave } from './leave.js';
 import { buildResumePickerRefreshEvent, liveResumeSnapshot, removeResumeSessions } from './resume-picker-runtime.js';
 import { pushControlNew } from './window-control.js';
@@ -12,11 +13,12 @@ function validIds(value) {
         && new Set(value).size === value.length;
 }
 function reason(error) {
-    return error instanceof Error ? error.message : String(error ?? '');
+    return diagnosticText(error instanceof Error ? error.message : String(error ?? ''));
 }
 function failed(error) {
     const name = error instanceof Error ? error.name : '';
-    const message = reason(error);
+    const raw = error instanceof Error ? error.message : String(error ?? '');
+    const message = diagnosticText(raw);
     const remaining = error && typeof error === 'object' && 'remainingSessionIds' in error && validIds(error.remainingSessionIds)
         ? error.remainingSessionIds : undefined;
     if (name === 'WorkspaceSessionReleaseTimeoutError') {
@@ -36,7 +38,7 @@ function failed(error) {
     const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
     if (!message || /^(AbortError|TimeoutError|DisconnectError|NetworkError)$/.test(name)
         || /^(ECONNRESET|ECONNABORTED|EPIPE|ENOTCONN|ETIMEDOUT|ERR_IPC_CHANNEL_CLOSED)$/.test(code)
-        || /disconnect|connection (?:lost|closed|reset)|broken pipe|断联|断开/i.test(message)) {
+        || /disconnect|connection (?:lost|closed|reset)|broken pipe|断联|断开/i.test(raw)) {
         return { status: 'unknown', reason: message };
     }
     return { status: 'failed', reason: message };
@@ -61,7 +63,7 @@ function publish(state, job) {
             for (const id of checkIds(job)) {
                 const present = checked?.get(id);
                 const key = notified.has(id) ? 'deleted' : present === undefined ? 'unchecked' : present ? 'present' : 'absent';
-                message += '\n' + t('delete.check.' + key, { id });
+                message += '\n' + t('delete.check.' + key, { id: diagnosticText(id) });
             }
         }
         if (job.reading)

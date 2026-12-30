@@ -110,18 +110,17 @@ export async function runWorkspaceAction(
   }
   const panel = panels.get(state);
   const { scope, revision, rowId, snapshotId, values } = action;
-  if (!panel?.ownsView() || !panel.review || snapshotId !== panel.snapshotId
-    || !Number.isSafeInteger(revision) || revision <= panel.revision || !values) return;
-  const { scopeRevision, paths } = values;
+  if (!panel?.ownsView() || !panel.review || snapshotId !== panel.snapshotId) return;
   if (scope === 'close') {
-    // Esc may close the old row while the next workspace is still loading.
-    if (scopeRevision !== panel.scopeRevision) return;
+    // Esc may cancel a queued read before its new scope reaches the host.
     panels.delete(state);
     if (!state.inputStopped && panel.from && ownsDetail(state, panel.from)) {
       await sessionDetail(ctx, state, { ...panel.from, scope: 'describe' });
     }
     return;
   }
+  if (!Number.isSafeInteger(revision) || revision <= panel.revision || !values) return;
+  const { scopeRevision, paths } = values;
   const selecting = rowId !== panel.selectedId;
   if (scopeRevision !== panel.scopeRevision + Number(selecting) || (selecting && scope !== 'read')) return;
   const missing = selecting && !panel.review.choices.some(choice => choice.id === rowId);

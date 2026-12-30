@@ -139,9 +139,7 @@ export function dropLiveEntry(state: RuntimeState, entry: LiveSessionEntry): voi
 export function disposeChatBindings(state: RuntimeState): string[] {
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
-  const failures = disposeEntrySurfaces(entry, { clear: true });
-  dropLiveEntry(state, entry);
-  return failures;
+  return disposeLiveEntry(state, entry, { clear: true });
 }
 
 /** 保活切换的失败目标清理：同量拆、零 clear/零 resolve（6 中间态防线；
@@ -149,8 +147,17 @@ export function disposeChatBindings(state: RuntimeState): string[] {
 export function disposeChatWindowForSwitch(state: RuntimeState): string[] {
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
-  const failures = disposeEntrySurfaces(entry, { clear: false });
-  dropLiveEntry(state, entry);
+  return disposeLiveEntry(state, entry, { clear: false });
+}
+
+export function disposeLiveEntry(state: RuntimeState, entry: LiveSessionEntry, opts: { clear: boolean }): string[] {
+  const failures = disposeEntrySurfaces(entry, opts);
+  try {
+    dropLiveEntry(state, entry);
+  } catch (error) {
+    if (error instanceof AggregateError) failures.push(...error.errors.map(String));
+    else failures.push('dropLiveEntry: ' + String(error));
+  }
   return failures;
 }
 

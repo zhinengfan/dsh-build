@@ -193,6 +193,7 @@ pub(crate) struct JobDetailOutput {
     pub session_id: String,
     pub generation: u64,
     pub job_id: String,
+    pub row_key: String,
     pub request_id: String,
     pub from_total: u64,
     pub to_total: u64,

@@ -3,10 +3,10 @@ import { lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm';
 import { t } from '../i18n.js';
 // A provider can echo entire headers, URLs or credential records in an error.
 // Withhold the whole diagnostic when a value cannot safely be separated.
-const sensitive = /(?:authorization|cookie|bearer\s|basic\s+[a-z0-9+/]{8}|(?:api[-_ ]?key|token|secret|password|credentials?|signature)["']?(?:\s*[:=]|\s+["']?[\w/+.-]{8,})|[a-z]+:\/\/[^\s/]+@|[?&][^\s=]+=|\b(?:sk-|sk_|gh[pousr]_|github_pat_|xox[baprs]-)|eyJ[\w-]+\.[\w-]+\.|-----BEGIN .*PRIVATE KEY)/iu;
+export const sensitiveDiagnostic = /(?:authorization|cookie|bearer\s|basic\s+[a-z0-9+/]{8}|(?:api[-_ ]?key|token|secret|password|credentials?|signature)["']?(?:\s*[:=]|\s+["']?[\w/+.-]{8,})|[a-z][a-z0-9+.-]*:\/\/[^\s/]+@|[?&][^\s=]+=|(?:^|[^a-z0-9])(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|(?:AKIA|ASIA)[A-Z0-9]{16})|eyJ[\w-]+\.[\w-]+\.|-----BEGIN .*PRIVATE KEY)/iu;
 export function diagnosticText(text) {
     const clean = stripVTControlCharacters(text).replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, ' ');
-    if (sensitive.test(clean))
+    if (sensitiveDiagnostic.test(clean))
         return t('model.diagnostic_hidden');
     return clean.length > 2048 ? clean.slice(0, 2048) + '…' : clean;
 }
@@ -16,7 +16,7 @@ function diagnosticIds(value) {
         return ids;
     for (const key of ['requestId', 'traceId']) {
         const id = value[key];
-        if (typeof id === 'string' && /^[\w.:/-]{1,256}$/u.test(id) && !sensitive.test(id))
+        if (typeof id === 'string' && /^[\w.:/-]{1,256}$/u.test(id) && !sensitiveDiagnostic.test(id))
             ids[key] = id;
     }
     return ids;
@@ -30,7 +30,7 @@ export function failureFacts(value) {
     const { message, code, status, offloadImages, providerRetryAfterMs } = value;
     if (typeof message === 'string')
         facts.message = diagnosticText(message);
-    if (typeof code === 'string' && /^[\w.-]{1,96}$/u.test(code) && !sensitive.test(code))
+    if (typeof code === 'string' && /^[\w.-]{1,96}$/u.test(code) && !sensitiveDiagnostic.test(code))
         facts.code = code;
     if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599)
         facts.status = status;

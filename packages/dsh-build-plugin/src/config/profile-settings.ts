@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { SettingsDescriptor, SettingsPathOp } from '@deepseek-ai/dsh-settings';
 import z from '@deepseek-ai/schemastery';
 import { t } from '../i18n.js';
-import { diagnosticText } from '../runtime/model-diagnostics.js';
+import { diagnosticText, sensitiveDiagnostic } from '../runtime/model-diagnostics.js';
 
 /** The caller supplies a fixed namespace and its public, top-level fields. Never accept a form from the UI. */
 export interface ProfileForm<T extends object> {
@@ -38,14 +38,16 @@ export interface ProfileResult<T extends object> {
 
 export function settingsFailure(error: unknown) {
   const facts = error && typeof error === 'object' ? error as { code?: unknown; message?: unknown } : {};
-  const code = typeof facts.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(facts.code) ? facts.code : '';
+  const code = typeof facts.code === 'string' && /^[A-Z_0-9]{1,64}$/.test(facts.code)
+    && !sensitiveDiagnostic.test(facts.code) ? facts.code : '';
   const message = typeof facts.message === 'string' ? facts.message : typeof error === 'string' ? error : '';
   const denied = /^(EACCES|EPERM|EROFS|(?:SETTINGS_)?(?:READ_?ONLY|WRITE_DENIED|ACCESS_DENIED|FORBIDDEN))$/.test(code)
     || /\bread[- ]only\b|\bpermission denied\b|\bwrite (?:denied|forbidden)\b|^Config field .* is not volatile$|^Configuration for .* is overridden by a home patch or command-line overlay$/i.test(message);
   const missing = /^No configurable plugin entry |^Plugin entry .* (?:has no volatile fields|is no longer configurable)$|^Configuration (?:entry is no longer available|plugin is no longer active)$/.test(message);
   // Do not display stack traces, document excerpts or unbounded error objects.
-  const firstLine = message.split(/[\r\n]/, 1)[0] ?? '';
-  const detail = diagnosticText(firstLine).slice(0, 200);
+  const cleaned = diagnosticText(message);
+  const detail = cleaned === t('model.diagnostic_hidden') || !/[\r\n]/.test(message)
+    ? cleaned.slice(0, 200) : diagnosticText(message.split(/[\r\n]/, 1)[0] ?? '').slice(0, 200);
   return {
     code,
     access: denied ? 'denied' as const : missing ? 'missing' as const : 'unknown' as const,

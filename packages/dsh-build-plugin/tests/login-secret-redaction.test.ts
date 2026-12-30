@@ -591,6 +591,7 @@ test('A1② 新绑定名=答案的 8 字后缀：后缀同样不出现在任何�
 
 test('启动凭据错误识别 cause，不打印凭据或尚未加载的交互操作', async () => {
   const { startupDiagnostic, diagnosticText } = await import('../src/runtime/model-diagnostics.js');
+  const { isSensitivePreviewLine } = await import('../src/runtime/change-safety.js');
   const error = Object.assign(new Error('no API key for provider route "x"; export DEEPSEEK_API_KEY; token=fixture-private'), {
     code: 'MISSING_CREDENTIAL',
   });
@@ -610,6 +611,15 @@ test('启动凭据错误识别 cause，不打印凭据或尚未加载的交互�
     `Authorization: Bearer ${sample}`, `https://example.invalid/?key=${sample}`,
     url.href, JSON.stringify({ api_key: sample }),
     `sk-${sample}`, `Cookie: ${cookie}`, `--api-key ${sample}`,
-  ]) assert.ok(!diagnosticText(message).includes(sample));
+    'sk_' + sample, 'AKIA' + 'X'.repeat(16), 'ASIA' + '0'.repeat(16),
+    'eyJ' + ['fixture', 'payload', 'signature'].join('.'),
+    'credential: <sample>', 'credentials: <sample>', 'signature: <sample>',
+    'Authorization: Digest <sample>', 'Authorization: Token <sample>',
+    'https://example.invalid/?token=<sample>',
+  ]) {
+    assert.match(diagnosticText(message), /已隐藏|Diagnostic hidden/);
+    assert.ok(isSensitivePreviewLine(message));
+  }
+  assert.equal(isSensitivePreviewLine('ordinary revised line'), false);
   assert.equal(diagnosticText('\u001b[31mHTTP 429\u001b[0m'), 'HTTP 429');
 });

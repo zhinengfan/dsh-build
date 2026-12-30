@@ -425,7 +425,7 @@ for (const stale of [true, false]) test('side data is closed once by ' + (stale 
 });
 
 
-function sideImageFixture() {
+function sideImageFixture(logger = {} as Logger) {
   const id = SessionId('parent');
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
     readonlyView: () => ({ fork: async (child: string) => ({ id: child, header: { id: child, origin: 'side', parentSession: id } }) }),
@@ -458,7 +458,7 @@ function sideImageFixture() {
       return true;
     } },
   } as unknown as RuntimeState;
-  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, {} as Logger, async handle => {
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, logger, async handle => {
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
     return pane;
@@ -520,8 +520,13 @@ test('a refused child dispatch settles locally and releases the unused child res
 });
 
 test('confirmed side close clears unclaimed work before stopping input and cancelling the agent', async t => {
-  const { parent, root, pane, chats, events, send } = sideImageFixture();
+  const warnings: string[] = [];
+  const { parent, root, pane, chats, events, send } = sideImageFixture({
+    warn: (message: string) => warnings.push(message),
+  } as unknown as Logger);
   await send('mount');
+  pane.resumeFrameRead = new AbortController();
+  pane.resumeFrameRead.abort = () => { throw new Error('abort failed'); };
   const { handle, submitLane } = windowOf(pane)!;
   await submitLane.whenIdle();
   const calls: string[] = [];
@@ -538,14 +543,19 @@ test('confirmed side close clears unclaimed work before stopping input and cance
   const session = await testSession(ctx, parent.id);
   Object.assign(parent, { session });
   Object.assign(root, { session });
-  Object.assign(handle, { async dispose() {} });
+  Object.assign(handle, { async dispose() { calls.push('dispose'); } });
   chats.command(parent, 'close', false);
   await new Promise(resolve => setImmediate(resolve));
   const decision = events.find(event => event.kind === 'side_decision')?.payload as { id: string };
   assert.ok(decision?.id);
   chats.decide(parent, decision.id, 'confirmed');
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ['remove queued', 'cancel true']);
+  assert.deepEqual(calls, ['remove queued', 'cancel true', 'dispose']);
+  assert.equal(pane.inputStopped, true);
+  assert.equal(pane.disposed, true);
+  assert.deepEqual([...chats.owned()], []);
+  assert.match(warnings.join(' '), /abort failed/);
+  assert.ok(!events.some(event => event.kind === 'side_decision_failed'));
   assert.deepEqual(nextTurn, []);
   assert.ok(events.some(event => event.kind === 'side_closed'));
 });

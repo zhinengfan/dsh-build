@@ -172,13 +172,12 @@ export declare class WorkSurfaceBridge {
     refresh(initial?: boolean): Promise<void>;
     private publish;
     private isLive;
-    private visibleJob;
     /** The status lane consumes the same caller-owned rows as the panel. */
     ownedJobs(): JobView[];
     private readRoster;
     private onJobEvent;
     private jobRows;
-    follow(jobId: string | undefined, requestId: string): void;
+    follow(jobId: string | undefined, requestId: string, rowKey?: string): void;
     kill(jobId: string): void;
     private exactRoot;
     memberQuoteEvent(child: string, seq: number): Promise<SessionEvent | undefined>;

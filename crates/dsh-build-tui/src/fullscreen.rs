@@ -4686,8 +4686,19 @@ fn render_node_inner(
             .spans
             .insert(0, Span::styled(prefix, crate::theme::error_badge_style()));
     }
-    if !icon.is_empty() {
-        read.skip_prefix(0, icon.len() + 1);
+    // Failure titles already contain the glyph. The badge may span entire
+    // rows before the first glyph byte, and its separator can wrap too.
+    let marker = if show_badge {
+        outcome_glyph(node.outcome)
+    } else {
+        icon
+    };
+    if !marker.is_empty()
+        && title_text
+            .strip_prefix(marker)
+            .is_some_and(|tail| tail.starts_with(' '))
+    {
+        read.skip_prefix(marker.len() + 1);
     }
     if let Some(tint) = icon_tint {
         let spans = &mut rows[0].spans;

@@ -85,6 +85,10 @@ function publicSettings() {
 test('profile errors hide secrets before shortening and strip terminal and direction controls', () => {
   const failure = settingsFailure(new Error('x'.repeat(205) + ' Authorization: Bearer <sample>'));
   assert.doesNotMatch(failure.reason, /xxx|sample/);
+  for (const label of ['Authorization: Digest <sample>', 'api_key: <sample>', 'cookie: <sample>']) {
+    const multiline = settingsFailure(new Error('unlabelled private fragment\r\n' + label));
+    assert.equal(multiline.reason, failure.reason);
+  }
   const display = settingsFailure(new Error('\x1b[31mDenied\x1b[0m\u202e\u0085oops\nignored'));
   assert.equal(display.reason, 'Denied  oops');
   assert.equal(settingsFailure('a'.repeat(501)).reason.length, 200);

@@ -15,6 +15,9 @@ export declare function disposeChatBindings(state: RuntimeState): string[];
 /** 保活切换的失败目标清理：同量拆、零 clear/零 resolve（6 中间态防线；
  * mutation 3 钉在此处）。 */
 export declare function disposeChatWindowForSwitch(state: RuntimeState): string[];
+export declare function disposeLiveEntry(state: RuntimeState, entry: LiveSessionEntry, opts: {
+    clear: boolean;
+}): string[];
 /** 窗口判定：该条目当前是否是被投影到屏幕的会话窗口（batcher sink 的投递
  * 门、后台路径的镜像锁步门都以此为准 —— 表驱动，无第二状态源）。 */
 export declare function isWindowEntry(state: RuntimeState, entry: LiveSessionEntry): boolean;

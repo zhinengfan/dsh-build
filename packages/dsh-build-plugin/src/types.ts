@@ -1049,7 +1049,7 @@ type PaneAction =
   | ({ type: 'member-cancel'; childSessionId: string } & DisplayWindow)
   | ({ type: 'member-rename'; childSessionId: string; submissionId: string; text: string } & DisplayWindow)
   | ({ type: 'job-kill'; jobId: string } & DisplayWindow)
-  | ({ type: 'job-follow'; requestId: string; jobId?: string } & DisplayWindow)
+  | ({ type: 'job-follow'; requestId: string; jobId?: string; rowKey?: string } & DisplayWindow)
   | ({ type: 'subagent-interrupt'; childSessionId: string } & DisplayWindow)
   | ({ type: 'subagent-transcript-open'; childSessionId: string } & Partial<DisplayWindow>)
   | { type: 'subagent-transcript-close'; childSessionId: string }

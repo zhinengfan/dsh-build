@@ -17,6 +17,13 @@ import { inputLockSeq, pushControlNew } from './window-control.js';
 import { SessionCreationError } from './workspace.js';
 class SessionReleasing extends Error {
 }
+function releasingSession(state, sessionId) {
+    for (const handle of state.releases?.keys() ?? []) {
+        if (String(handle.agent.session.id) === String(sessionId))
+            return true;
+    }
+    return false;
+}
 /**
  * 按已送达的窗口核对来源。日志在选择后可以继续增长，选择时的序号
  * 必须落在当前日志里，并覆盖所选回合。身份不匹配时先提示再返回 null。
@@ -215,6 +222,10 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 pushCommandResult(state, t('resume.already_current'), 'warning');
                 return;
             }
+            if (releasingSession(state, targetSessionId)) {
+                pushCommandResult(state, t('resume.releasing', { id: targetSessionId }), 'error');
+                return;
+            }
             // Live collision fail-closed：live 但**不在活会话表内**的目标（外部
             // live，如他方注册会话）没有可重绑的句柄 → 仍拒（fail-closed，无
             // agents.resume 可走——live collision 会被宿主拒绝）。表内活目标放行，
@@ -407,11 +418,11 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                     // the primary `outcome.error` and reports the recovery separately.
                     throw new Error(`source observation cleanup failed: ${sourceCleanupFailures.join('; ')}`);
                 }
+                if (targetSessionId !== undefined && releasingSession(state, targetSessionId)) {
+                    throw new SessionReleasing(t('resume.releasing', { id: targetSessionId }));
+                }
                 const existing = targetSessionId !== undefined ? liveTableOf(state).get(String(targetSessionId)) : undefined;
                 if (existing !== undefined && existing.handle !== null) {
-                    if (state.releases?.has(existing.handle)) {
-                        throw new SessionReleasing(t('resume.releasing', { id: existing.sessionId }));
-                    }
                     // 合同 6a：切回活会话 = 重绑现有句柄（不调 createOrResumeAgent/
                     // agents.resume —— live collision 会被宿主拒绝）。
                     liveTargetEntry = existing;

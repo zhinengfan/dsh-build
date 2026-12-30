@@ -1,3 +1,4 @@
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 /**
  * The plugin's own profile entry id (= the settings namespace key). It is the
  * `id` of the dsh-build row in the bundle patch (`cordis.patch.yml`), which is
@@ -255,7 +256,7 @@ export class UserSettingsLayer {
             return Object.fromEntries(entries);
         }
         catch (error) {
-            this.logger?.warn(`[dsh-build-tui] sessionList read failed: ${String(error)}`);
+            this.logger?.warn(`[dsh-build-tui] sessionList read failed: ${diagnosticText(String(error))}`);
             return undefined;
         }
     }
@@ -324,7 +325,7 @@ export class UserSettingsLayer {
                 catch (error) {
                     if (attempt === 0 && error?.code === 'SETTINGS_CONFLICT')
                         continue;
-                    this.logger?.warn(`[dsh-build-tui] sessionList prune failed: ${String(error)}`);
+                    this.logger?.warn(`[dsh-build-tui] sessionList prune failed: ${diagnosticText(String(error))}`);
                     return [];
                 }
             }
@@ -360,7 +361,7 @@ export class UserSettingsLayer {
                 catch (error) {
                     if (attempt === 0 && error?.code === 'SETTINGS_CONFLICT')
                         continue;
-                    this.logger?.warn(`[dsh-build-tui] sessionList ${fields[0]?.field} write failed: ${String(error)}`);
+                    this.logger?.warn(`[dsh-build-tui] sessionList ${fields[0]?.field} write failed: ${diagnosticText(String(error))}`);
                     return false;
                 }
             }
@@ -399,7 +400,7 @@ export function suppressHostAutoSettingsPage(ctx, logger) {
         return disposePage;
     }
     catch (error) {
-        logger.warn(`[dsh-build-tui] settings.configure({ auto: false }) failed — host auto page stays (non-blocking): ${error instanceof Error ? error.message : String(error)}`);
+        logger.warn(`[dsh-build-tui] settings.configure({ auto: false }) failed — host auto page stays (non-blocking): ${diagnosticText(error instanceof Error ? error.message : String(error))}`);
         return () => { };
     }
 }

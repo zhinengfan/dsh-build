@@ -12,6 +12,7 @@ import { handleAction } from '../src/index.js';
 import { buildSettingsPickerControlEvent } from '../src/pickers.js';
 import { previewAuxiliary, type AuxiliaryDraft, type AuxiliaryView } from '../src/config/auxiliary-model.js';
 import { openAuxiliaryPanel, refreshAuxiliaryPanel } from '../src/runtime/auxiliary-panel.js';
+import { ModelCatalog } from '../src/runtime/model-catalog.js';
 import { watchModelCatalog } from '../src/runtime/model-panel.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { RuntimeState } from '../src/runtime/state.js';
@@ -405,6 +406,36 @@ test('the panel rejects superseded previews, removed models, stale reads, foreig
   assert.equal(h.calls.length, 0);
   assert.equal(h.dispose(), true);
   assert.equal(h.dispose(), false);
+});
+
+test('catalog failure at confirmation is unknown and does not write', async test => {
+  const h = await fixture(test);
+  await h.open();
+  const preview = h.preview('auto-review', pinned);
+  test.mock.method(ModelCatalog.prototype, 'read', async () => { throw new Error('catalog down'); });
+  h.confirm(preview);
+  await setImmediate();
+  assert.equal(h.frame().unavailable, true);
+  assert.equal(h.frame().result?.status, 'unknown');
+  assert.match(h.frame().result!.reason!, /目录|catalog/);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a concurrent change after a confirmed save retains the receipt but shows the latest value', async test => {
+  const h = await fixture(test);
+  await h.open();
+  const preview = h.preview('auto-review', pinned);
+  const describe = h.settings.describe;
+  let reads = 0;
+  test.mock.method(h.settings, 'describe', (options: unknown) => {
+    if (h.calls.length && ++reads === 2) h.change('auxiliary-model-auto-review', { model: 'primary' });
+    return describe(options);
+  });
+  h.confirm(preview);
+  await setImmediate();
+  assert.equal(h.calls.length, 1);
+  assert.partialDeepStrictEqual(h.frame().result, { status: 'conflict', saved: true, effective: false });
+  assert.equal(h.row('auto-review').entry.user.model, 'primary');
 });
 
 test('confirmation rereads a silent routing change before writing', async test => {

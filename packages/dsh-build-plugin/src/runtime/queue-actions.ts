@@ -505,13 +505,12 @@ function restoreRemovedPrompt(
  * forgets the metadata during that remove in production wiring.
  */
 function noteQueueLanding(
-  state: RuntimeState,
+  projection: LiveSessionEntry['queueProjection'],
   itemId: string,
   location: 'next-step' | 'next-turn',
   message: unknown,
   prior: { kind: QueueItemKind; summary: string } | undefined,
 ): void {
-  const projection = projectionFor(state);
   const summary = prior?.summary ?? messageSummary(message);
   if (location === 'next-step') {
     projection.retype(itemId, 'steer', summary);
@@ -545,12 +544,15 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
   const prior = projection.rowMetadata(itemId);
   const previousId = messageId(queued[index - 1]);
   const followingId = messageId(queued[index + 1]);
-  const current = () => deliveryAllowed(state, token) && currentLiveEntryOf(state)?.handle.agent === agent;
+  const alive = () => !state.disposed && !state.sideParent?.disposed
+    && !state.releases?.has(entry.handle) && !state.sideParent?.releases?.has(entry.handle)
+    && liveTableOf(state).get(entry.sessionId) === entry && entry.handle.agent === agent;
+  const current = () => alive() && deliveryAllowed(state, token);
 
   const restore = (cause: string, from: number | undefined, beforeSteer = false): QueueDispatchResult => {
-    if (current() && restoreRemovedPrompt(inbox, message, index, previousId, followingId)) {
+    if (alive() && restoreRemovedPrompt(inbox, message, index, previousId, followingId)) {
       const target = pendingLocation(inbox, itemId);
-      if (target) noteQueueLanding(state, itemId, target, message, prior);
+      if (target) noteQueueLanding(projection, itemId, target, message, prior);
       return failedRestored(cause, agent);
     }
     projection.retainDispatch(agent, message, from, beforeSteer);
@@ -591,7 +593,7 @@ export function sendNowQueueItem(state: RuntimeState, itemId: string, revision?:
       }
       const location = pendingLocation(inbox, itemId);
       if (location) {
-        if (current()) noteQueueLanding(state, itemId, location, message, prior);
+        if (current()) noteQueueLanding(projection, itemId, location, message, prior);
         return { status: 'sent', mode: location === 'next-step' ? 'steer' : 'followup' };
       }
       if (probe.discarded) return { status: 'failed', outcome: 'discarded', cause: cause ?? '' };

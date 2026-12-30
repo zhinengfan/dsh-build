@@ -316,6 +316,7 @@ impl TeamPanel {
         self.detail_max_scroll = 0;
         self.detail_page = 0;
         if was_open {
+            self.job_error = None;
             // Returning from a detail always follows the selected row at the
             // current painted size, rather than trusting a stale viewport
             // range from before a resize/reorder.
@@ -986,12 +987,17 @@ impl TeamPanel {
 
     pub(crate) fn outside_close(&mut self) {
         if self.can_open_help() {
-            self.open = false;
-            if self.tab == Tab::Jobs {
-                self.close_detail();
-            } else {
-                self.reset_detail_scroll();
-            }
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        self.job_error = None;
+        self.open = false;
+        if self.tab == Tab::Jobs {
+            self.close_detail();
+        } else {
+            self.reset_detail_scroll();
         }
     }
 
@@ -1005,6 +1011,7 @@ impl TeamPanel {
         if self.tab == tab {
             return;
         }
+        self.job_error = None;
         self.close_detail();
         self.tab = tab;
         self.selection = 0;
@@ -1400,7 +1407,6 @@ impl TeamPanel {
     }
 
     pub(super) fn key(&mut self, key: &KeyEvent) -> Navigation {
-        self.job_error = None;
         if self.mode_dialog.is_some() {
             return self.mode_key(key);
         }
@@ -1442,12 +1448,7 @@ impl TeamPanel {
             return Navigation::Stay;
         }
         if crate::shortcuts::is_team_shortcut(key) {
-            self.open = false;
-            if self.tab == Tab::Jobs {
-                self.close_detail();
-            } else {
-                self.reset_detail_scroll();
-            }
+            self.close();
             return Navigation::Stay;
         }
         if key.modifiers == KeyModifiers::CONTROL {
@@ -1465,7 +1466,11 @@ impl TeamPanel {
                     }
                     if let Some(target) = self.commands().interrupt {
                         let action = match target {
-                            Target::Job(id) => TuiAction::job_kill(id),
+                            Target::Job(id) => {
+                                let action = TuiAction::job_kill(id);
+                                self.job_error = None;
+                                action
+                            }
                             Target::Member(id) => TuiAction::subagent_interrupt(id),
                         };
                         return Navigation::Send(self.stamp(action));
@@ -1493,7 +1498,7 @@ impl TeamPanel {
         }
         match action {
             ListSheetAction::Back if self.detail => self.close_detail(),
-            ListSheetAction::Back => self.open = false,
+            ListSheetAction::Back => self.close(),
             ListSheetAction::Text('m') => {
                 if let Some(change) = self.commands().mode {
                     return self.preview_mode(change);
@@ -1612,6 +1617,9 @@ impl TeamPanel {
             .filter(|row| !matches!(row, Row::Group(..)))
             .map(|row| row.identity().to_string());
         drop(rows);
+        if self.selected_id != next_id || self.selection_stale {
+            self.job_error = None;
+        }
         self.selection = next;
         self.selected_id = next_id;
         self.selection_stale = false;
@@ -1704,6 +1712,7 @@ impl TeamPanel {
         // First click on a stale/other row explicitly reselects it; only a
         // subsequent click on the selected row activates, so a stale detail can
         // never act on the replacement row by one click.
+        self.job_error = None;
         self.selection = index;
         self.selection_stale = false;
         self.selected_id = Some(id.to_string());
@@ -1725,7 +1734,6 @@ impl TeamPanel {
     }
 
     pub(crate) fn open(&mut self) {
-        self.job_error = None;
         self.open = true;
     }
 

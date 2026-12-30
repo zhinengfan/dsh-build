@@ -8022,7 +8022,7 @@ pub(super) mod transcript_mouse_recovery_tests {
 mod session_resume_drafts {
     use super::*;
     use crate::tui::paste::insert_image_chip_preflighted;
-    use crossterm::event::{MouseButton, MouseEventKind};
+    use crossterm::event::{KeyEventKind, MouseButton, MouseEventKind};
     use serde_json::json;
 
     fn control(kind: &str, payload: serde_json::Value) -> PresentationEvent {
@@ -8245,12 +8245,14 @@ mod session_resume_drafts {
                         emit_resume_actions(actions, model, textarea, &shared);
                     }
                 } else {
-                    handle_key(
-                        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                        &shared,
-                        textarea,
-                        model,
-                    );
+                    for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                        handle_key(
+                            &KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind),
+                            &shared,
+                            textarea,
+                            model,
+                        );
+                    }
                 }
                 let actions = shared.sink.lock().unwrap().drain();
                 assert_eq!(actions.len(), 1);

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { sensitiveDiagnostic } from './model-diagnostics.js';
 import { uiLocale } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import { pushControlNew } from './window-control.js';
@@ -31,8 +32,7 @@ function cause(raw) {
     return code ?? say('宿主返回错误', 'Host reported an error');
 }
 function identifier(value) {
-    const credential = /(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[baprs]-[a-z0-9-]{12,}|eyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.|(?:AKIA|ASIA)[A-Z0-9]{16})/i;
-    if (credential.test(value))
+    if (sensitiveDiagnostic.test(value))
         return '[…]';
     return /^[\p{L}\p{N}_./-]{1,128}$/u.test(value) && !value.includes('//') ? value : '[…]';
 }

@@ -11,6 +11,7 @@ import { PresentationProjector } from '../src/projection.js';
 import { Context } from '@deepseek-ai/cordis';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import { MemberRuns, subscribeMemberRuns } from '../src/runtime/team-session.js';
+import { jobKey } from '../src/runtime/task-origin.js';
 import { WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
 import { handleWorkSurfaceAction } from '../src/actions/surfaces.js';
 import type { PresentationEvent } from '../src/types.js';
@@ -1077,7 +1078,7 @@ test('current, previous, copied and unowned jobs keep distinct identities and pe
   assert.equal(h.latest()[4]!.detail, 'recorded failure');
   assert.deepEqual(bridge.ownedJobs().map(j => j.id), ['same', 'old']);
   for (const id of ['expired', 'other', 'private', 'shared', 'old', 'front']) bridge.kill(id);
-  for (const id of ['expired', 'other', 'private', 'front']) bridge.follow(id, 'reader-' + id);
+  for (const id of ['expired', 'other', 'private', 'front']) bridge.follow(id, 'reader-' + id, jobKey(h.owner, id));
   h.emit({ type: 'output', id: 'shared', total: 42 });
   h.emit({ type: 'output', id: 'same', owner: 'foreign', total: 42 });
   h.emit({ type: 'output', id: 'same', total: 42 });
@@ -1157,7 +1158,7 @@ test('jobs remain readable when descendant discovery fails', async () => {
   await bridge.start();
   assert.deepEqual(h.latest().map(j => j.id), ['independent']);
   assert.ok(h.pushed.some(e => e.kind === 'work_surface_error'));
-  bridge.follow('independent', 'read');
+  bridge.follow('independent', 'read', jobKey(h.owner, 'independent'));
   assert.equal(h.reads.length, 1);
   bridge.dispose();
 });
@@ -1177,7 +1178,8 @@ test('job actions require the published instance, pane and generation before rea
   const dispatch = (changes: Record<string, unknown>) => {
     for (const type of ['job-follow', 'job-kill']) {
       handleWorkSurfaceAction({} as never, state as never, {} as never,
-        { type, origin, sessionId: h.owner, generation: 4, jobId: 'selected', requestId: 'open', ...changes } as never);
+        { type, origin, sessionId: h.owner, generation: 4, jobId: 'selected', rowKey: jobKey(h.owner, 'selected'),
+          requestId: 'open', ...changes } as never);
     }
   };
   for (const mismatch of [

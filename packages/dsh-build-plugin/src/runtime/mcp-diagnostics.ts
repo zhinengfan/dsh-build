@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type Manager from '@deepseek-ai/dsh-mcp-manager';
 import type { McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager';
+import { sensitiveDiagnostic } from './model-diagnostics.js';
 import { uiLocale } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ, type TuiAction } from '../types.js';
 import type { RuntimeState } from './state.js';
@@ -40,9 +41,7 @@ function cause(raw: unknown): string {
 }
 
 function identifier(value: string): string {
-  const credential =
-    /(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[baprs]-[a-z0-9-]{12,}|eyJ[a-z0-9_-]+\.eyJ[a-z0-9_-]+\.|(?:AKIA|ASIA)[A-Z0-9]{16})/i;
-  if (credential.test(value)) return '[…]';
+  if (sensitiveDiagnostic.test(value)) return '[…]';
   return /^[\p{L}\p{N}_./-]{1,128}$/u.test(value) && !value.includes('//') ? value : '[…]';
 }
 

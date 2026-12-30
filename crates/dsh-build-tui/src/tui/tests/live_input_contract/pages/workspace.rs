@@ -267,6 +267,40 @@ fn workspace_empty_and_unavailable_states_distinguish_unknown_from_unbound() {
 }
 
 #[test]
+fn short_workspace_keeps_process_access_warning_and_selected_directory_visible() {
+    for (locale, process, policy) in [
+        (Locale::Zh, "旧权限", "仍遵循会话权限"),
+        (Locale::En, "Accessmaypersist", "Nofoldergrants"),
+    ] {
+        let _locale = LocaleOverride::new(Some(locale));
+        for mode in [ScreenMode::Fullscreen, ScreenMode::Minimal] {
+            for height in [8, 9] {
+                for running in [true, false] {
+                    let mut p = Panel::new();
+                    p.model.screen_mode = mode;
+                    p.height = height;
+                    p.width = 24;
+                    let mut frame = snapshot();
+                    frame["actual"]["unavailableReason"] = json!("readonly");
+                    frame["actual"]["processes"] = if running {
+                        json!(["Shell 111111", "Shell 222222", "Shell 333333"])
+                    } else {
+                        json!([])
+                    };
+                    frame["actual"]["terminalsUnknown"] = json!(true);
+                    apply(&mut p, frame);
+                    let warning = if running { process } else { policy };
+                    for text in [p.draw(), p.keys(&[Down])] {
+                        assert!(text.contains(warning), "{mode:?} {height}: {text}");
+                        assert!(text.contains("api") || text.contains("ui"), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn workspace_page_rule_survives_width_one_and_tiny_hint_is_localized() {
     let mut term = Terminal::new(transcript_mouse_recovery_tests::WritableBackend {
         inner: ratatui::backend::TestBackend::new(1, 10),
