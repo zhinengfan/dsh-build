@@ -50,7 +50,7 @@ pub(crate) use crate::blocks::{
 
 pub(crate) use crate::bridge::{ActionSink, Ingress};
 
-pub(crate) use crate::clipboard::{PasteProbeOutcome, probe_image_dimensions};
+pub(crate) use crate::clipboard::PasteProbeOutcome;
 
 pub(crate) use crate::config_picker::{ConfigPicker, PickerKind};
 

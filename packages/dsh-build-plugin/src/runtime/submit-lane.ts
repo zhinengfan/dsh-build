@@ -5,6 +5,7 @@ export type SubmitLaneState = 'queued' | 'running';
 export interface SubmitLaneTrackedItem {
   id: string;
   state: SubmitLaneState;
+  cancellable?: boolean;
   /** Mutable text of a not-yet-delivered prompt submission. */
   text?: string;
 }
@@ -12,6 +13,8 @@ export interface SubmitLaneTrackedItem {
 export interface SubmitLaneTracking {
   /** Stable UI identity. Empty ids are intentionally treated as untracked. */
   id: string;
+  /** A running attachment preparation is cancellable until the synchronous handoff. */
+  cancelPreparation?: () => boolean;
   /** Synchronous projection hook after every state change. */
   onChange?: () => void;
   /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
@@ -52,6 +55,7 @@ export class SubmitLane {
     {
       state: SubmitLaneState;
       cancelled: boolean;
+      cancelPreparation?: () => boolean;
       onChange?: () => void;
       text?: string;
       onTextEdit?: (text: string) => void;
@@ -84,6 +88,7 @@ export class SubmitLane {
       this.tracked.set(trackedId, {
         state: 'queued',
         cancelled: false,
+        cancelPreparation: tracking?.cancelPreparation,
         onChange: tracking?.onChange,
         text: tracking?.text,
         onTextEdit: tracking?.onTextEdit,
@@ -130,10 +135,15 @@ export class SubmitLane {
     return this.tail;
   }
 
-  /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+  /** Disarm local cancellation immediately before giving a message to the host. */
+  handingOff(id: string): void {
+    const item = this.tracked.get(id);
+    if (item) delete item.cancelPreparation;
+  }
+
   cancel(id: string): boolean {
     const item = this.tracked.get(id);
-    if (item === undefined || item.state !== 'queued') return false;
+    if (!item || item.cancelled || (item.state === 'running' && !item.cancelPreparation?.())) return false;
     item.cancelled = true;
     item.onChange?.();
     return true;
@@ -169,6 +179,7 @@ export class SubmitLane {
       .map(([id, item]) => ({
         id,
         state: item.state,
+        ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
         ...(item.text === undefined ? {} : { text: item.text }),
       }));
   }

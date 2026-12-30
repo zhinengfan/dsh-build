@@ -116,7 +116,7 @@ fn user_terminal_acceptance_settles_the_original_draft() {
     assert_eq!(textarea.text(), "");
     // Pending saved.
     assert_eq!(model.pending_shell_submits().len(), 1);
-    assert_eq!(model.pending_shell_submits()[0].raw_text, "!");
+    assert_eq!(model.pending_shell_submits()[0].draft.text, "!");
 
     // Queued ack.
     let queued_ev = PresentationEvent {

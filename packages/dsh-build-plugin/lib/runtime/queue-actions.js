@@ -185,11 +185,10 @@ export function submitTextViaLane(state, agent, logger, text, deliveryMode, subm
             payload: {
                 submissionId,
                 ...(entry ? { recipient: entry.sessionId } : {}),
-                ...(acceptance === 'accepted' ? { messageId: message.id } : {}),
+                ...(acceptance !== 'not-accepted' ? { messageId: message.id } : {}),
                 acceptance,
                 ...(reason === undefined ? {} : { reason }),
-                restore: restore && (!source || acceptance !== 'unknown'),
-                ...(source ? { deferUntilEmpty: true } : {}),
+                restore: restore && acceptance !== 'unknown',
                 ...(acceptance === 'accepted' ? { submitted: true } : {}),
             },
             control: true,
@@ -243,6 +242,7 @@ export function submitTextViaLane(state, agent, logger, text, deliveryMode, subm
         },
         onChange: showQueue,
     });
+    settle?.preparing?.(() => state.submitLane.cancel(queuedId));
 }
 /**
  * （Grok queue_pane.rs:363-364 EditSelected / queue_edit.rs

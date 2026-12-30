@@ -373,21 +373,21 @@ impl TimelineModel {
                     .any(|element| element.id == chip.id)
         });
     }
+}
 
-    pub(crate) fn restore_references(&mut self, textarea: &mut TextArea, saved: SavedReferences) {
-        self.reference_chips.clear();
-        for (range, mut chip) in saved {
-            let Some(token) = textarea.text().get(range.clone()).map(str::to_owned) else {
-                continue;
-            };
-            chip.id = textarea.replace_range_with_element(
-                range,
-                &token,
-                KIND_REFERENCE,
-                Some(chip_label(&chip.label, &chip.value)),
-            );
-            self.reference_chips.push(chip);
-        }
+impl ComposerReference {
+    pub(super) fn mount(&mut self, editor: &mut TextArea, range: Range<usize>) {
+        let token = editor.text()[range.clone()].to_owned();
+        self.id = editor.replace_range_with_element(
+            range,
+            &token,
+            KIND_REFERENCE,
+            Some(chip_label(&self.label, &self.value)),
+        );
+    }
+
+    pub(super) fn element_id(&self) -> ElementId {
+        self.id
     }
 }
 

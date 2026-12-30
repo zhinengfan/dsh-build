@@ -1258,6 +1258,9 @@ impl ActionSink {
     /// Push an action. `resize` → delta tier (latest wins); everything else →
     /// durable tier (ordered, never dropped).
     pub fn push(&mut self, mut action: TuiAction) {
+        if action.attempt == Some(0) {
+            return;
+        }
         if let Some(source) = self.source.as_ref() {
             use crate::dto::{ActionOrigin, Pane};
             let origin = action.origin.get_or_insert_with(|| ActionOrigin {
@@ -2043,6 +2046,17 @@ mod unit_tests {
             assert_eq!(batch[index].attempt, Some(1));
         }
         assert_eq!(batch[3].attempt, None);
+    }
+
+    #[test]
+    fn an_explicit_zero_attempt_never_crosses_the_bridge() {
+        let mut sink = ActionSink::new();
+        sink.bind(Some("s"), Some("owner"), Some(1));
+        let mut action = TuiAction::submit("invalid");
+        action.submission_id = Some("x".into());
+        action.attempt = Some(0);
+        sink.push(action);
+        assert!(sink.drain().is_empty());
     }
 
     #[test]

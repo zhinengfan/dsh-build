@@ -153,7 +153,7 @@ fn idle_barrier_wait_keeps_the_agent_turn_cancel_ladder() {
 }
 
 /// 等待中 → 执行中：宿主 `shell-submit-accepted` 到达后同一队列行才成为前台
-/// shell（Ctrl+C 停 shell 且保留草稿）；行消失后立即回落，不因 pending 副本
+/// shell（聊天 Ctrl+C 不打断已接收的 Shell）；行消失后立即回落，不因 pending 副本
 /// 残留把前台声明卡死。
 #[test]
 fn shell_becomes_foreground_only_on_the_accepted_receipt() {
@@ -179,6 +179,7 @@ fn shell_becomes_foreground_only_on_the_accepted_receipt() {
     assert!(drain(&shared).is_empty(), "未开始 → 不发 cancel");
     assert_eq!(textarea.text(), "");
 
+    assert!(model.has_draft_stash());
     assert!(!model.agent_busy());
     // 宿主接收回执（activeShell 已置位、execute 即将发生）：前台 shell。
     model.apply(&control(
@@ -186,7 +187,7 @@ fn shell_becomes_foreground_only_on_the_accepted_receipt() {
         json!({ "submissionId": "shell-go" }),
     ));
     assert!(model.agent_busy());
-    textarea.set_text("!ls");
+    textarea.set_text("!sh");
     textarea.set_cursor(3);
     model.update_command_menu(textarea.text());
     handle_key(
@@ -199,9 +200,17 @@ fn shell_becomes_foreground_only_on_the_accepted_receipt() {
     assert_eq!(
         actions.iter().filter(|a| a.r#type == "cancel").count(),
         0,
-        "已开始 → 聊天 Ctrl+C 仍只清稿: {actions:?}"
+        "已开始 → 聊天 Ctrl+C 不取消 Shell: {actions:?}"
     );
-    assert!(textarea.text().is_empty());
+    assert_eq!(textarea.text(), "!sh", "occupied stash keeps both drafts");
+    assert!(model.has_draft_stash());
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "!ls");
 
     // 执行落定：TS 在 lane finally 里 forget + 推空快照 → 前台声明回落。
     model.apply(&control("submission_queue", json!({ "items": [] })));
@@ -219,7 +228,19 @@ fn shell_becomes_foreground_only_on_the_accepted_receipt() {
         drain(&shared).is_empty(),
         "行消失后回到普通阶梯（pending 副本残留不得卡住前台）"
     );
-    assert_eq!(textarea.text(), "");
+    assert_eq!(textarea.text(), "!ls");
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(
+        textarea.text(),
+        "!sh",
+        "the accepted shell did not consume either draft"
+    );
+    assert!(drain(&shared).is_empty());
 }
 
 /// accepted 回执按 submissionId 与队列行配对：更早的 shell 副本残留（取消

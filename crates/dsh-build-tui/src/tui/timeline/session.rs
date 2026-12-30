@@ -642,6 +642,10 @@ impl TimelineModel {
                 self.apply_draft_restore_control(ev);
                 true
             }
+            None if ev.kind == kind::SUBMISSION_STATUS => {
+                self.check_submission_status(&ev.payload);
+                true
+            }
             None if ev.kind == kind::SUBMISSION_RECEIPT => {
                 self.resolve_text_submission(&ev.payload);
                 true
@@ -765,10 +769,6 @@ impl TimelineModel {
         // unowned elements as literal placeholder text.
         self.clear_image_chips();
         self.recovery.retain_owned_copies();
-        // A new editor context: revision equality no longer describes the
-        // same draft, so a copy submitted in the previous session uses the
-        // composer-empty guard after the user switches back.
-        self.recovery.advance_epoch();
         self.reference_chips.clear();
         self.session_id = Some(incoming);
     }
@@ -781,7 +781,6 @@ impl TimelineModel {
     /// - visibility
     /// - commands, command_mru (command registry)
     /// - multiline (composer)
-    /// - image_limits (attachment store face)
     ///
     /// Everything derived from the OLD session is cleared:
     /// - presentation (nodes/entries/index/selection/focus/scroll/viewer)
@@ -793,7 +792,7 @@ impl TimelineModel {
     /// - pickers (config, fork, rewind, model, permission)
     /// - shell projection state (shell_blocks, shell_committed, notices)
     /// - hidden_unknown, unknown_count
-    /// - session_cwd, image_chips, model_capability
+    /// - session_cwd, image_chips, image_limits, model_capability
     /// - esc arms, quit_confirm, blocking_parked
     ///
     /// Called from `apply()` on the `session_reset` control event. The new
@@ -801,6 +800,7 @@ impl TimelineModel {
     /// this control (ingress drains control first), so the presentation model
     /// is rebuilt from the child's prefix immediately.
     pub fn reset_session_projection(&mut self) {
+        self.image_limits = ImageLimits::default();
         self.draft_instance = super::super::composer_references::next_instance();
         self.prompt_history.clear();
         self.shell_history_ids.clear();

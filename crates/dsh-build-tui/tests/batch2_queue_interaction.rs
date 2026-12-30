@@ -203,7 +203,7 @@ fn selected_row_renders_send_now_edit_cancel_right_aligned() {
 
 
 #[test]
-fn queue_edit_load_round_trip_stashes_draft_and_saves() {
+fn queue_edit_round_trip_keeps_its_own_snapshot_and_saves() {
     let mut model = queue_model(json!([prompt_row("p1", "排队原文", false)]));
     let mut textarea = TextArea::new();
     let shared = SharedState::new();
@@ -217,8 +217,8 @@ fn queue_edit_load_round_trip_stashes_draft_and_saves() {
     assert!(model.consume_queue_edit_load(&mut textarea), "edit entered");
     assert_eq!(textarea.text(), "排队原文", "row text loaded into composer");
     assert!(
-        model.has_draft_stash(),
-        "pre-edit draft stashed (Grok enter_queue_edit)"
+        !model.has_draft_stash(),
+        "a queue edit cannot take the manual stash"
     );
     assert!(model.queue_editing().is_some());
     assert!(
@@ -241,10 +241,9 @@ fn queue_edit_load_round_trip_stashes_draft_and_saves() {
         "pre-edit draft restored on finish"
     );
     assert!(model.queue_editing().is_none(), "edit mode exited");
-    // 收尾还原走编辑前快照（queue_edit_restore）；draft_stash 副本保留。
     assert!(
-        model.has_draft_stash(),
-        "Ctrl+S stash survives the finish restore"
+        !model.has_draft_stash(),
+        "finishing does not duplicate the draft"
     );
 }
 
@@ -1012,13 +1011,21 @@ fn queue_edit_defers_ctrl_s_and_draft_restore() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
     let shared = SharedState::new();
+    model.queue_mut().make_visible_only();
+    textarea.set_text("manual");
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
     textarea.set_text("pre-edit draft");
     model.apply(&control(
         "queue_edit_load",
         json!({"id":"p1","text":"original"}),
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
-    assert!(model.has_draft_stash(), "pre-edit draft is stashed");
+    assert!(model.has_draft_stash(), "manual draft remains stashed");
 
     // Ctrl+S must not restore the stash into the edited row.
     handle_key(
@@ -1138,7 +1145,7 @@ fn ctrl_c_stashes_the_draft_and_ctrl_s_restores_it() {
 }
 
 #[test]
-fn ctrl_s_keeps_the_stash_when_the_composer_has_a_new_draft() {
+fn occupied_ctrl_c_preserves_both_and_ctrl_s_exchanges_the_drafts() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
@@ -1152,18 +1159,40 @@ fn ctrl_s_keeps_the_stash_when_the_composer_has_a_new_draft() {
     assert!(model.has_draft_stash());
 
     textarea.set_text("新输入");
+    textarea.set_cursor(3);
+    textarea.set_selection(9, 3);
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "新输入");
+    assert_eq!(textarea.selection_range(), Some(3..9));
+    assert!(model.notice_line().unwrap().to_string().contains("Ctrl+S"));
     handle_key(
         &ctrl(KeyCode::Char('s')),
         &shared,
         &mut textarea,
         &mut model,
     );
-    assert_eq!(
-        textarea.text(),
-        "新输入",
-        "restore never silently clobbers a live draft"
+    assert_eq!(textarea.text(), "旧草稿");
+    assert!(model.has_draft_stash(), "the new draft moved to the stash");
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
     );
-    assert!(model.has_draft_stash(), "stash kept for a later retry");
+    assert_eq!(textarea.text(), "新输入");
+    assert_eq!(textarea.cursor(), 3);
+    assert_eq!(textarea.selection_range(), Some(3..9));
+    assert!(model.has_draft_stash());
+    assert!(
+        !textarea.can_undo(),
+        "undo cannot cross the ownership transfer"
+    );
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
 }
 
 #[test]

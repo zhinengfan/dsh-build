@@ -99,6 +99,12 @@ impl SideView {
         {
             return;
         }
+        if let Some(status @ ("unknown" | "pending")) = receipt["status"].as_str() {
+            let mut payload = receipt.clone();
+            payload["acceptance"] = status.into();
+            self.model.check_submission_status(&payload);
+            return;
+        }
         if let Some(kind) = receipt["receiptKind"].as_str() {
             let reason = receipt["reason"].as_str();
             let acceptance = if receipt["accepted"] == true {
@@ -504,6 +510,7 @@ impl SideDrawer {
         let workspace = surface == ui_runtime::UiSurface::Workspace
             && super::runtime::composer_owns_text_input(&view.model)
             && !view.model.pending_ownership_alive()
+            && !view.model.input_actions_open()
             && !view.model.queue_has_keyboard()
             && view.model.queue_editing().is_none();
         let menu = view.model.menu_open() || view.model.shell_menu_open();

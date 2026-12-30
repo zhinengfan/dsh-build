@@ -212,7 +212,7 @@ fn late_side_question_waits_for_its_source_editor_to_be_empty() {
     enter_session(&mut model, "s2", 2);
     model.apply(&control(
         kind::SUBMISSION_RECEIPT,
-        json!({ "submissionId": id, "acceptance": "not-accepted", "deferUntilEmpty": true }),
+        json!({ "submissionId": id, "acceptance": "not-accepted" }),
     ));
     assert!(!model.consume_draft_restore(&mut textarea));
     enter_session(&mut model, "s1", 3);
@@ -220,9 +220,24 @@ fn late_side_question_waits_for_its_source_editor_to_be_empty() {
     assert!(!model.consume_draft_restore(&mut textarea));
     assert_eq!(textarea.text(), "my newer draft");
     textarea.set_text("");
-    assert!(model.consume_draft_restore(&mut textarea));
+    handle_key(
+        &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert!(
+        textarea.text().is_empty(),
+        "only the owner can explicitly move the line"
+    );
+    handle_key(&key(KeyCode::Char('e')), &shared, &mut textarea, &mut model);
     assert_eq!(textarea.text(), line);
     assert!(!model.consume_draft_restore(&mut textarea));
+    assert!(!model.consume_text_submit_restore(&mut textarea));
+    assert!(
+        drain_actions(&shared).is_empty(),
+        "restoring /btw never sends it"
+    );
 }
 
 #[test]
@@ -755,7 +770,7 @@ fn cross_session_new_draft_does_not_promise_up_history_recovery() {
 }
 
 #[test]
-fn late_image_reject_discarded_for_new_draft_is_visible() {
+fn late_image_reject_held_for_new_draft_is_visible() {
     let mut shared = SharedState::new();
     let mut model = TimelineModel::new();
     let mut textarea = TextArea::new();
@@ -788,7 +803,7 @@ fn late_image_reject_discarded_for_new_draft_is_visible() {
         model
             .paste_notice_text()
             .is_some_and(|notice| notice.contains("未回填")),
-        "a discarded late image draft must be visible: {:?}",
+        "a deferred late image draft must be visible: {:?}",
         model.paste_notice_text()
     );
 }
@@ -873,9 +888,14 @@ fn legacy_image_restore_does_not_overwrite_whitespace_only_new_input() {
     assert_eq!(model.image_chips().len(), 0, "the old image is not rebuilt");
     assert_eq!(
         model.draft_restore_count(),
-        0,
-        "legacy image copies are discarded, not silently deferred"
+        1,
+        "the rejected original still owns its image"
     );
+    textarea.set_text("");
+    assert!(model.consume_draft_restore(&mut textarea));
+    assert_eq!(model.image_chips().len(), 1);
+    assert_eq!(textarea.text(), "see [Image #1] ");
+    assert_eq!(model.draft_restore_count(), 0);
 }
 
 #[test]

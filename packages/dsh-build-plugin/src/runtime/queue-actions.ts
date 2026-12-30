@@ -280,11 +280,10 @@ export function submitTextViaLane(
       payload: {
         submissionId,
         ...(entry ? { recipient: entry.sessionId } : {}),
-        ...(acceptance === 'accepted' ? { messageId: message.id } : {}),
+        ...(acceptance !== 'not-accepted' ? { messageId: message.id } : {}),
         acceptance,
         ...(reason === undefined ? {} : { reason }),
-        restore: restore && (!source || acceptance !== 'unknown'),
-        ...(source ? { deferUntilEmpty: true } : {}),
+        restore: restore && acceptance !== 'unknown',
         ...(acceptance === 'accepted' ? { submitted: true } : {}),
       },
       control: true,
@@ -347,6 +346,7 @@ export function submitTextViaLane(
       onChange: showQueue,
     },
   );
+  settle?.preparing?.(() => state.submitLane.cancel(queuedId));
 }
 
 /**

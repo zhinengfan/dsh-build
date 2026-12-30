@@ -17,7 +17,7 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { handleAction } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
-import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+import { adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import type { RuntimeState } from '../src/index.js';
 import type { PresentationEvent } from '../src/types.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
@@ -577,4 +577,88 @@ test('停止前的慢图片和文字按原顺序静默入队，旧插话退回�
   send({ type: 'submit', text: 'new' });
   await state.submitLane.whenIdle();
   assert.equal(calls.at(-1), 'followup');
+  // A retry of the refused command joins the tail, even if another turn
+  // started while its owner was editing the row.
+  agent.status = 'running';
+  const beforeRetry = calls.length;
+  send({ type: 'command-submit', line: '/steer direction', attempt: 2, submissionId: 'four' });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await state.submitLane.whenIdle();
+  assert.deepEqual(calls.slice(beforeRetry), ['followup']);
+  assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission-receipt').at(-1)?.payload,
+    { submissionId: 'four', attempt: 2, acceptance: 'accepted' });
+});
+
+function gateForTest() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+for (const change of ['session', 'generation', 'instance', 'model', 'applied-model-revision', 'cancel'] as const) {
+  test('late image capability results cannot save or send after ' + change, async () => {
+    const calls: string[] = [];
+    const state = stateWithAgent({ followup() { calls.push('sent'); } });
+    const entry = windowOf(state)!;
+    const { sessionId, instance } = entry;
+    state.deliveredWindow = { sessionId, instance, generation: 1 };
+    const gate = gateForTest();
+    const started = gateForTest();
+    const attachments = { saveImages: async () => { calls.push('saved'); return [REF_A]; } };
+    const llm = { resolveModelInfo: async () => {
+      started.resolve();
+      await gate.promise;
+      return { inputModalities: ['text', 'image'] };
+    } };
+    const ctx = { get: (key: string) => key === 'attachments' ? attachments : key === 'llm' ? llm : undefined } as unknown as Context;
+    handleAction(ctx, { batchDelayMs: 1 }, state, loggerStub(), {
+      type: 'submit', submissionId: 'image', attempt: 1, text: '[Image #1] caption',
+      images: [{ mediaType: 'image/png', data: 'aGk=' }],
+    });
+    await started.promise;
+    if (change === 'generation') state.deliveredWindow = { ...state.deliveredWindow, generation: 2 };
+    if (change === 'instance' || change === 'session') {
+      clearTestWindow(state);
+      bindTestWindow(state, { sessionId: change === 'session' ? 'different' : sessionId, handle: entry.handle });
+    }
+    if (change === 'model') entry.handle.agent.model.select({ provider: 'test-llm', model: 'other' });
+    if (change === 'applied-model-revision') entry.modelSelectionAppliedIntent = 3;
+    if (change === 'cancel') {
+      assert.equal(state.submitLane.snapshot()[0]?.cancellable, true);
+      assert.equal(state.submitLane.cancel('image'), true);
+      assert.equal(state.submitLane.cancel('image'), false);
+    }
+    gate.resolve();
+    await state.submitLane.whenIdle();
+    assert.deepEqual(calls, []);
+    assert.equal(entry.submissions.hasSettled('image', 1), true);
+    assert.equal(entry.submissions.lookup('image')?.result?.acceptance, 'not-accepted');
+    if (windowOf(state) !== entry) assert.equal(windowOf(state)!.submissions.lookup('image'), undefined);
+  });
+}
+
+test('cancellation during save suppresses B alone, disarms before handoff, and lets C run', async () => {
+  const gate = gateForTest();
+  const started = gateForTest();
+  const seen: string[] = [];
+  const state = stateWithAgent({ followup(message) {
+    seen.push((message as { content: { text: string }[] }).content.at(-1)!.text);
+    assert.equal(state.submitLane.cancel('D'), false, 'the host already owns D');
+  } });
+  const store = { saveImages: async () => { started.resolve(); await gate.promise; return [REF_A]; } };
+  const ctx = { get: (key: string) => key === 'attachments' ? store : key === 'llm' ? llmStub : undefined } as unknown as Context;
+  const send = (id: string) => handleAction(ctx, { batchDelayMs: 1 }, state, loggerStub(), {
+    type: 'submit', text: id, submissionId: id, attempt: 1,
+    ...(id === 'C' ? {} : { images: [{ mediaType: 'image/png', data: 'aGk=' }] }),
+  });
+  send('B');
+  await started.promise;
+  send('C');
+  assert.equal(state.submitLane.cancel('B'), true);
+  gate.resolve();
+  await state.submitLane.whenIdle();
+  send('D');
+  await state.submitLane.whenIdle();
+  assert.deepEqual(seen, ['C', 'D']);
+  assert.equal(windowOf(state)!.submissions.lookup('B')?.result?.restore, false);
 });

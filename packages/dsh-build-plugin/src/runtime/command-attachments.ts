@@ -111,7 +111,7 @@ export function beginCommandFiles(ctx: Context, session: Session, submissionId: 
 
 const pendingCommands = new WeakMap<LiveSessionEntry, Set<AbortController>>();
 
-export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortSignal; dispose(): void } {
+export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortSignal; cancel(): boolean; dispose(): void } {
   const controller = new AbortController();
   let pending = pendingCommands.get(entry);
   if (pending === undefined) {
@@ -120,7 +120,15 @@ export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortS
   }
   const batch = pending;
   batch.add(controller);
-  return { signal: controller.signal, dispose: () => { batch.delete(controller); } };
+  return {
+    signal: controller.signal,
+    cancel: () => {
+      if (controller.signal.aborted || !batch.has(controller)) return false;
+      controller.abort(attachmentError('已取消准备', 'Preparation cancelled.'));
+      return true;
+    },
+    dispose: () => { batch.delete(controller); },
+  };
 }
 
 export function cancelCommandAdmissions(entry: LiveSessionEntry): void {

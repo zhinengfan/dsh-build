@@ -171,7 +171,7 @@ impl TimelineModel {
         true
     }
 
-    /// 帧循环顶部消费 `queue_edit_load`：stash 现草稿 → 回装条目全文 → 进入
+    /// 帧循环顶部消费 `queue_edit_load`：保存编辑前快照 → 回装条目全文 → 进入
     /// 编辑态。面板转 visible-only（编辑期间键盘归 composer，Grok
     /// set_active_pane(Prompt) 同义）。返回是否进入编辑。
     pub fn consume_queue_edit_load(&mut self, textarea: &mut TextArea) -> bool {
@@ -212,10 +212,8 @@ impl TimelineModel {
         self.queue_edit_receipt = None;
         self.clear_queue_edit_warnings();
         self.capture_queue_edit_restore(textarea);
-        if !self.has_draft_stash() {
-            self.stash_draft(textarea);
-        }
         textarea.set_text(&text);
+        textarea.clear_history();
         textarea.set_cursor(text.len());
         // Set the edit state BEFORE recomputing composer menus: a loaded row
         // whose text starts with `/`, `!` or `@` must not open a popup.

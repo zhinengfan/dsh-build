@@ -31,7 +31,7 @@ import {
   handleAction,
 } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { setUiLocale } from '../src/i18n.js';
+import { setUiLocale, t } from '../src/i18n.js';
 
 // This suite asserts Chinese UI text independently of the process locale.
 setUiLocale('zh');
@@ -320,67 +320,48 @@ test('image handshake：text-only route 在 admission 前拒绝，保留草稿�
   );
 });
 
-test('image degraded without a store: sent text stays out of the composer, images are reported unsent', async () => {
+test('missing storage retains the draft until explicit text-only delivery on a new attempt', async () => {
   const followups: unknown[] = [];
-  const { state, pushed } = makeState({
-    ref: { current: IMAGE_MODEL, assembled: undefined },
-    revision: 0,
-  });
+  const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined }, revision: 0 });
   bindTestWindow(state, { handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } } as unknown as AgentHandle });
-  const ctx = llmCtx({
-    llm: {
-      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
-    },
-    // No `attachments` handle: the approved text-only degradation path.
-  });
-
-  handleAction(ctx, {} as never, state, loggerStub(), {
-    type: 'submit',
-    text: '带图文字',
-    images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    attempt: 1, submissionId: 'img-degraded-text',
-  });
-  await new Promise((r) => setTimeout(r, 20));
-
-  assert.equal(followups.length, 1, 'the text is delivered once');
-  assert.deepEqual((followups[0] as { content?: unknown[] }).content, [
-    { type: 'text', text: '带图文字' },
-  ]);
-  const rejected = pushed.filter((e) => e.kind === 'image-submit-rejected');
-  assert.equal(rejected.length, 1, 'one receipt settles the image handshake');
-  const payload = rejected[0]!.payload as {
-    submissionId: string;
-    restore?: boolean;
-    restoreText?: boolean;
-    notice?: boolean;
+  const ctx = llmCtx({});
+  const action = {
+    type: 'submit' as const, text: '带图文字[Image #1]',
+    images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
+    attempt: 1, submissionId: 'img-with-text',
   };
-  assert.equal(payload.submissionId, 'img-degraded-text');
-  assert.equal(payload.restore, undefined, 'the pending copy must still be consumed');
-  assert.equal(payload.restoreText, false, 'already-delivered text must never be restored');
-  assert.equal(payload.notice, false, 'the localized command_result is the only notice');
-  assert.equal(
-    pushed.some((e) => e.kind === 'image-submit-accepted'),
-    false,
-    'the images were not accepted',
-  );
-  assert.ok(
-    pushed.some(
-      (e) => e.kind === 'command_result' && /图片未发送/.test((e.payload as { text: string }).text),
-    ),
-    'the visible notice says the images were not sent',
-  );
-  assert.ok(
-    pushed.some(
-      (e) => e.kind === 'command_result' && /恢复图片草稿/.test((e.payload as { text: string }).text),
-    ),
-    'the visible notice says the unsent image draft was kept',
-  );
+  handleAction(ctx, {} as never, state, loggerStub(), action);
+  await state.submitLane.whenIdle();
+  assert.equal(followups.length, 0);
+  const rejected = pushed.filter(e => e.kind === 'image-submit-rejected');
+  assert.equal(rejected.length, 1);
+  assert.deepEqual(rejected[0]!.payload, {
+    instance: windowOf(state)!.instance, attempt: 1, submissionId: action.submissionId,
+    recipient: windowOf(state)!.sessionId, reason: t('image.no_store'), notice: false, canSendText: true,
+  });
+  assert.equal(pushed.some(e => e.kind === 'image-submit-accepted'), false);
+  assert.ok(pushed.some(e => e.kind === 'command_result' && /整份草稿已保留/.test((e.payload as { text: string }).text)));
+  for (let i = 0; i < 2; i++) {
+    handleAction(ctx, {} as never, state, loggerStub(), { ...action, attempt: 2, scope: 'text-only' });
+  }
+  await state.submitLane.whenIdle();
+  assert.equal(followups.length, 1);
+  const message = followups[0] as { id: string; content: unknown[] };
+  assert.deepEqual(message.content, [{ type: 'text', text: '带图文字' }]);
+  const accepted = pushed.filter(e => e.kind === 'image-submit-accepted');
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0]!.payload, {
+    instance: windowOf(state)!.instance, attempt: 2, submissionId: action.submissionId,
+    recipient: windowOf(state)!.sessionId, submitted: true, retainedImages: true, messageId: message.id,
+  });
+  assert.ok(pushed.some(e => e.kind === 'command_result' && /图片仍在原记录/.test((e.payload as { text: string }).text)));
 });
 
 test('missing attachment storage restores the whole side question without sending its text', async () => {
   const parent = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
   const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
   state.sideParent = parent.state;
+  state.languageEffective = 'en';
   const followups: unknown[] = [];
   bindTestWindow(state, { handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } } as unknown as AgentHandle });
   const ctx = llmCtx({ llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } });
@@ -392,10 +373,10 @@ test('missing attachment storage restores the whole side question without sendin
   assert.deepEqual(followups, []);
   assert.deepEqual(pushed.find(event => event.kind === 'image-submit-rejected')?.payload,
     { instance: windowOf(state)!.instance, attempt: 1, submissionId: 'side-image',
-      recipient: windowOf(state)!.sessionId, reason: 'Attachments are unavailable.' });
+      recipient: windowOf(state)!.sessionId, reason: t('image.no_store', {}, 'en'), canSendText: true, notice: false });
 });
 
-test('image-only degraded without a store: nothing is restored into the composer but chips stay recoverable', async () => {
+test('image-only without a store: the whole draft stays recoverable', async () => {
   const followups: unknown[] = [];
   const { state, pushed } = makeState({
     ref: { current: IMAGE_MODEL, assembled: undefined },
@@ -427,6 +408,7 @@ test('image-only degraded without a store: nothing is restored into the composer
     notice?: boolean;
   };
   assert.equal(payload.submissionId, 'img-degraded-only');
+  assert.equal((payload as { canSendText?: boolean }).canSendText, false);
   assert.equal(payload.restore, undefined, 'the unsent chips keep the default restore path');
   assert.equal(payload.restoreText, undefined, 'image-only restores the draft text too');
   assert.equal(payload.notice, false, 'no duplicate internal-English Rust notice');
@@ -437,7 +419,7 @@ test('image-only degraded without a store: nothing is restored into the composer
   );
   const results = pushed.filter((e) => e.kind === 'command_result');
   assert.ok(results.some((e) => /图片未发送/.test((e.payload as { text: string }).text)));
-  assert.ok(results.some((e) => /恢复图片草稿/.test((e.payload as { text: string }).text)));
+  assert.ok(results.some((e) => /整份草稿已保留/.test((e.payload as { text: string }).text)));
 });
 
 test('/permission 裸调用推 permission_picker；带参走官方 handler', async () => {

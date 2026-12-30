@@ -34,6 +34,7 @@ export declare function beginCommandFiles(ctx: Context, session: Session, submis
 };
 export declare function trackCommandAdmission(entry: LiveSessionEntry): {
     signal: AbortSignal;
+    cancel(): boolean;
     dispose(): void;
 };
 export declare function cancelCommandAdmissions(entry: LiveSessionEntry): void;
