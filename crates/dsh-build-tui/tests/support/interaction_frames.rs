@@ -458,6 +458,7 @@ fn expired_blocking_question_does_not_submit_or_pause_the_running_agent() {
 #[test]
 fn plan_review_read_approve_close_and_interrupt_are_distinct() {
     let mut chat = Chat::new();
+    chat.durable(1, "turn", json!({"turn":1}));
     chat.review("one");
     chat.frame(
         "plan-read",
@@ -485,7 +486,18 @@ fn plan_review_read_approve_close_and_interrupt_are_distinct() {
     chat.press(KeyCode::Char('c'));
     chat.none();
     chat.settle_plan("one", "approved");
-    chat.frame("plan-await-step", &["已交批准", "接纳才退出计划模式"]);
+    chat.frame(
+        "plan-await-step",
+        &[
+            "已交批准",
+            "接纳才退出计划模式",
+            "Enter 排队发送",
+            "Ctrl+Enter 插话发送",
+        ],
+    );
+    set_locale(Locale::En);
+    chat.frame("plan-await-step-en", &["Enter queues", "Ctrl+Enter steers"]);
+    set_locale(Locale::Zh);
     chat.review("two");
     assert!(chat.model.transient_notice_text().is_none());
     chat.press(KeyCode::Esc);

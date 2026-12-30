@@ -183,7 +183,16 @@ pub(super) fn paint_composer_block(
         } else if model.queue_editing().is_none() && model.has_draft_stash() {
             tr(k::COMPOSER_STASH_PLACEHOLDER)
         } else if model.agent_busy() && !model.foreground_shell_running() {
-            tr(k::COMPOSER_BUSY_PLACEHOLDER)
+            let hint = chrome::fitted_hint(
+                ta.width,
+                k::COMPOSER_BUSY_PLACEHOLDER,
+                k::COMPOSER_BUSY_PLACEHOLDER_SHORT,
+            );
+            if UnicodeWidthStr::width(hint) <= usize::from(ta.width) {
+                hint
+            } else {
+                tr(k::COMPOSER_PLACEHOLDER)
+            }
         } else {
             tr(k::COMPOSER_PLACEHOLDER)
         };

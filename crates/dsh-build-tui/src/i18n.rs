@@ -1464,6 +1464,7 @@ strings! {
     // Composer / 小屏 / 品牌屏
     (COMPOSER_STASH_PLACEHOLDER, "composer.stash_placeholder", "当前有暂存草稿 · 按 Ctrl+S 找回", "Stashed draft available · Ctrl+S to restore"),
     (COMPOSER_BUSY_PLACEHOLDER, "composer.busy_placeholder", "输入消息（Enter 排队发送 · Ctrl+Enter 插话发送）", "Type a message (Enter queues · Ctrl+Enter steers)"),
+    (COMPOSER_BUSY_PLACEHOLDER_SHORT, "composer.busy_placeholder_short", "Enter 排队发送 · Ctrl+Enter 插话发送", "Enter queues · Ctrl+Enter steers"),
     (COMPOSER_PLACEHOLDER, "composer.placeholder", "输入消息…", "Type a message…"),
     (MODAL_RESIZE_HINT, "modal.resize-hint", "请放大窗口（至少 24×7）· 模态操作已暂停", "Resize to at least 24×7 · modal actions paused"),
     (SMALL_TITLE, "small.title", "终端窗口过小", "Terminal window too small"),
