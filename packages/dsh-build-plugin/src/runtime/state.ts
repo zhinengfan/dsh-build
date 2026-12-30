@@ -20,6 +20,7 @@ import type { CommandBridge, ModelSwitchOutcome, ThinkingCommandOutcome } from '
 import type { RuntimeSnapshotBuilder } from '../runtime/snapshot.js';
 import type { MemberRuns, WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { ConsoleCapture } from './console-capture.js';
+import type { ResumeSearch } from './resume-search.js';
 import type { PersistedSessionRecord } from '../session-picker.js';
 
 /**
@@ -296,7 +297,9 @@ export interface RuntimeState {
     queryRevision: number;
     scopeRevision: number;
     sourceFrameRevision: number;
+    resultFrameRevision: number;
     controller: AbortController;
+    search?: ResumeSearch;
   } | null;
 
   // Live sessions, window transitions, and input ownership

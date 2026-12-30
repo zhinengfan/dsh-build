@@ -133,6 +133,37 @@ fn site_and_condition_filters_compose_with_a_query() {
 }
 
 #[test]
+fn body_only_search_requests_filter_ids_before_local_title_matching() {
+    let mut data = across_worktrees();
+    data["projectScopeIncomplete"] = json!(true);
+    let mut picker = open(data);
+    let scope = |picker: &ResumePicker| {
+        assert_eq!(picker.row_count(), 0);
+        picker.search_request().search_scope.unwrap()
+    };
+    picker.handle_paste("body only");
+    assert_eq!(scope(&picker).include_session_ids, ["here", "sibling"]);
+    assert!(scope(&picker).scope_incomplete);
+    assert!(lines_text(&picker).contains("范围未齐"));
+    tab(&mut picker);
+    assert_eq!(scope(&picker).include_session_ids, ["here"]);
+    assert!(!scope(&picker).scope_incomplete);
+    tab(&mut picker);
+    assert_eq!(
+        scope(&picker).include_session_ids,
+        ["here", "sibling", "elsewhere"]
+    );
+    picker.handle_key(&ctrl('u'));
+    assert_eq!(scope(&picker).include_session_ids, ["here"]);
+    picker.handle_key(&ctrl('d'));
+    assert_eq!(scope(&picker).include_session_ids, ["other-draft"]);
+    tab(&mut picker);
+    assert!(scope(&picker).include_session_ids.is_empty());
+    picker.handle_key(&ctrl('d'));
+    assert_eq!(scope(&picker).include_session_ids, ["old"]);
+}
+
+#[test]
 fn unavailable_location_is_an_explained_empty_scope() {
     let mut picker = open(json!({
         "projectScopeAvailable": true, "worktreeScopeAvailable": false,

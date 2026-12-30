@@ -11,11 +11,8 @@
 //!   并保留查询词；`Enter` **执行**高亮行（当前会话只关面板，其余切换）；
 //!   `Esc` 有词清空并回列表、无词只回列表；每次查询变化都 emit
 //!   `resume-search { query, revision, snapshotId, searchScope }`，其余键一律吞掉；
-//! - 可见行 = union(本地 title/id/snippet 匹配, 远端命中 id 集)，顺序仍是
-//!   载荷序（搜索是过滤，不重排）；
-//! - `resume_search_results { query, revision, items, building?, error? }`：
-//!   `items` 只注解已有行（未知 id 丢弃），`building`/`error` 是 dim 状态行，
-//!   `(query, revision)` 对不上的帧整帧丢弃；
+//! - 本地标题与 ID 即时匹配，之后按服务到达顺序追加正文命中；
+//! - 每帧按查询、范围和版本替换当前行的检索信息，只有完整空集才提示无匹配；
 //! - 载荷重推保留查询 / 搜索聚焦态 / 光标（夹取），并用新 revision 重发一次
 //!   搜索（空查询不发）。
 //!
@@ -92,7 +89,7 @@ fn response(model: &mut TimelineModel, mut frame: serde_json::Value) {
 fn push_results(model: &mut TimelineModel, query: &str, revision: u32, items: serde_json::Value) {
     response(
         model,
-        json!({ "query": query, "revision": revision, "items": items }),
+        json!({ "query": query, "revision": revision, "items": items, "complete": true, "hasMore": false }),
     );
 }
 
@@ -364,7 +361,7 @@ fn bracketed_paste_lands_in_the_search_row_and_queues_one_live_search() {
 }
 
 #[test]
-fn an_async_frame_that_loses_the_selected_row_selects_the_first_result() {
+fn an_async_frame_that_loses_the_selected_row_requires_reselection() {
     let mut model = open_model(payload());
 
     type_text(&mut model, TOKEN);
@@ -383,8 +380,7 @@ fn an_async_frame_that_loses_the_selected_row_selects_the_first_result() {
             .as_deref(),
         Some("s-body")
     );
-    // 后续同一查询的结果帧换了命中集：原选中已不在结果里 → 选首条，且不会
-    // 把旧结果的行留作 Enter 的目标。
+    // 即使原选中来自首帧的自动定位，也不能在替换后悄悄切到另一条。
     push_results(
         &mut model,
         TOKEN,
@@ -393,8 +389,19 @@ fn an_async_frame_that_loses_the_selected_row_selects_the_first_result() {
     );
     let picker = model.resume_picker().unwrap();
     assert_eq!(picker.row_count(), 1, "新结果集只含 s-draft");
-    assert_eq!(picker.selected_session_id().as_deref(), Some("s-draft"));
+    assert_eq!(picker.selected_session_id(), None);
     assert!(!picker.remote_hits.contains_key("s-body"), "旧命中作废");
+    assert!(handle_resume_picker_key(&key(KeyCode::Enter), &mut model).is_empty());
+    assert!(model.resume_picker_open());
+    handle_resume_picker_key(&key(KeyCode::Down), &mut model);
+    assert_eq!(
+        model
+            .resume_picker()
+            .unwrap()
+            .selected_session_id()
+            .as_deref(),
+        Some("s-draft")
+    );
 }
 
 
@@ -456,6 +463,7 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
 
     // 清空查询（Esc 有词）也保留 b：它回到完整列表的第二行。
     let mut model = open_model(json!({
+        "snapshotId": 5,
         "sessions": [
             {"sessionId": "s-a", "title": "苹果"},
             {"sessionId": "s-b", "title": "香蕉", "draft": false},
@@ -467,7 +475,11 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
     handle_resume_picker_key(&key(KeyCode::Down), &mut model);
 
     type_text(&mut model, "香蕉");
-    handle_resume_picker_key(&key(KeyCode::Esc), &mut model);
+    let clear = handle_resume_picker_key(&key(KeyCode::Esc), &mut model)
+        .pop()
+        .unwrap();
+    assert_eq!(clear.query.as_deref(), Some(""));
+    response(&mut model, json!({"query":"", "revision":5, "items":[]}));
     let picker = model.resume_picker().unwrap();
     assert!(picker.query.is_empty(), "Esc 有词清空");
     assert_eq!(picker.cursor, 1, "b 回到完整列表的第二行");
@@ -476,6 +488,11 @@ fn query_edits_keep_the_real_selected_row_when_rows_above_are_filtered_out() {
         Some("s-b"),
         "清空查询后仍保留 b（按 session id）"
     );
+    let action = handle_resume_picker_key(&key(KeyCode::Enter), &mut model)
+        .pop()
+        .unwrap();
+    assert_eq!(action.r#type, "resume-apply");
+    assert_eq!(action.session_id.as_deref(), Some("s-b"));
 }
 
 #[test]
@@ -503,8 +520,8 @@ fn local_filter_runs_before_any_results_arrive() {
     assert_eq!(picker.row_count(), 0);
     let text = lines_text(&picker.render_lines());
     assert!(
-        text.contains("没有匹配「plain_title-zzz」的会话"),
-        "empty state names the query: {text}"
+        text.contains("当前条件无匹配"),
+        "the query is already in the search field: {text}"
     );
     assert!(!text.contains("/new"), "搜索无果不指向 /new: {text}");
 }
@@ -556,10 +573,10 @@ fn remote_hits_join_the_local_match_and_unknown_ids_are_dropped() {
 }
 
 #[test]
-fn search_filters_without_reordering_the_payload_rows() {
+fn local_id_matches_keep_the_catalog_order() {
     let mut model = open_model(payload());
 
-    // 「s-」同时命中三行的 id；草稿仍必须在最前（搜索不重排）。
+    // 「s-」同时命中三行的 ID，目录里排在首位的草稿仍在最前。
     type_text(&mut model, "s-");
     let picker = model.resume_picker().unwrap();
     assert_eq!(picker.row_count(), 3);
@@ -696,10 +713,7 @@ fn building_line_replaces_the_result_line_until_the_next_frame() {
         json!({ "query": TOKEN, "revision": 7, "items": [], "building": true }),
     );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
-    assert!(
-        text.contains("正在检索（首次搜索需建立索引）…"),
-        "building line rendered: {text}"
-    );
+    assert!(text.contains("正在检索…"), "building line rendered: {text}");
 
     // 下一帧结果覆盖状态行（building 消失、片段出现）。
     push_results(
@@ -719,10 +733,7 @@ fn building_line_replaces_the_result_line_until_the_next_frame() {
         json!({ "query": TOKEN, "revision": 7, "items": [], "building": true }),
     );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
-    assert!(
-        text.contains("Searching (the first search builds the index)…"),
-        "{text}"
-    );
+    assert!(text.contains("Searching…"), "{text}");
     dsh_build_tui::i18n::set_locale(dsh_build_tui::i18n::Locale::Zh);
 }
 
@@ -756,11 +767,10 @@ fn error_line_is_dim_and_the_local_filter_keeps_working() {
             || error_line.spans[0].style.fg == Some(dsh_build_tui::theme::palette().tool_aux),
         "error line uses neutral secondary copy"
     );
-    assert_ne!(
-        error_line.spans[0].style.fg,
-        Some(dsh_build_tui::theme::palette().warning),
-        "错误行不是 warning 色"
-    );
+    let palette = dsh_build_tui::theme::palette();
+    if palette.warning != palette.tool_aux {
+        assert_ne!(error_line.spans[0].style.fg, Some(palette.warning));
+    }
     // 本地过滤照旧：错误不该让列表消失。
     assert_eq!(picker.row_count(), 1, "本地标题过滤继续兜底");
     assert_eq!(picker.selected_session_id().as_deref(), Some("s-title"));
@@ -934,7 +944,7 @@ fn repush_preserves_query_focus_cursor_and_reemits_the_search() {
 }
 
 #[test]
-fn repush_clears_snippets_unless_the_new_payload_carries_them() {
+fn only_current_search_results_can_make_a_snippet_match() {
     let mut model = open_model(payload());
 
     type_text(&mut model, TOKEN);
@@ -959,7 +969,7 @@ fn repush_clears_snippets_unless_the_new_payload_carries_them() {
     );
     assert_eq!(picker.row_count(), 0, "查询仍在 → 无片段的行不再命中");
 
-    // 新载荷自带 snippet（宿主在推送侧已为当前查询折好）时留下。
+    // 列表行上的片段不能绕过宿主字段设置和当前查询版本。
     let mut carried = open_model(payload());
 
     type_text(&mut carried, TOKEN);
@@ -971,11 +981,8 @@ fn repush_clears_snippets_unless_the_new_payload_carries_them() {
         }),
     ));
     let picker = carried.resume_picker().unwrap();
-    assert_eq!(picker.row_count(), 1, "载荷自带片段 → 行仍可见");
-    assert_eq!(
-        picker.row_snippet(&picker.sessions[0]),
-        Some(format!("标记 {TOKEN}").as_str())
-    );
+    assert_eq!(picker.row_count(), 0);
+    assert_eq!(picker.row_snippet(&picker.sessions[0]), None);
 }
 
 
@@ -1127,9 +1134,9 @@ mod frame {
     use ratatui::layout::{Position, Rect, Size};
     use ratatui::{TerminalOptions, Viewport};
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub struct FrameBackend {
-        buf: Buffer,
+        pub(super) buf: Buffer,
     }
 
     impl FrameBackend {
@@ -1139,13 +1146,18 @@ mod frame {
             }
         }
 
-        /// 整屏符号流（CJK 宽字符的续行格是空符号，拼接后即原串）。
+        /// 宽字的续格在后端是空白，只读取每个字素的首格。
         pub fn text(&self) -> String {
+            use unicode_width::UnicodeWidthStr;
             let mut out = String::new();
             for y in 0..self.buf.area.height {
-                for x in 0..self.buf.area.width {
-                    out.push_str(self.buf[(x, y)].symbol());
+                let mut x = 0;
+                while x < self.buf.area.width {
+                    let glyph = self.buf[(x, y)].symbol();
+                    out.push_str(glyph);
+                    x += glyph.width().max(1) as u16;
                 }
+                assert_eq!(x, self.buf.area.width, "wide glyph crossed the right edge");
                 out.push('\n');
             }
             out
@@ -1210,9 +1222,8 @@ mod frame {
             I: Iterator<Item = (u16, u16, &'a Cell)>,
         {
             for (x, y, cell) in content {
-                if x < self.buf.area.width && y < self.buf.area.height {
-                    self.buf[(x, y)] = cell.clone();
-                }
+                assert!(x < self.buf.area.width && y < self.buf.area.height);
+                self.buf[(x, y)] = cell.clone();
             }
             Ok(())
         }
@@ -1270,10 +1281,14 @@ mod frame {
 
 /// 渲染一帧（130×40，PTY 探针同尺寸），返回整屏符号流；命中几何写回 model。
 fn render(model: &mut TimelineModel) -> String {
+    render_at(model, 130, 40).text()
+}
+
+fn render_at(model: &mut TimelineModel, width: u16, height: u16) -> frame::FrameBackend {
     use dsh_build_tui::tui::render_frame;
     use xai_ratatui_textarea::{TextArea, TextAreaState};
 
-    let mut terminal = frame::terminal(130, 40);
+    let mut terminal = frame::terminal(width, height);
     let mut textarea = TextArea::new();
     let mut textarea_state = TextAreaState::default();
     render_frame(
@@ -1284,7 +1299,7 @@ fn render(model: &mut TimelineModel) -> String {
         true,
     )
     .expect("frame ok");
-    terminal.backend().text()
+    terminal.backend().clone()
 }
 
 fn mouse_click(column: u16, row: u16) -> MouseEvent {
@@ -1394,4 +1409,318 @@ fn whole_frame_probe_sequence_shows_the_query_row_and_the_snippet_line() {
         "snippet sits directly under its row line: {:?}",
         rows[row_at + 1]
     );
+}
+
+fn wire_fixture() -> serde_json::Value {
+    let mut data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../packages/dsh-build-plugin/tests/fixtures/resume-search.json"
+    ))
+    .unwrap();
+    data["query"] = json!("迁移脚本 🚀 timeout");
+    data["revision"] = json!(7);
+    data
+}
+
+fn model_with_hits() -> TimelineModel {
+    let mut rows = payload();
+    rows["snapshotId"] = json!(5);
+    rows["frameRevision"] = json!(7);
+    rows["sessions"][2]["title"] = json!("短标题");
+    rows["worktreeScopeReason"] = json!("current-not-git");
+    let mut model = open_model(rows);
+    let data = wire_fixture();
+    type_text(&mut model, data["query"].as_str().unwrap());
+    response(&mut model, data);
+    model
+}
+
+fn ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+
+#[test]
+fn search_grid_keeps_both_highlights_the_focus_and_independent_coverage_at_two_widths() {
+    use ratatui::style::Modifier;
+    use unicode_width::UnicodeWidthStr;
+
+    for width in [80, 44] {
+        let mut model = model_with_hits();
+        for more in [false, true] {
+            if more {
+                handle_resume_picker_key(&ctrl(KeyCode::End), &mut model);
+            }
+            let frame = render_at(&mut model, width, 24);
+            let text = frame.text();
+            let mut highlighted = Vec::<String>::new();
+            let mut focus_rows = Vec::new();
+            for y in 0..24 {
+                let mut x = 0;
+                let mut marking = false;
+                while x < width {
+                    let cell = &frame.buf[(x, y)];
+                    let glyph = cell.symbol();
+                    if glyph == "▎" {
+                        assert!(!cell.modifier.contains(Modifier::REVERSED));
+                        focus_rows.push(y as usize);
+                    }
+                    if cell.modifier.contains(Modifier::UNDERLINED) {
+                        assert!(cell.modifier.contains(Modifier::BOLD));
+                        if !marking {
+                            highlighted.push(String::new());
+                        }
+                        highlighted.last_mut().unwrap().push_str(glyph);
+                        marking = true;
+                    } else {
+                        marking = false;
+                    }
+                    x += glyph.width().max(1) as u16;
+                }
+            }
+            assert_eq!(highlighted, ["迁移脚本 🚀", "timeout"]);
+            assert_eq!(focus_rows.len(), 1);
+            let focused = text.lines().nth(focus_rows[0]).unwrap();
+            assert!(focused.contains(if more { "继续加载" } else { "s-body" }));
+            for label in [
+                "[回复] #42",
+                "06:13",
+                "继续加载 · 单击或 Enter",
+                "还有更多",
+                "Ctrl+N",
+                "当前目录不是 Git 仓库",
+                "索引未齐",
+                "全库索引 3/8",
+                "稍后自动复查",
+            ] {
+                assert!(text.contains(label), "{label} missing");
+            }
+            assert!(!text.contains('%'));
+        }
+    }
+}
+
+#[test]
+fn snippets_clip_whole_graphemes_across_highlight_boundaries_and_keep_distant_hits() {
+    use ratatui::style::Modifier;
+    let mut model = open_model(payload());
+    type_text(&mut model, TOKEN);
+    push_results(
+        &mut model,
+        TOKEN,
+        7,
+        json!([{
+            "sessionId": "s-body",
+            "segments": [
+                {"text": "first long paragraph\n\tand extra context 👨‍"},
+                {"text": "👩", "highlight": true},
+                {"text": "‍👧‍👦 and a very long intervening context followed by e"},
+                {"text": "\u{0301} 🇨", "highlight": true},
+                {"text": "🇳 last long paragraph"}
+            ]
+        }]),
+    );
+    let picker = model.resume_picker().unwrap();
+    for width in 1..=90 {
+        let rows = picker.render_lines_at(Some(width));
+        let excerpt = rows.iter().find(|line| {
+            line.spans
+                .iter()
+                .any(|s| s.style.add_modifier.contains(Modifier::UNDERLINED))
+        });
+        if width >= 16 {
+            let line = excerpt.unwrap();
+            assert!(line.width() <= width);
+            let marked = line
+                .spans
+                .iter()
+                .filter(|s| s.style.add_modifier.contains(Modifier::UNDERLINED))
+                .map(|s| s.content.as_ref())
+                .collect::<Vec<_>>();
+            assert_eq!(marked, ["👨‍👩‍👧‍👦", "e\u{301} 🇨🇳"]);
+            assert!(!line.to_string().contains(['\t', '\n']));
+        } else if let Some(line) = excerpt {
+            assert!(line.width() <= width);
+            for glyph in ["👨‍👩‍👧‍👦", "e\u{301}", "🇨🇳"] {
+                let others = line.to_string().replace(glyph, "");
+                assert!(!others.contains(glyph.chars().last().unwrap()));
+            }
+        }
+    }
+}
+
+fn mouse_on(model: &TimelineModel, target: ResumeHitRow) -> MouseEvent {
+    let hit = model.resume_picker_hit().unwrap();
+    let y = hit.rows.iter().position(|r| *r == target).unwrap();
+    mouse_click(hit.inner.x + 2, hit.inner.y + y as u16)
+}
+
+fn click(model: &mut TimelineModel, mouse: MouseEvent) -> Vec<TuiAction> {
+    let actions = handle_resume_picker_mouse(&mouse, model);
+    let up = MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        ..mouse
+    };
+    assert!(handle_resume_picker_mouse(&up, model).is_empty());
+    actions
+}
+
+#[test]
+fn only_the_live_button_loads_more_and_an_ordinary_row_still_needs_two_clicks() {
+    let mut model = model_with_hits();
+    render_at(&mut model, 44, 24);
+    let button = mouse_on(&model, ResumeHitRow::More);
+    response(&mut model, wire_fixture());
+    assert!(click(&mut model, button).is_empty());
+    render_at(&mut model, 44, 24);
+    let action = click(&mut model, button).pop().unwrap();
+    assert_eq!(action.r#type, "resume-search");
+    assert_eq!(
+        action.search_scope.unwrap().follow_up.as_deref(),
+        Some("more")
+    );
+    assert!(click(&mut model, button).is_empty());
+    assert!(model.resume_picker_open());
+    let mut done = wire_fixture();
+    done["hasMore"] = json!(false);
+    response(&mut model, done);
+    render_at(&mut model, 44, 24);
+    assert!(
+        !model
+            .resume_picker_hit()
+            .unwrap()
+            .rows
+            .contains(&ResumeHitRow::More)
+    );
+    let row = mouse_on(&model, ResumeHitRow::Row(0));
+    assert!(click(&mut model, row).is_empty());
+    let action = click(&mut model, row).pop().unwrap();
+    assert_eq!(action.r#type, "resume-apply");
+    assert_eq!(action.session_id.as_deref(), Some("s-body"));
+}
+
+#[test]
+fn enter_on_more_and_ctrl_n_consume_one_page_and_f5_starts_a_new_query_lifetime() {
+    for direct in [true, false] {
+        let mut model = model_with_hits();
+        let request = model.resume_picker().unwrap().search_request();
+        let next = if direct {
+            ctrl(KeyCode::Char('n'))
+        } else {
+            handle_resume_picker_key(&key(KeyCode::Down), &mut model);
+            key(KeyCode::Enter)
+        };
+        let action = handle_resume_picker_key(&next, &mut model).pop().unwrap();
+        let scope = action.search_scope.unwrap();
+        assert_eq!(scope.follow_up.as_deref(), Some("more"));
+        assert!(scope.result_frame_revision.is_some());
+        assert_eq!(
+            scope.query_revision,
+            request.search_scope.unwrap().query_revision
+        );
+        assert!(handle_resume_picker_key(&next, &mut model).is_empty());
+        assert!(model.resume_picker_open());
+        let mut stalled = wire_fixture();
+        stalled["stalled"] = json!(true);
+        stalled["retryAfterMs"] = serde_json::Value::Null;
+        response(&mut model, stalled);
+        let text = lines_text(&model.resume_picker().unwrap().render_lines());
+        assert!(text.contains("无新增") && text.contains("F5") && !text.contains("继续加载"));
+        assert!(handle_resume_picker_key(&ctrl(KeyCode::Char('n')), &mut model).is_empty());
+        let refresh = handle_resume_picker_key(&key(KeyCode::F(5)), &mut model)
+            .pop()
+            .unwrap();
+        let fresh = refresh.search_scope.unwrap();
+        assert_eq!(fresh.follow_up, None);
+        assert_eq!(fresh.result_frame_revision, None);
+        assert_eq!(fresh.query_revision, scope.query_revision + 1);
+        assert_eq!(fresh.scope_revision, scope.scope_revision);
+        assert_eq!(fresh.include_session_ids, scope.include_session_ids);
+        assert_eq!(refresh.query, request.query);
+    }
+}
+
+#[test]
+fn only_a_visible_unchanged_picker_may_consume_a_due_recheck() {
+    let mut model = model_with_hits();
+    let mut data = wire_fixture();
+    data["retryAfterMs"] = json!(1);
+    response(&mut model, data.clone());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(model.take_pending_resume_search().is_none());
+    render_at(&mut model, 80, 24);
+    handle_resume_picker_key(&ctrl(KeyCode::Char('o')), &mut model);
+    assert!(model.take_pending_resume_search().is_none());
+    handle_resume_picker_key(&key(KeyCode::Esc), &mut model);
+    render_at(&mut model, 80, 24);
+    let action = model.take_pending_resume_search().unwrap();
+    let scope = action.search_scope.unwrap();
+    assert_eq!(scope.follow_up.as_deref(), Some("retry"));
+    assert!(scope.result_frame_revision.is_some());
+    assert!(model.take_pending_resume_search().is_none());
+    assert!(handle_resume_picker_key(&ctrl(KeyCode::Char('n')), &mut model).is_empty());
+    for edit in [line('x'), key(KeyCode::Tab), key(KeyCode::Esc)] {
+        let mut model = model_with_hits();
+        response(&mut model, data.clone());
+        render_at(&mut model, 80, 24);
+        handle_resume_picker_key(&edit, &mut model);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(model.take_pending_resume_search().is_none());
+    }
+}
+
+#[test]
+fn empty_requires_an_exhausted_complete_query_and_a_complete_scope() {
+    let mut model = open_model(payload());
+    type_text(&mut model, TOKEN);
+    for (mut status, label) in [
+        (json!({}), "索引覆盖未知"),
+        (json!({"building":true}), "正在检索"),
+        (
+            json!({"complete":false, "hasMore":true, "error":"索引未齐"}),
+            "还有更多",
+        ),
+        (json!({"complete":true, "hasMore":true}), "继续加载"),
+        (
+            json!({"complete":true, "hasMore":false, "scopeIncomplete":true}),
+            "范围未齐",
+        ),
+        (json!({"error":"检索中断"}), "检索中断"),
+        (json!({"complete":true, "hasMore":false}), "当前条件无匹配"),
+    ] {
+        status["revision"] = json!(7);
+        status["query"] = json!(TOKEN);
+        status["items"] = json!([]);
+        let more = status["hasMore"] == true;
+        response(&mut model, status);
+        let text = render_at(&mut model, 44, 24).text();
+        assert!(text.contains(label), "{text}");
+        assert_eq!(text.contains("当前条件无匹配"), label == "当前条件无匹配");
+        assert_eq!(text.contains("继续加载"), more);
+        assert!(!text.contains("全库索引") && !text.contains('%'));
+    }
+}
+
+#[test]
+fn a_catalog_deletion_retires_the_original_target_even_if_a_later_page_is_pending() {
+    let mut model = model_with_hits();
+    let mut rows = payload();
+    rows["snapshotId"] = json!(5);
+    rows["frameRevision"] = json!(8);
+    rows["sessions"].as_array_mut().unwrap().remove(1);
+    model.apply(&control(kind::RESUME_PICKER, rows.clone()));
+    assert!(model.take_pending_resume_search().is_some());
+    let mut data = wire_fixture();
+    data["items"][0]["sessionId"] = json!("s-title");
+    response(&mut model, data.clone());
+    assert!(render_at(&mut model, 44, 24).text().contains("请重新选择"));
+    assert!(handle_resume_picker_key(&key(KeyCode::Enter), &mut model).is_empty());
+    rows["sessions"] = payload()["sessions"].clone();
+    rows["frameRevision"] = json!(9);
+    model.apply(&control(kind::RESUME_PICKER, rows));
+    response(&mut model, wire_fixture());
+    assert!(handle_resume_picker_key(&key(KeyCode::Enter), &mut model).is_empty());
+    handle_resume_picker_key(&key(KeyCode::Down), &mut model);
+    let action = handle_resume_picker_key(&key(KeyCode::Enter), &mut model)
+        .pop()
+        .unwrap();
+    assert_eq!(action.session_id.as_deref(), Some("s-body"));
 }

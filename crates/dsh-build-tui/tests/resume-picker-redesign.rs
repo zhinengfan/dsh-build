@@ -162,11 +162,20 @@ fn archived_rows_live_on_the_archived_view() {
         Some(dsh_build_tui::theme::selection_secondary_fg()),
         "archived identity uses the readable selected secondary"
     );
-    assert_ne!(
-        tag.style.fg,
-        Some(dsh_build_tui::theme::selection_row_bg()),
-        "archived identity never collapses into the focus band"
-    );
+    if dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono {
+        use ratatui::style::Modifier;
+        // Both colors are Reset. Only the row content should be in inverse video.
+        let effective =
+            |span: &ratatui::text::Span<'_>| archived_line.style.patch(span.style).add_modifier;
+        assert!(effective(tag).contains(Modifier::REVERSED));
+        assert!(!effective(&archived_line.spans[0]).contains(Modifier::REVERSED));
+    } else {
+        assert_ne!(
+            tag.style.fg,
+            Some(dsh_build_tui::theme::selection_row_bg()),
+            "archived identity never collapses into the focus band"
+        );
+    }
 
     // BackTab returns to All, which excludes archived rows.
     handle_resume_picker_key(&key(KeyCode::BackTab), &mut model);
@@ -793,6 +802,8 @@ fn settle_empty_search(model: &mut TimelineModel, base: Rect) {
         "scopeRevision": scope.scope_revision,
         "sourceFrameRevision": scope.source_frame_revision,
         "resultFrameRevision": 1,
+        "complete": true,
+        "hasMore": false,
         "items": []
     })));
 }
@@ -832,7 +843,7 @@ fn panel_geometry_stays_fixed_across_filters_and_adapts_to_new_catalogs() {
         "空结果不改变面板几何"
     );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
-    assert!(text.contains("没有匹配"), "空结果有说明: {text}");
+    assert!(text.contains("当前条件无匹配"), "空结果有说明: {text}");
 
     // 清空搜索；后台重推成 40 行（同一动作 revision、更高 frameRevision）。
     for _ in 0..3 {

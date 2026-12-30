@@ -20,6 +20,7 @@ pub(crate) enum UiIntent {
     DiscardChoice(bool),
     PageAction(crate::shortcuts::PageCommand),
     ResumeRow(String),
+    ResumeMore((Option<u32>, u32, u32, u32)),
     LoginTarget(String),
     LoginOption(String, Option<u32>),
     RewindTurn(u32),

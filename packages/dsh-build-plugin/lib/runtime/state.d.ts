@@ -20,6 +20,7 @@ import type { CommandBridge, ModelSwitchOutcome, ThinkingCommandOutcome } from '
 import type { RuntimeSnapshotBuilder } from '../runtime/snapshot.js';
 import type { MemberRuns, WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { ConsoleCapture } from './console-capture.js';
+import type { ResumeSearch } from './resume-search.js';
 import type { PersistedSessionRecord } from '../session-picker.js';
 /**
  * Per-open `/resume` refresh watch: one 1s tick that performs a
@@ -295,7 +296,9 @@ export interface RuntimeState {
         queryRevision: number;
         scopeRevision: number;
         sourceFrameRevision: number;
+        resultFrameRevision: number;
         controller: AbortController;
+        search?: ResumeSearch;
     } | null;
     /**
      * 活会话表 —— 切走不再拆源，每个保活会话的句柄+绑定+桥表

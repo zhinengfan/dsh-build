@@ -45,7 +45,7 @@ interface Entry {
   id: string;
   name: string;
   disabled?: unknown;
-  config?: { plugins?: Entry[]; excludedSkills?: string[]; mode?: string } | Entry[];
+  config?: { plugins?: Entry[]; excludedSkills?: string[]; mode?: string; warmup?: boolean } | Entry[];
 }
 
 function nestedPlugins(rows: Entry[]): Entry[] {
@@ -59,6 +59,9 @@ function assertComposition(tree: Entry[]): void {
     'session-query-sqlite', 'session-search-sqlite', 'tool-agent-team', 'user-questions', 'approval',
   ]) assert.equal(tree.filter(row => row.id === id && !row.disabled).length, 1, id);
   assert.deepEqual(tree.find(row => row.id === 'webserver')?.config, { host: '127.0.0.1', port: 0 });
+  const search = tree.find(row => row.id === 'session-search-sqlite')?.config;
+  assert.ok(search && !Array.isArray(search) && search.warmup === false);
+  assert.ok(!nestedPlugins(tree).some(row => row.name === '@deepseek-ai/dsh-tool-session-query'));
 
   const shared = ['tool-ask-user', 'progress-updates', 'plan-mode', 'tool-schedule', 'present', 'tool-plugin-manager'];
   const tools = [...shared, 'tool-document', 'tool-cordis', 'tool-registry-ptc'];
@@ -75,6 +78,7 @@ function assertComposition(tree: Entry[]): void {
   for (const { id, config } of presets) {
     assert.ok(config && !Array.isArray(config) && config.plugins);
     const rows = nestedPlugins(config.plugins);
+    assert.ok(!rows.some(row => row.name === '@deepseek-ai/dsh-tool-session-query'), id);
     for (const tool of [...tools, ...absent, 'tool-agent-team']) {
       assert.equal(rows.filter(row => row.id === tool).length, Number(expected[id]!.includes(tool)), id + '/' + tool);
     }

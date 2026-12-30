@@ -23,7 +23,7 @@ import { RepoIdentityResolver } from './repo-identity.js';
 import { applyResumeLocation, searchSessionIds, projectTreeIds, resolveResumeScopes, resumeGitFacts, type ResumeScopeSummary } from './resume-scope.js';
 import { RUNNING_JOB_STATUSES, type JobsLike } from './snapshot.js';
 import { durableTurnBlocksSwitch, evaluateResumeGuard } from './resume-guard.js';
-import { streamResumeSearch, type SearchSnapshot } from './resume-search.js';
+import { ResumeSearch, type SearchSnapshot } from './resume-search.js';
 import {
   currentLiveEntryOf,
   currentSessionCwdOf,
@@ -322,6 +322,9 @@ async function readResumePickerFrame(
     ...(trustedPinnedIds === undefined ? {} : { pinnedSessionIds: trustedPinnedIds }),
   });
   if (!scope) throw new Error('Missing resume scope');
+  // A retained archive projection can still be shown, but cannot prove a
+  // negative search result when the current archive or inventory read failed.
+  const searchIncomplete = gather.degraded || opened.records === undefined || archivedSessionIds === undefined;
   const hasDeferredDetails = fresh && logger && scope.projectScopeAvailable && gather.sessions.some(
     row => row.worktreePath && !row.inCurrentProject && !row.inCurrentWorktree,
   );
@@ -531,7 +534,7 @@ async function readResumePickerFrame(
       lastPayload: undefined,
       activitySeq: new Map<string, number>(),
       lightSignature: undefined,
-      searchIncomplete: gather.degraded,
+      searchIncomplete,
       prewarm,
       records: recordById,
       destroyed: false,
@@ -554,7 +557,7 @@ async function readResumePickerFrame(
     snapshot.pinOrder = pinnedOrder;
     snapshot.archivedIds = archivedNow;
     snapshot.lastCandidates = candidates;
-    snapshot.searchIncomplete = gather.degraded;
+    snapshot.searchIncomplete = searchIncomplete;
     snapshot.records = recordById;
   }
   // 打开寿命登记（snapshotId = 本次打开第一帧的 revision，重推
@@ -593,6 +596,9 @@ async function readResumePickerFrame(
     payload.worktreeScopeReason = scope.worktreeScopeReason;
   }
   if (snapshot.searchIncomplete) payload.searchIncomplete = true;
+  // Include unresolved locations outside the first, project-only inventory.
+  if (scope.locations.some(row => row.inCurrentProject === undefined)) payload.projectScopeIncomplete = true;
+  if (scope.locations.some(row => row.inCurrentWorktree === undefined)) payload.worktreeScopeIncomplete = true;
   if (gather.remaining && logger) payload.remainingState = 'loading';
   if (previous?.lastPayload?.remainingState && gather.degraded) payload.remainingState = 'failed';
   if (notice !== undefined) payload.notice = notice;
@@ -1133,28 +1139,41 @@ export async function runResumeSearch(
   if (![queryRevision, scopeRevision, sourceFrameRevision].every(n => Number.isSafeInteger(n) && n >= 0)
     || sourceFrameRevision > snapshot.frameRevision) return;
   const previous = state.resumeSearch;
+  const query = action.query.trim();
+  const { followUp } = searchScope;
+  if (followUp !== undefined) {
+    if ((followUp !== 'more' && followUp !== 'retry') || !previous?.search || previous.controller.signal.aborted
+      || queryRevision !== previous.queryRevision || scopeRevision !== previous.scopeRevision
+      || sourceFrameRevision !== previous.sourceFrameRevision || searchScope.waitingForScope
+      || searchScope.resultFrameRevision !== previous.resultFrameRevision
+      || !previous.search.matches(query, searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds))) return;
+    return previous.search.read(followUp);
+  }
   if (previous && (queryRevision < previous.queryRevision || scopeRevision < previous.scopeRevision
     || sourceFrameRevision < previous.sourceFrameRevision
     || (queryRevision === previous.queryRevision && scopeRevision === previous.scopeRevision))) return;
 
   previous?.controller.abort();
   const controller = new AbortController();
-  state.resumeSearch = { queryRevision, scopeRevision, sourceFrameRevision, controller };
-  const query = action.query.trim();
-  let resultFrameRevision = 0;
+  const read: NonNullable<RuntimeState['resumeSearch']> = {
+    queryRevision, scopeRevision, sourceFrameRevision, resultFrameRevision: 0, controller,
+  };
+  state.resumeSearch = read;
   const publish = (result: SearchSnapshot) => {
-    if (state.disposed || !state.tuiReady || controller.signal.aborted || state.resumeSearch?.controller !== controller
+    if (state.disposed || !state.tuiReady || controller.signal.aborted || state.resumeSearch !== read
       || snapshot !== liveResumeSnapshot(state) || snapshot.revision !== revision) return;
     pushControlNew(state, {
       seq: RESYNC_CONTROL_SEQ, kind: 'resume_search_results', control: true,
       payload: { query, revision, snapshotId, queryRevision, scopeRevision, sourceFrameRevision,
-        resultFrameRevision: ++resultFrameRevision, ...result },
+        resultFrameRevision: ++read.resultFrameRevision, ...result },
     });
   };
   if (!query) return publish({ items: [] });
-  if (searchScope.waitingForScope) return publish({ items: [], error: t('resume.search.scope') });
-  const ids = searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds);
-  await streamResumeSearch(ctx, query, ids, snapshot.searchIncomplete, controller.signal, publish);
+  if (searchScope.waitingForScope) return publish({ items: [], scopeIncomplete: true });
+  const includeSessionIds = searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds);
+  read.search = new ResumeSearch(ctx, { query, includeSessionIds },
+    snapshot.searchIncomplete || !!searchScope.scopeIncomplete, controller.signal, publish);
+  await read.search.read();
 }
 
 /** The host activity families a `WorkspaceActiveSessionError` carries. */

@@ -156,18 +156,9 @@ pub mod kind {
     pub const RESUME_PICKER: &str = "resume_picker";
     pub const WORKSPACE_PANEL: &str = "workspace_panel";
     pub const RESUME_WORKSPACE: &str = "resume_workspace";
-    /// Control-only kind (`/resume` 全文搜索): one query's search results.
-    /// Payload `{ query, revision, items: [{ sessionId, snippet }], building?,
-    /// error? }` — `items` only ANNOTATES rows the picker already holds
-    /// (unknown ids are dropped: the row list stays the single authority on
-    /// which sessions exist), `building: true` means the search is in flight
-    /// (the FIRST search opens/builds the index, so it can take seconds → the
-    /// picker renders a loading line instead of looking frozen), and `error`
-    /// is a neutral one-liner already localized by TS (the local title/id
-    /// filter keeps working; the host sends `items: []` in that case). A frame
-    /// whose `query` or `revision` differs from the picker's current pair is
-    /// STALE and is ignored completely (the host drops stale ones too — belt
-    /// and braces).
+    /// Versioned search snapshot for the open picker. Each frame replaces
+    /// the annotations on known rows, including partial results on failure.
+    /// The index coverage and ability to request another batch are independent.
     pub const RESUME_SEARCH_RESULTS: &str = "resume_search_results";
     /// Control-only kind (`/login` `/logout`): the login modal overlay's
     /// FULL-SNAPSHOT frame. One event carries the whole attempt; every state
@@ -667,6 +658,11 @@ pub struct ResumeSearchScope {
     pub source_frame_revision: u32,
     pub include_session_ids: Vec<String>,
     pub waiting_for_scope: bool,
+    pub scope_incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_frame_revision: Option<u32>,
 }
 
 pub(crate) const INITIAL_ATTEMPT: u32 = 1;
