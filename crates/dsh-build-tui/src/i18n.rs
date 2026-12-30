@@ -464,17 +464,11 @@ strings! {
     (MEMBER_MODE_EXTERNAL, "member.mode_external", "外部", "external"),
     (MEMBER_MODE_ONE_SHOT, "member.mode_one_shot", "一次性", "one-shot"),
     (MEMBER_MODE_UNKNOWN, "member.mode_unknown", "未知", "unknown"),
-    // Stage 4 the status/border line names a concise state plus what the
-    // elapsed number measures. The raw provider cause is NOT crammed here; it
-    // stays in the retry detail row (and in the final failure detail).
+    // Keep the filtered provider message in the detail row.
     (ACTIVITY_RETRYING_BRIEF, "activity.retrying_brief", "重试中 · 已等 {d}", "Retrying · waited {d}"),
     (ACTIVITY_RETRYING_ATTEMPT, "activity.retrying_attempt", "重试中 · 第 {n}/{m} 次 · 已等 {d}", "Retrying · attempt {n}/{m} · waited {d}"),
     (ACTIVITY_RETRYING_ATTEMPT_OPEN, "activity.retrying_attempt_open", "重试中 · 第 {n} 次 · 已等 {d}", "Retrying · attempt {n} · waited {d}"),
-    (RETRY_DETAIL_TITLE, "retry.detail_title", "重试原因（供应商原文）", "Retry cause (raw provider text)"),
-    // Stage 4: Minimal has no per-row selection, so the failure card names the
-    // existing reader gesture that opens the same raw detail (Alt+R), instead
-    // of asking the user to switch layouts.
-    (MINIMAL_ERROR_DETAIL_HINT, "minimal.error_detail_hint", "Alt+R 查看原始详情", "Alt+R raw details"),
+    (RETRY_DETAIL_TITLE, "retry.detail_title", "重试原因", "Retry cause"),
     (ACTIVITY_QUEUE_CHIP, "activity.queue_chip", "队列 {n}", "queue {n}"),
 
     // 回合完成标记（Grok `Worked for X` 锚）
@@ -713,9 +707,9 @@ strings! {
     // Stage 4：队列入口 chord 已退役，底栏只留 `/queue` 这一条可靠入口。
     (KEYS_QUEUE_ENTRY, "keys.queue_entry", " · 队列 {n} · Ctrl+G 开关", " · queue {n} · Ctrl+G toggle"),
     (KEYS_ORCA_FILE, "keys.orca_file", "↑↓ 选择 · ←→ 行内预览 · Enter 聚焦 Diff（非 Git 打开原文件） · o 聚焦原文件 · Esc 返回", "↑↓ Select · ←→ Preview · Enter Focus diff (file outside Git) · o Focus file · Esc Back"),
-    (KEYS_ORCA_INLINE, "keys.orca_inline", "←→ 预览 · Enter Diff/原文件 · o 原文件", "←→ Preview · Enter Diff/file · o File"),
-    (KEYS_ORCA_ACTIONS, "keys.orca_actions", "Enter Diff/原文件 · o 原文件", "Enter Diff/file · o File"),
-    (KEYS_ORCA_ENTER, "keys.orca_enter", "Enter Diff/原文件", "Enter Diff/file"),
+    (KEYS_ORCA_INLINE, "keys.orca_inline", "←→ 预览 · Enter Git 差异 · o 原文件", "←→ Preview · Enter Git diff · o File"),
+    (KEYS_ORCA_ACTIONS, "keys.orca_actions", "Enter Git 差异 · o 原文件", "Enter Git diff · o File"),
+    (KEYS_ORCA_ENTER, "keys.orca_enter", "Enter Git 差异", "Enter Git diff"),
     (KEYS_ORCA_OPEN, "keys.orca_open", "o 原文件", "o File"),
     (KEYS_CHANGE_FOLD, "keys.change_fold", "↑↓ 选择 · ← 收起 · → 展开 · Enter 切换 · Esc 返回", "↑↓ Select · ← Collapse · → Expand · Enter Toggle · Esc Back"),
     (KEYS_CHANGE_TOGGLE, "keys.change_toggle", "Enter 展开/收起", "Enter Expand/collapse"),
@@ -1393,10 +1387,10 @@ strings! {
     (FS_SYSTEM_MESSAGE, "fs.system_message", "系统", "System"),
     (FS_DEVELOPER_MESSAGE, "fs.developer_message", "开发者", "Developer"),
     (FS_FILE_DELIVERED, "fs.file_delivered", "交付文件 · {name}", "Delivered · {name}"),
-    (CHANGE_SHORT_WORKSPACE, "changes.short_workspace", "变更", "Changed"),
+    (CHANGE_SHORT_WORKSPACE, "changes.short_workspace", "快照", "Snapshot"),
     (CHANGE_SHORT_TOOLS, "changes.short_tools", "工具", "Tools"),
-    (CHANGE_WORKSPACE, "changes.workspace", "工作区变更", "Workspace changes"),
-    (CHANGE_TOOLS, "changes.tools", "工具记录", "Tool records"),
+    (CHANGE_WORKSPACE, "changes.workspace", "本轮快照", "Turn snapshot"),
+    (CHANGE_TOOLS, "changes.tools", "本轮工具记录", "Turn file tools"),
     (CHANGE_ONE, "changes.one", "1 个文件", "1 file"),
     (CHANGE_SHORT_MISSING, "changes.short_missing", " · ±?", " · ±?"),
     (CHANGE_COUNT, "changes.count", "{n} 个文件", "{n} files"),
@@ -1408,8 +1402,15 @@ strings! {
     (CHANGE_OVERSIZED, "changes.oversized", "文件过大", "Oversized"),
     (CHANGE_LOADING, "changes.loading", "正在读取…", "Loading…"),
     (CHANGE_NO_DIFF, "changes.no_diff", "无可用预览", "No preview available"),
-    (CHANGE_INTERVAL, "changes.interval", "回合开始至收尾的 Git 快照，可能包含同期外部修改。忽略文件仅含工具捕获。", "Git snapshots from turn start to stopping may include concurrent edits. Ignored files require tool capture."),
-    (CHANGE_CAPTURE, "changes.capture", "仅比较文件工具首次操作前与收尾时的内容，可能含外部修改，未覆盖命令生成的其他文件。", "First file-tool capture to stopping. May include concurrent edits. Other shell changes are not covered."),
+    (CHANGE_HISTORY, "changes.history", "本轮变更", "Turn changes"),
+    (CHANGE_RELEASED, "changes.released", "快照已释放或未保留", "Snapshot released or unavailable"),
+    (CHANGE_RESTRICTED, "changes.restricted", "路径、权限或内容受限", "Path, permissions or content restricted"),
+    (CHANGE_INCOMPLETE, "changes.incomplete", "记录不完整，无法预览", "Incomplete comparison"),
+    (CHANGE_NO_GIT, "changes.no_git", "无 Git 仓库", "Outside a Git repository"),
+    (CHANGE_NO_TEXT, "changes.no_text", "没有可预览的文本差异", "No text changes to preview"),
+    (CHANGE_CURRENT, "changes.current", "用 /diff 查看当前 Git 差异。", "Use /diff for current Git changes."),
+    (CHANGE_INTERVAL, "changes.interval", "回合首尾的 Git 快照，可能包含同期外部修改。附加目录、忽略文件、Shell 和子代理的改动可能不全。", "Git snapshots for this turn may include concurrent edits and miss changes in extra directories, ignored files or work by shells and subagents."),
+    (CHANGE_CAPTURE, "changes.capture", "仅比较文件工具首次操作前与收尾时的内容。附加目录、Shell 和子代理的改动可能不全。", "First file-tool capture to turn end. Extra directories, shell and subagent edits may be missing."),
     (FS_WORKSPACE_CHANGES, "fs.workspace_changes", "工作区变更", "Workspace changes"),
     (FS_WORKSPACE_CHANGES_TURN, "fs.workspace_changes_turn", "工作区变更 · 第 {n} 回合", "Workspace changes · Turn {n}"),
     (FS_MODEL_STATE, "fs.model_state", "模型状态", "Model state"),
@@ -1902,14 +1903,13 @@ strings! {
     // VS Code 家族启动 picker 的退出键行（宿主捕获
 
     // Orca diff
-    (DIFF_TITLE, "diff.title", "文件变更", "File changes"),
+    (DIFF_TITLE, "diff.title", "当前 Git 差异", "Current Git changes"),
     (DIFF_STAGED, "diff.staged", "已暂存", "Staged"),
     (DIFF_SEARCH, "diff.search", "/ 搜索路径", "/ Search paths"),
     (DIFF_EMPTY, "diff.empty", "没有匹配的变更", "No matching changes"),
     (DIFF_LOADING, "diff.loading", "加载预览…", "Loading preview…"),
-    (DIFF_UNAVAILABLE, "diff.unavailable", "无可用预览", "Preview unavailable"),
-    (DIFF_KEYS, "diff.keys", "↑↓ 选择 · ←→ 预览 · Enter 聚焦 Diff/原文件 · o 聚焦原文件 · s 暂存筛选 · Esc 返回", "↑↓ Select · ←→ Preview · Enter Focus diff/file · o Focus file · s Staged · Esc Back"),
-    (DIFF_SHORT, "diff.short", "←→ 预览 · Enter Diff/原文件 · o 原文件 · s 已暂存 · Esc 返回", "←→ Preview · Enter Diff/file · o File · s Staged · Esc Back"),
+    (DIFF_KEYS, "diff.keys", "↑↓ 选择 · ←→ 预览 · Enter 聚焦 Git 差异 · o 聚焦原文件 · s 暂存筛选 · Esc 返回", "↑↓ Select · ←→ Preview · Enter Focus Git diff · o Focus file · s Staged · Esc Back"),
+    (DIFF_SHORT, "diff.short", "←→ 预览 · Enter Git 差异 · o 原文件 · s 已暂存 · Esc 返回", "←→ Preview · Enter Git diff · o File · s Staged · Esc Back"),
     (DIFF_EDIT, "diff.edit", "↑↓ 选择 · Enter/Esc 返回列表", "↑↓ Select · Enter/Esc Back to list"),
     (DIFF_COMPLETE, "diff.complete", "Tab 补全 · Enter 执行", "Tab Complete · Enter Run"),
 }

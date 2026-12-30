@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Context, type Logger } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresentationEvent } from '../src/types.js';
-import { sessionDiffPreview, diffPickerAction, listDiffEntries, readDiffPreview, runDiffCommand } from '../src/runtime/diff-catalog.js';
+import { diffPickerAction, listDiffEntries, readDiffPreview, runDiffCommand } from '../src/runtime/diff-catalog.js';
 import { cancelChangePreviews, changePreview, installTurnChanges, turnChanges } from '../src/runtime/turn-changes.js';
 import { queryFileReferences } from '../src/pickers.js';
 import { testSession } from './helpers/session.js';
@@ -31,7 +31,7 @@ function fixture(t: TestContext) {
   return { cwd, write, git };
 }
 
-test('session files pinned once, raw paths, nested cwd, staged and unstaged counts', async t => {
+test('current Git excludes historical files, flags and counts even with a nested cwd', async t => {
   const { cwd } = fixture(t);
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
@@ -39,27 +39,33 @@ test('session files pinned once, raw paths, nested cwd, staged and unstaged coun
   const alias = join(cwd, '.git', 'alias');
   symlinkSync(cwd, alias);
   ctx.provide('workspaceChanges', {
-    summary: () => ({ cwd: alias, turn: 1, total: 1, added: 9, deleted: 0,
-      files: [{ path: 'z file.txt', display: 'label', added: 9, deleted: 0 }] }),
+    summary: () => ({ cwd: alias, turn: 1, total: 2, added: 9, deleted: 0,
+      files: [{ path: 'z file.txt', display: 'label', added: 9, deleted: 0, oversized: true },
+        { path: 'old-only', display: 'old', added: 0, deleted: 0 }] }),
     diff: async () => undefined,
   });
   installTurnChanges(ctx);
   const marker = session.append('workspace/changes', { turn: 1 });
   ctx.emit('session/event', session, marker);
-  assert.equal(turnChanges(session, [marker], 1, [])?.files[0]?.path, 'z file.txt');
+  const captured = turnChanges(session, [marker], 1, []);
+  assert.ok(captured && 'token' in captured);
+  assert.equal(captured.files[0]?.path, join(alias, 'z file.txt'));
+  assert.equal(captured.files[0]?.unavailable, 'oversized');
   mkdirSync(join(cwd, 'nested'));
-  const { entries } = await listDiffEntries(session, join(cwd, 'nested'));
-  assert.equal(entries[0]?.path, join(cwd, 'z file.txt'));
+  const { entries } = await listDiffEntries(join(cwd, 'nested'));
+  assert.equal(entries[3]?.path, join(cwd, 'z file.txt'));
+  assert.equal(entries[3]?.previewable, true);
   assert.deepEqual(entries.map(e => [e.display, e.status, e.source, e.added, e.deleted]), [
-    ['../z file.txt', 'M', 'session', 1, 1], ['../a.txt', 'M', 'git', 2, 1],
-    ['../gone', 'D', 'git', 0, 1], ['../new name', 'R', 'git', 0, 0], ['../unknown�file', '?', 'git', 0, 0],
+    ['../a.txt', 'M', 'git', 2, 1],
+    ['../gone', 'D', 'git', 0, 1], ['../new name', 'R', 'git', 0, 0], ['../z file.txt', 'M', 'git', 1, 1],
+    ['../unknown�file', '?', 'git', 0, 0],
   ]);
   assert.equal(entries.at(-1)?.path, join(cwd, 'unknown\tfile'));
-  const staged = await listDiffEntries(session, cwd, true);
+  const staged = await listDiffEntries(cwd, true);
   assert.deepEqual(staged.entries.map(e => [e.path, e.status]), [['a.txt', 'M'], ['new name', 'R']]);
   assert.equal(staged.entries[1]?.added, 0);
-  assert.ok((await readDiffPreview(cwd, 'a.txt', true)).includes('+staged'));
-  assert.ok((await readDiffPreview(cwd, 'gone', false)).includes('-gone'));
+  assert.ok((await readDiffPreview(cwd, 'a.txt', true)).lines.includes('+staged'));
+  assert.ok((await readDiffPreview(cwd, 'gone', false)).lines.includes('-gone'));
 });
 
 test('bounded literal preview refuses secrets, binary, oversized, links and traversal', async t => {
@@ -70,13 +76,16 @@ test('bounded literal preview refuses secrets, binary, oversized, links and trav
   write('bin', Buffer.from([0, 1]));
   write('large', Buffer.alloc(2 ** 21 + 1, 65));
   symlinkSync('../outside', join(cwd, 'link'));
-  const lines = await readDiffPreview(cwd, 'a.txt', false);
+  const { lines } = await readDiffPreview(cwd, 'a.txt', false);
   assert.equal(lines.length, 12);
   assert.ok(lines.every(line => line.length <= 160));
-  for (const path of ['*', '../outside', '.env.local', 'z file.txt', 'bin', 'large', 'link']) {
-    assert.deepEqual(await readDiffPreview(cwd, path, false), [], path);
+  for (const [path, unavailable] of Object.entries({
+    '*': 'no-text', '../outside': 'restricted', '.env.local': 'restricted', 'z file.txt': 'restricted',
+    bin: 'binary', large: 'oversized', link: 'restricted',
+  })) {
+    assert.deepEqual(await readDiffPreview(cwd, path, false), { lines: [], unavailable }, path);
   }
-  const { entries } = await listDiffEntries({}, cwd);
+  const { entries } = await listDiffEntries(cwd);
   assert.equal(entries.find(e => e.path === 'large')?.oversized, true);
   assert.equal(entries.find(e => e.path === 'bin')?.binary, true);
 });
@@ -109,10 +118,10 @@ test('diff-path prefers changes, deduplicates paths and never queries sessions',
   const { cwd, write, git } = fixture(t);
   write('new.txt', 'added\n');
   git('add', 'new.txt');
-  const entry = (await listDiffEntries({}, cwd)).entries.find(row => row.path === 'new.txt');
+  const entry = (await listDiffEntries(cwd)).entries.find(row => row.path === 'new.txt');
   assert.equal(entry?.staged, true);
   assert.equal(entry?.added, 1);
-  assert.ok((await readDiffPreview(cwd, 'new.txt', true)).includes('+added'));
+  assert.ok((await readDiffPreview(cwd, 'new.txt', true)).lines.includes('+added'));
   const ctx = { get(name: string) {
     if (name === 'workingDirectory') return { get: () => cwd };
     assert.equal(name, 'fileReferences');
@@ -167,6 +176,8 @@ test('direct /diff opens an existing file only on confirmed non-Git, never on Gi
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'diff-folder-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(join(cwd, 'result.md'), 'report');
+  assert.deepEqual(await readDiffPreview(cwd, 'result.md', false), { lines: [], unavailable: 'no-git' });
+  assert.deepEqual((await listDiffEntries(cwd)).entries, []);
   const env = process.env;
   process.env = localOrca(cwd, join(cwd, 'orca'));
   try {
@@ -194,13 +205,15 @@ test('untracked previews require safe, bounded, non-ignored text', async t => {
   write('big', Buffer.alloc(256 * 1024 + 1, 65));
   write('.gitignore', 'ignored\n');
   write('ignored', 'ignored');
-  const { entries } = await listDiffEntries({}, cwd);
+  const { entries } = await listDiffEntries(cwd);
   assert.equal(entries.find(row => row.path === 'safe')?.previewable, true);
-  assert.deepEqual(await readDiffPreview(cwd, 'safe', false), ['A  @@ -0,0 +1,2 @@', '+one', '+two']);
-  assert.deepEqual(await readDiffPreview(cwd, 'safe', true), []);
-  for (const path of ['binary', '.env', 'sensitive', 'big', 'ignored']) {
+  assert.deepEqual(await readDiffPreview(cwd, 'safe', false), { lines: ['A  @@ -0,0 +1,2 @@', '+one', '+two'] });
+  assert.deepEqual(await readDiffPreview(cwd, 'safe', true), { lines: [], unavailable: 'no-text' });
+  for (const [path, unavailable] of Object.entries({
+    binary: 'binary', '.env': 'restricted', sensitive: 'restricted', big: 'oversized', ignored: 'no-text',
+  })) {
     assert.ok(!entries.find(row => row.path === path)?.previewable);
-    assert.deepEqual(await readDiffPreview(cwd, path, false), []);
+    assert.deepEqual(await readDiffPreview(cwd, path, false), { lines: [], unavailable }, path);
   }
 });
 
@@ -231,29 +244,22 @@ test('opening an exact staged-only completion passes --staged to Orca', async t 
   }
 });
 
-test('delivered files without a recorder share preview safety, bounds and cancellation', async t => {
+test('a delivered file without a live capture never reads a staged or unstaged Git preview', async t => {
   const { cwd, write, git } = fixture(t);
   const ctx = new Context();
   t.after(() => ctx.fiber.dispose());
   const session = await testSession(ctx, 'delivery');
   write('a.txt', 'changed\n'.repeat(22));
-  write('bin', Buffer.from([0, 1]));
-  write('secret.txt', 'SECRET_TOKEN=private');
-  const replies: string[][] = [];
-  const request = (path: string, scope: 'open' | 'cancel' = 'open') => changePreview(session, {
-    type: 'change-preview', requestId: 'delivery', scope, values: { path, turn: 1 },
-  }, lines => replies.push(lines), (file, signal) => sessionDiffPreview(session, cwd, file, 'auto', signal));
-  await request('a.txt');
-  const lines = replies.pop();
-  assert.equal(lines?.length, 9);
-  assert.match(lines?.[0] ?? '', /^@@/);
   write('staged.txt', 'staged only\n');
   git('add', 'staged.txt');
-  await request('staged.txt');
-  assert.ok(replies.pop()?.includes('+staged only'));
-  for (const path of ['bin', 'secret.txt', '.env.local', '../outside', 'large']) {
+  const replies: unknown[] = [];
+  const request = (path: string, scope: 'open' | 'cancel' = 'open') => changePreview(session, {
+    type: 'change-preview', requestId: 'delivery', scope, values: { path, turn: 1 },
+  }, reply => replies.push(reply));
+  for (const path of ['a.txt', 'staged.txt']) {
+    assert.ok((await readDiffPreview(cwd, path, path === 'staged.txt')).lines.length);
     await request(path);
-    assert.deepEqual(replies.pop(), []);
+    assert.deepEqual(replies.pop(), { lines: [], unavailable: 'released' });
   }
   const pending = request('a.txt');
   await request('a.txt', 'cancel');

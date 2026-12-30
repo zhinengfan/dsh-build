@@ -30,6 +30,7 @@ impl TimelineModel {
     /// field of this model stays in place: draft, pending approval/question,
     /// shell, overlays, selection/focus/scroll.
     pub fn take_pure_history(&mut self) -> crate::fullscreen::PureHistory {
+        self.remember_reading_position();
         let mut history = self.presentation.take_pure_history();
         // the durable-derived input history and turn state belong to the
         // session prefix, so a warm switch-back restores them too.

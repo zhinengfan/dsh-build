@@ -3,7 +3,81 @@
 use super::sticky::{PromptDescriptor, compute_sticky_layout};
 use super::*;
 
+fn reading_fingerprint(node: &FullscreenNode) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    node.body.hash(&mut hash);
+    node.title.hash(&mut hash);
+    hash.finish()
+}
+
 impl PresentationModel {
+    pub(crate) fn reading_position(&self) -> Option<ReadingPosition> {
+        if self.follow {
+            return self.pending_reading;
+        }
+        let anchor = self.anchor?;
+        let entry = self.entries.get(*self.entry_index.get(&anchor.node_id)?)?;
+        let index = *self.node_index.get(&entry.first_id())?;
+        let node = &self.nodes[index];
+        if !node.settled || node.seq == u32::MAX {
+            return None;
+        }
+        Some(ReadingPosition {
+            seq: node.seq,
+            ordinal: self
+                .seq_nodes
+                .get(&node.seq)?
+                .iter()
+                .position(|&i| i == index)?,
+            kind: node.kind,
+            time: node.time,
+            fingerprint: reading_fingerprint(node),
+            row: anchor.row_offset.saturating_sub(entry.content_start()),
+            viewport_row: anchor.viewport_offset,
+        })
+    }
+
+    // Resolve against the authoritative fold, after reflow. A prefix loaded
+    // ahead of this record may change every local node ID and absolute row.
+    fn restore_reading_position(&mut self, height: u16) {
+        if self.entries.is_empty() || height == 0 {
+            return;
+        }
+        let Some(saved) = self.pending_reading.take() else {
+            return;
+        };
+        if !self.follow || self.manual_scroll_pending {
+            return;
+        }
+        let Some(&index) = self
+            .seq_nodes
+            .get(&saved.seq)
+            .and_then(|nodes| nodes.get(saved.ordinal))
+        else {
+            return;
+        };
+        let node = &self.nodes[index];
+        if !node.settled
+            || node.kind != saved.kind
+            || node.time != saved.time
+            || reading_fingerprint(node) != saved.fingerprint
+        {
+            return;
+        }
+        let Some(&idx) = self.entry_index.get(&node.id) else {
+            return;
+        };
+        let entry = &self.entries[idx];
+        self.anchor = Some(StableAnchor {
+            node_id: entry.primary_id(),
+            row_offset: saved.row + entry.content_start(),
+            viewport_offset: saved.viewport_row.min(usize::from(height) - 1),
+        });
+        self.follow = false;
+        self.selected_id = None;
+    }
+
     pub(crate) fn prev_visible(&self, mut j: isize) -> Option<usize> {
         while j >= 0 {
             if self.entry_is_visible(&self.nodes[j as usize]) {
@@ -149,6 +223,7 @@ impl PresentationModel {
     }
 
     pub fn jump_end(&mut self) {
+        self.pending_reading = None;
         self.follow = true;
         self.selected_id = self.last_projected_id();
         self.anchor = None;
@@ -777,6 +852,7 @@ impl PresentationModel {
         let selection_bar = crate::theme::glyph(|g| &g.selection_bar);
         let now_ms = frame_clock_ms();
         self.resize_timeline(body_width, height);
+        self.restore_reading_position(height);
         let preserve_manual_scroll = self.manual_scroll_pending;
         // Same-frame convergence over the cache neighbourhood. Each pass only
         // materializes entries inside the bounded window and then fixes
@@ -1457,9 +1533,17 @@ impl PresentationModel {
             let row_offset = anchor
                 .row_offset
                 .min(self.est_rows[index].saturating_sub(1));
-            self.scroll_top = start
-                .saturating_add(row_offset)
-                .saturating_sub(anchor.viewport_offset);
+            let target = start.saturating_add(row_offset);
+            // Crossing the sticky threshold on resize or a warm bind must
+            // leave the anchored line visible below the newly pinned prompt.
+            let clearance = usize::from(
+                height > 12
+                    && anchor.viewport_offset == 0
+                    && self.selected_id.is_none()
+                    && self.entries[index].kind != FullscreenNodeKind::User
+                    && self.sticky_prompt_candidates(target).is_some(),
+            );
+            self.scroll_top = target.saturating_sub(anchor.viewport_offset.max(clearance));
             // （修复）：anchor 分支跳过底部钳制。短会话（总行数不足
             // 两屏）里，前向 ⇧L//jump 落点锚在 `total - height` 之内到不了
             // 视口顶 —— 旧钳制把 scroll_top 压回底部，落点组头悬在视口上缘

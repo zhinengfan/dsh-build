@@ -77,6 +77,82 @@ pub(super) fn diff_continuation(byte: usize, sign: usize, before: &mut Break) ->
     byte - 1
 }
 
+/// Map each logical Markdown row independently. A hidden fence or heading
+/// must not invalidate the positions of all later rows.
+pub(super) fn original_offset(
+    text: &str,
+    starts: &[usize],
+    line: usize,
+    rendered: &str,
+) -> Option<usize> {
+    let start = *starts.get(line)?;
+    let end = starts.get(line + 1).copied().unwrap_or(text.len());
+    let raw = text
+        .get(start..end)?
+        .strip_suffix('\n')
+        .unwrap_or(&text[start..end]);
+    if raw.starts_with(rendered) {
+        return Some(start);
+    }
+    // A Markdown soft break is a source LF painted as one space. The
+    // renderer points to the last input line consumed by a joined row.
+    if let Some(joined) = (start + raw.len()).checked_sub(rendered.len())
+        && joined < start
+        && (joined == 0 || text.as_bytes().get(joined - 1) == Some(&b'\n'))
+        && source_text(text, joined, rendered).is_some()
+    {
+        return Some(joined);
+    }
+    let prefix = raw.strip_suffix(rendered)?;
+    prefix
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '#' | '>' | '*' | '-'))
+        .then_some(start + prefix.len())
+}
+
+pub(super) fn source_text<'a>(text: &'a str, start: usize, painted: &str) -> Option<&'a str> {
+    let raw = text.get(start..start + painted.len())?;
+    (raw == painted
+        || raw
+            .bytes()
+            .zip(painted.bytes())
+            .all(|(from, to)| from == to || (from == b'\n' && to == b' ')))
+    .then_some(raw)
+}
+
+pub(super) fn source_break(text: &str, start: Option<usize>, before: &Break) -> Break {
+    if let Break::Space(gap) = before
+        && let Some(offset) = start.and_then(|n| n.checked_sub(gap.len()))
+        && let Some(raw) = source_text(text, offset, gap)
+        && raw != gap.as_ref()
+    {
+        return Break::Space(raw.into());
+    }
+    before.clone()
+}
+
+/// Only restore structural gaps. Never bridge elided prose, tool output,
+/// renderer-generated rows or unverified changes to the source.
+pub(super) fn original_gap(
+    text: &str,
+    previous: Option<usize>,
+    next: Option<usize>,
+) -> Option<Break> {
+    let gap = text.get(previous?..next?)?;
+    if gap == "\n" {
+        return Some(Break::Hard);
+    }
+    gap.lines()
+        .all(|line| {
+            let line = line.trim();
+            line.is_empty()
+                || line.starts_with("```")
+                || line.starts_with("~~~")
+                || line.chars().all(|c| matches!(c, '#' | '>' | '*' | '-'))
+        })
+        .then(|| Break::Original(gap.into()))
+}
+
 impl Row {
     pub(crate) fn content(bytes: Range<usize>) -> Self {
         Self {
@@ -197,6 +273,12 @@ impl ReadRows {
             .extend(Row::wrapped(logical, lines, source).map(Some));
     }
 
+    pub(super) fn original_break(&mut self, index: usize, before: Option<Break>) {
+        if let (Some(Some(row)), Some(before)) = (self.rows.get_mut(index), before) {
+            row.before = before;
+        }
+    }
+
     pub(super) fn skip_prefix(&mut self, index: usize, len: usize) {
         if let Some(Some(row)) = self.rows.get_mut(index) {
             row.bytes.start = len.min(row.bytes.end);
@@ -299,7 +381,7 @@ impl ReadRows {
                 self.rows[i] = Some(Row::content(start..end));
             }
             if let Some(row) = &mut self.rows[i] {
-                if row.before == Break::Hard {
+                if matches!(row.before, Break::Hard | Break::Original(_)) {
                     if logical == 0 {
                         row.before = Break::Block;
                     }
@@ -480,9 +562,10 @@ impl PresentationModel {
             let Some(node) = self.source_node(entry.first_id()) else {
                 continue;
             };
-            let exact = row
+            let raw = row
                 .source
-                .filter(|byte| node.body.get(*byte..*byte + text.len()) == Some(text));
+                .and_then(|byte| source_text(&node.body, byte, text));
+            let exact = row.source.filter(|_| raw.is_some());
             let source = exact
                 .zip(node.selection_message())
                 .map(|(byte, seq)| Origin {
@@ -513,8 +596,8 @@ impl PresentationModel {
                 width,
                 Fragment {
                     start,
-                    text: text.into(),
-                    before: row.before.clone(),
+                    text: raw.unwrap_or(text).into(),
+                    before: source_break(&node.body, exact, &row.before),
                     source,
                     version: node.read_revision,
                 },

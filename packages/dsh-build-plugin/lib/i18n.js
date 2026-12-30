@@ -334,7 +334,7 @@ const STRINGS = {
     'cmd.mcp.desc': ['诊断并复测 MCP 连接', 'Diagnose and test MCP connections'],
     'orca.file.invalid': ['文件路径无效。', 'Invalid file path.'],
     'diff.empty': ['没有变更。', 'No changes.'],
-    'diff.noGit': ['非 Git 目录，Enter 打开原文件。', 'Outside Git, Enter opens the original file.'],
+    'diff.noGit': ['当前目录不在 Git 仓库内，无法显示当前差异。', 'This directory is outside Git. Current Git changes are unavailable.'],
     'diff.failed': ['无法读取 Git 变更。', 'Could not read Git changes.'],
     'cmd.diff.desc': ['在 Orca 中聚焦 Diff，非 Git 目录打开原文件', 'Focus the diff in Orca, or the original file outside Git'],
     'cmd.diff.usage': ['用法：/diff [路径] [--staged]', 'Usage: /diff [path] [--staged]'],

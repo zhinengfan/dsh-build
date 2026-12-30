@@ -1,9 +1,10 @@
 import { helperEnv } from './helper-env.js';
+import { diagnosticText } from './model-diagnostics.js';
 import { execFile } from 'node:child_process';
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { canonicalDiff, gitChanges, missing } from './change-safety.js';
+import { cleanDisplayText, gitChanges, inside, inspectChangeFile, missing } from './change-safety.js';
 import { t } from '../i18n.js';
 import { RepoIdentityResolver } from './repo-identity.js';
 export function parseOrcaFile(action, input) {
@@ -70,15 +71,12 @@ function localWorkspace(output) {
     }
     return { selector, path: tree.path, id: tree.id };
 }
-function outside(rel) {
-    return isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep);
-}
 export async function runOrcaFile(action, input, cwd, signal, deps = {
     env: {
         ...helperEnv(process.env, true),
         ORCA_CLI_COMMAND: process.env.ORCA_CLI_COMMAND,
         ORCA_PAIRING_CODE: process.env.ORCA_PAIRING_CODE,
-    }, stat, lstat, realpath, git: gitChanges, execFile: promisify(execFile),
+    }, stat, lstat, realpath, access, git: gitChanges, execFile: promisify(execFile),
     probe: (dir) => new RepoIdentityResolver().resolve(dir, 'roots'),
 }) {
     const fail = (text) => ({ kind: 'error', text });
@@ -103,22 +101,22 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
         return fail(t('orca.file.root'));
     }
     const path = resolve(cwd, args.path);
-    let target;
-    const rejectPath = () => fail(t('orca.file.outside', { path: args.path }));
+    const label = cleanDisplayText(args.path);
+    const rejectPath = () => fail(t('orca.file.outside', { path: label }));
+    let file;
+    let gitRoot;
     try {
-        target = action === 'open' ? await deps.realpath(path) : await canonicalDiff(path, deps);
-        if (repo.worktreeRoot && outside(relative(await deps.realpath(repo.worktreeRoot), target)))
+        gitRoot = repo.worktreeRoot && await deps.realpath(repo.worktreeRoot);
+        file = await inspectChangeFile(path, gitRoot, action === 'diff', deps);
+        if (file.issue === 'outside')
             return rejectPath();
-        const info = await deps.stat(target).catch(error => {
-            if (action !== 'diff' || !missing(error))
-                throw error;
-        });
-        if (info && !info.isFile())
-            return fail(t('orca.file.notFile', { path: args.path }));
+        if (file.issue === 'notFile')
+            return fail(t('orca.file.notFile', { path: label }));
     }
     catch (error) {
-        return fail(t(missing(error) ? 'orca.file.missing' : 'orca.file.access', { path: args.path }));
+        return fail(t(missing(error) ? 'orca.file.missing' : 'orca.file.access', { path: label }));
     }
+    const { target, info } = file;
     const cmd = env.ORCA_CLI_COMMAND?.trim() || 'orca';
     if (cmd !== 'orca' && (!isAbsolute(cmd) || !cmd.endsWith('/orca') || cmd.includes('\0'))) {
         return fail(t('orca.file.unverified'));
@@ -135,24 +133,34 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
         if (!root || !dir || (repo.dir && repo.dir !== dir))
             return fail(t('orca.file.unverified'));
         const rel = relative(root, target);
-        if (!rel || outside(rel) || outside(relative(root, dir)))
+        if (!inside(root, target) || (root !== dir && !inside(root, dir)))
             return rejectPath();
         const argv = ['file', action, '--path', rel.split(sep).join('/'), '--worktree', workspace.selector];
         if (action === 'diff') {
             // Picker rows already identify their side. A direct path or timeline row
             // uses the index only when there is no unstaged change.
             let staged = args.staged;
-            if (staged === undefined) {
+            if (staged === undefined || !info) {
                 const status = await deps.git(cwd, ['status', '--porcelain=v1', '-z', '--', target], signal).catch(() => '');
-                staged = status[1] === ' ';
+                staged ??= status[1] === ' ';
+                if (!info && status[staged ? 0 : 1] !== 'D')
+                    return fail(t('orca.file.missing', { path: label }));
             }
             if (staged)
                 argv.push('--staged');
         }
+        // Recheck after Orca discovery and Git I/O. A symlink or file may have
+        // been replaced while the commands were running.
+        const current = await inspectChangeFile(path, gitRoot, action === 'diff', deps).catch(() => undefined);
+        if (!current || current.issue || current.target !== target
+            || !!current.info !== !!info || current.info?.dev !== info?.dev || current.info?.ino !== info?.ino
+            || await deps.realpath(workspace.path).catch(() => undefined) !== root) {
+            return fail(t('orca.file.unverified'));
+        }
         signal?.throwIfAborted();
         argv.push('--focus');
         await deps.execFile(cmd, argv, options);
-        return { kind: 'success', text: t(action === 'diff' ? 'cmd.diff.done' : 'orca.file.opened', { path: args.path }) };
+        return { kind: 'success', text: t(action === 'diff' ? 'cmd.diff.done' : 'orca.file.opened', { path: label }) };
     }
     catch (error) {
         if (signal?.aborted)
@@ -168,7 +176,7 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
             ? ('stderr' in error && String(error.stderr).trim()) ||
                 ('stdout' in error && String(error.stdout).trim()) || error.message
             : String(error);
-        return fail(t('orca.file.failed', { detail: detail.replace(/\s+/g, ' ').slice(0, 240) }));
+        return fail(t('orca.file.failed', { detail: diagnosticText(detail).replace(/\s+/g, ' ').slice(0, 240) }));
     }
 }
 //# sourceMappingURL=orca-file.js.map

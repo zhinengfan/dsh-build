@@ -35,6 +35,7 @@ impl PresentationModel {
             follow: true,
             scroll_top: 0,
             anchor: None,
+            pending_reading: None,
             reading_selection: false,
             viewer: None,
             viewer_cache_rebuilds: 0,

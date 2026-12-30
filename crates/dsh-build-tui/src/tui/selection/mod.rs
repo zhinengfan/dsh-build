@@ -65,6 +65,8 @@ pub enum Break {
     Soft,
     TerminalWrap,
     Space(Arc<str>),
+    /// Original separator skipped by the Markdown renderer (e.g. a code fence).
+    Original(Arc<str>),
     Hard,
     Block,
 }
@@ -121,7 +123,13 @@ impl Layout {
         let mut x = column;
         let mut len = 0;
         for (byte, cluster) in fragment.text.grapheme_indices(true) {
-            let w = cluster.width() as u16;
+            // Inside a single painted row a preserved source LF occupies
+            // exactly the space used by the Markdown renderer.
+            let w = if cluster == "\n" {
+                1
+            } else {
+                cluster.width() as u16
+            };
             if w > width.saturating_sub(x) {
                 break;
             }
@@ -367,6 +375,7 @@ impl Reading {
                 match &part.before {
                     Break::Block if text.ends_with('\n') || slice.starts_with('\n') => (),
                     Break::Block | Break::Hard => text.push('\n'),
+                    Break::Original(gap) => text.push_str(gap),
                     Break::Soft if prev == part.start => (),
                     Break::TerminalWrap => (),
                     Break::Space(s)
@@ -385,9 +394,7 @@ impl Reading {
             source = match (previous, source, origin) {
                 (None, _, origin) => origin,
                 (Some(_), Some(mut old), Some(new))
-                    if first.start.part.block == part.start.part.block
-                        && old.seq == new.seq
-                        && old.bytes.start + text.len() == new.bytes.start =>
+                    if old.seq == new.seq && old.bytes.start + text.len() == new.bytes.start =>
                 {
                     old.bytes.end = new.bytes.end;
                     Some(old)

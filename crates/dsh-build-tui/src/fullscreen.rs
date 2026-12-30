@@ -1162,6 +1162,18 @@ pub struct StableAnchor {
     pub viewport_offset: usize,
 }
 
+/// A transient reading location, independent of replay-local node IDs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadingPosition {
+    seq: u32,
+    ordinal: usize,
+    kind: FullscreenNodeKind,
+    time: Option<f64>,
+    fingerprint: u64,
+    row: usize,
+    viewport_row: usize,
+}
+
 /// Defensive `error` flag extraction for `tool/result` payloads.
 ///
 /// DSH types the field as `error?: { name; code }` — an object, not a boolean
@@ -1889,6 +1901,7 @@ pub struct PresentationModel {
     follow: bool,
     scroll_top: usize,
     anchor: Option<StableAnchor>,
+    pub(crate) pending_reading: Option<ReadingPosition>,
     pub(crate) reading_selection: bool,
     viewer: Option<BlockViewer>,
     viewer_cache_rebuilds: usize,
@@ -4829,13 +4842,19 @@ fn render_body(
         } else {
             body
         };
-        let mut base = body.len() - body.trim_start().len();
-        let mut exact = true;
+        let offset = body.len() - body.trim_start_matches(['\r', '\n']).len();
+        let offset = if kind == FullscreenNodeKind::Assistant {
+            offset
+        } else {
+            0
+        };
+        let starts = reader::source_line_starts(markdown);
+        let mut previous = None;
         let (renderer, table_fences) = markdown_with_width(markdown, theme(), content_width);
         let view = renderer.view();
         let code = reader::code_lines(renderer.source(), view.line_source_map, &table_fences);
         let mut out = Vec::new();
-        for (line, code) in view.lines.iter().zip(code) {
+        for ((line, code), &source_line) in view.lines.iter().zip(code).zip(view.line_source_map) {
             for mut line in split_line_breaks(vec![line.clone()]) {
                 let logical = line.to_string();
                 if kind == FullscreenNodeKind::Thinking {
@@ -4850,16 +4869,10 @@ fn render_body(
                     if code { content_width } else { width.max(1) },
                     code,
                 );
-                exact &= body
-                    .get(base..)
-                    .is_some_and(|tail| tail.starts_with(&logical));
-                read.record(out.len(), &logical, &rows, exact.then_some(base));
-                base += logical.len();
-                if body.get(base..).is_some_and(|tail| tail.starts_with('\n')) {
-                    base += 1;
-                } else {
-                    exact = false;
-                }
+                let source = read::original_offset(markdown, &starts, source_line, &logical);
+                read.record(out.len(), &logical, &rows, source.map(|b| offset + b));
+                read.original_break(out.len(), read::original_gap(markdown, previous, source));
+                previous = source.map(|start| start + logical.len());
                 out.extend(rows);
             }
         }
