@@ -1,6 +1,8 @@
 use super::pickers::transcript_model_label;
 use super::*;
 
+#[cfg(test)]
+mod jobs_tests;
 mod panel;
 pub(crate) use panel::TeamPanel;
 use panel::{Navigation, label, member_path};
@@ -38,6 +40,7 @@ struct MemberView {
 pub(crate) struct TeamWorkspace {
     members: HashMap<MemberKey, MemberView>,
     active: Option<MemberKey>,
+    job_reader: Option<String>,
     opening: Option<(String, Option<super::composer_references::DraftKey>)>,
 }
 
@@ -86,6 +89,35 @@ impl TeamWorkspace {
     pub(crate) fn current(&mut self) -> Option<(&mut TimelineModel, &mut TextArea)> {
         let view = self.members.get_mut(self.active.as_ref()?)?;
         Some((&mut view.model, &mut view.textarea))
+    }
+
+    /// Reconcile after input and snapshot changes. A click, tab switch, hidden
+    /// panel or removed row must release exactly the reader that was visible.
+    pub(super) fn sync_job_reader(&mut self, root: &mut TimelineModel, shared: &SharedState) {
+        let Some(panel) = self
+            .active
+            .as_ref()
+            .and_then(|id| self.members.get(id))
+            .map_or(&*root, |view| &view.model)
+            .team_panel
+            .as_ref()
+        else {
+            return;
+        };
+        let next = panel.job_reader();
+        if self.job_reader.as_deref() == next.map(|(_, request)| request) {
+            return;
+        }
+        let (id, request) = match next {
+            Some((id, request)) => (Some(id.to_owned()), request.to_owned()),
+            None => (None, self.job_reader.take().expect("reader was open")),
+        };
+        self.job_reader = id.as_ref().map(|_| request.clone());
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .push(panel.stamp(TuiAction::job_follow(id, request)));
     }
 
     pub(crate) fn render_parts(
@@ -164,10 +196,20 @@ impl TeamWorkspace {
     pub(crate) fn apply(&mut self, ev: &PresentationEvent, root: &mut TimelineModel) -> bool {
         match ev.kind.as_str() {
             kind::SESSION_RESET => {
+                self.job_reader = None;
                 self.active = None;
                 self.opening = None;
                 root.team_panel = None;
                 root.team_open_requested = false;
+            }
+            kind::JOB_DETAIL_OUTPUT => {
+                if let Some((model, _)) = self.current() {
+                    if let Some(panel) = &mut model.team_panel {
+                        model.dirty |= panel.apply_job_output(&ev.payload);
+                        root.dirty |= model.dirty;
+                    }
+                    return true;
+                }
             }
             kind::WORK_SURFACE_SNAPSHOT => {
                 root.apply(ev);
@@ -359,6 +401,16 @@ impl TeamWorkspace {
                     view.model.dirty = true;
                 }
                 return true;
+            }
+            // Job snapshots already carry the request clock and actual outcome.
+            // A sticky Team notice would outlive settlement on returning to the list.
+            "work_surface_notice" if ev.payload.get("jobId").is_some() => return true,
+            kind::WORK_SURFACE_ERROR if ev.payload.get("jobId").is_some() => {
+                let model = self.current().map_or(&mut *root, |(model, _)| model);
+                if let Some(panel) = &mut model.team_panel {
+                    model.dirty |= panel.apply_job_error(&ev.payload);
+                }
+                root.dirty = true;
             }
             "work_surface_notice" => {
                 if let Some(message) = payload_str(&ev.payload, "message") {
@@ -1088,7 +1140,7 @@ mod tests {
                 .map(|i| {
                     json!({
                         "id": format!("j{i}"), "kind": "bash", "label": format!("CMD_j{i}"),
-                        "status": "running", "origin": "background",
+                        "status": "running", "origin": "tool", "owner": "root", "scope": "current",
                         "detail": format!("DETAIL_j{i}")
                     })
                 })
@@ -1162,7 +1214,7 @@ mod tests {
             let id = id.unwrap();
             vec![json!({
                 "id": id, "kind": "bash", "label": format!("CMD_{id}"),
-                "status": "running", "origin": "background", "detail": format!("DETAIL_{id}")
+                "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": format!("DETAIL_{id}")
             })]
         };
         let tasks: Vec<_> = if !is_task || id.is_none() {
@@ -1194,8 +1246,8 @@ mod tests {
             json!({
                 "sessionId": "root", "generation": 3, "revision": 1, "initial": false,
                 "jobs": [
-                    {"id": "jA", "kind": "bash", "label": "CMD_A", "status": "running", "origin": "background", "detail": "DETAIL_A"},
-                    {"id": "jB", "kind": "bash", "label": "CMD_B", "status": "running", "origin": "background", "detail": "DETAIL_B"}
+                    {"id": "jA", "kind": "bash", "label": "CMD_A", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_A"},
+                    {"id": "jB", "kind": "bash", "label": "CMD_B", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_B"}
                 ],
                 "subagents": [],
                 "team": {"enabled": true, "available": true, "saving": false, "capacity": {"running": 2, "limit": 8}, "tasks": [
@@ -1212,7 +1264,7 @@ mod tests {
             json!({
                 "sessionId": "root", "generation": 3, "revision": 2, "initial": false,
                 "jobs": [
-                    {"id": "jC", "kind": "bash", "label": "CMD_C", "status": "running", "origin": "background", "detail": "DETAIL_C"}
+                    {"id": "jC", "kind": "bash", "label": "CMD_C", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_C"}
                 ],
                 "subagents": [],
                 "team": {"enabled": true, "available": true, "saving": false, "capacity": {"running": 1, "limit": 8}, "tasks": [
@@ -1256,7 +1308,7 @@ mod tests {
                 let panel = root.team_panel.as_ref().unwrap();
                 assert_eq!(panel.selection(), 0, "header click must not select");
                 assert!(
-                    panel.detail_text().is_none(),
+                    panel.detail_text(80).is_none(),
                     "header click must not open detail"
                 );
                 // Clicking the second row once selects it; a second click opens
@@ -1264,13 +1316,13 @@ mod tests {
                 let row = rects[1];
                 click_at(&mut workspace, &mut root, row.x + 2, row.y);
                 assert_eq!(root.team_panel.as_ref().unwrap().selection(), 1);
-                assert!(root.team_panel.as_ref().unwrap().detail_text().is_none());
+                assert!(root.team_panel.as_ref().unwrap().detail_text(80).is_none());
                 click_at(&mut workspace, &mut root, row.x + 2, row.y);
                 let detail = root
                     .team_panel
                     .as_ref()
                     .unwrap()
-                    .detail_text()
+                    .detail_text(80)
                     .expect("second click opens selected row detail");
                 if tab == 2 {
                     assert!(
@@ -1289,7 +1341,7 @@ mod tests {
                     let ws = &mut workspace;
                     root.apply(&mouse_board_replaced());
                     let panel = root.team_panel.as_ref().unwrap();
-                    assert!(panel.detail_text().is_none(), "stale detail closes");
+                    assert!(panel.detail_text(80).is_none(), "stale detail closes");
                     assert!(panel.hint_text().is_some(), "stale hint visible");
                     render_for_mouse(&mut root, 110, 26);
                     let rects = root.sheet.layout.row_rects.clone();
@@ -1298,7 +1350,10 @@ mod tests {
                     click_at(ws, &mut root, row.x + 2, row.y);
                     let panel = root.team_panel.as_ref().unwrap();
                     assert_eq!(panel.selection(), 0);
-                    assert!(panel.detail_text().is_none(), "first click only reselects");
+                    assert!(
+                        panel.detail_text(80).is_none(),
+                        "first click only reselects"
+                    );
                     assert!(
                         panel.hint_text().is_none(),
                         "explicit reselect clears stale"
@@ -1308,7 +1363,7 @@ mod tests {
                         .team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .expect("second click opens replacement detail");
                     if tab == 2 {
                         assert!(
@@ -1379,7 +1434,7 @@ mod tests {
                         root.team_panel
                             .as_ref()
                             .unwrap()
-                            .detail_text()
+                            .detail_text(80)
                             .is_some_and(|text| text.contains(first_detail)),
                         "opened first detail"
                     );
@@ -1389,7 +1444,7 @@ mod tests {
                     assert_eq!(panel.selection(), 5, "same ID moved to sixth row");
                     assert!(
                         panel
-                            .detail_text()
+                            .detail_text(80)
                             .is_some_and(|text| text.contains(first_detail)),
                         "detail follows the same reordered ID"
                     );
@@ -1401,7 +1456,7 @@ mod tests {
                             root.team_panel
                                 .as_ref()
                                 .unwrap()
-                                .detail_text()
+                                .detail_text(80)
                                 .is_some_and(|text| text.contains(first_detail)),
                             "detail stays open across shrink"
                         );
@@ -1415,7 +1470,7 @@ mod tests {
                     let rows = render_for_mouse_rows(&mut root, 44, 7);
                     let panel = root.team_panel.as_ref().unwrap();
                     assert!(
-                        panel.detail_text().is_none(),
+                        panel.detail_text(80).is_none(),
                         "one {close:?} closes detail ({initial_width}x{initial_height} -> shrink={shrink}, wheel={wheel})"
                     );
                     assert_eq!(panel.selection(), 5);
@@ -1448,7 +1503,7 @@ mod tests {
                         .team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .expect("Enter opens reordered detail in one press");
                     assert!(detail.contains(first_detail), "{detail}");
                 }
@@ -1484,12 +1539,12 @@ mod tests {
             );
             render_for_mouse(&mut root, 110, 26);
             let panel = root.team_panel.as_mut().unwrap();
-            assert!(panel.detail_text().is_some());
+            assert!(panel.detail_text(80).is_some());
             // TeamWorkspace::mouse ScopeTab calls this same shared entry.
             panel.select_tab(0);
             assert!(!panel.is_detail(), "mouse shared select_tab exits detail");
             assert!(
-                panel.detail_text().is_none(),
+                panel.detail_text(80).is_none(),
                 "empty target exposes no detail after shared select_tab"
             );
             render_for_mouse(&mut root, 110, 26);
@@ -1547,7 +1602,7 @@ mod tests {
         assert!(!panel.viewport.following());
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_j1"))
         );
         super::super::handle_key(
@@ -1573,7 +1628,7 @@ mod tests {
         assert_eq!(panel.viewport.anchor(), 0);
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_j1"))
         );
         set_locale(Locale::Zh);
@@ -1629,7 +1684,7 @@ mod tests {
         assert!(!panel.viewport.following());
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_t1"))
         );
         super::super::handle_key(
@@ -1646,7 +1701,7 @@ mod tests {
             root.team_panel
                 .as_ref()
                 .unwrap()
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_t1"))
         );
         root.apply(&owned_task_reorder_board(3, true, "m2"));
@@ -1713,7 +1768,7 @@ mod tests {
             assert!(actions.is_empty(), "first press only reveals: {actions:?}");
             let panel = root.team_panel.as_ref().unwrap();
             assert!(panel.viewport.following());
-            assert!(panel.detail_text().is_none());
+            assert!(panel.detail_text(80).is_none());
             let rows = render_for_mouse_rows(&mut root, 44, 7);
             let selected = rows
                 .iter()
@@ -1727,7 +1782,7 @@ mod tests {
                     root.team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .is_some_and(|text| text.contains("DETAIL_j1"))
                 );
             } else {
@@ -1768,7 +1823,7 @@ mod tests {
                     &mut root,
                 );
                 render_for_mouse(&mut root, 110, 26);
-                assert!(root.team_panel.as_ref().unwrap().detail_text().is_some());
+                assert!(root.team_panel.as_ref().unwrap().detail_text(80).is_some());
                 root.apply(&stale_board(2, None, is_task));
                 render_for_mouse(&mut root, 110, 26);
                 let layout = root.sheet.layout.clone();
@@ -1787,7 +1842,7 @@ mod tests {
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(panel.is_open(), "blank click must not close Team");
                 assert!(panel.hint_text().is_some(), "empty clicks keep stale hint");
-                assert!(panel.detail_text().is_none());
+                assert!(panel.detail_text(80).is_none());
                 // Repeated empty snapshot + unique B still needs a real row click.
                 root.apply(&stale_board(3, Some("B"), is_task));
                 render_for_mouse(&mut root, 110, 26);
@@ -1817,7 +1872,7 @@ mod tests {
                 render_for_mouse(&mut root, 110, 26);
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(panel.hint_text().is_some(), "header/wheel keep stale hint");
-                assert!(panel.detail_text().is_none());
+                assert!(panel.detail_text(80).is_none());
                 super::super::handle_key(
                     &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     &shared,
@@ -1834,7 +1889,7 @@ mod tests {
                 click_at(&mut workspace, &mut root, rects[0].x + 2, rects[0].y);
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(
-                    panel.hint_text().is_none() && panel.detail_text().is_none(),
+                    panel.hint_text().is_none() && panel.detail_text(80).is_none(),
                     "first real row click only explicitly reselects"
                 );
                 render_for_mouse(&mut root, 110, 26);
@@ -1843,7 +1898,7 @@ mod tests {
                     .team_panel
                     .as_ref()
                     .unwrap()
-                    .detail_text()
+                    .detail_text(80)
                     .expect("second row click opens B detail");
                 assert!(detail.contains("DETAIL_B"), "{detail}");
                 let close_key = KeyEvent::new(close, KeyModifiers::NONE);
@@ -1888,7 +1943,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 1, "initial": false,
-                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "background", "detail": long_desc}],
+                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": long_desc}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-1", "subject": "LONG_TASK", "description": long_desc, "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -1922,7 +1977,7 @@ mod tests {
                 .team_panel
                 .as_ref()
                 .unwrap()
-                .detail_text()
+                .detail_text(80)
                 .expect("detail open");
             let selection_before = root.team_panel.as_ref().unwrap().selection();
             assert_eq!(root.team_panel.as_ref().unwrap().detail_scroll(), 0);
@@ -1943,7 +1998,7 @@ mod tests {
                 selection_before,
                 "wheel never moves list selection"
             );
-            assert_eq!(scrolled.detail_text().as_deref(), Some(before.as_str()));
+            assert_eq!(scrolled.detail_text(80).as_deref(), Some(before.as_str()));
             // Resize larger reduces the max and clamps the stored offset.
             let old_max = root.team_panel.as_ref().unwrap().detail_max_scroll();
             let old_scroll = root.team_panel.as_ref().unwrap().detail_scroll();
@@ -1974,7 +2029,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 2, "initial": false,
-                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "background", "detail": "SHORT"}],
+                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "SHORT"}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-1", "subject": "LONG_TASK", "description": "SHORT", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -1984,7 +2039,9 @@ mod tests {
             root.apply(&short_board);
             render_for_mouse(&mut root, 44, 7);
             let panel = root.team_panel.as_ref().unwrap();
-            let short_detail = panel.detail_text().expect("same object keeps detail open");
+            let short_detail = panel
+                .detail_text(80)
+                .expect("same object keeps detail open");
             assert!(short_detail.contains("SHORT"), "{short_detail}");
             assert!(panel.detail_scroll() <= panel.detail_max_scroll());
             assert!(
@@ -2009,7 +2066,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 3, "initial": false,
-                    "jobs": [{"id": "jB", "kind": "bash", "label": "NEW_CMD", "status": "running", "origin": "background", "detail": "NEW"}],
+                    "jobs": [{"id": "jB", "kind": "bash", "label": "NEW_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "NEW"}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-B", "subject": "NEW_TASK", "description": "NEW", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -2018,7 +2075,7 @@ mod tests {
             );
             root.apply(&replaced);
             let panel = root.team_panel.as_ref().unwrap();
-            assert!(panel.detail_text().is_none());
+            assert!(panel.detail_text(80).is_none());
             assert!(panel.hint_text().is_some());
             assert_eq!(panel.detail_scroll(), 0);
         }

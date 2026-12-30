@@ -1,12 +1,3 @@
-/**
- * B plan: exact-callId three-state origin + the durable
- * `subagent/catalog` refresh trigger.
- *
- * These tests exercise the real WorkSurfaceBridge and the real tracker. The
- * host-shape fixtures come from the pinned 0.2.1-rc.5 event/type declarations;
- * no host is booted here (the real-host chain is reproduced separately in the
- * investigation artifact and the acceptance report).
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -48,6 +39,7 @@ const registered = (jobId: string, callId?: string, rootCallId?: string) => ({
 });
 const runningJob = (id: string) => ({
   id,
+  owner: 'parent',
   kind: 'bash',
   label: id,
   status: 'running',
@@ -56,70 +48,49 @@ const runningJob = (id: string) => ({
   output: { total: 0, earliest: 0 },
 });
 
-test('origin: explicit background declaration is background before the call settles', () => {
-  const tracker = new TaskOriginTracker();
-  tracker.feed(toolCall('c1', true));
-  tracker.feed(registered('j1', 'c1'));
-  assert.equal(tracker.origin('j1'), 'background');
-});
-
-test('origin: an unsettled call without declaration is foreground', () => {
-  const tracker = new TaskOriginTracker();
-  tracker.feed(toolCall('c1', false));
-  tracker.feed(registered('j1', 'c1'));
-  assert.equal(tracker.origin('j1'), 'foreground');
-});
-
-test('origin: settling the call promotes foreground to background regardless of order', () => {
-  for (const events of [
-    [toolCall('c1', false), registered('j1', 'c1'), toolResult('c1')],
-    [toolResult('c1'), registered('j1', 'c1'), toolCall('c1', false)],
-  ]) {
+test('ordinary calls stay ordinary regardless of arguments, completion and replay order', () => {
+  for (const declared of [undefined, true, false]) {
+    const events = [toolCall('c', declared), registered('j', 'c'), toolResult('c')];
     const tracker = new TaskOriginTracker();
-    for (const event of events) tracker.feed(event);
-    assert.equal(tracker.origin('j1'), 'background');
+    tracker.seed([...events].reverse().concat(events));
+    assert.equal(tracker.origin('parent', 'j'), 'tool');
+    assert.equal(tracker.origin('other', 'j'), 'unknown');
+    assert.equal([...tracker.history()].length, 1);
   }
 });
 
-test('origin: missing registration or callId stays unknown, never guessed', () => {
-  const tracker = new TaskOriginTracker();
-  tracker.feed(toolCall('c1', true));
-  assert.equal(tracker.origin('unregistered'), 'unknown');
-  tracker.feed(registered('j2'));
-  assert.equal(tracker.origin('j2'), 'unknown');
-  // A call id with no witnessed call is unknown (not foreground).
-  tracker.feed(registered('j3', 'c-missing'));
-  assert.equal(tracker.origin('j3'), 'unknown');
+test('PTC uses the exact subcall or its root without promoting unrelated commands', () => {
+  for (const type of ['tool/ptc-dispatch-start', 'tool/ptc-dispatch']) {
+    const tracker = new TaskOriginTracker();
+    tracker.feed(registered('exact', 's1', 'root'));
+    tracker.feed(registered('other', 's2', 'root'));
+    tracker.feed(registered('ordinary', 'normal'));
+    tracker.feed(registered('missing'));
+    tracker.feed({ type, data: { subCallId: 's1', rootCallId: 'root', arguments: { run_in_background: true } } });
+    assert.equal(tracker.origin('parent', 'exact'), 'ptc');
+    assert.equal(tracker.origin('parent', 'other'), 'ptc');
+    assert.equal(tracker.origin('parent', 'ordinary'), 'tool');
+    assert.equal(tracker.origin('parent', 'missing'), 'unknown');
+    tracker.forget('parent', 'other');
+    assert.equal(tracker.origin('parent', 'other'), 'unknown');
+    assert.equal(tracker.origin('parent', 'exact'), 'ptc');
+  }
 });
 
-test('origin: nested root witness decides when the sub-call itself is unseen', () => {
+test('copied history is keyed by owner and id, reverse registration never revokes settlement', () => {
   const tracker = new TaskOriginTracker();
-  tracker.feed(toolCall('root', true));
-  tracker.feed(registered('j1', 'ptc-1', 'root'));
-  assert.equal(tracker.origin('j1'), 'background');
-});
-
-test('origin: PTC dispatch-start accepts the JSON-normalized argument object', () => {
-  const tracker = new TaskOriginTracker();
-  tracker.feed({
-    type: 'tool/ptc-dispatch-start',
-    data: { rootCallId: 'root', parentCallId: 'root', subCallId: 'sub', name: 'bash', arguments: { run_in_background: true } },
-  });
-  tracker.feed(registered('j1', 'sub', 'root'));
-  assert.equal(tracker.origin('j1'), 'background');
-});
-
-test('origin: replay in reverse/duplicate order converges to the same state', () => {
-  const events = [toolCall('c1', false), registered('j1', 'c1'), toolResult('c1')];
-  const forward = new TaskOriginTracker();
-  for (const event of events) forward.feed(event);
-  const reverse = new TaskOriginTracker();
-  for (const event of [...events].reverse()) reverse.feed(event);
-  const duplicated = new TaskOriginTracker();
-  for (const event of [...events, ...events].reverse()) duplicated.feed(event);
-  assert.equal(forward.origin('j1'), 'background');
-  assert.equal(reverse.origin('j1'), 'background');
-  assert.equal(duplicated.origin('j1'), 'background');
+  const job = registered('same', 'c');
+  const done = { type: 'job/settled', data: { ...job.data, status: 'completed', finishedAt: 7 } };
+  const copied = { ...job, data: { ...job.data, owner: 'earlier', toolCall: undefined } };
+  tracker.seed([done, job, copied, done, copied]);
+  assert.equal(tracker.origin('parent', 'same'), 'tool');
+  assert.equal(tracker.origin('earlier', 'same'), 'unknown');
+  assert.equal([...tracker.history()].length, 2);
+  assert.deepEqual([...tracker.history()][0], done.data);
+  tracker.inRegistry('parent', 'same');
+  assert.deepEqual([...tracker.history()].map(f => f.owner), ['earlier']);
+  tracker.seed([{ ...done, seq: 9 }], 9);
+  assert.deepEqual([...tracker.history()], [], 'a live append does not become history during resync');
 });
 
 function harness(initialSessionEvents: readonly unknown[]) {
@@ -177,34 +148,23 @@ function lastSnapshot(pushed: PresentationEvent[]) {
   return pushed.filter((event) => event.kind === 'work_surface_snapshot').at(-1)!;
 }
 
-test('bridge: initial origin comes from the authoritative durable replay', async () => {
+test('bridge: initial ownership and source come from registry and durable replay respectively', async () => {
   const { bridge, pushed } = harness([toolCall('c1', true), registered('j1', 'c1')]);
   await bridge.start();
-  const job = (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!;
-  assert.equal(job.origin, 'background');
+  const { jobs } = lastSnapshot(pushed).payload as { jobs: Array<{ origin: string; scope: string }> };
+  assert.deepEqual(jobs.map(j => [j.origin, j.scope]), [['tool', 'current']]);
   bridge.dispose();
 });
 
-test('bridge: foreground snapshot never grows an automatic pane, and promotion refreshes it', async () => {
-  // No durable settle yet: the call is open, so the job is foreground.
-  const { bridge, pushed } = harness([toolCall('c1', false), registered('j1', 'c1')]);
+test('bridge: attached alone hides a row even after a tool result, detach needs no result', async () => {
+  const { bridge, pushed, state, emitJobEvent } = harness([toolCall('c1', true), registered('j1', 'c1')]);
+  const foreground = { ...runningJob('j1'), attached: true };
+  state.jobs = [foreground];
   await bridge.start();
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'foreground',
-  );
-  // The tool result commits while the job is still live: promotion must
-  // produce a fresh snapshot with origin=background.
-  const before = pushed.length;
   bridge.ingestSessionEvent(toolResult('c1'));
-  await tick();
-  await tick();
-  const snapshots = pushed.slice(before).filter((event) => event.kind === 'work_surface_snapshot');
-  assert.ok(snapshots.length >= 1, 'a promotion refreshes the live snapshot');
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'background',
-  );
+  assert.deepEqual((lastSnapshot(pushed).payload as { jobs: unknown[] }).jobs, []);
+  emitJobEvent({ type: 'detached', job: runningJob('j1') });
+  assert.equal((lastSnapshot(pushed).payload as { jobs: unknown[] }).jobs.length, 1);
   bridge.dispose();
 });
 
@@ -238,96 +198,38 @@ test('bridge: subagent/start refresh before the catalog append is healed by the 
   bridge.dispose();
 });
 
-test('bridge: reseed rebuilds origin inputs after a transport gap', async () => {
-  const { bridge, pushed } = harness([toolCall('c1', false), registered('j1', 'c1')]);
+test('bridge: only this instance’s session can reseed lost provenance', async () => {
+  const { bridge, pushed, state } = harness([]);
   await bridge.start();
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'foreground',
-  );
-  bridge.reseed('parent', [toolCall('c1', false), registered('j1', 'c1'), toolResult('c1')]);
+  const origin = () => (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin;
+  assert.equal(origin(), 'unknown');
+  const before = state.listCalls;
+  assert.equal(bridge.reseed('other', [registered('j1', 'c1')]), false);
   await tick();
+  assert.equal(origin(), 'unknown');
+  assert.equal(state.listCalls, before);
+  assert.equal(bridge.reseed('parent', [registered('j1', 'c1')]), true);
   await tick();
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'background',
-  );
+  assert.equal(origin(), 'tool');
   bridge.dispose();
 });
 
-test('bridge: a foreign-session gap reseed is rejected instead of clearing current origins', async () => {
-  // A background LiveSessionEntry keeps its session/event listener after its
-  // bridge is disposed; its seq gap must not seed the current window's tracker
-  // with the background session's log (the 's cross-session bug).
-  const { bridge, pushed, state } = harness([toolCall('c1', true), registered('j1', 'c1')]);
+test('bridge: unrelated calls and late source metadata never enumerate descendants', async () => {
+  const { bridge, pushed, state } = harness([registered('j1', 's', 'r')]);
   await bridge.start();
-  const before = (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin;
-  assert.equal(before, 'background');
-  const listBefore = state.listCalls;
-  assert.equal(
-    bridge.reseed('background-session', [toolResult('c1')]),
-    false,
-    'a foreign session log is not authoritative for this bridge',
-  );
-  await tick();
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'background',
-    'the current origin survives the foreign gap',
-  );
-  assert.equal(state.listCalls, listBefore, 'a rejected reseed does not refresh');
-  // The bridge's own full replay is still accepted.
-  assert.equal(
-    bridge.reseed('parent', [toolCall('c1', true), registered('j1', 'c1')]),
-    true,
-  );
-  await tick();
-  bridge.dispose();
-});
-
-test('bridge: unrelated tool calls do not trigger a full jobs+descendants refresh', async () => {
-  const { bridge, pushed, state } = harness([toolCall('c1', false), registered('j1', 'c1')]);
-  await bridge.start();
-  // foreground live job: a relevant result would promote it, but unrelated
-  // calls carry no live-job call and must be inert.
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'foreground',
-  );
-  const snapshotsBefore = pushed.length;
-  const listsBefore = state.listCalls;
-  for (let i = 0; i < 10; i += 1) {
-    bridge.ingestSessionEvent(toolCall(`unrelated-${i}`, true));
+  const before = pushed.length;
+  const lists = state.listCalls;
+  for (let i = 0; i < 10; i++) {
+    bridge.ingestSessionEvent(toolCall(String(i), true));
+    bridge.ingestSessionEvent(toolResult(String(i)));
   }
-  await tick();
-  await tick();
-  assert.equal(state.listCalls, listsBefore, 'unrelated tool calls do not enumerate descendants');
-  assert.equal(pushed.length, snapshotsBefore, 'unrelated tool calls do not push snapshots');
-
-  // A result for the live job's own call DOES change its origin and refreshes.
-  bridge.ingestSessionEvent(toolResult('c1'));
-  await tick();
-  await tick();
-  assert.equal(state.listCalls, listsBefore + 1, 'the relevant promotion refreshes once');
-  assert.equal(
-    (lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin,
-    'background',
-  );
+  assert.equal(pushed.length, before);
+  bridge.ingestSessionEvent({ type: 'tool/ptc-dispatch', data: { rootCallId: 'r', subCallId: 's' } });
+  assert.equal(pushed.length, before + 1);
+  assert.equal((lastSnapshot(pushed).payload as { jobs: Array<{ origin: string }> }).jobs[0]!.origin, 'ptc');
+  assert.equal(state.listCalls, lists);
   bridge.dispose();
 });
-
-test('origin: forgetJob reclaims the creating witness on job removal', () => {
-  const tracker = new TaskOriginTracker();
-  tracker.feed(toolCall('c1', true));
-  tracker.feed(registered('j1', 'c1'));
-  assert.equal(tracker.origin('j1'), 'background');
-  assert.deepEqual(tracker.jobCalls('j1'), { callId: 'c1', rootCallId: 'c1' });
-  tracker.forgetJob('j1');
-  assert.equal(tracker.origin('j1'), 'unknown');
-  assert.equal(tracker.jobCalls('j1'), undefined);
-  assert.equal(tracker.knownJobs(), 0);
-});
-
 
 test('bridge: output pulses feed C5 only and never enumerate descendants', async () => {
   const { bridge, pushed, state, emitJobEvent } = harness([
@@ -339,9 +241,7 @@ test('bridge: output pulses feed C5 only and never enumerate descendants', async
   const listsBefore = state.listCalls;
   for (let i = 0; i < 10; i += 1) {
     emitJobEvent({
-      type: 'output',
-      job: runningJob('j1'),
-      chunk: { at: i, text: `chunk-${i}` },
+      type: 'output', owner: SessionId('parent'), id: 'j1', total: i + 1,
     });
   }
   await tick();

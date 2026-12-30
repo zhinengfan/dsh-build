@@ -90,6 +90,8 @@ export interface LiveSessionEntry extends EntryAddress {
     disposeListener: (() => boolean) | null;
     disposeStreamWatch: (() => boolean) | null;
     memberRuns?: MemberRuns;
+    /** Local stop-request times survive a rebind, never a new agent instance. */
+    jobStops?: Map<string, number>;
     disposeMemberRuns?: () => void;
     toolPresenter: ToolPresenter | null;
     approvalAnswerer: ApprovalAnswerer | null;

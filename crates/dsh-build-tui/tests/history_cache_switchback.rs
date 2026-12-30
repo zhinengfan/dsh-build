@@ -653,7 +653,7 @@ fn a_running_job_snapshot_never_sticks_the_node_after_an_empty_snapshot() {
             "generation": 1,
             "revision": 1,
             "jobs": [
-                { "id": "bg-task", "kind": "bash", "label": "bg-task", "status": "running" },
+                { "id": "bg-task", "kind": "bash", "label": "bg-task", "status": "running", "owner": "session-a", "scope": "current" },
             ],
         }),
     );

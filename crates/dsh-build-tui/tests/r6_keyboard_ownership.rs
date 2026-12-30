@@ -18,7 +18,7 @@ fn team_snapshot(revision: u64, job_ids: &[&str], members: serde_json::Value) ->
         kind::WORK_SURFACE_SNAPSHOT,
         json!({
             "sessionId":"parent","generation":1,"revision":revision,"initial":false,
-            "jobs":job_ids.iter().map(|id|json!({"id":id,"kind":"bash","label":id,"status":"running","origin":"background"})).collect::<Vec<_>>(),
+            "jobs":job_ids.iter().map(|id|json!({"id":id,"kind":"bash","label":id,"status":"running","origin":"tool","owner":"parent","scope":"current"})).collect::<Vec<_>>(),
             "subagents":members,"team":{"available":true,"enabled":true,"saving":false,"tasks":[]}
         }),
     )

@@ -92,7 +92,7 @@ fn batch_payload(settled: Value) -> Value {
         "jobLabel": "sleep 1 && echo done",
         "chunks": [
             { "at": 0, "text": "building...\n", "channel": "stdout" },
-            { "at": 11, "text": "missing bytes were here", "channel": "stderr", "gapBefore": true },
+            { "at": 12, "text": "missing bytes were here", "channel": "stderr", "gapBefore": true },
             { "at": 35, "text": "done\n", "channel": "stdout" },
         ],
         "fromTotal": 0,
@@ -273,11 +273,11 @@ fn fragmented_chunks_stitch_into_logical_lines() {
         "chunks": [
             { "at": 0, "text": "he", "channel": "stdout" },
             { "at": 2, "text": "llo\n", "channel": "stdout" },
-            { "at": 7, "text": "wor", "channel": "stdout" },
-            { "at": 10, "text": "ld!\n", "channel": "stdout" },
+            { "at": 6, "text": "wor", "channel": "stdout" },
+            { "at": 9, "text": "ld!\n", "channel": "stdout" },
         ],
         "fromTotal": 0,
-        "toTotal": 14,
+        "toTotal": 13,
         "channels": ["stdout"],
         "coalesced": 4,
     });
@@ -453,3 +453,145 @@ fn malformed_payloads_surface_instead_of_panicking() {
 // Tasks summary row carries Minimal's job visibility). The direct assertion
 // lives in the in-crate suite (`src/tui/tests.rs`, c5 module) — the API is
 // pub(crate); the replay print path itself is covered by batch4_minimal_replay.
+
+#[test]
+fn absolute_bytes_deduplicate_overlaps_but_keep_equal_writes_and_safe_indentation() {
+    let mut model = TimelineModel::new();
+    model.apply(&chat_start());
+    apply_registration(&mut model, "bash-1");
+    let prefix = "甲乙";
+    let tail = "😀\r\n\t  完成\n";
+    let mut batch = batch_payload(json!(null));
+    batch["chunks"] = json!([{ "at": 0, "text": prefix, "channel": "stdout" }]);
+    batch["toTotal"] = json!(prefix.len());
+    model.apply(&control_event(batch.clone()));
+    let end = prefix.len() + tail.len();
+    batch["fromTotal"] = json!(prefix.len());
+    batch["toTotal"] = json!(end + tail.len());
+    batch["chunks"] = json!([
+        { "at": "甲".len(), "text": format!("乙{tail}"), "channel": "stdout" },
+        { "at": end, "text": tail, "channel": "stdout" }
+    ]);
+    model.apply(&control_event(batch.clone()));
+    model.apply(&control_event(batch));
+    assert_eq!(job_nodes(&model).len(), 1);
+    model.fullscreen_mut().open_viewer();
+    let copy = model.fullscreen().viewer_copy_text().unwrap();
+    assert!(copy.contains(&format!("{prefix}{tail}{tail}")), "{copy:?}");
+    assert_eq!(copy.matches("😀").count(), 2);
+    assert!(!copy.contains(['�', '\x1b']));
+}
+
+#[test]
+fn dangerous_sequences_split_across_job_writes_are_not_displayed_or_copied() {
+    let mut model = TimelineModel::new();
+    model.apply(&chat_start());
+    apply_registration(&mut model, "bash-1");
+    let mut at = 0;
+    let chunks = [
+        "保留\n  \x1b[3",
+        "1m缩进\x1b[0m\x1b]52;c;payload",
+        "\x07\u{9b}2J\u{202e}文字\0\n",
+    ]
+    .into_iter()
+    .map(|text| {
+        let chunk = json!({"at":at, "text":text, "channel":"stdout"});
+        at += text.len();
+        chunk
+    })
+    .collect::<Vec<_>>();
+    let mut batch = batch_payload(json!(null));
+    batch["chunks"] = json!(chunks);
+    batch["toTotal"] = json!(at);
+    model.apply(&control_event(batch));
+    model.fullscreen_mut().toggle_selected_fold();
+    let frame = viewport_text(&mut model);
+    assert!(frame.contains("缩进文字"), "{frame}");
+    assert!(
+        !frame.contains("payload") && !frame.contains(['\x1b', '\x07', '\0', '\u{9b}', '\u{202e}'])
+    );
+    model.fullscreen_mut().open_viewer();
+    let copy = model.fullscreen().viewer_copy_text().unwrap();
+    assert!(copy.contains("保留\n  缩进文字\n"), "{copy:?}");
+    assert!(!copy.contains("payload") && !copy.contains(['\x1b', '\x07', '\u{9b}', '\u{202e}']));
+}
+
+#[test]
+fn formatted_tool_output_is_safe_and_separate_from_unproven_raw_coordinates() {
+    let mut model = TimelineModel::new();
+    model.apply(&chat_start());
+    model.apply(&PresentationEvent::new(
+        1,
+        kind::TOOL_CALL,
+        json!({
+            "turn":1, "step":1, "name":"bash", "callId":"run",
+            "view":{"card":"terminal","title":"test"}
+        }),
+    ));
+    model.apply(&PresentationEvent::new(
+        2,
+        kind::JOB_REGISTERED,
+        json!({
+            "jobId":"bash-1","owner":"parent","kind":"bash","label":"test","startedAt":1000,
+            "toolCall":{"callId":"run","rootCallId":"run"}
+        }),
+    ));
+    let formatted = "格式化\r\n  \x1b]52;c;BAD\x07前缀\x1b[2J\n";
+    model.apply(&PresentationEvent::new(
+        3,
+        kind::TOOL_RESULT,
+        json!({
+            "turn":1,"step":1,"name":"bash","callId":"run","isError":false,
+            "rawContent":[{"type":"text","text":formatted}],
+            "view":{"card":"terminal","title":"test","output":formatted}
+        }),
+    ));
+    let mut batch = batch_payload(json!(null));
+    batch["chunks"] = json!([{ "at": 0, "text": "前缀和后台\n", "channel": "stdout" }]);
+    model.apply(&control_event(batch));
+    model.fullscreen_mut().open_viewer();
+    let viewer = lines_text(&model.fullscreen_mut().viewer_lines(110, 60));
+    assert!(
+        viewer.contains("当前保留输出") && viewer.contains("前缀和后台"),
+        "{viewer}"
+    );
+    let copy = model.fullscreen().viewer_copy_text().unwrap();
+    assert!(
+        copy.contains("格式化\r\n  前缀\n") && copy.contains("前缀和后台\n"),
+        "{copy:?}"
+    );
+    for text in [viewer, copy] {
+        // The raw JSON section can preserve the original sequence as inert
+        // \u001b text. No live escape, BEL or executable OSC may survive.
+        assert!(!text.contains(['\x1b', '\x07']), "{text:?}");
+        assert!(!text.contains("BAD") || text.contains(r"\u001b]52;c;BAD\u0007"));
+    }
+}
+
+#[test]
+fn copied_execution_and_current_output_with_the_same_job_id_never_share_a_node() {
+    let mut model = TimelineModel::new();
+    model.apply(&chat_start());
+    let copied = json!({
+        "jobId":"bash-1", "owner":"original", "kind":"bash", "label":"copied command",
+        "startedAt":100, "finishedAt":200, "status":"failed", "cause":"producer",
+        "detail":"earlier failure",
+    });
+    model.apply(&PresentationEvent::new(2, kind::JOB_SETTLED, copied));
+    let before = job_nodes(&model)[0].body.clone();
+    apply_registration(&mut model, "bash-1");
+    model.apply(&control_event(batch_payload(json!({
+        "status":"completed", "cause":"producer", "startedAt":1000, "finishedAt":1100,
+    }))));
+    let nodes = job_nodes(&model);
+    assert_eq!(nodes.len(), 2);
+    let original = nodes.iter().find(|node| node.inherited_history()).unwrap();
+    let current = nodes.iter().find(|node| !node.inherited_history()).unwrap();
+    assert_eq!(original.job_status(), Some("failed"));
+    assert_eq!(original.body, before);
+    assert!(original.observed_chunks().is_empty());
+    assert_eq!(current.job_owners(), ["parent"]);
+    assert_eq!(current.observed_chunks().len(), 3);
+    assert_eq!(current.job_status(), Some("completed"));
+    assert!(!current.body.contains("earlier failure"));
+}

@@ -1629,7 +1629,7 @@ fn option_less_card_and_live_job_summary_coexist_at_short_and_tall_heights() {
                 "initial": false,
                 "jobs": [{
                     "id": "job-1", "kind": "bash", "label": "pnpm test",
-                    "status": "running", "origin": "background",
+                    "status": "running", "origin": "tool", "owner": "parent", "scope": "current",
                     "startedAt": 10, "reported": false
                 }],
                 "subagents": []

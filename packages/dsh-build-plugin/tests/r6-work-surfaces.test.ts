@@ -9,6 +9,7 @@ import { updateWorkspaceSection, workspaceSettingsPath } from '../src/config/wor
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { PresentationProjector } from '../src/projection.js';
 import { MemberRuns, WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
+import { handleWorkSurfaceAction } from '../src/actions/surfaces.js';
 import type { PresentationEvent } from '../src/types.js';
 
 const agent = { id: 'parent', session: { id: SessionId('parent') } } as never;
@@ -68,7 +69,7 @@ test('R6 snapshot forwards complete jobs/descendants without consuming output', 
   assert.deepEqual(listCallers, [SessionId('parent')], 'list is called with this session id as caller');
   assert.deepEqual(pushed[0]?.payload, {
     sessionId: 'parent', generation: 4, revision: 1, initial: true,
-    jobs: [{ id: 'bash-1', kind: 'plugin-kind', label: 'sleep 1', origin: 'unknown', outputLimitBytes: 4096, owner: 'parent', status: 'running', detail: 'warming', startedAt: 1000, output: { total: 0, earliest: 0 } }],
+    jobs: [{ id: 'bash-1', rowKey: '["parent","bash-1"]', scope: 'current', kind: 'plugin-kind', label: 'sleep 1', origin: 'unknown', outputLimitBytes: 4096, owner: 'parent', status: 'running', detail: 'warming', startedAt: 1000, output: { total: 0, earliest: 0 } }],
     subagents: [
       { kind: 'child', id: 'child', parentId: 'parent', depth: 1, activity: 'running', hasChildren: false, mode: 'continuable', label: '研究' },
       { kind: 'diagnostic', id: 'old', parentId: 'parent', depth: 1, reason: 'corrupt' },
@@ -885,4 +886,295 @@ test('Team capacity follows the root pool and an old end cannot retire a restart
   assert.equal(latest().subagents[11].residency, 'exited');
   assert.equal(latest().subagents[0].residency, 'exited');
   resumed.dispose();
+});
+
+function jobHarness() {
+  const pushed: PresentationEvent[] = [];
+  const killed: unknown[][] = [];
+  const reads: unknown[][] = [];
+  const owner = SessionId('parent');
+  const job = (id: string, fields: Record<string, unknown> = {}) => ({
+    id, owner, kind: 'bash', label: 'npm test', description: '跑集成测试', status: 'running',
+    startedAt: 100, output: { total: 0, earliest: 0 }, ...fields,
+  });
+  let rows: ReturnType<typeof job>[] = [];
+  let emit!: (event: unknown) => void;
+  const registry = {
+    events: { subscribe: (_: unknown, fn: typeof emit) => { emit = fn; return () => {}; } },
+    attachController: () => () => {},
+    list: () => rows,
+    get: (id: string) => {
+      const found = rows.find(row => row.id === id);
+      if (!found) throw new Error('unknown job');
+      return found;
+    },
+    kill: (...args: unknown[]) => { killed.push(args); return 'requested'; },
+    readAt: (...args: unknown[]) => {
+      reads.push(args);
+      return { chunks: [], next: 0, lossy: false };
+    },
+  };
+  const create = (extra: Partial<ConstructorParameters<typeof WorkSurfaceBridge>[0]> = {}) =>
+    new WorkSurfaceBridge({
+      sessionId: owner, generation: 4, agent, jobs: registry as never,
+      projector: () => new PresentationProjector(), push: event => pushed.push(event),
+      live: () => true, jobOutputThrottleMs: () => 1000, ...extra,
+    });
+  const snapshots = () => pushed.filter(e => e.kind === 'work_surface_snapshot')
+    .map(e => (e.payload as { jobs: Record<string, unknown>[] }).jobs);
+  return {
+    create, job, killed, reads, pushed, snapshots, owner, registry,
+    latest: () => snapshots().at(-1)!,
+    set: (...items: typeof rows) => { rows = items; },
+    emit: (event: unknown) => emit(event),
+    lifecycle(type: string, value: ReturnType<typeof job>) {
+      rows = rows.filter(row => row.id !== value.id);
+      if (type !== 'removed') rows.push(value);
+      emit({ type, job: value, cause: 'producer', awaited: true });
+    },
+  };
+}
+
+test('attached short command stays on its tool card through settlement, final pulse and removal', async () => {
+  const h = jobHarness();
+  const bridge = h.create();
+  await bridge.start();
+  const fg = h.job('short', { attached: true });
+  bridge.ingestSessionEvent({ type: 'job/registered', data: { ...fg, jobId: fg.id } });
+  h.lifecycle('registered', fg);
+  h.emit({ type: 'output', id: fg.id, owner: h.owner, total: 3 });
+  bridge.kill(fg.id);
+  const done = { ...fg, status: 'completed', output: { total: 3, earliest: 0 } };
+  bridge.ingestSessionEvent({ type: 'job/settled', data: { ...done, jobId: fg.id } });
+  h.lifecycle('settled', done);
+  h.emit({ type: 'output', id: fg.id, owner: h.owner, total: 3 });
+  h.lifecycle('removed', done);
+  await bridge.refresh();
+  assert.deepEqual(h.snapshots().flat(), []);
+  assert.deepEqual(h.reads, []);
+  assert.deepEqual(h.killed, []);
+  assert.ok(!h.pushed.some(e => e.kind === 'job_output'));
+  bridge.dispose();
+});
+
+test('one row per owner and id across initial, registered, detached, re-read and PTC dispatch', async () => {
+  const h = jobHarness();
+  const bg = h.job('direct');
+  const fg = h.job('timeout', { attached: true });
+  const ptc = h.job('nested');
+  const registered = (id: string, callId: string, rootCallId = callId) => ({
+    type: 'job/registered', data: { ...h.job(id), jobId: id, toolCall: { callId, rootCallId } },
+  });
+  h.set(bg, fg);
+  const bridge = h.create({ initialSessionEvents: [registered(bg.id, 'c'), registered(fg.id, 'w')] });
+  await bridge.start();
+  h.lifecycle('registered', bg);
+  h.lifecycle('progress', fg);
+  assert.deepEqual(h.latest().map(j => j.id), [bg.id]);
+  h.lifecycle('detached', h.job(fg.id));
+  bridge.ingestSessionEvent(registered(ptc.id, 's', 'root'));
+  h.lifecycle('registered', ptc);
+  bridge.ingestSessionEvent({ type: 'tool/ptc-dispatch', data: { subCallId: 's', rootCallId: 'root' } });
+  h.set(bg, bg, h.job(fg.id), ptc);
+  await bridge.refresh();
+  assert.deepEqual(h.latest().map(j => [j.id, j.origin, j.scope]),
+    [['direct', 'tool', 'current'], ['timeout', 'tool', 'current'], ['nested', 'ptc', 'current']]);
+  assert.ok(h.snapshots().every(rows => new Set(rows.map(row => row.id)).size === rows.length));
+  bridge.dispose();
+});
+
+test('same label cannot redirect a stop, and a request waits for the actual terminal outcome', async () => {
+  const h = jobHarness();
+  const a = h.job('first');
+  const b = h.job('second');
+  h.set(a, b);
+  const bridge = h.create();
+  await bridge.start();
+  bridge.kill(b.id);
+  bridge.kill(b.id);
+  await bridge.refresh();
+  assert.deepEqual(h.killed, [[b.id, h.owner, 'cancelled from dsh-build TUI']]);
+  const pending = h.latest().find(row => row.id === b.id)!;
+  assert.equal(typeof pending.stopRequestedAt, 'number');
+  assert.equal(pending.status, 'running');
+  h.lifecycle('stopping', { ...b, status: 'stopping' });
+  assert.equal(h.latest().find(row => row.id === b.id)!.stopRequestedAt, pending.stopRequestedAt);
+  h.lifecycle('settled', h.job(b.id, { status: 'completed', finishedAt: Date.now(), exitCode: 7 }));
+  const done = h.latest().find(row => row.id === b.id)!;
+  assert.equal(done.status, 'completed');
+  assert.equal(done.exitCode, 7);
+  assert.equal(done.description, '跑集成测试');
+  assert.ok(!('signal' in done));
+  bridge.kill(b.id);
+  assert.equal(h.killed.length, 1);
+  bridge.dispose();
+});
+
+test('a fresh ownership, attachment, id, lifecycle or live agent mismatch fences job controls', async () => {
+  for (const override of [
+    { owner: undefined }, { owner: 'other' }, { attached: true }, { status: 'stopping' },
+    { status: 'completed' }, { id: 'other-id' }, { startedAt: 200 },
+  ]) {
+    const h = jobHarness();
+    h.set(h.job('selected'));
+    const bridge = h.create();
+    await bridge.start();
+    h.registry.get = () => h.job('selected', override);
+    bridge.kill('selected');
+    assert.deepEqual(h.killed, [], JSON.stringify(override));
+    bridge.dispose();
+  }
+  const h = jobHarness();
+  h.set(h.job('selected'));
+  const bridge = h.create({ agents: { get: () => ({ id: 'parent' } as never) } });
+  await bridge.start();
+  bridge.kill('selected');
+  assert.deepEqual(h.killed, []);
+  bridge.dispose();
+});
+
+test('current, previous, copied and unowned jobs keep distinct identities and permissions', async () => {
+  const h = jobHarness();
+  const initial = (owner: string, jobId: string, seq: number, done = false) => ({
+    type: done ? 'job/settled' : 'job/registered', seq,
+    data: { owner, jobId, kind: 'bash', label: jobId, startedAt: 1,
+      ...(done && { status: 'failed', finishedAt: 5, detail: 'recorded failure' }) },
+  });
+  h.set(h.job('same'), h.job('shared', { owner: undefined }), h.job('private', { owner: 'foreign' }),
+    h.job('old', { status: 'completed', finishedAt: 200 }), h.job('front', { attached: true }));
+  const bridge = h.create({
+    historyEnd: 9,
+    initialSessionEvents: [
+      initial('original', 'same', 1), initial('original', 'same', 2, true), initial('original', 'other', 3),
+      initial(h.owner, 'same', 4), initial(h.owner, 'expired', 5), initial(h.owner, 'old', 6, true),
+      initial(h.owner, 'front', 7), initial(h.owner, 'removed-short-call', 9, true),
+    ],
+  });
+  await bridge.start();
+  assert.deepEqual(h.latest().map(j => [j.id, j.scope, j.status]), [
+    ['same', 'current', 'running'], ['old', 'record', 'completed'], ['expired', 'record', 'unknown'],
+    ['shared', 'unowned', 'running'], ['same', 'copied', 'failed'], ['other', 'copied', 'unknown'],
+  ]);
+  assert.equal(new Set(h.latest().map(j => j.rowKey)).size, 6);
+  assert.equal(h.latest()[4]!.detail, 'recorded failure');
+  assert.deepEqual(bridge.ownedJobs().map(j => j.id), ['same', 'old']);
+  for (const id of ['expired', 'other', 'private', 'shared', 'old', 'front']) bridge.kill(id);
+  for (const id of ['expired', 'other', 'private', 'front']) bridge.follow(id, 'reader-' + id);
+  h.emit({ type: 'output', id: 'shared', total: 42 });
+  h.emit({ type: 'output', id: 'same', owner: 'foreign', total: 42 });
+  h.emit({ type: 'output', id: 'same', total: 42 });
+  assert.deepEqual(h.killed, []);
+  assert.deepEqual(h.reads, []);
+  bridge.kill('same');
+  assert.equal(h.killed.length, 1);
+  bridge.dispose();
+});
+
+test('a slow descendant snapshot cannot resurrect attached or removed jobs over newer events', async () => {
+  const h = jobHarness();
+  let finish!: () => void;
+  const pending = new Promise<never[]>(resolve => { finish = () => resolve([]); });
+  h.set(h.job('early'), h.job('waiting', { attached: true }));
+  const bridge = h.create({ subagents: { listDescendants: () => pending, interrupt() {} } });
+  const starting = bridge.start();
+  h.lifecycle('removed', h.job('early'));
+  h.lifecycle('detached', h.job('waiting'));
+  h.lifecycle('registered', h.job('later'));
+  finish();
+  await starting;
+  assert.deepEqual(h.latest().map(j => j.id), ['waiting', 'later']);
+  assert.ok(h.snapshots().every(s => s.every(j => j.id !== 'early')));
+  bridge.dispose();
+});
+
+test('stop clock survives window rebind, synchronous stopping, late completion and retry rejection', async () => {
+  const h = jobHarness();
+  const jobStops = new Map<string, number>();
+  h.set(h.job('a'), h.job('b'));
+  const bridge = h.create({ jobStops });
+  await bridge.start();
+  h.registry.kill = (...args) => {
+    h.killed.push(args);
+    h.lifecycle('stopping', h.job('b', { status: 'stopping' }));
+    return 'requested';
+  };
+  bridge.kill('b');
+  const pending = h.latest().find(j => j.id === 'b')!;
+  assert.equal(typeof pending.stopRequestedAt, 'number');
+  assert.equal(pending.status, 'stopping');
+  bridge.dispose();
+  const rebound = h.create({ jobStops, generation: 5 });
+  await rebound.start();
+  rebound.kill('b');
+  assert.equal(h.killed.length, 1);
+  const done = h.job('b', { status: 'failed', detail: 'real failure', finishedAt: Date.now() });
+  h.lifecycle('settled', done);
+  h.lifecycle('settled', done);
+  const final = h.latest().find(j => j.id === 'b')!;
+  assert.equal(final.stopRequestedAt, pending.stopRequestedAt);
+  assert.equal(final.detail, 'real failure');
+  assert.equal(final.scope, 'record');
+  assert.ok(!('exitCode' in final) && !('signal' in final));
+  assert.equal(h.pushed.filter(e => e.kind === 'job_output').length, 1);
+  h.registry.kill = () => { throw new Error('permission changed'); };
+  rebound.kill('a');
+  assert.ok(!('stopRequestedAt' in h.latest().find(j => j.id === 'a')!));
+  h.registry.kill = () => 'already-finished';
+  rebound.kill('a');
+  assert.ok(!('stopRequestedAt' in h.latest().find(j => j.id === 'a')!));
+  rebound.dispose();
+  h.set(h.job('a'));
+  const later = h.create({ jobStops, generation: 6 });
+  await later.start();
+  assert.equal(jobStops.size, 0, 'retired while hidden');
+  later.dispose();
+});
+
+test('jobs remain readable when descendant discovery fails', async () => {
+  const h = jobHarness();
+  h.set(h.job('independent'));
+  const bridge = h.create({
+    subagents: { listDescendants: async () => { throw new Error('child catalog unavailable'); }, interrupt() {} },
+  });
+  await bridge.start();
+  assert.deepEqual(h.latest().map(j => j.id), ['independent']);
+  assert.ok(h.pushed.some(e => e.kind === 'work_surface_error'));
+  bridge.follow('independent', 'read');
+  assert.equal(h.reads.length, 1);
+  bridge.dispose();
+});
+
+test('job actions require the published instance, pane and generation before reaching the bridge', async () => {
+  const h = jobHarness();
+  h.set(h.job('selected'));
+  const bridge = h.create();
+  await bridge.start();
+  const window = { sessionId: h.owner, instance: 'instance-1', generation: 4 };
+  const entry = { ...window, workSurfaces: bridge, handle: { agent } };
+  const state = {
+    activeSessionId: h.owner, liveSessions: new Map([[h.owner, entry]]), deliveredWindow: window,
+    transitionCoordinator: { generation: 4 }, inputStopped: false, disposed: false,
+  };
+  const origin = { ...window, pane: 'main' };
+  const dispatch = (changes: Record<string, unknown>) => {
+    for (const type of ['job-follow', 'job-kill']) {
+      handleWorkSurfaceAction({} as never, state as never, {} as never,
+        { type, origin, sessionId: h.owner, generation: 4, jobId: 'selected', requestId: 'open', ...changes } as never);
+    }
+  };
+  for (const mismatch of [
+    { origin: undefined }, { origin: { ...origin, instance: 'expired' } }, { origin: { ...origin, pane: 'side' } },
+    { origin: { ...origin, generation: 3 } }, { origin: { ...origin, sessionId: 'foreign' } },
+    { generation: 3 }, { sessionId: 'foreign' },
+  ]) dispatch(mismatch);
+  state.inputStopped = true;
+  dispatch({});
+  state.inputStopped = false;
+  state.transitionCoordinator.generation = 5;
+  dispatch({});
+  assert.deepEqual([h.killed.length, h.reads.length], [0, 0]);
+  state.transitionCoordinator.generation = 4;
+  dispatch({});
+  assert.deepEqual([h.killed.length, h.reads.length], [1, 1]);
+  bridge.dispose();
 });

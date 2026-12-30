@@ -1,6 +1,7 @@
 //! `PresentationModel` 的 fold 相关方法（从 `fullscreen.rs` 的 `impl` 移出；子模块可直接访问私有字段）。
 
 use super::*;
+use crate::work_surfaces::output;
 
 impl PresentationModel {
     pub fn apply(&mut self, event: &PresentationEvent) -> AppliedPresentation {
@@ -1674,6 +1675,13 @@ impl PresentationModel {
         }
     }
 
+    fn job_key(&self, id: &str, owner: Option<&str>) -> JobKey {
+        JobKey {
+            owner: owner.or(self.session_id.as_deref()).map(str::to_owned),
+            id: id.to_owned(),
+        }
+    }
+
     /// fold one `job_output` control batch into the ONE primary execution
     /// node selected by the durable job/call relation. Never a node per batch:
     ///
@@ -1686,49 +1694,16 @@ impl PresentationModel {
     ///   status is invented;
     /// - every path is fenced by the real owner BEFORE any mutation.
     pub(crate) fn apply_job_output(&mut self, batch: &crate::work_surfaces::JobOutputBatch) {
-        let job_id = batch.job_id.clone();
-        // inherited (copied parent history) never accepts live batches: the
-        // original owner differs from the current session, and copied ownership
-        // transfers no execution controls.
-        if let Some(owner) = self
-            .job_facts
-            .get(&job_id)
-            .and_then(|fact| fact.owner.as_deref())
-            && self
-                .session_id
-                .as_deref()
-                .is_some_and(|current| current != owner)
+        // The validated first control may establish the window before chat_start.
+        let session = batch.session_id.as_str();
+        if self.session_id.as_deref().is_some_and(|id| id != session)
+            || batch.job_owner.as_deref().is_some_and(|id| id != session)
         {
             return;
         }
-        // fence BEFORE any node/index/body mutation. The durable
-        // registration's owner is authoritative; without one, only the current
-        // session may feed a live batch (inherited parent history never does).
-        let Some(expected_owner) = self
-            .job_facts
-            .get(&job_id)
-            .and_then(|fact| fact.owner.clone())
-            .or_else(|| self.session_id.clone())
-        else {
-            return;
-        };
-        if let Some(owner) = batch.job_owner.as_deref()
-            && owner != expected_owner
-        {
-            return;
-        }
-        let node_id = match self
-            .job_nodes
-            .get(&job_id)
-            .copied()
-            .filter(|id| self.node_index.contains_key(id))
-        {
-            Some(id) => id,
-            None => {
-                self.ensure_job_task_node(&job_id, &batch.job_label, batch.job_owner.as_deref())
-            }
-        };
-        self.apply_batch_to_node(node_id, batch);
+        let key = self.job_key(&batch.job_id, Some(session));
+        let node_id = self.ensure_job_task_node(&key, &batch.job_label);
+        self.apply_batch_to_node(node_id, key, batch);
         self.refresh_execution_node(node_id);
         self.rebuild_execution_region(node_id);
         self.keep_following_after_growth();
@@ -1745,7 +1720,7 @@ impl PresentationModel {
         _time: Option<f64>,
         settled: bool,
     ) {
-        let job_id = fact.job_id.clone();
+        let key = self.job_key(&fact.job_id, fact.owner.as_deref());
         if settled {
             fact.settled_seq = Some(seq);
         } else {
@@ -1755,27 +1730,27 @@ impl PresentationModel {
         // (and either can arrive first on a reordered path). Merge instead of
         // replacing, so a late settlement cannot erase the registration proof
         // and a late registration cannot erase terminal fields.
-        let merged = match self.job_facts.get(&job_id).cloned() {
+        let merged = match self.job_facts.get(&key).cloned() {
             Some(mut existing) => {
                 existing.merge_from(fact);
                 existing
             }
             None => fact,
         };
-        self.job_facts.insert(job_id.clone(), merged.clone());
+        self.job_facts.insert(key.clone(), merged.clone());
         // A durable settlement supersedes the observer-carried terminal facts.
         if merged.is_terminal() {
-            self.observed_settlements.remove(&job_id);
+            self.observed_settlements.remove(&key);
         }
         let known_node = self
             .job_nodes
-            .get(&job_id)
+            .get(&key)
             .copied()
             .filter(|id| self.node_index.contains_key(id));
         if let Some(node_id) = known_node {
             // Update the currently attached node in place (tool/shell execution
             // or the honest provisional task node).
-            self.link_job_to_node(&job_id, node_id, &merged);
+            self.link_job_to_node(&key, node_id, &merged);
             self.refresh_execution_node(node_id);
             self.rebuild_execution_region(node_id);
         }
@@ -1785,10 +1760,9 @@ impl PresentationModel {
         // A job with no proven occurrence is still a real visible fact. The
         // honest unknown-relation task node is created immediately; a later
         // exact interval proof merges it into the execution in place.
-        if !self.job_nodes.contains_key(&job_id) {
-            let node_id =
-                self.ensure_job_task_node(&job_id, &merged.label, merged.owner.as_deref());
-            self.link_job_to_node(&job_id, node_id, &merged);
+        if !self.job_nodes.contains_key(&key) {
+            let node_id = self.ensure_job_task_node(&key, &merged.label);
+            self.link_job_to_node(&key, node_id, &merged);
             self.refresh_execution_node(node_id);
         }
     }
@@ -1796,17 +1770,26 @@ impl PresentationModel {
     /// Replaces the execution rows' live running/stopping state from an
     /// accepted work-surface snapshot.
     pub(crate) fn apply_live_job_snapshot(&mut self, jobs: &[crate::work_surfaces::JobSnapshot]) {
-        let mut next: HashMap<String, LiveJobState> = HashMap::new();
+        let mut next: HashMap<JobKey, LiveJobState> = HashMap::new();
         for job in jobs {
-            if !matches!(job.status.as_str(), "running" | "stopping") {
+            if !self
+                .session_id
+                .as_deref()
+                .is_some_and(|id| job.active_for(id))
+            {
                 continue;
             }
             next.insert(
-                job.id.clone(),
+                self.job_key(&job.id, job.owner.as_deref()),
                 LiveJobState {
                     status: job.status.clone(),
-                    label: (!job.label.is_empty()).then(|| job.label.clone()),
-                    started_at: job.started_at.as_ref().and_then(|value| value.as_f64()),
+                    description: job
+                        .description
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(output::plain),
+                    label: (!job.label.is_empty()).then(|| output::plain(&job.label)),
+                    started_at: job.started_at,
                 },
             );
         }
@@ -1814,8 +1797,8 @@ impl PresentationModel {
             return;
         }
         let mut affected: HashSet<u64> = HashSet::new();
-        for job_id in self.live_job_states.keys().chain(next.keys()) {
-            if let Some(node_id) = self.job_nodes.get(job_id.as_str()).copied() {
+        for key in self.live_job_states.keys().chain(next.keys()) {
+            if let Some(node_id) = self.job_nodes.get(key).copied() {
                 affected.insert(node_id);
             }
         }
@@ -1844,12 +1827,8 @@ impl PresentationModel {
     /// keep the relation explicitly unknown. A provisional task node is merged
     /// into the proven execution in place.
     pub(crate) fn reconcile_jobs(&mut self) {
-        let job_ids: Vec<String> = self.job_facts.keys().cloned().collect();
-        let mut links: Vec<(String, u64, crate::work_surfaces::JobFact)> = Vec::new();
-        for job_id in job_ids {
-            let Some(fact) = self.job_facts.get(&job_id).cloned() else {
-                continue;
-            };
+        let mut links = Vec::new();
+        for (key, fact) in &self.job_facts {
             let Some(call_id) = fact.call_id.as_deref() else {
                 continue;
             };
@@ -1859,7 +1838,7 @@ impl PresentationModel {
             let Some(registered_seq) = fact.registered_seq else {
                 continue;
             };
-            if let Some(&node_id) = self.job_nodes.get(&job_id)
+            if let Some(&node_id) = self.job_nodes.get(key)
                 && self.nodes.iter().any(|node| {
                     node.id == node_id
                         && matches!(
@@ -1877,7 +1856,12 @@ impl PresentationModel {
                 .filter(|node| node.kind == FullscreenNodeKind::Tool)
                 .filter_map(|node| {
                     let track = node.execution.as_deref()?;
-                    if track.call_id.as_deref() != Some(call_id) {
+                    if track.call_id.as_deref() != Some(call_id)
+                        || track
+                            .owners
+                            .first()
+                            .is_some_and(|owner| Some(owner) != key.owner.as_ref())
+                    {
                         return None;
                     }
                     // The occurrence identity is the actual log interval:
@@ -1895,11 +1879,11 @@ impl PresentationModel {
                 })
                 .collect();
             if proven.len() == 1 {
-                links.push((job_id, proven[0], fact));
+                links.push((key.clone(), proven[0], fact.clone()));
             }
         }
-        for (job_id, node_id, fact) in links {
-            self.link_job_to_node(&job_id, node_id, &fact);
+        for (key, node_id, fact) in links {
+            self.link_job_to_node(&key, node_id, &fact);
             self.refresh_execution_node(node_id);
         }
     }
@@ -1908,14 +1892,14 @@ impl PresentationModel {
     /// Shell receipt and the durable job-fact path. A provisional `JobOutput`
     /// may own the job mapping first; merge it into the primary node before
     /// making that node authoritative. Idempotent when already bound.
-    fn bind_job_node(&mut self, job_id: &str, node_id: u64) {
-        if let Some(previous) = self.job_nodes.get(job_id).copied()
+    fn bind_job_node(&mut self, key: &JobKey, node_id: u64) {
+        if let Some(previous) = self.job_nodes.get(key).copied()
             && previous != node_id
             && self.node_index.contains_key(&previous)
         {
             self.merge_execution_into(previous, node_id);
         }
-        self.job_nodes.insert(job_id.to_string(), node_id);
+        self.job_nodes.insert(key.clone(), node_id);
     }
 
     /// a manual-shell execution fact named a real background job. Link the
@@ -1951,24 +1935,27 @@ impl PresentationModel {
                 track.canonical_ready = false;
             }
         }
-        self.bind_job_node(job_id, node_id);
-        if let Some(fact) = self.job_facts.get(job_id).cloned() {
-            self.link_job_to_node(job_id, node_id, &fact);
+        let key = self.job_key(job_id, None);
+        if let Some(fact) = self.job_facts.get(&key).cloned() {
+            self.link_job_to_node(&key, node_id, &fact);
+        } else {
+            self.bind_job_node(&key, node_id);
         }
         self.refresh_execution_node(node_id);
     }
 
     /// create the ONE standalone task node for a real job execution that
-    /// has no witnessed tool/shell node. Keyed by the real jobId; the exact
+    /// has no witnessed tool/shell node. Keyed by owner and jobId. The exact
     /// `toolCall.callId`/`rootCallId` stay recorded so different child
     /// invocations under one root remain distinguishable.
-    fn ensure_job_task_node(&mut self, job_id: &str, label_hint: &str, owner: Option<&str>) -> u64 {
-        if let Some(id) = self.job_nodes.get(job_id).copied()
+    fn ensure_job_task_node(&mut self, key: &JobKey, label_hint: &str) -> u64 {
+        let job_id = &key.id;
+        if let Some(id) = self.job_nodes.get(key).copied()
             && self.node_index.contains_key(&id)
         {
             return id;
         }
-        let fact = self.job_facts.get(job_id).cloned();
+        let fact = self.job_facts.get(key).cloned();
         let label = fact
             .as_ref()
             .map(|fact| fact.label.clone())
@@ -1993,11 +1980,7 @@ impl PresentationModel {
             track.label = Some(label.clone());
             track.call_id = fact.as_ref().and_then(|fact| fact.call_id.clone());
             track.root_call_id = fact.as_ref().and_then(|fact| fact.root_call_id.clone());
-            let owner = fact
-                .as_ref()
-                .and_then(|fact| fact.owner.clone())
-                .or_else(|| owner.map(str::to_string));
-            if let Some(owner) = owner {
+            if let Some(owner) = key.owner.clone() {
                 if self
                     .session_id
                     .as_deref()
@@ -2009,7 +1992,7 @@ impl PresentationModel {
             }
             node.execution = Some(Box::new(track));
         }
-        self.job_nodes.insert(job_id.to_string(), id);
+        self.job_nodes.insert(key.clone(), id);
         id
     }
 
@@ -2018,11 +2001,12 @@ impl PresentationModel {
     /// this one so the execution keeps exactly ONE primary node.
     fn link_job_to_node(
         &mut self,
-        job_id: &str,
+        key: &JobKey,
         node_id: u64,
         fact: &crate::work_surfaces::JobFact,
     ) {
-        self.bind_job_node(job_id, node_id);
+        let job_id = &key.id;
+        self.bind_job_node(key, node_id);
         let session_id = self.session_id.clone();
         if let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) {
             let association = match node.kind {
@@ -2097,11 +2081,7 @@ impl PresentationModel {
                     .iter_mut()
                     .find(|seen| seen.job_id == job.job_id)
                 {
-                    for chunk in job.chunks {
-                        if !existing.chunks.iter().any(|seen| seen == &chunk) {
-                            existing.chunks.push(chunk);
-                        }
-                    }
+                    output::merge(&mut existing.chunks, job.chunks);
                     for channel in job.channels {
                         if !existing.channels.contains(&channel) {
                             existing.channels.push(channel);
@@ -2220,9 +2200,12 @@ impl PresentationModel {
     /// Coordinates and completeness flags are per real job; no arrival-order
     /// index is kept, so a delayed flush can never be sliced into the wrong
     /// boundary.
-    fn apply_batch_to_node(&mut self, node_id: u64, batch: &crate::work_surfaces::JobOutputBatch) {
-        let session_id = self.session_id.clone();
-        let job_id = batch.job_id.clone();
+    fn apply_batch_to_node(
+        &mut self,
+        node_id: u64,
+        key: JobKey,
+        batch: &crate::work_surfaces::JobOutputBatch,
+    ) {
         let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) else {
             return;
         };
@@ -2234,14 +2217,7 @@ impl PresentationModel {
         let track = node
             .execution
             .get_or_insert_with(|| Box::new(ExecutionTrack::new(association)));
-        let inherited = matches!(
-            (session_id.as_deref(), batch.job_owner.as_deref()),
-            (Some(current), Some(owner)) if current != owner
-        );
-        if inherited {
-            track.inherited = true;
-        }
-        if let Some(owner) = batch.job_owner.as_ref()
+        if let Some(owner) = key.owner.as_ref()
             && !track.owners.iter().any(|seen| seen == owner)
         {
             track.owners.push(owner.clone());
@@ -2249,11 +2225,9 @@ impl PresentationModel {
         if track.label.is_none() && !batch.job_label.is_empty() {
             track.label = Some(batch.job_label.clone());
         }
-        let job = track.observed.job_mut(&job_id);
+        let job = track.observed.job_mut(&key.id);
+        output::merge(&mut job.chunks, batch.chunks.iter().cloned());
         for chunk in &batch.chunks {
-            if !job.chunks.iter().any(|seen| seen == chunk) {
-                job.chunks.push(chunk.clone());
-            }
             if let Some(channel) = chunk.channel.as_ref()
                 && !job.channels.iter().any(|seen| seen == channel)
             {
@@ -2270,7 +2244,7 @@ impl PresentationModel {
             }
         }
         if let Some(settled) = batch.settled.clone() {
-            self.observed_settlements.insert(job_id, settled);
+            self.observed_settlements.insert(key, settled);
         }
         node.version += 1;
     }
@@ -2303,111 +2277,33 @@ impl PresentationModel {
         }
     }
 
-    /// stitch verbatim producer bytes into logical lines. A logical line
-    /// can arrive split across chunks in the same channel; `gapBefore` renders
-    /// the discontinuity as chrome instead of a silent splice. The channel tag
-    /// is a one-per-run display gutter (`display`), never part of `copy`.
+    /// Channel tags and omissions are display chrome, never clipboard text.
     fn observed_lines(chunks: &[crate::work_surfaces::JobChunkDto]) -> Vec<ObservedLine> {
-        fn push_piece(
-            piece: &str,
-            channel: &Option<String>,
-            open_line: &mut bool,
-            open_channel: &mut Option<Option<String>>,
-            prev_row_channel: &mut Option<Option<String>>,
-            lines: &mut Vec<ObservedLine>,
-        ) {
-            if *open_line {
-                if let Some(last) = lines.last_mut() {
-                    last.display.push_str(piece);
-                    if let Some(copy) = last.copy.as_mut() {
-                        copy.push_str(piece);
-                    }
-                }
-                return;
-            }
-            let tag = if let Some(channel) = channel.as_deref() {
-                if prev_row_channel
-                    .as_ref()
-                    .is_some_and(|prev| prev.as_deref() == Some(channel))
-                {
-                    String::new()
-                } else {
-                    format!("[{channel}] ")
-                }
-            } else {
-                String::new()
-            };
-            lines.push(ObservedLine {
-                display: format!("{tag}{piece}"),
-                copy: Some(piece.to_string()),
-                delimiter: None,
-            });
-            *prev_row_channel = Some(channel.clone());
-            *open_channel = Some(channel.clone());
-            *open_line = true;
-        }
-
-        let mut lines: Vec<ObservedLine> = Vec::new();
-        let mut open_line = false;
-        let mut open_channel: Option<Option<String>> = None;
-        let mut prev_row_channel: Option<Option<String>> = None;
-        for chunk in chunks {
-            // A channel change always breaks the logical line (streams are
-            // never silently spliced).
-            if open_line && open_channel.as_ref() != Some(&chunk.channel) {
-                open_line = false;
-            }
-            if chunk.gap_before {
-                open_line = false;
-                lines.push(ObservedLine {
+        let mut rows = Vec::new();
+        let mut previous = None;
+        for line in output::lines(chunks) {
+            if line.gap {
+                rows.push(ObservedLine {
                     display: tr(k::JOB_OUTPUT_GAP).to_string(),
                     copy: None,
                     delimiter: None,
                 });
-                prev_row_channel = None;
+                previous = None;
             }
-            let mut text = chunk.text.as_str();
-            loop {
-                match text.find('\n') {
-                    Some(position) => {
-                        let raw_line = &text[..position];
-                        let (line_part, delimiter) = raw_line
-                            .strip_suffix('\r')
-                            .map_or((raw_line, "\n"), |line| (line, "\r\n"));
-                        push_piece(
-                            line_part,
-                            &chunk.channel,
-                            &mut open_line,
-                            &mut open_channel,
-                            &mut prev_row_channel,
-                            &mut lines,
-                        );
-                        if let Some(last) = lines.last_mut() {
-                            last.delimiter = Some(delimiter.to_string());
-                        }
-                        open_line = false;
-                        text = &text[position + 1..];
-                        if text.is_empty() {
-                            break;
-                        }
-                    }
-                    None => {
-                        if !text.is_empty() {
-                            push_piece(
-                                text,
-                                &chunk.channel,
-                                &mut open_line,
-                                &mut open_channel,
-                                &mut prev_row_channel,
-                                &mut lines,
-                            );
-                        }
-                        break;
-                    }
+            let display = match &line.channel {
+                Some(channel) if previous.as_ref() != Some(channel) => {
+                    format!("[{channel}] {}", line.text)
                 }
-            }
+                _ => line.text.clone(),
+            };
+            previous = line.channel;
+            rows.push(ObservedLine {
+                display,
+                copy: Some(line.text),
+                delimiter: (!line.delimiter.is_empty()).then(|| line.delimiter.into()),
+            });
         }
-        lines
+        rows
     }
 
     /// recompose the node's visible body/rows/sections from its retained
@@ -2453,24 +2349,29 @@ impl PresentationModel {
         }
         // Registration order is the member order. Never let HashMap iteration
         // or a merge decide which job row/section comes first.
-        let mut job_ids: Vec<String> = self.nodes[index]
-            .execution
-            .as_deref()
-            .map(|track| track.job_ids.clone())
-            .unwrap_or_default();
-        job_ids.sort_by_key(|job_id| {
-            (
-                self.job_facts
-                    .get(job_id)
-                    .and_then(|fact| fact.registered_seq)
-                    .unwrap_or(u32::MAX),
-                job_id.clone(),
-            )
-        });
-        let snapshots: Vec<JobSnapshot> = job_ids
+        let Some(track) = self.nodes[index].execution.as_deref() else {
+            return;
+        };
+        let owner = track.owners.first().map(String::as_str);
+        let mut job_keys: Vec<_> = track
+            .job_ids
             .iter()
-            .filter_map(|job_id| self.job_snapshot(job_id))
+            .map(|id| self.job_key(id, owner))
             .collect();
+        job_keys.sort_by(|a, b| {
+            let order = |key: &JobKey| {
+                self.job_facts
+                    .get(key)
+                    .and_then(|fact| fact.registered_seq)
+                    .unwrap_or(u32::MAX)
+            };
+            order(a).cmp(&order(b)).then_with(|| a.id.cmp(&b.id))
+        });
+        let snapshots: Vec<_> = job_keys
+            .iter()
+            .filter_map(|key| self.job_snapshot(key))
+            .collect();
+        let job_ids: Vec<String> = job_keys.into_iter().map(|key| key.id).collect();
         {
             let node = &mut self.nodes[index];
             let Some(track) = node.execution.as_deref_mut() else {
@@ -2835,7 +2736,7 @@ impl PresentationModel {
             None => label.to_string(),
         };
         if let Some(detail) = &snapshot.detail {
-            line.push_str(&format!(" · {detail}"));
+            line.push_str(&format!(" · {}", output::plain(detail)));
         }
         if let (Some(started), Some(finished)) = (snapshot.started_at, snapshot.finished_at)
             && finished >= started
@@ -2851,10 +2752,10 @@ impl PresentationModel {
     /// one linked job's effective facts: the durable Session Log fact wins;
     /// an observer-carried settlement covers a job whose durable registration
     /// failed (honest, real registry facts, never invented).
-    fn job_snapshot(&self, job_id: &str) -> Option<JobSnapshot> {
-        let fact = self.job_facts.get(job_id);
-        let settled = self.observed_settlements.get(job_id);
-        let live = self.live_job_states.get(job_id);
+    fn job_snapshot(&self, key: &JobKey) -> Option<JobSnapshot> {
+        let fact = self.job_facts.get(key);
+        let settled = self.observed_settlements.get(key);
+        let live = self.live_job_states.get(key);
         if fact.is_none() && settled.is_none() && live.is_none() {
             return None;
         }
@@ -2867,10 +2768,13 @@ impl PresentationModel {
             .and_then(|fact| fact.status.clone())
             .or_else(|| settled.map(|settled| settled.status.clone()));
         Some(JobSnapshot {
-            job_id: job_id.to_string(),
-            label: fact
-                .map(|fact| fact.label.clone())
-                .filter(|label| !label.is_empty())
+            job_id: key.id.clone(),
+            label: live
+                .and_then(|live| live.description.clone())
+                .or_else(|| {
+                    fact.map(|fact| fact.label.clone())
+                        .filter(|label| !label.is_empty())
+                })
                 .or_else(|| live.and_then(|live| live.label.clone())),
             status: terminal_status
                 .clone()
@@ -3614,27 +3518,18 @@ impl ExecutionTrack {
             let Some(job) = self.observed.jobs.iter().find(|job| &job.job_id == job_id) else {
                 continue;
             };
-            let mut chunks: Vec<&crate::work_surfaces::JobChunkDto> = job
-                .chunks
-                .iter()
-                .filter(|chunk| chunk.channel.as_deref() == Some("stderr"))
-                .collect();
-            chunks.sort_by_key(|chunk| chunk.at);
-            for chunk in chunks {
-                for line in chunk.text.lines() {
-                    let line = line.trim_end_matches('\r').trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let cause = crate::render::tool::single_line(line);
-                    let mut chars = cause.chars();
-                    let kept: String = chars.by_ref().take(MAX_REASON_CHARS).collect();
-                    return Some(if chars.next().is_some() {
-                        format!("{kept}…")
-                    } else {
-                        kept
-                    });
+            for line in output::lines(&job.chunks) {
+                if line.channel.as_deref() != Some("stderr") || line.text.trim().is_empty() {
+                    continue;
                 }
+                let cause = crate::render::tool::single_line(&line.text);
+                let mut chars = cause.chars();
+                let kept: String = chars.by_ref().take(MAX_REASON_CHARS).collect();
+                return Some(if chars.next().is_some() {
+                    format!("{kept}…")
+                } else {
+                    kept
+                });
             }
         }
         None

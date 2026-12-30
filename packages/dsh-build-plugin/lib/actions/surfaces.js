@@ -59,8 +59,16 @@ export function handleWorkSurfaceAction(ctx, state, logger, action) {
             }
             return true;
         }
+        case 'job-follow':
         case 'job-kill': {
-            currentLiveEntryOf(state)?.workSurfaces?.kill(action.jobId);
+            const entry = currentLiveEntryOf(state);
+            if (state.inputStopped || !entry || !acceptsNativeAction(state, action)
+                || action.sessionId !== entry.sessionId || action.generation !== state.transitionCoordinator.generation)
+                return true;
+            if (action.type === 'job-kill')
+                entry.workSurfaces?.kill(action.jobId);
+            else
+                entry.workSurfaces?.follow(action.jobId, action.requestId);
             return true;
         }
         case 'subagent-interrupt': {

@@ -259,7 +259,7 @@ fn live_member_row_says_running_then_stopping_from_the_accepted_snapshot() {
     model.apply(&result(3, 1, 1, "call-live", "CANONICAL\n"));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "job-live", "kind": "bash", "label": "label-job-live", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-live", "kind": "bash", "label": "label-job-live", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     let rows = tool(&model, "call-live").execution_rows().to_vec();
     assert!(
@@ -282,7 +282,7 @@ fn live_member_row_says_running_then_stopping_from_the_accepted_snapshot() {
     );
     model.apply(&snapshot(
         2,
-        json!([{ "id": "job-live", "kind": "bash", "label": "label-job-live", "status": "stopping", "startedAt": 100.0 }]),
+        json!([{ "id": "job-live", "kind": "bash", "label": "label-job-live", "status": "stopping", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     let rows = tool(&model, "call-live").execution_rows().to_vec();
     assert!(
@@ -301,7 +301,7 @@ fn snapshot_before_the_execution_is_reused_when_the_execution_appears() {
     model.apply(&chat("parent", 1));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "job-early", "kind": "bash", "label": "label-job-early", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-early", "kind": "bash", "label": "label-job-early", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     model.apply(&call(2, 1, 1, "call-early"));
     model.apply(&reg(3, "job-early", "call-early"));
@@ -323,7 +323,7 @@ fn terminal_durable_fact_beats_a_stale_live_overlay() {
     model.apply(&result(3, 1, 1, "call-t", "CANONICAL\n"));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "job-t", "kind": "bash", "label": "label-job-t", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-t", "kind": "bash", "label": "label-job-t", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     model.apply(&settled(
         4,
@@ -352,7 +352,7 @@ fn resync_keeps_the_accepted_live_overlay() {
     model.apply(&result(3, 1, 1, "call-r", "CANONICAL\n"));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "job-r", "kind": "bash", "label": "label-job-r", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-r", "kind": "bash", "label": "label-job-r", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     // A resync suffix replay does not rebuild the model; the current accepted
     // snapshot stays in force for the existing executions.
@@ -374,7 +374,7 @@ fn stale_revision_and_foreign_snapshot_do_not_touch_live_rows() {
     model.apply(&result(3, 1, 1, "call-s", "CANONICAL\n"));
     model.apply(&snapshot(
         2,
-        json!([{ "id": "job-s", "kind": "bash", "label": "label-job-s", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-s", "kind": "bash", "label": "label-job-s", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     for (session, generation, revision) in [
         ("parent", 1, 1),
@@ -414,8 +414,8 @@ fn multi_member_rows_keep_registration_order_and_completed_is_lightweight() {
     model.apply(&snapshot(
         1,
         json!([
-            { "id": "job-a", "kind": "bash", "label": "alpha", "status": "running", "startedAt": 100.0 },
-            { "id": "job-b", "kind": "bash", "label": "beta", "status": "running", "startedAt": 101.0 }
+            { "id": "job-a", "kind": "bash", "label": "alpha", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 },
+            { "id": "job-b", "kind": "bash", "label": "beta", "status": "running", "owner": "parent", "scope": "current", "startedAt": 101.0 }
         ]),
     ));
     model.apply(&settled(5, "job-b", "call-m", "failed", "boom"));
@@ -453,7 +453,7 @@ fn running_live_job_does_not_settle_a_standalone_task_node() {
     model.apply(&batch("job-u", "STREAM\n"));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "job-u", "kind": "bash", "label": "label-job-u", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "job-u", "kind": "bash", "label": "label-job-u", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     let task = nodes(&model, FullscreenNodeKind::JobOutput)
         .into_iter()
@@ -484,7 +484,7 @@ fn shell_live_status_rows_keep_the_non_foldable_full_body() {
     model.apply(&batch("bash-s", "TOKEN\n"));
     model.apply(&snapshot(
         1,
-        json!([{ "id": "bash-s", "kind": "bash", "label": "label-bash-s", "status": "running", "startedAt": 100.0 }]),
+        json!([{ "id": "bash-s", "kind": "bash", "label": "label-bash-s", "status": "running", "owner": "parent", "scope": "current", "startedAt": 100.0 }]),
     ));
     let shell = nodes(&model, FullscreenNodeKind::Shell)
         .into_iter()

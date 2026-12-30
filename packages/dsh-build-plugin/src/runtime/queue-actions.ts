@@ -109,6 +109,8 @@ export function startWorkSurfaces(
   }
   const bridge = new WorkSurfaceBridge({
     memberRuns,
+    jobStops: entry.jobStops ??= new Map(),
+    historyEnd: entry.durableTurnLoadWatermark,
     sessionId,
     generation,
     agent,
@@ -126,8 +128,6 @@ export function startWorkSurfaces(
         return current;
       }
     },
-    // B plan: seed three-state origin from the authoritative durable replay so
-    // the first process-live snapshot already classifies a live job.
     initialSessionEvents: agent.session.snapshotEvents(),
     // live throttle window for output notifications — `off`/unset → 0 →
     // the notification path stays inert (no reads, no events).

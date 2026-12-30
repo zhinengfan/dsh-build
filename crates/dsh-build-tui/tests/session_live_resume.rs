@@ -147,7 +147,7 @@ fn background_job_snapshot_never_presents_as_a_running_turn() {
                 "id": "bash-1",
                 "kind": "bash",
                 "label": "sleep 60",
-                "status": "running",
+                "status": "running", "owner": "session-a", "scope": "current",
                 "startedAt": now_ms() - 5_000.0,
                 "output": { "total": 0, "earliest": 0 },
             }],

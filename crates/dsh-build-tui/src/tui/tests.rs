@@ -1826,7 +1826,7 @@ mod r6_work_surface_overlay_tests {
                     "sessionId": "parent", "generation": 1, "revision": 1, "initial": true,
                     "jobs": [{
                         "id": "job-1", "kind": "bash", "label": "sleep 5",
-                        "status": "running", "origin": "background"
+                        "status": "running", "origin": "tool", "owner": "parent", "scope": "current"
                     }],
                     "subagents": []
                 }),

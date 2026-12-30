@@ -1211,7 +1211,7 @@ fn linked_stopping_state_remains_visible_before_tool_result() {
     model.apply(&registered(2, "job-stopping", "call-stopping"));
     model.apply(&control(kind::WORK_SURFACE_SNAPSHOT, json!({
         "sessionId":"parent", "generation":1, "revision":1, "initial":false,
-        "jobs":[{"id":"job-stopping", "kind":"bash", "label":"same command", "status":"stopping", "startedAt":100.0}], "subagents":[]
+        "jobs":[{"id":"job-stopping", "kind":"bash", "label":"same command", "status":"stopping", "owner":"parent", "scope":"current", "startedAt":100.0}], "subagents":[]
     })));
     let text = viewport_text(&mut model);
     assert!(text.contains("停止中"), "stopping state is visible: {text}");

@@ -19,7 +19,7 @@ import { ConfigStore } from '../src/config/scopes.js';
 import { updateWorkspaceSection, workspaceSettingsPath } from '../src/config/workspace.js';
 import { PresentationProjector } from '../src/projection.js';
 import { WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
-import type { JobChunkLike, JobOutputReadLike } from '../src/runtime/work-surfaces.js';
+import type { JobChunk as JobChunkLike, JobOutputRead as JobOutputReadLike } from '@deepseek-ai/dsh-jobs';
 import type { PresentationEvent } from '../src/types.js';
 
 const CONTROL_SEQ = 0xffffffff;
@@ -31,6 +31,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function fakeRegistry(options: {
   chunksByCall?: JobChunkLike[][];
   nexts?: number[];
+  losses?: boolean[];
   /** Call indices (0-based) where readAt throws (unexpected read failure). */
   readAtThrows?: boolean[];
 } = {}) {
@@ -64,7 +65,7 @@ function fakeRegistry(options: {
       const chunks = options.chunksByCall?.[callIndex] ?? [];
       const next = options.nexts?.[callIndex] ?? from;
       callIndex += 1;
-      return { chunks, next, lossy: false };
+      return { chunks, next, lossy: options.losses?.[callIndex - 1] ?? false };
     },
     events: {
       subscribe: (_filter: unknown, registered: (event: unknown) => void) => {
@@ -80,7 +81,8 @@ function fakeRegistry(options: {
     registry,
     readAtCalls,
     unsubscribe,
-    emit: (event: unknown) => listener?.(event),
+    emit: (event: { type: string; [key: string]: unknown }) =>
+      listener?.(event.type === 'output' ? { owner: jobView.owner, ...event } : event),
     /** Advance the ring total (hot-switch tests re-anchor against this). */
     setTotal: (total: number) => {
       (jobView.output as { total: number }).total = total;
@@ -126,12 +128,6 @@ test('C5 subscription is owner-filtered and registered anchors the cursor at 0',
   const bridge = makeBridge(host.registry, pushed, 20);
   await bridge.start();
   assert.ok(host.subscribed, 'bridge subscribed to the registry event stream');
-  // The filter shape is the host's `{ owner }` — this session's jobs plus
-  // unowned ones (the registry enforces the fence; the bridge never widens it).
-  const subscribeCall = (host.registry.events.subscribe as unknown as {
-    mock?: unknown;
-  }) as { calls?: unknown };
-  void subscribeCall;
   host.emit({ type: 'registered', job: { ...host.registry.get('bash-1'), id: 'bash-1' } });
   assert.equal(host.readAtCalls.length, 0, 'registered only anchors the cursor');
   bridge.dispose();
@@ -942,5 +938,152 @@ test('C5 off→on after dispose is inert (no reads, events, or timers)', async (
   await sleep(10);
   assert.equal(host.readAtCalls.length, 0, 'dispose wins over the boundary refresh');
   assert.equal(jobOutputs(pushed).length, 0, 'zero post-dispose notifications');
+  bridge.dispose();
+});
+
+const details = (events: PresentationEvent[]) => events.filter(e => e.kind === 'job_detail_output')
+  .map(e => e.payload as unknown as { requestId: string; fromTotal: number; toTotal: number; earliest: number;
+    chunks: JobChunkLike[]; lossy: boolean; failed?: boolean });
+
+test('explicit reads remain available with notifications off, resume at absolute bytes and trim UTF-8 overlap', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({
+    chunksByCall: [
+      [{ at: 0, text: '甲乙' }],
+      [{ at: 3, text: '乙😀', gapBefore: true }, { at: 10, text: '丙\n' }, { at: 14, text: '丙\n' }],
+      [{ at: 21, text: '尾' }, { at: 24, text: '行', gapBefore: true }],
+    ],
+    nexts: [6, 18, 27], losses: [false, false, true],
+  });
+  host.setTotal(6);
+  const bridge = makeBridge(host.registry, pushed, 0);
+  await bridge.start();
+  bridge.follow('bash-1', 'open-1');
+  assert.deepEqual(details(pushed)[0], { sessionId: 'parent', generation: 7, jobId: 'bash-1',
+    requestId: 'open-1', fromTotal: 0, toTotal: 6, earliest: 0,
+    chunks: [{ at: 0, text: '甲乙' }], lossy: false });
+  host.setTotal(18);
+  for (const total of [10, 14, 18]) host.emit({ type: 'output', id: 'bash-1', total });
+  t.mock.timers.tick(100);
+  assert.deepEqual(details(pushed)[1]!.chunks, [
+    { at: 6, text: '😀' }, { at: 10, text: '丙\n' }, { at: 14, text: '丙\n' },
+  ]);
+  host.registry.get('bash-1').output.earliest = 21;
+  host.setTotal(27);
+  host.emit({ type: 'output', id: 'bash-1', total: 27 });
+  host.emit({ type: 'settled', job: { ...host.registry.get('bash-1'), status: 'completed' },
+    cause: 'producer', awaited: false });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(host.readAtCalls.map(c => c.from), [0, 6, 18]);
+  assert.deepEqual(details(pushed)[2]!.chunks, [
+    { at: 21, text: '尾', gapBefore: true }, { at: 24, text: '行', gapBefore: true },
+  ]);
+  assert.equal(details(pushed)[2]!.lossy, true);
+  assert.equal(details(pushed)[2]!.earliest, 21);
+  assert.deepEqual(jobOutputs(pushed), []);
+  bridge.dispose();
+});
+
+test('promotion skips the formatted tool prefix only for notices, never shares the model cursor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry();
+  host.setRemoved(true);
+  let retained = '前缀';
+  const model = { cursor: 0, read() { this.cursor = Buffer.byteLength(retained); } };
+  const calls: unknown[][] = [];
+  const registry = {
+    ...host.registry, read: () => model.read(),
+    readAt: (id: string, from: number, caller: string) => {
+      calls.push([id, from, caller]);
+      return { chunks: [{ at: 0, text: retained }], next: Buffer.byteLength(retained), lossy: false };
+    },
+  };
+  const bridge = makeBridge(registry, pushed, 1000);
+  await bridge.start();
+  host.setRemoved(false);
+  const job = host.registry.get('bash-1');
+  host.emit({ type: 'registered', job: { ...job, attached: true } });
+  host.setTotal(6);
+  bridge.follow(job.id, 'foreground');
+  assert.equal(calls.length, 0);
+  host.emit({ type: 'detached', job });
+  assert.equal(calls.length, 0);
+  bridge.follow(job.id, 'one');
+  retained += '续读';
+  host.setTotal(12);
+  host.emit({ type: 'output', id: job.id, owner: job.owner, total: 12 });
+  bridge.follow(job.id, 'two');
+  bridge.follow(undefined, 'one'); // A stale close cannot affect a reopened detail.
+  t.mock.timers.tick(1000);
+  assert.deepEqual(calls.map(c => c[1]), [0, 6, 0]);
+  assert.ok(calls.every(([id, , caller]) => id === job.id && caller === job.owner));
+  assert.deepEqual(details(pushed).map(d => [d.requestId, d.chunks[0]?.text]), [['one', '前缀'], ['two', '前缀续读']]);
+  assert.deepEqual((jobOutputs(pushed)[0]?.payload as { chunks: unknown[] }).chunks, [{ at: 6, text: '续读' }]);
+  retained += '后';
+  host.setTotal(15);
+  host.emit({ type: 'output', id: job.id, owner: job.owner, total: 15 });
+  t.mock.timers.tick(100);
+  assert.deepEqual(details(pushed).at(-1)!.chunks, [{ at: 12, text: '后' }]);
+  assert.equal(model.cursor, 0);
+  bridge.follow(undefined, 'two');
+  bridge.dispose();
+});
+
+test('a closed, removed or replaced detail never forwards the next read to a different job', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reason of ['close', 'remove', 'replaced', 'dispose']) {
+    const host = fakeRegistry();
+    const pushed: PresentationEvent[] = [];
+    const bridge = makeBridge(host.registry, pushed, 0);
+    await bridge.start();
+    const job = host.registry.get('bash-1');
+    bridge.follow(job.id, 'reader');
+    host.emit({ type: 'output', id: job.id, total: 10 });
+    if (reason === 'close') bridge.follow(undefined, 'reader');
+    if (reason === 'remove') host.emit({ type: 'removed', job });
+    if (reason === 'dispose') bridge.dispose();
+    if (reason === 'replaced') host.registry.get = () => ({ ...job, startedAt: 2000 });
+    t.mock.timers.tick(1000);
+    assert.equal(host.readAtCalls.length, 1);
+    assert.equal(details(pushed).filter(d => !d.failed).length, 1);
+    if (reason === 'replaced') assert.equal(details(pushed).at(-1)?.failed, true);
+    bridge.dispose();
+  }
+});
+
+test('an entirely evicted UTF-8 tail still advances the display offset and reports loss', async () => {
+  const host = fakeRegistry({ nexts: [123], losses: [true] });
+  host.setTotal(123);
+  host.registry.get('bash-1').output.earliest = 123;
+  const pushed: PresentationEvent[] = [];
+  const bridge = makeBridge(host.registry, pushed, undefined);
+  await bridge.start();
+  bridge.follow('bash-1', 'empty');
+  const [read] = details(pushed);
+  assert.deepEqual([read!.chunks, read!.toTotal, read!.earliest, read!.lossy], [[], 123, 123, true]);
+  bridge.dispose();
+});
+
+test('a settled ring can retire a prefix on re-read without a new byte or output pulse', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({ chunksByCall: [[{ at: 0, text: '甲乙' }], []], nexts: [6, 6] });
+  const job = host.registry.get('bash-1');
+  job.status = 'completed';
+  host.setTotal(6);
+  const bridge = makeBridge(host.registry, pushed, 0);
+  await bridge.start();
+  bridge.follow('bash-1', 'open');
+  job.output.earliest = 3;
+  await bridge.refresh();
+  t.mock.timers.tick(100);
+  await bridge.refresh();
+  t.mock.timers.tick(100);
+  assert.deepEqual(host.readAtCalls.map(c => c.from), [0, 6]);
+  assert.equal(details(pushed)[1]?.earliest, 3);
+  assert.deepEqual(details(pushed)[1]?.chunks, []);
+  assert.deepEqual(jobOutputs(pushed), []);
   bridge.dispose();
 });

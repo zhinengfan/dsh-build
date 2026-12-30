@@ -438,6 +438,7 @@ pub mod kind {
     /// `tool/result`, never a Session Log write (只读通知档). Payload is
     /// parsed by `work_surfaces::parse_job_output`.
     pub const JOB_OUTPUT: &str = "job_output";
+    pub const JOB_DETAIL_OUTPUT: &str = "job_detail_output";
     /// durable job registration (`JobRegisteredData` verbatim). Establishes
     /// the execution relation `(owner session, exact callId) ↔ jobId`; parsed
     /// by `work_surfaces::parse_job_fact` and folded by the shared execution
@@ -2714,6 +2715,14 @@ impl TuiAction {
     ) -> Self {
         let mut action = Self::shell_execute(submission_id, command);
         action.background = Some(true);
+        action
+    }
+
+    pub(crate) fn job_follow(job_id: Option<String>, request_id: String) -> Self {
+        let mut action = Self::cancel();
+        action.r#type = "job-follow".into();
+        action.job_id = job_id;
+        action.request_id = Some(request_id);
         action
     }
 

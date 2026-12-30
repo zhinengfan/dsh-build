@@ -582,7 +582,7 @@ fn fullscreen_persistent_running_row_renders_above_the_composer_and_reverts() {
     for (revision, jobs) in [
         (
             1,
-            json!([{"id":"job-1","kind":"bash","label":"sleep","status":"running","origin":"background","reported":false}]),
+            json!([{"id":"job-1","kind":"bash","label":"sleep","status":"running","origin": "tool", "owner": "parent", "scope": "current","reported":false}]),
         ),
         (2, json!([])),
     ] {

@@ -17,7 +17,7 @@ fn team_job_selection_uses_only_control_x_to_stop() {
     let mut model = TimelineModel::new();
     model.apply(&control(kind::WORK_SURFACE_SNAPSHOT,json!({
        "sessionId":"parent","generation":1,"revision":1,"initial":false,
-       "jobs":[{"id":"j1","kind":"bash","label":"first task","status":"running","origin":"background"},{"id":"j2","kind":"bash","label":"second task","status":"running","origin":"background"}],
+       "jobs":[{"id":"j1","kind":"bash","label":"first task","status":"running","origin":"tool","owner":"parent","scope":"current"},{"id":"j2","kind":"bash","label":"second task","status":"running","origin":"tool","owner":"parent","scope":"current"}],
        "subagents":[],"team":{"available":true,"enabled":true,"saving":false,"tasks":[]}
     })));
     model.apply(&control(kind::TASKS_PANE_OPEN, json!({})));

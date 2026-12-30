@@ -136,7 +136,7 @@ fn jobs_only_snapshot(generation: u64, revision: u64, job_status: &str) -> Prese
             "initial": false,
             "jobs": [{
                 "id": "bash-1", "kind": "bash", "label": "sleep 5",
-                "status": job_status, "origin": "background", "startedAt": 1.0
+                "status": job_status, "origin": "tool", "owner": "parent", "scope": if matches!(job_status, "running" | "stopping") { "current" } else { "record" }, "startedAt": 1.0
             }],
             "subagents": []
         }),
@@ -210,16 +210,20 @@ fn jobs_only_snapshot_never_opens_the_retired_tasks_dock() {
 fn foreground_job_promoted_to_background_updates_the_summary_without_opening_team() {
     let mut model = TimelineModel::new();
     enter(&mut model);
-    for (revision, origin) in [(1, "foreground"), (2, "background")] {
+    for revision in [1, 2] {
         let mut snapshot = jobs_only_snapshot(1, revision, "running");
         snapshot.payload["jobs"] = json!([
             { "id": "bash-1", "kind": "bash", "label": "sleep 5",
-              "status": "running", "origin": origin },
+              "status": "running", "origin": "tool", "owner": "parent", "scope": "current" },
             { "id": "plugin-1", "kind": "plugin/work", "label": "sync state",
-              "status": "paused", "origin": "background" },
+              "status": "paused", "origin": "tool", "owner": "parent", "scope": "record" },
             { "id": "bash-2", "kind": "bash", "label": "pwd",
-              "status": "completed", "origin": "background" }
+              "status": "completed", "origin": "tool", "owner": "parent", "scope": "record" }
         ]);
+        // The bridge omits the attached registration until real detachment.
+        if revision == 1 {
+            snapshot.payload["jobs"].as_array_mut().unwrap().remove(0);
+        }
         model.apply(&snapshot);
         assert!(!model.modal_overlay_open());
         let screen = render(&mut model);
@@ -245,7 +249,8 @@ fn foreground_job_promoted_to_background_updates_the_summary_without_opening_tea
     }
     let screen = render(&mut model);
     assert!(
-        screen.contains("syncstatepaused") && screen.contains("pwd已完成"),
+        screen.contains("syncstateplugin-1已有记录paused")
+            && screen.contains("pwdbash-2已有记录已完成"),
         "{screen}"
     );
 }
@@ -303,7 +308,7 @@ fn team_open_on_a_jobs_only_host_shows_unavailable_and_keeps_commands_visible() 
         "the Commands tab lists the running background job: {commands}"
     );
     assert!(
-        commands.contains("运行中"),
+        commands.contains("bash-1运行"),
         "the job status is localized: {commands}"
     );
     assert!(
@@ -353,11 +358,14 @@ fn team_open_on_a_jobs_only_host_shows_unavailable_and_keeps_commands_visible() 
 
     model.apply(&jobs_only_snapshot(1, 2, "stopping"));
     let stopping = render(&mut model);
-    assert!(stopping.contains("sleep5停止中"), "{stopping}");
+    assert!(stopping.contains("sleep5bash-1停止中"), "{stopping}");
     model.apply(&jobs_only_snapshot(1, 3, "completed"));
     let completed = render(&mut model);
-    assert!(completed.contains("sleep5已完成"), "{completed}");
-    assert!(!completed.contains("sleep5停止中"), "{completed}");
+    assert!(
+        completed.contains("sleep5bash-1已有记录已完成"),
+        "{completed}"
+    );
+    assert!(!completed.contains("sleep5bash-1停止中"), "{completed}");
     handle_key(
         &key(KeyCode::Char('x'), KeyModifiers::CONTROL),
         &shared,

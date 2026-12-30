@@ -38,6 +38,7 @@ impl SideView {
         }
     }
     fn forward(&mut self, parent: &str, generation: u64, shared: &SharedState) {
+        self.team.sync_job_reader(&mut self.model, &self.input);
         for mut event in self.input.sink.lock().unwrap().drain() {
             self.model.note_submission_attempt(&event);
             self.team.note_opening(&mut event, &self.model);
