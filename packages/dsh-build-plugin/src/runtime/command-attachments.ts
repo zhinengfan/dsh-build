@@ -40,9 +40,9 @@ const executingSubmission = new AsyncLocalStorage<{
   drafts?: ExitDrafts;
 }>();
 
-export function commandExitDrafts(session: Session): ExitDrafts | undefined {
+export function currentCommand(session: Session) {
   const execution = executingSubmission.getStore();
-  return execution?.session === session ? execution.drafts : undefined;
+  return execution?.session === session ? execution : undefined;
 }
 
 export function withCommandSubmission<T>(

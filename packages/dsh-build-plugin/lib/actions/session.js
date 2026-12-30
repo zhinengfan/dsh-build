@@ -88,7 +88,7 @@ export function handleResumeOrRewindAction(ctx, config, state, logger, action) {
                 });
                 return true;
             }
-            void switchIntoSession(ctx, config, state, logger, targetSessionId)
+            void switchIntoSession(ctx, config, state, logger, targetSessionId, undefined, action.values)
                 .catch((error) => logger.error(`[dsh-build-tui] resume switch crashed: ${String(error)}`))
                 .then((receipt) => pushControlNew(state, {
                 seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete',

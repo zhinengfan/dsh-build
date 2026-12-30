@@ -142,10 +142,11 @@ export declare function buildPermissionPresetsEvent(ctx: Context, state: Runtime
  */
 export declare function refreshPermissionCatalogSurfaces(ctx: Context, state: RuntimeState): void;
 /** The read-only Session surface used by the resync product path. */
-export declare function buildResyncEvent(session: SessionSnapshotSource, tools: ToolPresenter | null, { window, fromSeq, origin }: {
+export declare function buildResyncEvent(session: SessionSnapshotSource, tools: ToolPresenter | null, { window, fromSeq, origin, log }: {
     window: BoundWindow;
     fromSeq: number;
     origin: 'rust-request' | 'host-gap';
+    log?: readonly SessionEvent[];
 }): PresentationEvent;
 /**
  * Full ordered teardown, then request the launcher-provided app exit. The exit

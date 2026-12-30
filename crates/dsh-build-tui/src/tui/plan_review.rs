@@ -571,6 +571,45 @@ impl PlanReview {
 }
 
 impl TimelineModel {
+    pub(super) fn take_review_text(
+        &mut self,
+        session: &str,
+        instance: Option<&str>,
+    ) -> Vec<String> {
+        if self.session_id() == Some(session) {
+            self.stash_plan_reviews();
+        }
+        let mut texts = Vec::new();
+        self.parked_plan_reviews.retain(|saved| {
+            if saved.session != session || Some(saved.instance.as_str()) != instance {
+                return true;
+            }
+            texts.push(saved.feedback.text().to_owned());
+            texts.extend(saved.previous.clone());
+            false
+        });
+        texts
+    }
+
+    pub(super) fn collect_review_drafts(
+        &self,
+        drafts: &mut super::submission_recovery::LeaveDrafts,
+    ) {
+        let mut collect = |session: &str, feedback: &TextArea, previous: &Option<String>| {
+            if !feedback.text().is_empty() || previous.is_some() {
+                drafts.add(session, ("plan", feedback.text(), previous));
+            }
+        };
+        if let Some(session) = self.session_id() {
+            for review in self.questions.iter().filter_map(|q| q.review.as_ref()) {
+                collect(session, &review.feedback, &review.previous);
+            }
+        }
+        for saved in &self.parked_plan_reviews {
+            collect(&saved.session, &saved.feedback, &saved.previous);
+        }
+    }
+
     pub(crate) fn has_plan_review(&self) -> bool {
         self.questions.last().is_some_and(|q| q.review.is_some())
     }

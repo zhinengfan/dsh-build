@@ -6,6 +6,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { SubmissionLedger } from './submission-receipt.js';
+import { SubmitLane } from './submit-lane.js';
+import { SubmissionQueueProjection } from './submission-queue.js';
 import { cancelChangePreviews } from './turn-changes.js';
 import { cancelCommandAdmissions } from './command-attachments.js';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
@@ -40,8 +42,8 @@ function disposeOwned(
  */
 function disposeObservationSurfaces(entry: LiveSessionEntry): string[] {
   const failures: string[] = [];
-  cancelCommandAdmissions(entry);
-  cancelChangePreviews(entry.session);
+  disposeOwned(failures, 'cancelCommandAdmissions', () => cancelCommandAdmissions(entry));
+  disposeOwned(failures, 'cancelChangePreviews', () => cancelChangePreviews(entry.session));
   const queueWatch = entry.disposeQueueWatch;
   entry.disposeQueueWatch = null;
   disposeOwned(failures, 'disposeQueueWatch', queueWatch);
@@ -121,19 +123,20 @@ export function disposeEntrySurfaces(entry: LiveSessionEntry, opts: { clear: boo
 /** 摘除一个已完成拆除的条目登记；当前窗口选择器同步悬空。 */
 export function dropLiveEntry(state: RuntimeState, entry: LiveSessionEntry): void {
   if (liveTableOf(state).get(entry.sessionId) !== entry) return;
-  state.mcpDiagnostics?.close();
-  state.userTerminal?.hideFor(entry.handle.agent);
+  const failures: string[] = [];
   liveTableOf(state).delete(entry.sessionId);
   if (state.activeSessionId === entry.sessionId) {
-    state.resumeFrameRead?.abort();
-    state.resumeSearch?.controller.abort();
     state.activeSessionId = null;
+    disposeOwned(failures, 'mcpDiagnostics.close', () => state.mcpDiagnostics?.close());
+    disposeOwned(failures, 'resumeFrameRead.abort', () => state.resumeFrameRead?.abort());
+    disposeOwned(failures, 'resumeSearch.abort', () => state.resumeSearch?.controller.abort());
   }
+  disposeOwned(failures, 'userTerminal.hideFor', () => state.userTerminal?.hideFor(entry.handle.agent));
+  if (failures.length) throw new AggregateError(failures, 'Session view cleanup failed');
 }
 
 /** Fork/rewind 老路径：句柄死亡的全量拆除（带 clear）。 */
 export function disposeChatBindings(state: RuntimeState): string[] {
-  state.mcpDiagnostics?.close();
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
   const failures = disposeEntrySurfaces(entry, { clear: true });
@@ -144,7 +147,6 @@ export function disposeChatBindings(state: RuntimeState): string[] {
 /** 保活切换的失败目标清理：同量拆、零 clear/零 resolve（6 中间态防线；
  * mutation 3 钉在此处）。 */
 export function disposeChatWindowForSwitch(state: RuntimeState): string[] {
-  state.mcpDiagnostics?.close();
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
   const failures = disposeEntrySurfaces(entry, { clear: false });
@@ -183,6 +185,8 @@ export function ensureLiveEntry(
     sessionId,
     instance: randomUUID(),
     submissions: new SubmissionLedger(),
+    submitLane: new SubmitLane(),
+    queueProjection: new SubmissionQueueProjection(),
     session: agent.session,
     handle,
     modelSelectionIntent: 0,

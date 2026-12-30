@@ -16,8 +16,6 @@ import { disposeChatBindings } from '../src/runtime/live-entry.js';
 import { claimOrCreateAgent, newSessionFromCommand, recordSessionOpened } from '../src/runtime/session-startup.js';
 import { switchIntoSession, transitionToFork } from '../src/runtime/session-transition.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import { RuntimeSnapshotBuilder } from '../src/runtime/snapshot.js';
 import type { SessionEventLike, SessionLike } from '../src/runtime/snapshot.js';
@@ -372,7 +370,6 @@ function runtimeHarness() {
     batcher: null, configStore: prefs.store,
     modelSelectionRef: { current: { provider: 'p', model: 'm' }, assembled: undefined },
     lastSeq: 2, durableTurnLoadWatermark: 0, deliveredWindow: null,
-    submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     inputLockRequestId: null,
   } as unknown as RuntimeState;

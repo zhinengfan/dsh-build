@@ -32,7 +32,7 @@ pub(super) fn handle_composer_control_keys(
         // （parity plan）：Composer
         // 焦点下 `Ctrl+R` 复用**现成的** `/resume` 命令 —— 只发官方
         // `command-submit /resume`，由同一个 registry handler 跑同一
-        // `resumeGuardHint`（transition / 前台 shell / 队列）并推同一个
+        // `resumeGuardHint`（切换中、未完成表单、队列读取失败）并推同一个
         // `resume_picker` 控制事件；不另建 picker、不另立命令路径。模态、
         // 阻塞卡、Viewer/transcript/工作面与 Timeline 焦点都在前面的臂先
         // 消费，本臂只在 composer 真正拥有输入时可达；输入锁存活时与

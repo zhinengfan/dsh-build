@@ -701,7 +701,14 @@ export type ConfigSaveScope = {
   pendingFrom?: number;
 };
 
-export type ExitDrafts = { draftSessions?: string[]; draftRevision?: number; draftSignature?: string };
+/** Only identities and opaque, process-local change tokens leave the editor. */
+export type ExitDrafts = {
+  draftSessions?: string[];
+  draftRevision?: number;
+  draftSignature?: string;
+  draftRoots?: string[];
+  formSessions?: string[];
+};
 
 export type TuiAction = PaneAction & {
   origin?: View;
@@ -723,7 +730,7 @@ type PaneAction =
       snapshotId: number;
       revision: number;
       rowId: string;
-      values: { scopeRevision: number; paths?: string[]; previewRevision?: number };
+      values: ExitDrafts & { scopeRevision: number; paths?: string[]; previewRevision?: number };
     }
   | {
       type: 'resume-workspace';
@@ -762,7 +769,7 @@ type PaneAction =
   | ({ type: 'agent-preset-open' } & DisplayWindow & (
     { scope?: never } | { scope: 'default'; requestId: string; revision: number }
   ))
-  | ({ type: 'agent-preset-apply'; preset: string } & DisplayWindow & (
+  | ({ type: 'agent-preset-apply'; preset: string; values?: ExitDrafts } & DisplayWindow & (
     { scope: 'session' | 'session-and-default' } | { scope: 'default'; requestId: string }
   ))
   | { type: 'cancel'; sessionId?: string }
@@ -781,6 +788,7 @@ type PaneAction =
    */
   | {
       type: 'resume-apply';
+      values?: ExitDrafts;
       sessionId?: string;
       /** open-life tokens: the producing modal's snapshot/revision. */
       snapshotId?: number;
@@ -793,6 +801,7 @@ type PaneAction =
    */
   | {
       type: 'resume-archive';
+      values?: ExitDrafts;
       sessionId?: string;
       snapshotId?: number;
       revision?: number;
@@ -803,6 +812,7 @@ type PaneAction =
    */
   | {
       type: 'resume-unarchive';
+      values?: ExitDrafts;
       sessionId?: string;
       snapshotId?: number;
       revision?: number;
@@ -982,6 +992,7 @@ type PaneAction =
    */
   | {
       type: 'fork-apply';
+      values?: ExitDrafts;
       /** Explicit timeline cut. Slash commands and rewind have their own selection rules. */
       scope?: 'timeline';
       boundary?: number;
@@ -1007,6 +1018,7 @@ type PaneAction =
    */
    | {
       type: 'rewind-apply';
+      values?: ExitDrafts;
       boundary: number;
       sessionId?: string;
       generation?: number;
@@ -1203,17 +1215,13 @@ export interface PickerSession {
    */
   unreadDescendantCount?: number;
   /**
-   * （运行徽标 `▶`）：宿主 `workspace/session-activity` 家族
+   * （运行徽标 `◆`）：宿主 `workspace/session-activity` 家族
    * （turn/job/subagent/schedule）合并结果对该会话**非空**。
    * 只在确证非空时下发 `true`：查询 seam 缺失/抛错一律省略（fail-open），
    * 绝不伪造 `false` 冒充已计算。
    */
   running?: boolean;
-  /**
-   * **形状预留，不计算**（单一合同：字段名与载荷位置从
-   * 第一天就在 DTO，忙时切换〔分批第 5 批〕才计算填充）。宿主 activity 结果
-   * 不携带待确认事实，精确判据未定 —— 恒省略，渲染侧自然缺失。
-   */
+  /** 待处理（`?`）涵盖本会话和侧聊的请求、队列、待核对的交付与待领取的 Shell 结果。 */
   waiting?: boolean;
 }
 

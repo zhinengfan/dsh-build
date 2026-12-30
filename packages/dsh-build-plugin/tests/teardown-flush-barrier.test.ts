@@ -6,7 +6,6 @@ import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
 import { bindHostShutdown, confirmQuit, teardown } from '../src/runtime/teardown.js';
 import { requestQuit } from '../src/pickers.js';
 import { handleTerminalAction } from '../src/actions/surfaces.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
@@ -65,8 +64,6 @@ function stateOf(overrides: Partial<RuntimeState> & { sessions?: SessionStore | 
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: { snapshot: () => [] } as unknown as RuntimeState['queueProjection'],
     fileReferenceQuery: null,
     transitionCoordinator: {} as RuntimeState['transitionCoordinator'],
     deliveredWindow: null,
@@ -279,16 +276,15 @@ test('current window, background table and store child sessions are all flushed'
       flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
     } as unknown as SessionStore,
   });
-  state.liveSessions = new Map([[
-    'background',
-    {
-      sessionId: 'background',
-      session: background,
-      handle: { async dispose() {}, agent: { inbox: { nextStep: [], nextTurn: [] }, cancel() {}, whenIdle: async () => {} } },
-      durableTurnLoadWatermark: 0,
-    },
-  ]]) as unknown as RuntimeState['liveSessions'];
+  const hidden = bindTestWindow(state, {
+    session: background,
+    handle: { async dispose() {}, agent: { session: background, inbox: { nextStep: [], nextTurn: [] }, cancel() {}, whenIdle: async () => {} } },
+  })!;
+  state.activeSessionId = 'current';
+  let drained = false;
+  hidden.submitLane.whenIdle = async () => { drained = true; };
   assert.deepEqual(await quit(state), [0]);
+  assert.equal(drained, true);
   assert.deepEqual(flushed.sort(), ['background', 'child', 'current']);
 });
 
@@ -373,15 +369,12 @@ test('a throwing background surface is recorded but the other sessions still flu
       flush: async (session: Session) => { flushed.push(String(session.id)); return true; },
     } as unknown as SessionStore,
   });
-  state.liveSessions = new Map([[
-    'background',
-    {
-      sessionId: 'background',
-      session: background,
-      handle: { async dispose() {}, agent: { cancel() {}, whenIdle: async () => {} } },
-      snapshotBuilder: { dispose() { throw new Error('background surface boom'); } },
-    },
-  ]]) as unknown as RuntimeState['liveSessions'];
+  bindTestWindow(state, {
+    session: background,
+    handle: { async dispose() {}, agent: { session: background, cancel() {}, whenIdle: async () => {} } },
+    snapshotBuilder: { dispose() { throw new Error('background surface boom'); } },
+  });
+  state.activeSessionId = 'current';
   const result = await teardown(state, { kind: 'disposed' }, logger);
   assert.equal(result.ok, false);
   assert.deepEqual(flushed.sort(), ['background', 'current']);
@@ -405,10 +398,10 @@ test('a synthetic throwing entry accessor is contained: the entry is dropped and
       list: () => [current],
       flush: async () => { flushCalls += 1; return true; },
     } as unknown as SessionStore,
-    submitLane: { whenIdle: async () => { drained += 1; } } as unknown as SubmitLane,
     native: { dispose() { nativeDisposed += 1; } } as unknown as RuntimeState['native'],
   });
   const entry = windowOf(state)!;
+  entry.submitLane.whenIdle = async () => { drained += 1; };
   Object.defineProperty(entry, 'disposeListener', {
     configurable: true,
     get() { throw new Error('synthetic entry accessor boom'); },
@@ -662,14 +655,15 @@ test('editing an admitted prompt in its original lane slot requires a fresh quit
   const root = new Context();
   t.after(() => root.fiber.dispose());
   const state = stateOf({});
-  state.submitLane.enqueue(() => true, () => {}, error => assert.fail(String(error)), undefined,
+  const { submitLane } = bindTestWindow(state)!;
+  submitLane.enqueue(() => true, () => {}, error => assert.fail(String(error)), undefined,
     { id: 'q1', text: 'private draft' });
   assert.equal(confirmQuit(root, state), false);
-  assert.equal(state.submitLane.editText('q1', 'private change'), true);
+  assert.equal(submitLane.editText('q1', 'private change'), true);
   assert.equal(confirmQuit(root, state), false);
   assert.doesNotMatch(JSON.stringify(state.quitConfirmation), /private/);
   assert.equal(confirmQuit(root, state), true);
-  await state.submitLane.whenIdle();
+  await submitLane.whenIdle();
 });
 
 test('draft changes under one owner invalidate confirmation inside and outside the quit window', (t) => {
@@ -686,6 +680,21 @@ test('draft changes under one owner invalidate confirmation inside and outside t
   assert.equal(confirmQuit(root, state, drafts), true);
   t.mock.timers.tick(9_999);
   assert.equal(confirmQuit(root, state, drafts), false);
+});
+
+test('returning to a hidden member with the same draft cannot confirm the previous window’s quit', (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const state = stateOf({});
+  const drafts = { draftSessions: ['member'], draftSignature: 'unchanged' };
+  state.deliveredWindow = { sessionId: 'B', instance: 'b', generation: 1 };
+  assert.equal(confirmQuit(root, state, drafts), false);
+  state.deliveredWindow = { sessionId: 'A', instance: 'a', generation: 2 };
+  assert.equal(confirmQuit(root, state, drafts), false);
+  state.deliveredWindow = { ...state.deliveredWindow, generation: 3 };
+  assert.equal(confirmQuit(root, state, drafts), false);
+  assert.equal(confirmQuit(root, state, drafts), true);
+  assert.equal(state.quitConfirmation, undefined);
 });
 
 test('a failed peripheral cleanup cannot strand the terminal or a running search', async () => {

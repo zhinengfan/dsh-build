@@ -39,8 +39,6 @@ import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { liveTableOf } from '../src/runtime/state.js';
 import { setUiLocale, uiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
@@ -165,8 +163,6 @@ function makeState(): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;

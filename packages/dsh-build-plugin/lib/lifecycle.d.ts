@@ -1,4 +1,5 @@
 import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig, PresentationEvent, TuiAction } from './types.js';
 import { ConfigStore } from './config/scopes.js';
@@ -36,7 +37,9 @@ export declare function pushCommandResult(state: RuntimeState, text: string, out
 export declare function copyTextAndReport(state: RuntimeState, action: Extract<TuiAction, {
     type: 'copy' | 'selection-copy';
 }>): void;
-/** 构造 `display_picker` 控制事件（读取当前 effective 显示配置）。 */
+/** Restore the host's current facts after either replay path. No pending
+ * callbacks, queue rows or writing actions are reconstructed from history. */
+export declare function reconcileWindow(state: RuntimeState, entry: LiveSessionEntry, log: readonly SessionEvent[]): void;
 export declare function enterChat(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, handle: AgentHandle, tuiAlreadyStarted: boolean, opts?: {
     sessionSwitch?: boolean;
     awaitResumeCommit?: boolean;

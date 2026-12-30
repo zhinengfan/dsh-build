@@ -9,9 +9,7 @@ import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
-import { claimSubmission } from '../src/runtime/submission-receipt.js';
+import { claimSubmission, flushSubmissionReceipts } from '../src/runtime/submission-receipt.js';
 
 const prefix: SessionEvent[] = [
   { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } },
@@ -250,12 +248,14 @@ test('side delegation reserves the root through child settlement and refuses A a
   assert.partialDeepStrictEqual(events.at(-1)?.payload, { submissionId: 'A', attempt: 1, status: 'stale' });
   send('A', 2);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, ['A', 'B', 'A']);
+  assert.deepEqual(calls, ['A', 'B'], 'a later attempt for the original child cannot target its replacement');
+  assert.partialDeepStrictEqual(events.at(-1)?.payload,
+    { submissionId: 'A', attempt: 2, instance: replacement.instance, accepted: false });
   assert.equal(root.submissions.canBegin('A', 2), false);
   const copy = { type: 'command-submit', submissionId: 'C', attempt: 1, line: '/copy 1' } as const;
   chats.interact(parent, copy, { ...address, child: child.sessionId });
   chats.interact(parent, copy, { ...address, child: child.sessionId });
-  assert.deepEqual(calls, ['A', 'B', 'A', 'C']);
+  assert.deepEqual(calls, ['A', 'B', 'C']);
   assert.equal(root.submissions.canBegin('C', 1), false);
   assert.equal(root.submissions.canBegin('C', 2), true);
 });
@@ -387,7 +387,7 @@ for (const stale of [true, false]) test('side data is closed once by ' + (stale 
 });
 
 
-test('a main image keeps its receipt on main, with retry and model selection bound to the original child', async () => {
+function sideImageFixture() {
   const id = SessionId('parent');
   const parent = { id, session: { id, header: {}, snapshotEvents: () => prefix,
     readonlyView: () => ({ fork: async (child: string) => ({ id: child }) }),
@@ -410,7 +410,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
     sessions: { flush: async () => true },
   } as unknown as Context;
   const pane = {
-    sideParent: state, submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
+    sideParent: state,
     transitionCoordinator: new AgentTransitionCoordinator(),
     callbacks: { onAction(action: TuiAction) {
       commands.push(action);
@@ -431,8 +431,43 @@ test('a main image keeps its receipt on main, with retry and model selection bou
       ...(attempt > 1 ? { scope: 'text-only' } : {}) };
     return chats.submitFromMain(parent, action, claimSubmission(state, action)!);
   };
+  return { parent, id, root, state, pane, chats, events, commands, delivered, send };
+}
+
+test('a bound /btw queued behind image preparation settles only on its retained parent', async () => {
+  const { id, root, state, pane, events, delivered, send } = sideImageFixture();
+  await send('image');
+  const child = windowOf(pane)!;
+  await child.submitLane.whenIdle();
+  assert.equal(root.submissions.lookup('image')?.result?.canSendText, true);
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  child.submitLane.enqueue(() => true, () => barrier, error => assert.fail(String(error)));
+  await send('image', 2);
+  const other = bindTestWindow(state, { sessionId: 'other' })!;
+  state.deliveredWindow = { sessionId: other.sessionId, instance: other.instance, generation: 3 };
+  const n = events.length;
+  release();
+  await child.submitLane.whenIdle();
+  assert.equal(delivered.length, 1);
+  assert.equal(events.length, n);
+  assert.equal(other.submissions.deferred.size, 0);
+  assert.equal(root.submissions.deferred.size, 1);
+  state.activeSessionId = id;
+  state.deliveredWindow = { sessionId: id, instance: root.instance, generation: 4 };
+  flushSubmissionReceipts(state, root);
+  flushSubmissionReceipts(state, root);
+  assert.equal(events.length, n + 1);
+  assert.partialDeepStrictEqual(events.at(-1), {
+    kind: 'image-submit-accepted', sessionId: id,
+    payload: { submissionId: 'image', attempt: 2, instance: root.instance, recipient: child.sessionId },
+  });
+});
+
+test('a main image keeps its receipt on main, with retry and model selection bound to the original child', async () => {
+  const { parent, id, root, pane, chats, events, commands, delivered, send } = sideImageFixture();
   await send('B');
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   const child = windowOf(pane)!;
   assert.equal(delivered.length, 0);
   assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-rejected'), {
@@ -447,7 +482,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
   assert.partialDeepStrictEqual(commands[0], { type: 'command-submit', line: '/model', sessionId: child.sessionId,
     origin: { instance: child.instance, pane: 'side' } });
   await send('B', 2);
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   assert.equal(delivered.length, 1);
   assert.partialDeepStrictEqual(delivered[0], { content: [{ type: 'text', text: 'B ' }] });
   assert.partialDeepStrictEqual(events.find(e => e.kind === 'image-submit-accepted'), {
@@ -460,7 +495,7 @@ test('a main image keeps its receipt on main, with retry and model selection bou
   assert.equal(commands.length, 2);
   assert.partialDeepStrictEqual(commands[1], { line: '/model', sessionId: child.sessionId });
   await send('C');
-  await pane.submitLane.whenIdle();
+  await windowOf(pane)!.submitLane.whenIdle();
   clearTestWindow(pane);
   const next = bindTestWindow(pane, { sessionId: child.sessionId })!;
   pane.deliveredWindow = { sessionId: next.sessionId, instance: next.instance, generation: 2 };

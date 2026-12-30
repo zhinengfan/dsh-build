@@ -2,6 +2,7 @@ import { ResumePrewarm } from './resume-prewarm.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { type JsonValue, type PresentationEvent, type PickerSession, type TuiAction } from '../types.js';
 import { type PersistedSessionRecord, type SessionListOrder } from '../session-picker.js';
+import type { ExitDrafts } from '../types.js';
 import { type RuntimeState } from './state.js';
 /** Caller-supplied feedback shown inside the Resume picker. */
 export type ResumeNotice = string | undefined;
@@ -165,19 +166,5 @@ type ResumeMutation = Extract<TuiAction, {
 }>;
 /** Check the published frame, then the current host verdict. */
 export declare function mutateSessionFromPicker(ctx: Context, state: RuntimeState, logger: Logger, action: ResumeMutation): Promise<void>;
-/**
- * resume 守卫的 live 接线。把 RuntimeState/ctx 折成纯数据
- * 交给 `evaluateResumeGuard`（合同见 src/runtime/resume-guard.ts）；返回
- * null = 可恢复，否则为第一条未满足守卫的中性提示文案。jobs 读取失败按
- * fail-open 处理（与 status_snapshot 的 runningTasks 降级一致，不因读面
- * 缺失永久锁死 /resume）。
- *
- * 忙态臂（running/durable/jobs/approval/question）已退役 —— 下面
- * 的忙态输入仍照算（接口字段完整 + 冷恢复判据 `durableTurnBlocksSwitch`
- * 仍被切换/队列读面复用），但守卫不再据它们拒绝；拒绝臂只剩
- * transition/shell/queue。`/new`（`newSessionFromCommand` →
- * `switchIntoSession(undefined)`）走同一条守卫，同批放开（规格 §9 推定
- * 读法，只列不选）。
- */
-export declare function resumeGuardHint(ctx: Context, state: RuntimeState): string | null;
+export declare function resumeGuardHint(ctx: Context, state: RuntimeState, local?: ExitDrafts): string | null;
 export {};

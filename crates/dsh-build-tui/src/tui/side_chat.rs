@@ -25,6 +25,17 @@ pub(crate) struct SideView {
     team: team::TeamWorkspace,
 }
 impl SideView {
+    fn collect_leave_drafts(&self, parent: &str, drafts: &mut submission_recovery::LeaveDrafts) {
+        drafts.related(Some(parent), |drafts| {
+            let owner = self.model.session_id().unwrap_or(parent);
+            drafts.collect(&self.model, &self.editor, Some(owner), None);
+            self.team.collect_leave_drafts(drafts);
+            if self.input.paste_probe_rx.lock().unwrap().is_some() {
+                drafts.form(owner, "paste");
+            }
+        });
+    }
+
     fn new() -> Self {
         let mut model = TimelineModel::new();
         model.is_side_pane = true;
@@ -185,11 +196,40 @@ pub(crate) struct SideDrawer {
 }
 
 impl SideDrawer {
-    pub(super) fn collect_quit_drafts(&self, drafts: &mut submission_recovery::QuitDrafts) {
+    pub(super) fn take_local_copies(
+        &mut self,
+        parent: &str,
+        opening: Option<&str>,
+    ) -> Vec<(String, DraftStash)> {
+        if opening.is_some()
+            && self
+                .views
+                .get(parent)
+                .and_then(|view| view.opening.as_deref())
+                != opening
+        {
+            return Vec::new();
+        }
+        let Some(mut view) = self.views.remove(parent) else {
+            return Vec::new();
+        };
+        if self.parent.as_deref() == Some(parent) {
+            self.hide();
+        }
+        let owner = view.model.session_id().unwrap_or(parent).to_owned();
+        let instance = view.model.instance.clone();
+        let members = view.team.retire(|_| true);
+        view.model
+            .take_local_copies(&owner, instance.as_deref(), Some(&view.editor))
+            .into_iter()
+            .map(|draft| (owner.clone(), draft))
+            .chain(members)
+            .collect()
+    }
+
+    pub(super) fn collect_leave_drafts(&self, drafts: &mut submission_recovery::LeaveDrafts) {
         for (parent, view) in &self.views {
-            let owner = view.model.session_id().unwrap_or(parent);
-            drafts.collect(&view.model, &view.editor, Some(owner), None);
-            view.team.collect_quit_drafts(drafts);
+            view.collect_leave_drafts(parent, drafts);
         }
     }
 
@@ -316,10 +356,11 @@ impl SideDrawer {
                 };
                 let view = self.views.entry(id.into()).or_insert_with(SideView::new);
                 view.opening = opening.map(str::to_owned);
+                let mut drafts = submission_recovery::LeaveDrafts::default();
+                view.collect_leave_drafts(id, &mut drafts);
                 let protect = ev.payload["busy"] == true
                     || view.model.agent_busy()
-                    || view.model.has_draft_stash()
-                    || !view.editor.text().is_empty()
+                    || !drafts.is_empty()
                     || !view.model.queue().items().is_empty();
                 let mut action = action("side-decide", id, generation.unwrap_or(0));
                 action.request_id = Some(request.into());
@@ -407,6 +448,14 @@ impl SideDrawer {
             _ => {}
         }
         true
+    }
+
+    pub(super) fn check_pending_submissions(&self, parent: &str) {
+        if let Some(view) = self.views.get(parent) {
+            view.model.check_pending_submissions(&view.input);
+            view.team
+                .check_pending_submissions(&view.model, &view.input);
+        }
     }
 
     pub(crate) fn tick(&mut self, parent: &str, generation: u64, shared: &SharedState) {
@@ -631,10 +680,11 @@ mod tests {
 
     fn quit_values(root: &TimelineModel) -> serde_json::Value {
         let mut action = TuiAction::quit();
-        root.attach_exit_drafts(
+        root.attach_leave_drafts(
             &TextArea::new(),
             &team::TeamWorkspace::default(),
             &mut action,
+            None,
         );
         serde_json::json!(action.values)
     }
@@ -664,6 +714,37 @@ mod tests {
         assert_ne!(after, before);
         assert_eq!(after["draftSessions"], before["draftSessions"]);
         assert!(!after.to_string().contains("private"));
+    }
+
+    #[test]
+    fn unbound_hidden_side_submission_belongs_to_its_opening_and_blocks_silent_close() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.opening = Some("drawer".into());
+        view.model
+            .note_text_submit("early".into(), "private".into());
+        root.side_chat.views.insert("parent".into(), view);
+        let protected = quit_values(&root);
+        assert_eq!(protected["draftSessions"], serde_json::json!(["parent"]));
+        assert_eq!(protected["draftRoots"], serde_json::json!(["parent"]));
+        assert!(!protected.to_string().contains("private"));
+        let close = PresentationEvent::new(u32::MAX, "side_decision", serde_json::json!({
+            "id":"ask","mode":"close","parent":"parent","generation":1,"opening":"drawer","busy":false
+        })).with_control(true);
+        root.side_chat.apply(&close, Some("parent"), Some(1), &[]);
+        assert!(root.side_chat.decision.is_some());
+        assert!(root.side_chat.decision_action.is_none());
+        assert!(
+            root.side_chat
+                .take_local_copies("parent", Some("older"))
+                .is_empty()
+        );
+        let kept = root.side_chat.take_local_copies("parent", Some("drawer"));
+        assert!(
+            kept.iter()
+                .any(|(owner, draft)| owner == "parent" && draft.text == "private")
+        );
+        assert!(!root.side_chat.is_open());
     }
 
     #[test]

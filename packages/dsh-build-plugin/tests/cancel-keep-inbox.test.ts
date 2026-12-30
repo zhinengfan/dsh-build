@@ -4,9 +4,8 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { handleAction, type RuntimeState } from '../src/index.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
+import { sessionWaitingSessionIds } from '../src/runtime/session-badges.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { bindTestWindow, windowOf } from './helpers/window.js';
 
@@ -31,7 +30,6 @@ function harness(nextTurn = [row('B'), row('C')], nextStep: ReturnType<typeof ro
   };
   const state = {
     disposed: false, inputStopped: false, sessions: {}, tuiReady: true, restartBusy: false,
-    submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: { sessionId: session.id, generation: 0 },
     native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
@@ -75,7 +73,7 @@ test('准备慢项时合并继续请求，交接前重查实例、停止代次�
     agent.status = 'idle';
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    state.submitLane.enqueue(() => true, () => gate, error => assert.fail(String(error)), undefined, { id: 'file' });
+    windowOf(state)!.submitLane.enqueue(() => true, () => gate, error => assert.fail(String(error)), undefined, { id: 'file' });
     act(resume);
     act(resume);
     assert.deepEqual(calls, []);
@@ -85,13 +83,39 @@ test('准备慢项时合并继续请求，交接前重查实例、停止代次�
     if (change === 'stop') act({ type: 'cancel' });
     if (change === 'disposed') state.disposed = true;
     release();
-    await state.submitLane.whenIdle();
+    await windowOf(state)!.submitLane.whenIdle();
     assert.equal(calls.filter(call => call === 'wake').length, change === 'none' ? 1 : 0, change);
     if (change === 'stop' || change === 'generation') {
       const expected = change === 'stop' ? '已再次停止，按 r 可继续' : '队列操作来自旧窗口，已忽略';
       assert.ok(events.some(event => event.kind === 'command_result'
         && (event.payload as { text: string }).text === expected), change);
     }
+  }
+});
+
+test('切走时已接收的继续请求只唤醒原会话，已释放的原实例不会被唤醒', async () => {
+  for (const released of [false, true]) {
+    const { state, agent, act, calls, events } = harness();
+    const entry = windowOf(state)!;
+    agent.status = 'idle';
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    entry.submitLane.enqueue(() => true, () => gate, error => assert.fail(String(error)), undefined, { id: 'file' });
+    act(resume);
+    act(resume);
+    const next = bindTestWindow(state, { sessionId: 'B', handle: {
+      agent: { ...agent, id: 'B', inbox: { nextStep: [], nextTurn: [] }, wake: () => assert.fail('wrong driver') },
+    } })!;
+    state.deliveredWindow = { sessionId: 'B', instance: next.instance, generation: 1 };
+    events.length = 0;
+    assert.deepEqual([...sessionWaitingSessionIds(state)], [entry.sessionId]);
+    if (released) state.liveSessions!.delete(entry.sessionId);
+    release();
+    await entry.submitLane.whenIdle();
+    assert.deepEqual(calls, released ? [] : ['wake']);
+    assert.deepEqual(events, []);
+    agent.inbox.nextTurn.length = 0;
+    assert.deepEqual([...sessionWaitingSessionIds(state)], []);
   }
 });
 
@@ -121,7 +145,7 @@ test('停止收尾中只记一次明确请求，复核前恢复工作或再次�
     if (change === 'empty') agent.inbox.nextTurn.length = 0;
     if (change === 'new stop') act({ type: 'cancel' });
     if (change === 'invalid window') state.deliveredWindow = null;
-    if (change === 'external turn') state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+    if (change === 'external turn') windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
     agent.status = 'idle';
     resolve();
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -150,7 +174,7 @@ test('stop aborts the inline shell owned by this agent only and simultaneous wak
   assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
     { activity: 'stopped', wake: 'unknown' });
   agent.status = 'running';
-  state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+  windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
   agent.status = 'idle';
   act(resume);
   assert.equal(calls.filter(c => c === 'wake').length, 2, 'a new turn releases the previous request');
@@ -162,7 +186,7 @@ test('synchronous turn start acknowledges the wake on the queue and an idle tran
   agent.wake = () => {
     calls.push('wake');
     agent.status = 'running';
-    state.submitLane.turnStarted(windowOf(state)!.handle.agent);
+    windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
   };
   act(resume);
   act(resume);

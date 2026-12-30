@@ -23,8 +23,6 @@ import type { RuntimeState } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.js';
 import { setUiLocale, t } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -149,8 +147,6 @@ function makeHarness(options: { sessionEvents?: Array<{ type: string }>; session
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     durableTurnLoadWatermark: 0,

@@ -38,7 +38,6 @@ import type { RuntimeState } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { JsonValue, PluginConfig } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -115,7 +114,6 @@ function makeHarness(session: ReturnType<typeof sessionOf> | null): Harness {
       },
     },
     tuiReady: true,
-    submitLane: new SubmitLane(),
     transitionCoordinator: coordinator,
     deliveredWindow: null,
     durableTurnLoadWatermark: 0,

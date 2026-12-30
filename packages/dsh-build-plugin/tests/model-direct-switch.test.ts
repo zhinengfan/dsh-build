@@ -40,9 +40,7 @@ import { buildModelPickerFlatEvent } from '../src/pickers.js';
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t, uiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { PresentationEvent } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf, activeModelSelectionOf, ModelFixture } from './helpers/window.js';
 
@@ -107,8 +105,6 @@ function makeState(opts: { ref: ModelFixture; revision?: number }): {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     workSurfaces: null,
@@ -449,7 +445,7 @@ test('Auto stays unset when call validation materializes a default effort', asyn
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'model-apply', scope: 'profile', provider: 'deepseek-official', model: 'deepseek-reasoner', revision: 3,
   });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
 
   const auto = { provider: 'deepseek-official', model: 'deepseek-reasoner' };
@@ -1159,7 +1155,7 @@ test('same-intent saveSelection rejection keeps the visible non-blocking failure
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   const before = pushed.length;
@@ -1189,13 +1185,13 @@ test('late saveSelection rejection from an older intent is logged, never painted
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-reasoner', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-reasoner');
   const before = pushed.length;
@@ -1227,7 +1223,7 @@ test('rejecting newer command does not hide the still-current selection save fai
   const ctx = modelSaveCtx(() => firstSave.promise);
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
 
@@ -1265,7 +1261,7 @@ test('pending newer command does not hide the still-current selection save failu
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   const newer = runModelDirectSwitch(ctx, state, logger, 'deepseek-reasoner', 'high');
   await waitFor(() => metadataStarted);
@@ -1301,11 +1297,11 @@ test('same-route re-application owns its save result; the older instance failure
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 2);
   const before = pushed.length;
@@ -1337,7 +1333,7 @@ test('save failure from a backgrounded entry never paints the other session (fix
   const ctx = modelSaveCtx(() => firstSave.promise);
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
 
   const otherSession = { id: 'session-b', header: { id: 'session-b', cwd: '/tmp' }, seq: 0, snapshotEvents: () => [] };

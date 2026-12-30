@@ -38,8 +38,6 @@ import {
   resetViewportStoreForTests,
 } from '../src/runtime/resume-viewport-runtime.js';
 import { ResumeCorpusCache, fileRevision } from '../src/runtime/resume-log-index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { RuntimeState } from '../src/index.js';
 import type { NativeBinding, PluginConfig, PresentationEvent } from '../src/types.js';
 import { adoptLegacyWindow, testAgentModel } from './helpers/window.js';
@@ -426,6 +424,24 @@ test('5B: the writer binds the live stat revision under the durability proof', a
   assert.ok(persistenceFlushes > 0, 'the persistence layer was flushed before the write');
 });
 
+test('closing a window during an identity read cannot repopulate its dropped preview', async () => {
+  resetViewportStoreForTests();
+  let current = true;
+  const ctx = {
+    get: (name: string) => name === 'sessions' ? { flush: async () => true } : name === 'sessionPersistence' ? {
+      stat: async () => {
+        current = false;
+        return { revision: 'late', location: { kind: 'jsonl', path: '/late/path' } };
+      },
+    } : undefined,
+  } as unknown as Context;
+  const key = JSON.stringify(['late', '/late/path', 'late']);
+  await refreshViewportCheckpoint(ctx, 'late', [frame(1)], key, { id: 'late' } as never, () => current);
+  assert.equal(current, false);
+  const store = await ViewportCheckpointStore.open();
+  assert.equal(await store.read('late', key, presenterFingerprintFor(ctx)!), undefined);
+});
+
 test('without a durability proof, buffered-only frames are never written', async () => {
   resetViewportStoreForTests();
   ResumeCorpusCache.reset();
@@ -620,8 +636,6 @@ function makeHarness(overrides: { resumeThrows?: boolean; flushThrows?: boolean 
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,

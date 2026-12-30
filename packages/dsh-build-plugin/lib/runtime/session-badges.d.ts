@@ -54,7 +54,7 @@ export declare function applySessionListBadges(rows: readonly PickerSession[], o
     archivedIds?: ReadonlySet<string>;
 }): PickerSession[];
 /**
- * 运行徽标数据源（`▶` 改定）：宿主第一方
+ * 运行徽标 `◆` 的数据源是宿主第一方
  * `workspace/session-activity` 瀑布 —— providers 各自前插、消费方一次询问取
  * 合并结果；`turn`/`job`/`subagent`/`schedule` 是四个 kind（不是四个事件名）。
  * 合并结果对某会话**非空** = 该会话在跑。按需查询、无推送，故在
@@ -62,11 +62,8 @@ export declare function applySessionListBadges(rows: readonly PickerSession[], o
  * 抛错 → 该会话不进结果集（fail-open：徽标宁缺不假亮，绝不伪造 false）。
  */
 export declare function sessionRunningSessionIds(ctx: Context, sessionIds: readonly string[]): Promise<ReadonlySet<string>>;
-/**
- * （waiting 半）：按会话待确认表的 waiting 集 —— 数据源唯一
- * （state.ts `pendingConfirmationsOf`：挂起审批/提问非空的活会话），不得
- * 另建账本（N 单一合同约束）。 的桥账本就是权威，这里只做集合投影。
- */
+/** Derive the same pending marker for both pickers and status. Side
+ * conversations are reached from their parent, so mark that row. */
 export declare function sessionWaitingSessionIds(state: RuntimeState): ReadonlySet<string>;
 /**
  * （状态行提示 + waiting 半）：每会话实时状态的**唯一计算**
@@ -74,7 +71,7 @@ export declare function sessionWaitingSessionIds(state: RuntimeState): ReadonlyS
  * - `runningIds`：宿主第一方 `workspace/session-activity` 瀑布逐行查询的
  *   合并结果非空集（只消费该瀑布，**不自拼**
  *   `Agent.status`/jobs 枚举；取数走 `sessionRunningSessionIds`）；
- * `waitingIds`： 按会话待确认表（挂起审批/提问非空）。
+ * `waitingIds`：会话或侧聊有待处理的请求、交付或待领取的 Shell 结果。
  *
  * 输出每会话 `{running, waiting}`。消费者① resume picker 载荷行（会话列表
  * 设计的同一字段，`running`/`waiting` 键）；消费者② 状态行提示段

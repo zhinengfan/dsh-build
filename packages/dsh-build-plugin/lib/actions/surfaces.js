@@ -1,6 +1,6 @@
 import { diffPickerAction } from '../runtime/diff-catalog.js';
 import { runOrcaFile } from '../runtime/orca-file.js';
-import { pushCommandResult } from '../lifecycle.js';
+import { pushCommandResult, reconcileWindow } from '../lifecycle.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { liveTableOf, currentLiveEntryOf } from '../runtime/state.js';
 import { buildResyncEvent, requestQuit } from '../pickers.js';
@@ -143,11 +143,13 @@ export function handleResyncAction(state, action) {
                 state.native === null || !state.tuiReady)
                 return true;
             const entry = liveTableOf(state).get(window.sessionId);
-            if (entry === undefined || entry.instance !== window.instance)
+            if (state.disposed || entry === undefined || entry.instance !== window.instance || entry.rebindActive)
                 return true;
+            const log = entry.session.snapshotEvents();
             state.native.pushEvents([buildResyncEvent(entry.session, entry.toolPresenter, {
-                    window, fromSeq: action.fromSeq, origin: 'rust-request',
+                    window, fromSeq: action.fromSeq, origin: 'rust-request', log,
                 })]);
+            reconcileWindow(state, entry, log);
             break;
         }
         default:

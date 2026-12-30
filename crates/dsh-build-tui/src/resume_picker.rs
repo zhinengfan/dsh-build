@@ -96,7 +96,7 @@ pub struct ResumeSessionRow {
     pub unread_descendant_count: u32,
     /// 运行（`◆`）—— 宿主 `workspace/session-activity` 家族合并结果非空。
     pub running: bool,
-    /// 等待确认（`?`）—— 宿主按会话待确认表（挂起审批/提问）非空。
+    /// 待处理（`?`）涵盖本会话和侧聊的请求、队列、待核对的交付与待领取的 Shell 结果。
     pub waiting: bool,
 }
 

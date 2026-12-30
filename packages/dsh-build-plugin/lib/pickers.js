@@ -532,8 +532,7 @@ export function refreshPermissionCatalogSurfaces(ctx, state) {
     void currentLiveEntryOf(state)?.snapshotBuilder?.refresh();
 }
 /** The read-only Session surface used by the resync product path. */
-export function buildResyncEvent(session, tools, { window, fromSeq, origin }) {
-    const log = session.snapshotEvents();
+export function buildResyncEvent(session, tools, { window, fromSeq, origin, log = session.snapshotEvents() }) {
     const snapshot = new PresentationProjector(window.sessionId, session)
         // Send the complete folded snapshot. Rust chooses the earliest safe
         // suffix using the highest seq it actually applied; a bounded ingress may

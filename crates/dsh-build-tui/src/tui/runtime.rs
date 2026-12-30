@@ -12,6 +12,114 @@ struct PendingGap {
     deferred: Vec<PresentationEvent>,
 }
 
+/// An exit command still goes through the host registry. Keep the terminal
+/// recoverable even when the JS thread cannot dispatch that command.
+struct QuitWait {
+    started: Instant,
+    command: Option<String>,
+}
+
+impl QuitWait {
+    fn start(action: &TuiAction) -> Option<Self> {
+        if action.side_window.is_some()
+            || action
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.pane != crate::dto::Pane::Main)
+        {
+            return None;
+        }
+        let command = match action.r#type.as_str() {
+            "quit" => None,
+            "command-submit" => {
+                let token = action
+                    .line
+                    .as_deref()?
+                    .split([' ', '\t', '\r', '\n'])
+                    .next()?;
+                if !matches!(token, "/quit" | "/exit") {
+                    return None;
+                }
+                action.submission_id.clone()
+            }
+            _ => return None,
+        };
+        Some(Self {
+            started: Instant::now(),
+            command,
+        })
+    }
+
+    fn cancelled(&self, event: &PresentationEvent) -> bool {
+        event.is_control()
+            && match event.kind.as_str() {
+                kind::COMMAND_RESULT => event.payload["quitCancelled"] == true,
+                kind::SESSION_RESET => true,
+                kind::SUBMISSION_STATUS if event.payload["acceptance"] == "pending" => false,
+                // Refused commands (e.g. unsupported attachments) never call the
+                // exit handler. A successful exit stops ingress before settlement.
+                kind::SUBMISSION_RECEIPT
+                | kind::SUBMISSION_STATUS
+                | kind::IMAGE_SUBMIT_REJECTED
+                | kind::IMAGE_SUBMIT_ACCEPTED => self
+                    .command
+                    .as_deref()
+                    .is_some_and(|id| event.payload["submissionId"] == id),
+                _ => false,
+            }
+    }
+}
+
+#[test]
+fn only_root_exit_actions_arm_the_host_timeout() {
+    for line in ["/quit", "/exit ", "/exit\targument"] {
+        let action = TuiAction::command_submit(line);
+        let wait = QuitWait::start(&action).unwrap();
+        let receipt = |id| {
+            PresentationEvent::new(
+                u32::MAX,
+                kind::SUBMISSION_RECEIPT,
+                serde_json::json!({"submissionId": id}),
+            )
+            .with_control(true)
+        };
+        assert!(!wait.cancelled(&receipt("other")));
+        let mut pending = receipt(action.submission_id.as_deref().unwrap());
+        pending.kind = kind::SUBMISSION_STATUS.into();
+        pending.payload["acceptance"] = "pending".into();
+        assert!(!wait.cancelled(&pending));
+        assert!(wait.cancelled(&receipt(action.submission_id.as_deref().unwrap())));
+    }
+    let wait = QuitWait::start(&TuiAction::quit()).unwrap();
+    assert!(
+        wait.cancelled(
+            &PresentationEvent::new(
+                u32::MAX,
+                kind::COMMAND_RESULT,
+                serde_json::json!({"quitCancelled":true}),
+            )
+            .with_control(true)
+        )
+    );
+    for line in [
+        "/quit-later",
+        "/exit/path",
+        "/shell /quit",
+        "!/quit",
+        "/exit\u{a0}",
+    ] {
+        assert!(QuitWait::start(&TuiAction::command_submit(line)).is_none());
+    }
+    let mut side = TuiAction::command_submit("/exit");
+    side.origin = Some(crate::dto::ActionOrigin {
+        session_id: "parent".into(),
+        instance: "one".into(),
+        generation: 1,
+        pane: crate::dto::Pane::Side,
+    });
+    assert!(QuitWait::start(&side).is_none());
+}
+
 /// The boundary anchor of the newest durable event in `events` that belongs to
 /// `session`. Controls (`seq == u32::MAX`), transient stream frames and foreign
 /// sessions never advance a durable watermark and never name its boundary.
@@ -273,7 +381,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     }
 
     let mut terminal_copy = super::terminal_copy::TerminalCopy::new(headless);
-    let mut quit_started: Option<Instant> = None;
+    let mut quit_wait: Option<QuitWait> = None;
 
     // Startup phase: picker first when candidate sessions were
     // supplied; the chat phase starts on the `chat_start` control event.
@@ -393,11 +501,8 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let mut ordinary = Vec::new();
         let mut controls = Vec::new();
         for ev in events {
-            if ev.kind == kind::COMMAND_RESULT
-                && ev.control == Some(true)
-                && ev.payload["quitCancelled"] == true
-            {
-                quit_started = None;
+            if quit_wait.as_ref().is_some_and(|wait| wait.cancelled(&ev)) {
+                quit_wait = None;
             }
             match ev.kind.as_str() {
                 kind::TERMINAL_COPY if ev.control == Some(true) => {
@@ -506,7 +611,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
         if let TuiMode::Chat(model) = &mut mode {
             for ev in controls {
-                if let Some(receipt) = ev.selection_receipt() {
+                if ev.kind == kind::SESSION_RELEASED {
+                    model.release_window(&ev, &mut textarea, &mut team);
+                } else if let Some(receipt) = ev.selection_receipt() {
                     reading.receipt(
                         &mut super::selection::Workspace {
                             root: model,
@@ -815,6 +922,13 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // clears itself if the session changes first.
         if let TuiMode::Chat(model) = &mut mode {
             model.flush_branch_notice();
+            if replay_batch || snapshot_cutoff.is_some() {
+                model.check_pending_submissions(shared);
+                team.check_pending_submissions(model, shared);
+                if let Some(id) = model.session_id() {
+                    model.side_chat.check_pending_submissions(id);
+                }
+            }
             flush_picker_actions(model, shared);
             if let (Some(parent), Some(generation)) = (model.session_id.clone(), model.generation) {
                 model.side_chat.tick(&parent, generation, shared);
@@ -889,13 +1003,21 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 model.note_submission_attempt(action);
                 match action.r#type.as_str() {
                     "subagent-transcript-open" => team.note_opening(action, model),
-                    "quit" | "command-submit" => model.attach_exit_drafts(&textarea, &team, action),
+                    "quit" | "command-submit" | "resume-apply" | "resume-archive"
+                    | "resume-unarchive" | "fork-apply" | "rewind-apply" | "agent-preset-apply"
+                    | "workspace" => {
+                        let probe = shared.paste_probe_rx.lock().unwrap();
+                        let probing = probe
+                            .as_ref()
+                            .and_then(|probe| probe.session_id.as_deref().or(model.session_id()));
+                        model.attach_leave_drafts(&textarea, &team, action, probing);
+                    }
                     _ => {}
                 }
             }
         });
-        if actions.iter().any(|action| action.r#type == "quit") {
-            quit_started.get_or_insert_with(Instant::now);
+        if quit_wait.is_none() {
+            quit_wait = actions.iter().find_map(QuitWait::start);
         }
         let mut remaining = actions.into_iter();
         while let Some(action) = remaining.next() {
@@ -928,7 +1050,10 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
 
         // A stalled JS thread cannot call dispose. Returning drops the terminal
         // guard before the worker attempts to notify the host of the failure.
-        if quit_started.is_some_and(|at| at.elapsed() >= Duration::from_secs(15)) {
+        if quit_wait
+            .as_ref()
+            .is_some_and(|wait| wait.started.elapsed() >= Duration::from_secs(15))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "quit timed out waiting for the host",
@@ -1072,7 +1197,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
 
         // 5. Input. Headless mode has no tty to read — pace the loop instead.
-        if headless {
+        // Leave keystrokes in the terminal until the host has either refused
+        // the exit or disposed the window. The assessed drafts stay unchanged.
+        if headless || quit_wait.is_some() {
             std::thread::sleep(POLL_INTERVAL);
             continue;
         }

@@ -1,8 +1,9 @@
+import { currentLiveEntryOf } from './state.js';
 export function projectionFor(state) {
-    // Several controlled test harnesses construct the historical RuntimeState
-    // shape through a cast. Lazily initialize there; production initializes it
-    // eagerly in apply().
-    return state.queueProjection ??= new SubmissionQueueProjection();
+    const entry = currentLiveEntryOf(state);
+    if (!entry)
+        throw new Error('No active submission queue');
+    return entry.queueProjection;
 }
 function activeRow(row) {
     return row.kind !== 'context' && row.kind !== 'reply' && row.phase !== 'host-claimed';
@@ -67,6 +68,9 @@ export class SubmissionQueueProjection {
     }
     uncertainDispatch(agent, id) {
         return this.uncertain.get(agent)?.get(id);
+    }
+    uncertainIds(agent) {
+        return [...(this.uncertain.get(agent)?.keys() ?? [])];
     }
     settledDispatch(agent, id) {
         this.uncertain.get(agent)?.delete(id);
@@ -198,9 +202,28 @@ export class SubmissionQueueProjection {
         }));
     }
     pendingCount(agent, lane) {
-        // Until queue-bearing switches are supported, keep an unresolved
-        // promotion with its live Agent just like other active user rows.
-        return this.snapshot(agent, lane).filter(activeRow).length;
+        const ids = new Set(lane.snapshot().map(item => item.id));
+        if (agent) {
+            for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+                if (isUserQueueRow(message))
+                    ids.add(message.id);
+            }
+            for (const id of this.uncertainIds(agent))
+                ids.add(id);
+        }
+        return ids.size;
+    }
+    /** Hidden drivers have no UI listener for claim/discard notifications.
+     * The actual Inbox and staging lane replace all stale display metadata. */
+    reconcile(agent, lane) {
+        const retained = new Set(lane.snapshot().map(item => item.id));
+        for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+            retained.add(message.id);
+        }
+        for (const id of this.metadata.keys()) {
+            if (!retained.has(id))
+                this.metadata.delete(id);
+        }
     }
     snapshot(agent, lane) {
         const items = [];

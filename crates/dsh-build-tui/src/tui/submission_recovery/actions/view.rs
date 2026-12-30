@@ -7,6 +7,7 @@ impl PendingDraft {
             Delivery::Preparing => k::INPUT_PREPARING,
             Delivery::Rejected { .. } | Delivery::Shell => k::INPUT_NOT_ACCEPTED,
             Delivery::Unknown => k::INPUT_UNKNOWN,
+            Delivery::Detached => k::INPUT_RELEASED,
             Delivery::QueueEdit { write: Some(_), .. } => k::INPUT_QUEUE_SAVING,
             Delivery::QueueEdit { write: None, .. } => k::INPUT_QUEUE_EDIT,
             Delivery::ImagesOnly => k::INPUT_ONLY_IMAGES,

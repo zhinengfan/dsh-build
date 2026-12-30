@@ -7,14 +7,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { RuntimeState } from '../src/runtime/state.js';
 import type { PresentationEvent, TuiAction } from '../src/types.js';
 import { composeRuntimeCallbacks, handleAction } from '../src/index.js';
-import { handleTerminalAction } from '../src/actions/surfaces.js';
+import { handleResyncAction, handleTerminalAction } from '../src/actions/surfaces.js';
 import { pushCommandResult } from '../src/lifecycle.js';
-import { claimSubmission, deliveryEvidence, flushSubmissionReceipts, observeSubmissionAcceptance, SubmissionLedger } from '../src/runtime/submission-receipt.js';
+import { claimSubmission, deliveryEvidence, flushSubmissionReceipts, observeSubmissionAcceptance, reconcileSubmissions, SubmissionLedger } from '../src/runtime/submission-receipt.js';
 import { dropLiveEntry, ensureLiveEntry } from '../src/runtime/live-entry.js';
 import { acceptsNativeAction, matchesRequest } from '../src/runtime/window-control.js';
 import { deliveryAllowed, deliveryToken } from '../src/runtime/session-transition.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { submitTextViaLane } from '../src/runtime/queue-actions.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -53,7 +51,6 @@ async function harness(mode: 'before' | 'after' | 'unknown' | 'success') {
   const state = {
     disposed: false, inputStopped: false, session, handle: { agent }, tuiReady: true,
     native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
-    submitLane: new SubmitLane(), queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
   adoptLegacyWindow(state);
@@ -66,14 +63,14 @@ test('U2: pre-append refusal reports the exact submission, without resending', a
   const h = await harness('before');
   try {
     submitTextViaLane(h.state, h.agent, h.logger, ' original ', 'queue', 'text-before');
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 1);
     assert.equal(h.receipts().length, 1);
     assert.equal(h.receipts()[0]?.submissionId, 'text-before');
     assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
     assert.match(String(h.receipts()[0]?.reason), /non-JSON/);
     assert.equal(h.errors.length, 1);
-    assert.deepEqual(h.state.submitLane.snapshot(), []);
+    assert.deepEqual(windowOf(h.state)!.submitLane.snapshot(), []);
   } finally { await h.ctx.fiber.dispose(); }
 });
 
@@ -81,13 +78,13 @@ test('U2: post-append steer failure remains accepted even with an empty Inbox', 
   const h = await harness('after');
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'direction', 'steer', 'text-after');
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0]?.kind, 'steer');
     assert.equal(h.receipts().length, 1);
     assert.equal(h.receipts()[0]?.acceptance, 'accepted');
     assert.match(String(h.receipts()[0]?.reason), /post-append/);
-    assert.ok(h.state.queueProjection.textOf((h.calls[0]?.message as { id: string }).id), 'accepted metadata retained');
+    assert.ok(windowOf(h.state)!.queueProjection.textOf((h.calls[0]?.message as { id: string }).id), 'accepted metadata retained');
   } finally { await h.ctx.fiber.dispose(); }
 });
 
@@ -95,7 +92,7 @@ test('U2: unavailable acceptance seam is explicitly unknown, never guessed succe
   const h = await harness('unknown');
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'draft', 'queue', 'text-unknown');
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 1);
     assert.equal(h.receipts()[0]?.acceptance, 'unknown');
     assert.equal(h.receipts()[0]?.restore, false);
@@ -108,7 +105,7 @@ test('U2: successful FIFO text submissions each receive their own accepted recei
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'first', 'queue', 'text-1');
     submitTextViaLane(h.state, h.agent, h.logger, 'second', 'queue', 'text-2');
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.deepEqual(h.receipts().map((receipt) => [receipt.submissionId, receipt.acceptance]), [
       ['text-1', 'accepted'], ['text-2', 'accepted'],
     ]);
@@ -121,9 +118,9 @@ test('U2: explicit queue cancellation discards the draft copy without restoring 
   const h = await harness('success');
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'cancel me', 'queue', 'text-cancel');
-    const id = h.state.submitLane.snapshot()[0]!.id;
-    assert.equal(h.state.submitLane.cancel(id), true);
-    await h.state.submitLane.whenIdle();
+    const id = windowOf(h.state)!.submitLane.snapshot()[0]!.id;
+    assert.equal(windowOf(h.state)!.submitLane.cancel(id), true);
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 0);
     assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
     assert.equal(h.receipts()[0]?.restore, false);
@@ -135,7 +132,7 @@ test('U2: queued input frozen before delivery gets a source-surface rejection', 
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'held', 'queue', 'text-drop');
     h.state.inputStopped = true;
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 0);
     assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
     assert.equal(h.receipts()[0]?.restore, true);
@@ -147,7 +144,7 @@ test('U2: stale source submissions never project receipts into the next bound ag
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'old', 'queue', 'text-old');
     bindTestWindow(h.state, { handle: { agent: {} } as never });
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 0);
     assert.deepEqual(h.receipts(), []);
   } finally { await h.ctx.fiber.dispose(); }
@@ -171,7 +168,7 @@ test('a local queue edit cannot stand in for a composer operation', async t => {
   const h = await harness('success');
   t.after(() => h.ctx.fiber.dispose());
   submitTextViaLane(h.state, h.agent, h.logger, 'updated queue row', 'queue');
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.calls.length, 1);
   assert.deepEqual(h.receipts(), []);
 });
@@ -180,7 +177,7 @@ test('U2: queue-edit handoff failures without a composer ID remain visible', asy
   const h = await harness('after');
   try {
     submitTextViaLane(h.state, h.agent, h.logger, 'edited queued text', 'queue');
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     const result = h.events.find((event) => event.kind === 'command_result');
     assert.ok(result);
     assert.equal((result.payload as Record<string, unknown>).outcome, 'warning');
@@ -221,6 +218,59 @@ test('one outstanding attempt per ID, a monotonic settled watermark and independ
   assert.equal(ledger.canBegin('a', 4), true);
 });
 
+test('retired native IDs stay retired while pending, ambiguous and cross-pane receipts survive compaction', () => {
+  const ledger = new SubmissionLedger();
+  const id = (i: number) => `text-${process.pid}-${i}`;
+  const finish = ledger.begin(id(1), 1)!;
+  ledger.begin(id(2), 1)!({ acceptance: 'unknown' });
+  ledger.begin(id(3), 1)!({ acceptance: 'accepted' });
+  ledger.requireCheck(id(3));
+  const refused = ledger.begin(id(4), 1)!;
+  assert.ok(ledger.bindSide(id(4), 1, 'original'));
+  refused({ acceptance: 'not-accepted' });
+  for (let i = 5; i <= 2048; i++) ledger.begin(id(i), 1)!({ acceptance: 'accepted' });
+  assert.equal(ledger.lookup(id(5)), undefined);
+  assert.equal(ledger.begin(id(5), 1), undefined);
+  assert.equal(ledger.begin(id(5), 2), undefined);
+  assert.equal(ledger.begin(id(1), 2), undefined);
+  assert.ok(finish());
+  assert.deepEqual(ledger.unresolved(), { pending: [], unknown: [id(2) + '/1', id(3) + '/1'] });
+  assert.equal(ledger.begin(id(2), 2), undefined);
+  assert.equal(ledger.begin(id(3), 2), undefined);
+  assert.ok(ledger.begin(id(4), 2));
+  assert.equal(ledger.bindSide(id(4), 2, 'replacement'), false);
+  const opaque = new SubmissionLedger();
+  for (let i = 0; i < 512; i++) opaque.begin('opaque-' + i, 1)!();
+  assert.equal(opaque.begin('overflow', 1), undefined);
+  assert.equal(opaque.begin('opaque-0', 1), undefined);
+});
+
+test('a hidden window bounds unacknowledged terminal events and publishes each exactly once', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, action } = nativeHarness(h);
+  const submit = (i: number, attempt = 1) => {
+    const submissionId = `cmd-${process.pid}-${i}`;
+    const receipt = claimSubmission(h.state, { ...action, submissionId, attempt });
+    receipt?.({ seq: 0, control: true, kind: 'submission-receipt', payload: { submissionId, accepted: true } });
+    return !!receipt;
+  };
+  entry.rebindActive = true;
+  for (let i = 1; i <= 512; i++) assert.equal(submit(i), true);
+  assert.equal(submit(1, 2), false);
+  assert.equal(submit(513), false);
+  assert.equal(entry.submissions.deferred.size, 512);
+  assert.equal(h.events.length, 0);
+  entry.rebindActive = false;
+  reconcileSubmissions(h.state, entry);
+  reconcileSubmissions(h.state, entry);
+  assert.equal(h.receipts().length, 512);
+  assert.equal(entry.submissions.deferred.size, 0);
+  assert.equal(submit(514), true);
+  assert.equal(submit(1), false);
+  assert.equal(h.receipts().length, 513);
+});
+
 test('native writes require the published view and an attempt, duplicate callbacks never re-enter the host', async t => {
   const h = await harness('success');
   t.after(() => h.ctx.fiber.dispose());
@@ -231,7 +281,7 @@ test('native writes require the published view and an attempt, duplicate callbac
   onAction({ ...action, origin: { ...origin, pane: 'side' } });
   onAction({ ...action, origin: { ...origin, sessionId: 'foreign' } });
   onAction({ ...action, origin: { ...origin, instance: 'expired' } });
-  assert.equal(h.state.submitLane.snapshot().length, 0);
+  assert.equal(windowOf(h.state)!.submitLane.snapshot().length, 0);
   const member = { type: 'member-submit' as const, sessionId: origin.sessionId, generation: origin.generation,
     submissionId: 'member', attempt: 1, childSessionId: 'child', text: 'input', origin: { ...origin, pane: 'member' as const } };
   assert.equal(acceptsNativeAction(h.state, member), true);
@@ -241,18 +291,45 @@ test('native writes require the published view and an attempt, duplicate callbac
   onAction(action);
   onAction(action);
   onAction({ ...action, attempt: 2 });
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.calls.length, 1);
   assert.partialDeepStrictEqual(h.events.find(e => e.kind === 'submission-status')?.payload, {
     submissionId: 'op', instance: origin.instance, attempt: 2, acceptance: 'pending', pendingAttempt: 1,
   });
   onAction(action);
   onAction({ ...action, attempt: 2 });
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.calls.length, 2);
   assert.deepEqual(h.receipts().map(r => [r.instance, r.attempt, r.acceptance]), [
     [origin.instance, 1, 'accepted'], [origin.instance, 2, 'accepted'],
   ]);
+});
+
+test('lost member receipts reconcile against the original child, never a same-ID message on the parent', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, origin, action, onAction } = nativeHarness(h);
+  const member = { ...action, origin: { ...origin, pane: 'member' as const } };
+  const receipt = claimSubmission(h.state, member)!;
+  const native = h.state.native!;
+  const push = native.pushEvents;
+  native.pushEvents = () => { throw new Error('lost before ingress'); };
+  assert.throws(() => receipt({ kind: 'member_receipt', seq: 0xffffffff, payload: {
+    submissionId: action.submissionId, childSessionId: 'member', messageId: 'same', accepted: true,
+  }, control: true }), /lost before ingress/);
+  native.pushEvents = push;
+  Object.assign(h.agent, { inbox: { nextStep: [], nextTurn: [{ id: 'same' }] } });
+  reconcileSubmissions(h.state, entry);
+  onAction({ type: 'submission-check', origin, submissionId: action.submissionId, attempt: 1 });
+  const checks = h.events.filter(event => event.kind === 'submission-status');
+  assert.equal(checks.length, 2);
+  for (const event of checks) {
+    assert.deepEqual(event.payload, {
+      submissionId: action.submissionId, attempt: 1, instance: entry.instance,
+      acceptance: 'accepted', messageId: 'same', recipient: 'member',
+    });
+  }
+  assert.equal(h.calls.length, 0);
 });
 
 test('same session ID, new handle: neither disposal nor a late outcome can reach the replacement', async t => {
@@ -278,7 +355,7 @@ test('same session ID, new handle: neither disposal nor a late outcome can reach
   oldReceipt({ kind: 'submission-receipt', control: true, seq: 0, payload: { submissionId: action.submissionId, acceptance: 'not-accepted' } });
   assert.deepEqual(h.receipts(), []);
   assert.equal(replacement.submissions.canBegin(action.submissionId, 2), false);
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.calls.length, 1);
   assert.deepEqual(h.receipts().map(r => [r.instance, r.attempt, r.acceptance]), [[replacement.instance, 1, 'accepted']]);
 });
@@ -293,7 +370,7 @@ test('a main draft sent to another entry settles on the main composer with the r
   assert.ok(receipt);
   submitTextViaLane(side.state, side.agent, side.logger, action.text, 'queue', action.submissionId,
     { state: main.state, agent: main.agent, current: () => true }, undefined, receipt);
-  await side.state.submitLane.whenIdle();
+  await windowOf(side.state)!.submitLane.whenIdle();
   assert.equal(main.calls.length, 0);
   assert.equal(side.calls.length, 1);
   assert.deepEqual(side.receipts(), []);
@@ -316,10 +393,10 @@ test('host handoff may switch views: settle on the source and deliver once when 
     },
   });
   onAction(action);
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.calls.length, 1);
   assert.deepEqual(h.receipts(), []);
-  assert.equal(entry.submissions.deferred.length, 1);
+  assert.equal(entry.submissions.deferred.size, 1);
   assert.equal(entry.submissions.canBegin(action.submissionId, 1), false);
   h.state.activeSessionId = entry.sessionId;
   flushSubmissionReceipts(h.state, entry);
@@ -344,13 +421,25 @@ for (const status of ['queue-full', 'timeout', 'disconnected']) {
       }
     };
     onAction(action);
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     onAction(action);
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     flushSubmissionReceipts(h.state, entry);
     assert.equal(h.calls.length, 1);
     assert.equal(attempts, 1);
     assert.equal(entry.submissions.canBegin(action.submissionId, 1), false);
+    assert.deepEqual(entry.submissions.unresolved().unknown, ['op/1']);
+    h.state.native!.pushEvents = batch => { h.events.push(...batch); };
+    const resync = { ...action.origin, type: 'resync' as const, fromSeq: 0, origin: action.origin };
+    handleResyncAction(h.state, resync);
+    assert.deepEqual(h.events.map(event => event.kind).slice(-3), ['resync', 'submission_queue', 'submission-status']);
+    assert.partialDeepStrictEqual(h.events.at(-1)?.payload, {
+      acceptance: 'accepted', evidence: 'queued', instance: entry.instance, messageId: (h.calls[0]!.message as { id: string }).id,
+    });
+    assert.deepEqual(entry.submissions.unresolved().unknown, []);
+    handleResyncAction(h.state, resync);
+    assert.equal(h.events.filter(event => event.kind === 'submission-status').length, 1);
+    assert.equal(h.calls.length, 1);
   });
 }
 
@@ -425,11 +514,11 @@ test('a refused attempt joins the current tail with a new message ID', async t =
   t.after(() => h.ctx.fiber.dispose());
   const { onAction, action } = nativeHarness(h);
   onAction(action);
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.receipts()[0]?.acceptance, 'not-accepted');
   onAction({ ...action, text: 'queued later', submissionId: 'another' });
   onAction({ ...action, text: 'edited', attempt: 2, scope: 'queue' });
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   const calls = h.calls.map(c => c.message as { id: string; content: Array<{ text: string }> });
   assert.deepEqual(calls.map(c => c.content[0]?.text), ['prompt', 'queued later', 'edited']);
   assert.notEqual(calls[0]?.id, calls[2]?.id);
@@ -443,7 +532,7 @@ for (const evidence of ['queued', 'withdrawn', 'user'] as const) {
     const { onAction, action, entry } = nativeHarness(h);
     const check = { ...action, type: 'submission-check' as const };
     onAction(action);
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     const message = h.calls[0]!.message as { id: string };
     assert.equal(h.receipts()[0]?.messageId, message.id);
     assert.equal(h.receipts()[0]?.acceptance, 'unknown');
@@ -465,7 +554,7 @@ for (const evidence of ['queued', 'withdrawn', 'user'] as const) {
     }
     onAction(check);
     assert.partialDeepStrictEqual(latest(), { acceptance: 'accepted', evidence, messageId: message.id, attempt: 1 });
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.calls.length, 1);
   });
 }
@@ -480,16 +569,16 @@ test('cancel preparation names the source entry and attempt, never the surroundi
   onAction({ ...action, submissionId: 'C', text: 'last' });
   onAction({ ...cancel, origin: { ...origin, instance: 'other' } });
   onAction({ ...cancel, attempt: 2 });
-  assert.equal(h.state.submitLane.snapshot().length, 3);
+  assert.equal(windowOf(h.state)!.submitLane.snapshot().length, 3);
   onAction(cancel);
-  assert.equal(h.state.submitLane.snapshot().length, 2);
-  await h.state.submitLane.whenIdle();
+  assert.equal(windowOf(h.state)!.submitLane.snapshot().length, 2);
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.deepEqual(h.receipts().map(r => [r.submissionId, r.acceptance]), [
     ['A', 'accepted'], ['op', 'not-accepted'], ['C', 'accepted'],
   ]);
   onAction({ ...action, attempt: 2 });
   onAction(cancel);
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(h.receipts().at(-1)?.acceptance, 'accepted');
   assert.equal(h.calls.length, 3);
 });
@@ -499,7 +588,7 @@ test('cross-window unknown looks only in the original child instance and settles
   const side = await harness('unknown');
   t.after(() => main.ctx.fiber.dispose());
   t.after(() => side.ctx.fiber.dispose());
-  const { entry, action, onAction } = nativeHarness(main);
+  const { entry, action } = nativeHarness(main);
   const receipt = claimSubmission(main.state, action)!;
   const child = windowOf(side.state)!;
   const id = action.submissionId;
@@ -515,7 +604,7 @@ test('cross-window unknown looks only in the original child instance and settles
   } } as RuntimeState['sideChats'];
   submitTextViaLane(side.state, side.agent, side.logger, action.text, 'queue', id,
     { state: main.state, agent: main.agent, current: () => true }, undefined, receipt);
-  await side.state.submitLane.whenIdle();
+  await windowOf(side.state)!.submitLane.whenIdle();
   const original = side.calls[0]!.message as { id: string };
   assert.partialDeepStrictEqual(main.receipts()[0], {
     instance: entry.instance, attempt: 1, recipient: child.sessionId,
@@ -524,17 +613,64 @@ test('cross-window unknown looks only in the original child instance and settles
   // Even an exact message ID in the wrong entry is not delivery evidence.
   main.agent.session.append('user/message', original as never, { surfaceOp: 'append' });
   side.agent.session.append('user/message', original as never, { surfaceOp: 'append' });
-  const check = { ...action, type: 'submission-check' as const };
-  onAction(check);
+  reconcileSubmissions(main.state, entry);
   assert.partialDeepStrictEqual(main.events.at(-1)?.payload, { acceptance: 'unknown', recipient: child.sessionId });
+  assert.deepEqual(entry.submissions.unresolved().unknown, [id + '/1']);
   visible = child;
-  onAction(check);
+  reconcileSubmissions(main.state, entry);
+  assert.deepEqual(entry.submissions.unresolved().unknown, []);
   assert.partialDeepStrictEqual(main.events.at(-1)?.payload, {
     instance: entry.instance, acceptance: 'accepted', evidence: 'user', recipient: child.sessionId, messageId: original.id,
   });
   assert.equal(main.calls.length, 0);
   assert.equal(side.calls.length, 1);
   assert.deepEqual(side.receipts(), []);
+});
+
+test('a missing cursor cannot turn a status check into a fresh or duplicate write', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, action, onAction } = nativeHarness(h);
+  onAction({ ...action, type: 'submission-check' });
+  assert.partialDeepStrictEqual(h.events.at(-1)?.payload, { acceptance: 'unknown', submissionId: 'op' });
+  onAction(action);
+  onAction({ ...action, attempt: 2 });
+  await windowOf(h.state)!.submitLane.whenIdle();
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(entry.submissions.unresolved().unknown, ['op/1']);
+});
+
+test('a missed progress update cannot interrupt the operation or lose its final outcome', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, action } = nativeHarness(h);
+  const emit = claimSubmission(h.state, action)!;
+  const actual = h.state.native!.pushEvents;
+  h.state.native!.pushEvents = () => { throw new Error('disconnected'); };
+  const shell = { kind: 'dsh-build/shell', seq: 0, payload: { submissionId: 'op' }, control: true };
+  emit(shell, 'progress');
+  h.state.native!.pushEvents = actual;
+  emit(shell);
+  reconcileSubmissions(h.state, entry);
+  assert.equal(h.events.filter(e => e.kind === 'dsh-build/shell').length, 1);
+  assert.deepEqual(entry.submissions.unresolved(), { pending: [], unknown: [] });
+});
+
+test('no correlation after reconnect leaves the write unknown even if an unrelated record appeared', async t => {
+  const h = await harness('success');
+  t.after(() => h.ctx.fiber.dispose());
+  const { entry, action, onAction } = nativeHarness(h);
+  entry.submissions.begin(action.submissionId, 1)!({ acceptance: 'unknown' });
+  const unlinked = { id: 'unlinked', content: 'prompt' };
+  entry.session.append('user/message', unlinked as never, { surfaceOp: 'append' });
+  for (let turn = 0; turn < 2; turn++) {
+    reconcileSubmissions(h.state, entry);
+    assert.partialDeepStrictEqual(h.events.at(-1)?.payload, { acceptance: 'unknown', submissionId: action.submissionId });
+    onAction({ ...action, attempt: 2 });
+  }
+  await windowOf(h.state)!.submitLane.whenIdle();
+  assert.deepEqual(entry.submissions.unresolved().unknown, ['op/1']);
+  assert.equal(h.calls.length, 0);
 });
 
 test('a claim can return before the step, and only the matching user record links a turn end', () => {

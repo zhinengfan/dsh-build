@@ -186,6 +186,19 @@ test('host capacity and structured result refusals return the exact member draft
   bridge.dispose();
 });
 
+test('a lost member response after invoking the host is unknown and never retried', async () => {
+  const { bridge, requests, events, setAdmission } = fixture();
+  await bridge.start();
+  await bridge.openTranscript('one');
+  setAdmission(async () => { throw new Error('response lost'); });
+  await bridge.memberAction(msg('one', 'ambiguous'));
+  assert.deepEqual(events.filter(event => event.kind === 'member_receipt').at(-1)?.payload, {
+    ...window, childSessionId: 'one', submissionId: 'ambiguous', acceptance: 'unknown', reason: 'response lost',
+  });
+  assert.equal(requests.length, 1);
+  bridge.dispose();
+});
+
 test('Team retry flushes the actual appended mode and historical tasks remain available', async () => {
   const { bridge, events, setFlush } = fixture();
   await bridge.start();

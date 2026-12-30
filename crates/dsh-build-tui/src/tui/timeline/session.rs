@@ -276,6 +276,7 @@ impl TimelineModel {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 self.reset_session_projection();
+                self.resume_writing();
                 self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 self.generation = ev.payload.get("generation").and_then(|v| v.as_u64());
                 if leaving_review

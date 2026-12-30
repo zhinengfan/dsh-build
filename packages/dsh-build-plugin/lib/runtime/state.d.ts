@@ -63,6 +63,9 @@ export interface OpenCommittedReceipt {
  */
 export interface LiveSessionEntry extends EntryAddress {
     readonly submissions: import('./submission-receipt.js').SubmissionLedger;
+    /** FIFO, claim receipts and edits follow this handle, including while hidden. */
+    readonly submitLane: SubmitLane;
+    readonly queueProjection: SubmissionQueueProjection;
     session: Session;
     handle: AgentHandle;
     /**
@@ -174,9 +177,15 @@ export interface RuntimeState {
      * exit with a different code while the first flush is still in flight.
      */
     teardownRun?: Promise<TeardownResult> | null;
+    releases?: Map<AgentHandle, Promise<void>>;
+    /** The old terminal can still copy its drafts and select a new owner. */
+    releasedWindow?: BoundWindow & {
+        deleted: boolean;
+    };
     quitConfirmation?: {
         key: string;
         expires: number;
+        window: RuntimeState['deliveredWindow'];
     };
     exitRequested?: boolean;
     /** The one async bootstrap; teardown waits for it before coverage. */
@@ -304,7 +313,7 @@ export interface RuntimeState {
      * 活会话表 —— 切走不再拆源，每个保活会话的句柄+绑定+桥表
      * 整组活在这里（单活动_观察_，多活动_句柄_；条目结构见
      * {@link LiveSessionEntry}）。可选字段：`index.ts` 组合根与既有测试夹具未
-     * 列时按惰性初始化处理（`liveTableOf`，同 `projectionFor` 的 house 先例）。
+     * 列时按惰性初始化处理（`liveTableOf`）。
      * 无淘汰（N 合同原文「活到显式停止/归档或进程退出」；内存驻留单调增长是
      * 已登记的关注项，N Risks 1）。
      */
@@ -338,14 +347,6 @@ export interface RuntimeState {
      * this field keeps every lock request-ID closed exactly once.
      */
     inputLockRequestId: string | null;
-    /**
-     * Serialized user-message submit lane — image
-     * admission latency must never let a later submit overtake an earlier one
-     * (DSH queues followups in call order).
-     */
-    submitLane: SubmitLane;
-    /** presentation metadata + Inbox/local-staging merge (never durable authority). */
-    queueProjection: SubmissionQueueProjection;
     accountBalance?: import('./account-balance.js').AccountBalance;
     readonly session: Session | null;
     readonly handle: AgentHandle | null;
@@ -363,8 +364,7 @@ export interface RuntimeState {
     readonly batcher: EventBatcher | null;
     readonly lastSeq: number;
 }
-/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建；同
- * `projectionFor` 的 house 先例 —— 生产路径全部经 bind/teardown 走这里）。 */
+/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建）。 */
 export declare function liveTableOf(state: RuntimeState): Map<string, LiveSessionEntry>;
 /**
  * 当前窗口的活会话表条目（**同步** active-window 查找）。`activeSessionId`
@@ -416,8 +416,7 @@ export interface SessionPendingConfirmations {
  * 按会话待确认表 —— 每个活会话的未决审批 key 与未决提问
  * requestId 的**计算视图**，读源是各条目桥自己的 pending 账（waterfall
  * promise 的归属登记；不落第二份状态、无锁步维护）。N 合同 3/4 的「零永久
- * 搁置可枚举」核查面 + 切片内状态行提示段（`waiting` 半字段）的唯一
- * 数据源： 按「该会话是否有挂起审批/提问」消费本视图，不得另建账本。
+ * 搁置可枚举」核查面。状态行和会话列表从这里读取未决审批与提问。
  * 进程重启 = 全新内存态（桥与表都为空；N 合同 4 尾半：提问随请求消失、
  * 不做持久化恢复）。 */
 export declare function pendingConfirmationsOf(state: RuntimeState): SessionPendingConfirmations[];

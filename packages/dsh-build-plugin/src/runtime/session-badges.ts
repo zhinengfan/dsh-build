@@ -1,7 +1,9 @@
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { SurfaceDeliveryReceipt, PickerSession } from '../types.js';
-import { currentLiveEntryOf, pendingConfirmationsOf, type RuntimeState } from './state.js';
+import { currentLiveEntryOf, liveTableOf, pendingConfirmationsOf, type RuntimeState } from './state.js';
+import { currentCommand } from './command-attachments.js';
+import { isSettledShellCarrierMessage } from '../shell.js';
 
 /** A missing archive set leaves rows visible and prevents automatic claim. */
 export function archivedSessionIdsOf(ctx: Context): ReadonlySet<string> | undefined {
@@ -168,7 +170,7 @@ export function applySessionListBadges(
 }
 
 /**
- * 运行徽标数据源（`▶` 改定）：宿主第一方
+ * 运行徽标 `◆` 的数据源是宿主第一方
  * `workspace/session-activity` 瀑布 —— providers 各自前插、消费方一次询问取
  * 合并结果；`turn`/`job`/`subagent`/`schedule` 是四个 kind（不是四个事件名）。
  * 合并结果对某会话**非空** = 该会话在跑。按需查询、无推送，故在
@@ -204,14 +206,31 @@ export async function sessionRunningSessionIds(
   return running;
 }
 
-/**
- * （waiting 半）：按会话待确认表的 waiting 集 —— 数据源唯一
- * （state.ts `pendingConfirmationsOf`：挂起审批/提问非空的活会话），不得
- * 另建账本（N 单一合同约束）。 的桥账本就是权威，这里只做集合投影。
- */
+/** Derive the same pending marker for both pickers and status. Side
+ * conversations are reached from their parent, so mark that row. */
 export function sessionWaitingSessionIds(state: RuntimeState): ReadonlySet<string> {
   const waiting = new Set<string>();
-  for (const pending of pendingConfirmationsOf(state)) waiting.add(pending.sessionId);
+  const collect = (pane: RuntimeState, parent?: string) => {
+    for (const pending of pendingConfirmationsOf(pane)) waiting.add(parent ?? pending.sessionId);
+    for (const entry of liveTableOf(pane).values()) {
+      const id = parent ?? entry.sessionId;
+      if (waiting.has(id)) continue;
+      try {
+        const agent = entry.handle.agent;
+        const unsettled = entry.submissions.unresolved(currentCommand(entry.session)?.submissionId);
+        if (unsettled.pending.length || unsettled.unknown.length
+          || entry.queueProjection.pendingCount(agent, entry.submitLane)
+          || agent.inbox?.nextStep.some(isSettledShellCarrierMessage)
+          || agent.inbox?.nextTurn.some(isSettledShellCarrierMessage)) waiting.add(id);
+      } catch {
+        waiting.add(id);
+      }
+    }
+  };
+  collect(state);
+  for (const { parent, pane } of state.sideChats?.owned?.() ?? []) {
+    if (pane) collect(pane, parent.id);
+  }
   return waiting;
 }
 
@@ -221,7 +240,7 @@ export function sessionWaitingSessionIds(state: RuntimeState): ReadonlySet<strin
  * - `runningIds`：宿主第一方 `workspace/session-activity` 瀑布逐行查询的
  *   合并结果非空集（只消费该瀑布，**不自拼**
  *   `Agent.status`/jobs 枚举；取数走 `sessionRunningSessionIds`）；
- * `waitingIds`： 按会话待确认表（挂起审批/提问非空）。
+ * `waitingIds`：会话或侧聊有待处理的请求、交付或待领取的 Shell 结果。
  *
  * 输出每会话 `{running, waiting}`。消费者① resume picker 载荷行（会话列表
  * 设计的同一字段，`running`/`waiting` 键）；消费者② 状态行提示段

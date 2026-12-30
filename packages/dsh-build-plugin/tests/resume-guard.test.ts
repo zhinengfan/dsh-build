@@ -1,29 +1,11 @@
 import { ConfigStore } from '../src/config/scopes.js';
-/**
- *
- * Covered here:
- * - `evaluateResumeGuard` arm matrix (idle incl. background jobs / empty
- *   queue / no pending approval/question / no transition) and hint priority;
- * `/resume` registers into the SAME ctx.commands registry; a
- *   failed guard surfaces the neutral hint text and pushes NO picker event;
- *   a passed guard pushes the `resume_picker` data plane;
- * - `resume-apply` re-runs the guard and refuses without a switch;
- * the resume-existing in-process switch order (flush → release
- *   source handle → resume target strict → enterChat replay with a
- *   `sessionSwitch` session_reset) — the TUI/terminal are never disposed;
- * - target admission (self / live collision / missing from persistence);
- * - post-dispose failure rolls back to the SOURCE session (strict resume +
- *   full rebind) with the rollback feedback.
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import {
-  durableTurnBlocksSwitch,
-  evaluateResumeGuard,
-  hasOpenDurableTurn,
+  decideLeave, type LeaveLoss,
   openDurableTurnStartSeq,
 } from '../src/runtime/resume-guard.js';
 import { CommandBridge } from '../src/commands.js';
@@ -36,8 +18,6 @@ import { liveTableOf } from '../src/runtime/state.js';
 import { composeRuntimeCallbacks, handleAction, switchIntoSession } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, TuiAction } from '../src/types.js';
 import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -46,81 +26,42 @@ import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './h
 setUiLocale('zh');
 
 
-const clear = {
-  agentRunning: false,
-  durableTurnOpen: false,
-  runningBackgroundJobs: 0,
-  queueSize: 0,
-  pendingApprovals: 0,
-  pendingQuestions: 0,
-  transitionInProgress: false,
-};
+const retained: LeaveLoss[] = [
+  { id: 'a', kind: 'turn' }, { id: 'b', kind: 'job' }, { id: 'c', kind: 'request' },
+  { id: 'd', kind: 'draft' }, { id: 'e', kind: 'shell' }, { id: 'f', kind: 'pending' },
+  { id: 'g', kind: 'queue' }, { id: 'h', kind: 'unknown' }, { id: 'i', kind: 'shell_result' },
+  { id: 'j', kind: 'claimed' }, { id: 'k', kind: 'terminal' },
+];
 
-test('evaluateResumeGuard（S5b）：忙态四臂置位 → 放行 null；保留两臂拒绝有因', () => {
-  assert.equal(evaluateResumeGuard(clear), null);
-  // 忙态臂退役 —— 回合在跑（live）/ durable 回合边界 / 后台 job /
-  // 待审批 / 待提问置位一律放行（切换只换观察目标，不取消源回合）。
-  assert.equal(evaluateResumeGuard({ ...clear, agentRunning: true }), null);
-  assert.equal(evaluateResumeGuard({ ...clear, durableTurnOpen: true }), null);
-  assert.equal(evaluateResumeGuard({ ...clear, runningBackgroundJobs: 2 }), null);
-  assert.equal(evaluateResumeGuard({ ...clear, pendingApprovals: 1 }), null);
-  assert.equal(evaluateResumeGuard({ ...clear, pendingQuestions: 1 }), null);
-  assert.equal(
-    evaluateResumeGuard({ ...clear, agentRunning: true, durableTurnOpen: true, runningBackgroundJobs: 3, pendingApprovals: 2, pendingQuestions: 1 }),
-    null,
-    '忙态全置位 → 仍放行',
-  );
-  // 切片反面：保留两臂（重入 / 队列）拒绝且提示原因。
-  assert.match(evaluateResumeGuard({ ...clear, transitionInProgress: true })!, /会话切换进行中/);
-  assert.match(evaluateResumeGuard({ ...clear, queueSize: 3 })!, /提交队列还有 3 条/);
-  assert.match(evaluateResumeGuard({ ...clear, queueSize: 1 })!, /\/queue/);
+function switchHint(transitionInProgress = false) {
+  const decision = decideLeave('switch', {
+    transitionInProgress, losses: [...retained, { id: 'root', kind: 'form' }],
+  });
+  assert.equal(decision.kind, 'block');
+  return decision.hint;
+}
+
+test('切换保留原实例和队列，拒绝重入、无法确认或会丢失的编辑', () => {
+  assert.equal(decideLeave('switch', {}).kind, 'keep');
+  for (const loss of retained) assert.equal(decideLeave('switch', { losses: [loss] }).kind, 'keep');
+  assert.equal(decideLeave('switch', { losses: retained }).kind, 'keep');
+  assert.match(switchHint(true), /会话切换进行中/);
+  assert.match(switchHint(), /root · 未提交的回答或编辑/);
+  assert.equal(decideLeave('switch', { losses: [{ id: 'root', kind: 'unreadable' }] }).kind, 'block');
 });
 
-test('resume guard queue receipt uses one entry for a single queued item', () => {
+test('the guard identifies the affected editor in the selected locale', () => {
   setUiLocale('en');
   try {
-    const one = evaluateResumeGuard({ ...clear, queueSize: 1 })!;
-    assert.equal(one, 'The submission queue has 1 entry; withdraw it with /queue or wait for delivery');
-    assert.ok(!one.includes('1 entries'));
-    assert.equal(
-      evaluateResumeGuard({ ...clear, queueSize: 2 }),
-      'The submission queue has 2 entries; withdraw them with /queue or wait for delivery',
-    );
+    assert.match(switchHint(), /root · unfinished answer or edit/);
   } finally {
     setUiLocale('zh');
   }
-  assert.match(evaluateResumeGuard({ ...clear, queueSize: 1 })!, /提交队列还有 1 条/);
+  assert.match(switchHint(), /root · 未提交的回答或编辑/);
 });
 
-test('evaluateResumeGuard（S5b）：提示优先级 transition > queue；忙态置位不参与优先级也不产生文案', () => {
-  const all = { ...clear, transitionInProgress: true, agentRunning: true, durableTurnOpen: true, runningBackgroundJobs: 1, queueSize: 1, pendingApprovals: 1, pendingQuestions: 1 };
-  assert.match(evaluateResumeGuard(all)!, /会话切换进行中/);
-  const noTransition = { ...all, transitionInProgress: false };
-  assert.match(evaluateResumeGuard(noTransition)!, /提交队列/);
-  assert.equal(
-    evaluateResumeGuard({ ...noTransition, queueSize: 0 }),
-    null,
-    '保留臂全清 + 忙态全置位 → 放行（退役臂的提示语不得复活）',
-  );
-});
-
-test('i18n 退役（S5b）：被删臂四键零消费点 —— t() 缺键回退键名本身，旧文案不得从任何臂复活', () => {
-  // 退役双形断言：裸键名显形（键已删）+ 旧文案绝迹（任何残留消费点都会
-  // 以这两种形态之一被抓）。
-  const retiredInputs = [
-    { ...clear, agentRunning: true },
-    { ...clear, durableTurnOpen: true },
-    { ...clear, runningBackgroundJobs: 9 },
-    { ...clear, pendingApprovals: 4 },
-    { ...clear, pendingQuestions: 4 },
-  ];
-  for (const input of retiredInputs) {
-    assert.equal(evaluateResumeGuard(input), null, '退役臂不产出任何提示');
-  }
-  const hinted = [
-    evaluateResumeGuard({ ...clear, transitionInProgress: true })!,
-    evaluateResumeGuard({ ...clear, queueSize: 1 })!,
-  ].join('\n');
+test('退出提示不会出现在保留后台任务的切换路径', () => {
+  const hinted = [switchHint(true), switchHint()].join('\n');
   for (const bare of ['resume.guard.running', 'resume.guard.jobs', 'resume.guard.approval', 'resume.guard.question']) {
     assert.ok(!hinted.includes(bare), `退役键 ${bare} 不得以裸键名显形`);
   }
@@ -129,6 +70,10 @@ test('i18n 退役（S5b）：被删臂四键零消费点 —— t() 缺键回退
   }
 });
 
+
+function hasOpenDurableTurn(events: Parameters<typeof openDurableTurnStartSeq>[0], watermark?: number) {
+  return openDurableTurnStartSeq(events, watermark) !== null;
+}
 
 test('hasOpenDurableTurn：反向折叠 —— 最后一条边界事件裁决开放与否', () => {
   // 空日志 / 纯噪音：无边界 → 不开放。
@@ -183,7 +128,7 @@ test('N-V0 冷恢复矩阵：崩溃 tail（宿主修复前）→ 阻塞；宿主
     // turn/end 缺席 —— kill -9 的 log 形态。
   ];
   assert.equal(hasOpenDurableTurn(crashTail), true, 'crash tail is open');
-  assert.equal(durableTurnBlocksSwitch(crashTail, 0), true, 'watermark 0（宿主修复缺位的 boot）→ 阻塞');
+  assert.equal(hasOpenDurableTurn(crashTail, 0), true, 'watermark 0（宿主修复缺位的 boot）→ 阻塞');
   // 崩溃会话由宿主 agent-loop resumeWith → interruptedTurnClosers 修复：
   // 合成 step/end + turn/end{kind:'interrupted'} 以延续 seq 追加。
   const repaired = [
@@ -191,7 +136,7 @@ test('N-V0 冷恢复矩阵：崩溃 tail（宿主修复前）→ 阻塞；宿主
     { type: 'turn/end', seq: 5 },
   ];
   assert.equal(hasOpenDurableTurn(repaired), false, 'host repair closes the tail');
-  assert.equal(durableTurnBlocksSwitch(repaired, 6), false, 'repaired log never blocks');
+  assert.equal(hasOpenDurableTurn(repaired, 6), false, 'repaired log never blocks');
 });
 
 test('N-V0 冷恢复闭合规则：开放 tail seq < 加载水位 → 豁免；≥ 水位（本进程开启/live 关闭窗口）→ 阻塞', () => {
@@ -202,17 +147,17 @@ test('N-V0 冷恢复闭合规则：开放 tail seq < 加载水位 → 豁免；�
     { type: 'turn/start', seq: 1 },
     { type: 'step/end', seq: 4 },
   ];
-  assert.equal(durableTurnBlocksSwitch(coldArtifact, 6), false, 'cold artifact below the load watermark is exempt');
+  assert.equal(hasOpenDurableTurn(coldArtifact, 6), false, 'cold artifact below the load watermark is exempt');
   // 本进程开启的回合（seq ≥ 水位）照旧阻塞 —— 含 V- 的 live 关闭窗口。
   const liveTurn = [
     { type: 'user/message', seq: 0 },
     { type: 'turn/start', seq: 6 },
     { type: 'step/end', seq: 8 },
   ];
-  assert.equal(durableTurnBlocksSwitch(liveTurn, 6), true, 'in-process turn at/above the watermark blocks');
+  assert.equal(hasOpenDurableTurn(liveTurn, 6), true, 'in-process turn at/above the watermark blocks');
   // 水位缺失（undefined → 按 0 折）与 seq 缺失（Infinity）都 fail-closed。
-  assert.equal(durableTurnBlocksSwitch([{ type: 'turn/start' }], undefined as unknown as number), true);
-  assert.equal(durableTurnBlocksSwitch(coldArtifact, Number.NaN), true);
+  assert.equal(hasOpenDurableTurn([{ type: 'turn/start' }], undefined as unknown as number), true);
+  assert.equal(hasOpenDurableTurn(coldArtifact, Number.NaN), true);
 });
 
 
@@ -325,8 +270,6 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
@@ -359,8 +302,8 @@ function fakeRuntime(): CommandRuntimeLike & { registry: Map<string, { name: str
 
 test('/resume 注册进同一 registry；守卫不过 → 只给中性提示不推 picker', async () => {
   const pushed: PresentationEvent[] = [];
-  const queueHint = evaluateResumeGuard({ ...clear, queueSize: 1 })!;
-  let hint: string | null = queueHint;
+  const formHint = switchHint();
+  let hint: string | null = formHint;
   const bridge = new CommandBridge(
     (e) => pushed.push(e),
     () => {},
@@ -388,7 +331,7 @@ test('/resume 注册进同一 registry；守卫不过 → 只给中性提示不�
   assert.ok(runtime.list(agentForBridge).some((c) => c.name === 'resume'), 'same registry (DEC-10)');
 
   const refused = await bridge.execute({ commands: runtime }, agentForBridge, '/resume');
-  assert.deepEqual(refused, { kind: 'executed', text: queueHint, outcome: 'error' });
+  assert.deepEqual(refused, { kind: 'executed', text: formHint, outcome: 'error' });
   assert.equal(pushed.filter((e) => e.kind === 'resume_picker').length, 0, 'refused guard pushes no picker');
 
   hint = null;
@@ -407,8 +350,8 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
   // 用户反馈：`/sessions` 才是直觉词。别名不复制第二套行为 ——
   // 两个 token 各自注册、共享同一个 handler（守卫 + 打开 + 反馈文案一份）。
   const pushed: PresentationEvent[] = [];
-  const queueHint = evaluateResumeGuard({ ...clear, queueSize: 1 })!;
-  let hint: string | null = queueHint;
+  const formHint = switchHint();
+  let hint: string | null = formHint;
   let superseded = false;
   const bridge = new CommandBridge(
     (e) => pushed.push(e),
@@ -442,7 +385,7 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
   // 守卫拒绝：两条命令给同一句中性提示，都不推 picker。
   for (const token of ['/resume', '/sessions']) {
     const refused = await bridge.execute({ commands: runtime }, agentForBridge, token);
-    assert.deepEqual(refused, { kind: 'executed', text: queueHint, outcome: 'error' }, `${token} 同一守卫`);
+    assert.deepEqual(refused, { kind: 'executed', text: formHint, outcome: 'error' }, `${token} 同一守卫`);
   }
   assert.equal(
     pushed.filter((e) => e.kind === 'resume_picker').length,
@@ -466,34 +409,25 @@ test('/sessions 是 /resume 的别名：同一注册入口、同一守卫、同�
 });
 
 
-test('resume-apply：保留臂（提交队列）拒绝 → 只推 command_result 提示，绝不重启；忙态（回合在跑）放行', () => {
-  const harness = makeHarness({ agentStatus: 'idle' });
-  Object.assign(harness.state.handle!.agent, { inbox: { nextStep: [], nextTurn: [{ id: 'held' }] } });
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-apply',
-    sessionId: 'session-target',
-  } as TuiAction);
-  const hints = harness.pushed.filter((e) => e.kind === 'command_result');
-  assert.equal(hints.length, 1, 'one neutral required-action hint');
-  assert.match((hints[0]!.payload as { text: string }).text, /提交队列/);
-  assert.equal(harness.state.disposed, false, 'no teardown ran');
-  assert.equal(harness.state.restartBusy, false);
-
-  const steer = makeHarness({ agentStatus: 'running' });
-  const active = steer.state.activeSessionId;
-  Object.assign(steer.state.handle!.agent, { inbox: { nextStep: [{ id: 'steer' }], nextTurn: [] } });
-  handleAction(steer.ctx, steer.config, steer.state, steer.logger, {
-    type: 'resume-apply', sessionId: 'session-target',
-  });
-  assert.equal(steer.state.activeSessionId, active);
-  assert.equal(steer.state.restartBusy, false);
-  assert.deepEqual(steer.pushed.map(e => e.kind), ['command_result']);
-  assert.match((steer.pushed[0]!.payload as { text: string }).text, /提交队列/);
-
-  // 忙态臂退役 —— 回合在跑不再拒绝（放行后走切换路径；此处只钉守卫
-  // 输入面：agent running → resumeGuardHint 为 null）。
-  const busy = makeHarness({ agentStatus: 'running' });
-  assert.equal(resumeGuardHint(busy.ctx, busy.state), null, '回合在跑 → 守卫放行');
+test('resume-apply keeps admitted prompts and steers, but protects a volatile edit before taking the input lock', async () => {
+  for (const target of ['nextTurn', 'nextStep']) {
+    const h = makeHarness({ agentStatus: target === 'nextTurn' ? 'idle' : 'running' });
+    const owner = windowOf(h.state)!;
+    const inbox = { nextTurn: [], nextStep: [], [target]: [{ id: 'held' }] };
+    Object.assign(owner.handle.agent, { inbox });
+    assert.equal(resumeGuardHint(h.ctx, h.state), null);
+    handleAction(h.ctx, h.config, h.state, h.logger, {
+      type: 'resume-apply', sessionId: 'session-target',
+      values: { formSessions: [owner.sessionId] },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(windowOf(h.state), owner);
+    assert.equal(h.state.disposed, false);
+    assert.equal(h.state.restartBusy, false);
+    assert.deepEqual(h.pushed.map(e => e.kind), ['command_result', 'resume_complete']);
+    assert.match((h.pushed[0]!.payload as { text: string }).text, /未提交的回答或编辑/);
+    assert.deepEqual(inbox[target], [{ id: 'held' }]);
+  }
 });
 
 test('N-V0：status=idle 但 durable 回合未关账（turn/start 无 turn/end）→ S5b 臂退役，切换放行、源回合零 cancel', async () => {
@@ -771,9 +705,9 @@ test('resume admission freezes immediately and rechecks work that started during
   assert.equal(h.state.restartBusy, false);
 });
 
-test('resume rejection acknowledges the input latch without replacing the source', async () => {
+test('an unreadable Inbox acknowledges the input latch without replacing the source', async () => {
   const h = makeHarness({ agentStatus: 'running' });
-  Object.assign(h.state.handle!.agent, { inbox: { nextStep: [], nextTurn: [{ id: 'held' }] } });
+  Object.defineProperty(h.state.handle!.agent, 'inbox', { get() { throw new Error('unavailable'); } });
   handleAction(h.ctx,h.config,h.state,h.logger,{type:'resume-apply',sessionId:'target'});
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.ok(h.pushed.some(e => e.kind === 'resume_complete'));
@@ -783,9 +717,7 @@ test('resume rejection acknowledges the input latch without replacing the source
 test('English resume guard and queue feedback use the chosen locale', async () => {
   setUiLocale('en');
   try {
-    assert.match(evaluateResumeGuard({agentRunning:true,durableTurnOpen:true,
-      runningBackgroundJobs:2,queueSize:0,pendingApprovals:1,pendingQuestions:1,
-      transitionInProgress:false}) ?? '', /^$/, 'busy inputs alone yield null in en too');
+    assert.equal(decideLeave('switch', { losses: retained }).kind, 'keep');
     const h=makeHarness();
     handleAction(h.ctx,h.config,h.state,h.logger,{type:'queue-edit',submissionId:'gone',snapshotId:1});
     const text=h.pushed.filter(e => e.kind==='command_result')
@@ -975,7 +907,8 @@ test('E1 composed callbacks route native input and model/effort commands across 
     assert.equal(starts, 1);
     assert.equal(onAction, callbacks.onAction, 'native input receives the composed callback');
     onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow!, origin: { ...h.state.deliveredWindow!, pane: 'main' } });
-    assert.equal(h.pushed.at(-1)?.kind, 'resync', 'native callback reaches the existing dispatcher');
+    assert.equal(h.pushed.filter(event => event.kind === 'resync').at(-1)?.sessionId, h.state.deliveredWindow!.sessionId,
+      'native callback reaches the existing dispatcher, then refreshes the queue');
     for (const line of ['/model example high', '/effort low']) {
       const result = await h.state.commandBridge!.execute({ commands }, h.state.handle!.agent, line);
       assert.equal(result.kind, 'executed');
@@ -988,7 +921,7 @@ test('E1 composed callbacks route native input and model/effort commands across 
     await enterChat(ctx, h.config, h.state, h.logger, { agent: target, dispose: async () => {} } as unknown as AgentHandle, true);
     assert.equal(starts, 1, 'rebind keeps the native TUI and process callback');
     onAction!({ type: 'resync', fromSeq: 0, ...h.state.deliveredWindow!, origin: { ...h.state.deliveredWindow!, pane: 'main' } });
-    assert.equal(h.pushed.at(-1)?.sessionId, 'new-session', 'the retained callback reads the delivered session');
+    assert.equal(h.pushed.filter(event => event.kind === 'resync').at(-1)?.sessionId, 'new-session', 'the retained callback reads the delivered session');
     await h.state.commandBridge!.execute({ commands }, h.state.handle!.agent, '/model second');
     assert.deepEqual(routed.at(-1), ['model', 'second', undefined]);
   } finally {

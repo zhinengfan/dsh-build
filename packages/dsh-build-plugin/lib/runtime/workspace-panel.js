@@ -143,7 +143,7 @@ export async function runWorkspaceAction(ctx, config, state, logger, action) {
                 current: () => panels.get(state) === panel && panel.revision === revision
                     && state.deliveredWindow === window && !!source && state.liveSessions?.get(source.sessionId) === source,
             });
-            const receipt = await switchIntoSession(ctx, config, state, logger, undefined, () => creator.createIn(rowId));
+            const receipt = await switchIntoSession(ctx, config, state, logger, undefined, () => creator.createIn(rowId), action.values);
             if (!receipt)
                 reply('createFailed');
             return;

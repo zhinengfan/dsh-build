@@ -442,6 +442,8 @@ export function sessionResetEvent(sessionId, generation, options) {
         payload.generation = generation;
     if (options?.instance !== undefined)
         payload.instance = options.instance;
+    if (options?.liveInstances)
+        payload.liveInstances = options.liveInstances;
     if (options?.sessionSwitch === true)
         payload.sessionSwitch = true;
     if (options?.awaitResumeCommit === true)

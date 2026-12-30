@@ -30,7 +30,7 @@ export function applyModelSelection(ctx, state, logger, provider, model, reasoni
     const previous = agentModel.current();
     const ownsAction = () => deliveryAllowed(state, token) && modelSelectionIntentHeld(expectedEntry, intent);
     const stillCurrent = () => ownsAction() && sameModelSelection(previous, agentModel.current());
-    state.submitLane.enqueue(stillCurrent, async () => {
+    expectedEntry.submitLane.enqueue(stillCurrent, async () => {
         if (revision !== state.modelCatalogRevision) {
             pushCommandResult(state, t('model.expired'), 'warning', true);
             return;

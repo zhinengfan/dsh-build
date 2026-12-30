@@ -52,7 +52,7 @@ export function applyModelSelection(
   const ownsAction = (): boolean =>
     deliveryAllowed(state, token) && modelSelectionIntentHeld(expectedEntry, intent);
   const stillCurrent = (): boolean => ownsAction() && sameModelSelection(previous, agentModel.current());
-  state.submitLane.enqueue(
+  expectedEntry.submitLane.enqueue(
     stillCurrent,
     async (): Promise<void> => {
       if (revision !== state.modelCatalogRevision) {

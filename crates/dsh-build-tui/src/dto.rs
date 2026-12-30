@@ -261,6 +261,7 @@ pub mod kind {
     /// Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
     /// draftPrefill?: string }` — presentation identity only.
     pub const SESSION_RESET: &str = "session_reset";
+    pub const SESSION_RELEASED: &str = "session_released";
     /// Control-only kind (never a durable log entry): an Ask-User-Question is
     /// pending (the `ctx.userQuestions` provider bridge). Payload:
     /// `{ requestId, questions: [{ id, question, detail?, header?,

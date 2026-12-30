@@ -64,7 +64,7 @@ export declare function observeViewportIdentity(ctx: Context, sessionId: string)
  * refused. Without the proof the write is skipped: a checkpoint must never
  * stamp buffered-only rows with the disk identity. Never awaited by the bind.
  */
-export declare function refreshViewportCheckpoint(ctx: Context, sessionId: string, frames: readonly PresentationEvent[], observedKey?: string, session?: Session): Promise<void>;
+export declare function refreshViewportCheckpoint(ctx: Context, sessionId: string, frames: readonly PresentationEvent[], observedKey?: string, session?: Session, current?: () => boolean): Promise<void>;
 /** Drop one session's checkpoint (a failed open invalidated its identity). */
 export declare function dropViewportCheckpoint(sessionId: string): void;
 /** One verified preview: the tail frames plus the window they belong to. */

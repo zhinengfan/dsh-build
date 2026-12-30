@@ -36,7 +36,6 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { activeModelSelectionOf, adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import { liveTableOf } from '../src/runtime/state.js';
@@ -169,7 +168,6 @@ function makeHarness(sourceAgent: FakeAgent): Harness {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     pushedEvents,
   } as unknown as RuntimeState;
@@ -294,7 +292,7 @@ test('a transition during image capability lookup stops before attachment storag
     type: 'submit', submissionId: 'image-model-change', attempt: 1, text: 'image',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
-  await h.state.submitLane.whenIdle();
+  await windowOf(h.state)!.submitLane.whenIdle();
   assert.equal(switched, true);
   assert.equal(writes, 0);
   assert.equal(followups, 0);

@@ -21,7 +21,6 @@ import { adoptLegacyWindow, bindTestWindow, clearTestWindow, windowOf } from './
 import type { RuntimeState } from '../src/index.js';
 import type { PresentationEvent } from '../src/types.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
 
@@ -168,8 +167,6 @@ function stateWithAgent(agent: { followup: (message: unknown) => void }): Runtim
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     workSurfaces: null,
@@ -431,7 +428,7 @@ test('a queued image dropped by an input freeze gets one source rejection before
   // queued behind it is what a fork/rewind freeze can strand.
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
-  state.submitLane.enqueue(() => true, () => held, () => assert.fail('no error expected'));
+  windowOf(state)!.submitLane.enqueue(() => true, () => held, () => assert.fail('no error expected'));
 
   const ctx = {
     get: (key: string): unknown => (key === 'llm' ? llmStub : undefined),
@@ -446,7 +443,7 @@ test('a queued image dropped by an input freeze gets one source rejection before
   // `freezeInput` sets inputStopped before it awaits `submitLane.whenIdle()`.
   state.inputStopped = true;
   release();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
 
   assert.deepEqual(followups, [], 'the dropped image never admits or follows up');
   const rejected = events.filter((event) => event.kind === 'image-submit-rejected');
@@ -455,7 +452,7 @@ test('a queued image dropped by an input freeze gets one source rejection before
   assert.equal(payload.submissionId, 'img-fork-freeze-queued', 'exact submission id');
   assert.ok((payload.reason ?? '').length > 0, 'a visible reason is carried');
   assert.equal(payload.history, undefined, 'an ordinary image submit is not history-eligible');
-  assert.deepEqual(state.submitLane.snapshot(), [], 'tracking drains after the receipt');
+  assert.deepEqual(windowOf(state)!.submitLane.snapshot(), [], 'tracking drains after the receipt');
   assert.equal(
     events.filter((event) => event.kind === 'submission_queue').length > 0,
     true,
@@ -564,7 +561,7 @@ test('停止前的慢图片和文字按原顺序静默入队，旧插话退回�
   assert.ok(!events.some(e => e.kind === 'submission-receipt'));
   send({ type: 'cancel' });
   release();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(calls, ['stop', 'image/next-turn/false', 'text/next-turn/false']);
   for (const id of ['three', 'four']) {
     const receipts = events.filter(e => e.kind === 'submission-receipt')
@@ -575,7 +572,7 @@ test('停止前的慢图片和文字按原顺序静默入队，旧插话退回�
     assert.equal(receipts[0]!.restore, true);
   }
   send({ type: 'submit', text: 'new' });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.equal(calls.at(-1), 'followup');
   // A retry of the refused command joins the tail, even if another turn
   // started while its owner was editing the row.
@@ -583,7 +580,7 @@ test('停止前的慢图片和文字按原顺序静默入队，旧插话退回�
   const beforeRetry = calls.length;
   send({ type: 'command-submit', line: '/steer direction', attempt: 2, submissionId: 'four' });
   await new Promise<void>(resolve => setImmediate(resolve));
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(calls.slice(beforeRetry), ['followup']);
   assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission-receipt').at(-1)?.payload,
     { submissionId: 'four', attempt: 2, acceptance: 'accepted' });
@@ -643,10 +640,10 @@ for (const next of ['continue', 'new message', 'external turn'] as const) {
     if (next === 'new message') act({ type: 'submit', text: 'D', attempt: 1, submissionId: 'fresh' });
     if (next === 'external turn') {
       agent.status = 'running';
-      state.submitLane.turnStarted(entry.handle.agent);
+      windowOf(state)!.submitLane.turnStarted(entry.handle.agent);
     }
     store.resolve();
-    await state.submitLane.whenIdle();
+    await windowOf(state)!.submitLane.whenIdle();
     await new Promise<void>(resolve => setImmediate(resolve));
     const extra = next === 'continue' ? ['wake'] : next === 'new message' ? ['followup'] : [];
     assert.deepEqual(calls, ['image/next-turn/false', 'text/next-turn/false', ...extra]);
@@ -686,12 +683,12 @@ for (const change of ['session', 'generation', 'instance', 'model', 'applied-mod
     if (change === 'model') entry.handle.agent.model.select({ provider: 'test-llm', model: 'other' });
     if (change === 'applied-model-revision') entry.modelSelectionAppliedIntent = 3;
     if (change === 'cancel') {
-      assert.equal(state.submitLane.snapshot()[0]?.cancellable, true);
-      assert.equal(state.submitLane.cancel('image'), true);
-      assert.equal(state.submitLane.cancel('image'), false);
+      assert.equal(windowOf(state)!.submitLane.snapshot()[0]?.cancellable, true);
+      assert.equal(windowOf(state)!.submitLane.cancel('image'), true);
+      assert.equal(windowOf(state)!.submitLane.cancel('image'), false);
     }
     gate.resolve();
-    await state.submitLane.whenIdle();
+    await entry.submitLane.whenIdle();
     assert.deepEqual(calls, []);
     assert.equal(entry.submissions.hasSettled('image', 1), true);
     assert.equal(entry.submissions.lookup('image')?.result?.acceptance, 'not-accepted');
@@ -699,13 +696,61 @@ for (const change of ['session', 'generation', 'instance', 'model', 'applied-mod
   });
 }
 
+test('an admitted image and an edited followup stay with the original driver while a second window runs', async () => {
+  const seen: string[] = [];
+  const gate = gateForTest();
+  const started = gateForTest();
+  const state = stateWithAgent({
+    followup(message: unknown) {
+      const { content } = message as { content: { type: string; text?: string }[] };
+      seen.push('A:' + content.map(block => block.text ?? block.type).join('/'));
+    },
+  });
+  const origin = windowOf(state)!;
+  state.deliveredWindow = { sessionId: origin.sessionId, instance: origin.instance, generation: 0 };
+  const events: PresentationEvent[] = [];
+  state.native = { pushEvents: batch => events.push(...batch), dispose() {}, startTui() {} };
+  state.tuiReady = true;
+  const attachments = { saveImages: async () => {
+    started.resolve();
+    await gate.promise;
+    return [REF_A];
+  } };
+  const ctx = { get: (key: string) => key === 'attachments' ? attachments : key === 'llm' ? llmStub : undefined } as unknown as Context;
+  const submit = (text: string, image = false) => handleAction(ctx, { batchDelayMs: 1 }, state, loggerStub(), {
+    type: 'submit', text, submissionId: text, attempt: 1,
+    ...(image ? { images: [{ mediaType: 'image/png', data: 'aGk=' }] } : {}),
+  });
+  submit('slow', true);
+  await started.promise;
+  submit('original');
+  const row = origin.submitLane.snapshot()[1]!;
+  assert.equal(origin.submitLane.editText(row.id, 'changed'), true);
+  const next = bindTestWindow(state, { sessionId: 'B', handle: {
+    agent: { session: { id: 'B' }, followup() { seen.push('B'); } },
+  } })!;
+  state.deliveredWindow = { sessionId: 'B', instance: next.instance, generation: 1 };
+  events.length = 0;
+  submit('local');
+  await next.submitLane.whenIdle();
+  assert.deepEqual(seen, ['B']);
+  assert.deepEqual(next.queueProjection.snapshot(next.handle.agent, next.submitLane), []);
+  assert.equal(next.submitLane.cancel(row.id), false);
+  gate.resolve();
+  await origin.submitLane.whenIdle();
+  assert.deepEqual(seen, ['B', 'A:image/slow', 'A:changed']);
+  assert.ok(events.every(e => e.sessionId === 'B'));
+  assert.equal(origin.submissions.deferred.size, 2);
+  assert.equal(next.submissions.deferred.size, 0);
+});
+
 test('cancellation during save suppresses B alone, disarms before handoff, and lets C run', async () => {
   const gate = gateForTest();
   const started = gateForTest();
   const seen: string[] = [];
   const state = stateWithAgent({ followup(message) {
     seen.push((message as { content: { text: string }[] }).content.at(-1)!.text);
-    assert.equal(state.submitLane.cancel('D'), false, 'the host already owns D');
+    assert.equal(windowOf(state)!.submitLane.cancel('D'), false, 'the host already owns D');
   } });
   const store = { saveImages: async () => { started.resolve(); await gate.promise; return [REF_A]; } };
   const ctx = { get: (key: string) => key === 'attachments' ? store : key === 'llm' ? llmStub : undefined } as unknown as Context;
@@ -716,11 +761,11 @@ test('cancellation during save suppresses B alone, disarms before handoff, and l
   send('B');
   await started.promise;
   send('C');
-  assert.equal(state.submitLane.cancel('B'), true);
+  assert.equal(windowOf(state)!.submitLane.cancel('B'), true);
   gate.resolve();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   send('D');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(seen, ['C', 'D']);
   assert.equal(windowOf(state)!.submissions.lookup('B')?.result?.restore, false);
 });

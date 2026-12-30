@@ -3,13 +3,23 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session';
 import { SIDE_CLOSED_RECORD, type PluginConfig, type PresentationEvent, type TuiAction } from '../types.js';
 import { type RuntimeState } from './state.js';
-import type { ReceiptSink } from './submission-receipt.js';
+import { type ReceiptSink } from './submission-receipt.js';
 declare module '@deepseek-ai/dsh-session/types' {
     interface PluginRecordMap {
         [SIDE_CLOSED_RECORD]: {
             child: string;
         };
     }
+}
+export interface OwnedSide {
+    parent: Agent;
+    handle: AgentHandle;
+    pane?: RuntimeState;
+    opening: string;
+    detach(): Promise<{
+        pane?: RuntimeState;
+        failures: unknown[];
+    } | undefined>;
 }
 export declare function sideBoundary(events: readonly SessionEvent[]): SessionSeq | undefined;
 export declare class SideChats {
@@ -19,6 +29,7 @@ export declare class SideChats {
     private logger;
     private bindPane;
     private readonly sides;
+    owned(): Generator<OwnedSide>;
     constructor(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, bindPane: (handle: AgentHandle, publish: (events: PresentationEvent[]) => void) => Promise<RuntimeState>);
     private side;
     private window;
@@ -27,7 +38,8 @@ export declare class SideChats {
     private show;
     open(parent: Agent): void;
     command(parent: Agent, input: string, fromSide: boolean, line?: string): void;
-    private hasWork;
+    private closeKey;
+    private challenge;
     decide(parent: Agent, id: string, choice: 'apply' | 'cancel' | 'confirmed'): void;
     private snapshot;
     private restore;

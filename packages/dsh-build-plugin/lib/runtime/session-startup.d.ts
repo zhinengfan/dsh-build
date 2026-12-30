@@ -154,6 +154,7 @@ export declare function sessionResetEvent(sessionId: string, generation?: number
     draftPrefill?: string;
     awaitResumeCommit?: boolean;
     instance?: string;
+    liveInstances?: string[];
 }): PresentationEvent;
 export { archivedSessionIdsOf, pinnedSessionIdsOf, pinnedSessionIdOrderOf, recordSessionOpened, recordSessionSeen, applySessionListBadges, perSessionLiveStatus, liveSessionsStatusOf, } from './session-badges.js';
 export { liveResumeSnapshot, releaseResumeSnapshot, buildResumePickerControlEvent, ensureResumePickerWatch, stopResumePickerWatch, buildResumePickerRefreshEvent, noteResumePickerActivity, buildResumePickerLightEvent, requestResumePickerLoadAll, resumeGuardHint, } from './resume-picker-runtime.js';

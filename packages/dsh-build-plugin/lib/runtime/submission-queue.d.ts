@@ -1,7 +1,7 @@
 /** live queue projection. DSH Inbox remains authoritative after handoff. */
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
-import type { RuntimeState } from './state.js';
+import { type RuntimeState } from './state.js';
 import type { SubmitLane } from './submit-lane.js';
 export declare function projectionFor(state: RuntimeState): SubmissionQueueProjection;
 export type QueueItemKind = 'prompt' | 'image' | 'steer' | 'context' | 'reply';
@@ -63,6 +63,7 @@ export declare class SubmissionQueueProjection {
         message: UserMessage;
         from?: number;
     } | undefined;
+    uncertainIds(agent: Agent): string[];
     settledDispatch(agent: Agent, id: string): void;
     inserted(agent: Agent, id: string): void;
     /**
@@ -115,6 +116,9 @@ export declare class SubmissionQueueProjection {
         summary: string;
     }[];
     pendingCount(agent: Agent | null, lane: SubmitLane): number;
+    /** Hidden drivers have no UI listener for claim/discard notifications.
+     * The actual Inbox and staging lane replace all stale display metadata. */
+    reconcile(agent: Agent, lane: SubmitLane): void;
     snapshot(agent: Agent | null, lane?: SubmitLane): QueueProjectionItem[];
 }
 export declare function messageId(message: unknown): string | undefined;

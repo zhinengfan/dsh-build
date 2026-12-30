@@ -158,7 +158,10 @@ impl ControlStream {
                     DisplayWindow::from_payload(&ev.payload).ok_or("bridge preview missing")?;
                 if !ev.is_control()
                     || ev.session_id.as_ref() != Some(&preview.session_id)
-                    || preview.generation <= bound.window.generation
+                    // An accepted reset already replaced this exact preview.
+                    // A later replay failure may still roll it back.
+                    || (preview.generation <= bound.window.generation
+                        && !(ev.kind == kind::SESSION_PREVIEW_CLEAR && preview == bound.window))
                 {
                     return Err("bridge preview mismatch");
                 }
@@ -1400,6 +1403,27 @@ mod unit_tests {
         let mut event = ev(u32::MAX, kind::CHAT_START, true);
         event.payload = json!({ "sessionId": session });
         event
+    }
+
+    #[test]
+    fn preview_clear_after_reset_is_idempotent_for_that_window_only() {
+        let mut reset = addressed(u32::MAX, kind::SESSION_RESET, true, "target");
+        reset.payload = json!({"sessionId":"target","instance":"i","generation":2});
+        let stream = ControlStream::start(&[reset]).unwrap();
+        for (kind, id, generation, accepted) in [
+            (kind::SESSION_PREVIEW_CLEAR, "target", 2, true),
+            (kind::SESSION_PREVIEW_CLEAR, "target", 1, false),
+            (kind::SESSION_PREVIEW_CLEAR, "other", 2, false),
+            (kind::SESSION_PREVIEW, "target", 2, false),
+        ] {
+            let mut control = addressed(u32::MAX, kind, true, id);
+            control.payload = json!({"sessionId": id, "generation":generation});
+            let next = ControlStream::validate(stream.target.as_ref(), &[control]);
+            assert_eq!(next.is_ok(), accepted);
+            if accepted {
+                assert_eq!(next.unwrap(), stream.target);
+            }
+        }
     }
 
 

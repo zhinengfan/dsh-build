@@ -13,7 +13,16 @@ export function acceptsNativeAction(state: RuntimeState, action: TuiAction): boo
   // Gap repair belongs to the still-published model while a replacement loads.
   const entry = action.type === 'resync' && window ? liveTableOf(state).get(window.sessionId) : currentLiveEntryOf(state);
   const { origin, sideWindow } = action;
+  if (state.releasedWindow && !entry && origin && window && origin.pane === 'main' && !sideWindow
+    && origin.instance === window.instance && origin.sessionId === window.sessionId && origin.generation === window.generation) {
+    return action.type === 'quit' || action.type === 'selection-copy' || action.type === 'copy'
+      || action.type === 'resume-apply' || action.type === 'resume-hover' || action.type === 'resume-search'
+      || action.type === 'resume-load-all' || action.type === 'resume-close'
+      || (action.type === 'command-submit' && !action.images?.length && !action.files?.length
+        && /^\/(?:resume|sessions|new|clear|quit|exit)$/.test(action.line.trim()));
+  }
   if (!origin || !entry || !window || !entry.instance || entry.instance !== window.instance
+    || state.releases?.has(entry.handle) || state.sideParent?.releases?.has(entry.handle)
     || origin.instance !== entry.instance || origin.sessionId !== entry.sessionId
     || origin.sessionId !== window.sessionId || origin.generation !== window.generation) return false;
   const member = action.type === 'member-submit' || action.type === 'member-rename' || action.type === 'member-cancel';
@@ -82,12 +91,12 @@ export function matchesRequest(request: RequestBinding, action: TuiAction): bool
  * 活动会话处理）。 */
 
 export function pushControlNew(state: RuntimeState, event: PresentationEvent): void {
-  if (state.native !== null && state.tuiReady) {
+  if (!state.disposed && state.native !== null && state.tuiReady) {
     const entry = currentLiveEntryOf(state);
     const window = state.deliveredWindow;
     if (window && ((entry && window.instance !== entry.instance)
       || (event.sessionId !== undefined && event.sessionId !== window.sessionId))) return;
-    state.native.pushEvents([withSessionAddress(event, currentSessionIdOf(state))]);
+    state.native.pushEvents([withSessionAddress(event, currentSessionIdOf(state) ?? state.releasedWindow?.sessionId)]);
   }
 }
 

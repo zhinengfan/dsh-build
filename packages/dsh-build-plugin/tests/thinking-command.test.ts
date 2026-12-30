@@ -30,7 +30,6 @@ import { setUiLocale, t } from '../src/i18n.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { PresentationEvent, PluginConfig, TuiAction } from '../src/types.js';
 import type { RuntimeState } from '../src/runtime/state.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -129,7 +128,6 @@ function thinkingState(overrides: Partial<RuntimeState> = {}): RuntimeState {
     thinkingSetting: null,
     native,
     tuiReady: true,
-    submitLane: new SubmitLane(),
     queueSubmission: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     ...overrides,

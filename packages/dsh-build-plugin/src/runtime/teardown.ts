@@ -2,7 +2,7 @@
 //!
 //! 所有退出入口共享同一个 teardown promise。fatal 路径先同步关闭输入。
 
-import { createHash } from 'node:crypto';
+import { inspectLeave } from './leave.js';
 import { Context, FiberState, type Logger } from '@deepseek-ai/cordis';
 import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
@@ -14,6 +14,7 @@ import { pushControlNew } from './window-control.js';
 import { releaseConsoleCapture } from './diagnostics.js';
 import { disposeEntrySurfaces, dropLiveEntry } from './live-entry.js';
 import { releaseResumeSnapshot, stopResumePickerWatch } from './resume-picker-runtime.js';
+import { releaseWorkspace } from './workspace-panel.js';
 import {
   clearSessionWatermark,
   currentLiveEntryOf,
@@ -96,44 +97,23 @@ function teardownSessions(state: RuntimeState): { sessions: Session[]; proven: b
   return { sessions: [...byId.values()], proven, reason };
 }
 
-// Edits preserve the row ID. Bind confirmation to the current text and
-// attachment references without retaining their contents in the key.
-function queueSignature(items: readonly { id: string; content?: unknown; text?: string }[]): string {
-  const hash = createHash('sha256');
-  for (const item of items) hash.update(JSON.stringify([item.id, item.content, item.text]));
-  return hash.digest('hex');
-}
-
-export function confirmQuit(ctx: Context, state: RuntimeState, drafts: ExitDrafts = {}): boolean {
-  const losses: string[] = [];
-  const keys: [string, string, string[]][] = [];
-  const add = (id: string, kind: string, items: string[] = []) => {
-    losses.push(`${id} · ${t('cmd.exit.' + kind)}`);
-    keys.push([id, kind, items]);
-  };
-  const agents = new Set(ctx.get('agents')?.list() ?? []);
-  for (const entry of liveTableOf(state).values()) agents.add(entry.handle.agent);
-  for (const agent of agents) {
-    if (agent.status === 'running') add(agent.id, 'turn');
-    const inbox = agent.inbox;
-    if (!inbox) continue;
-    if (inbox.nextStep.length || inbox.nextTurn.length) {
-      add(agent.id, 'queue', [queueSignature(inbox.nextStep), queueSignature(inbox.nextTurn)]);
-    }
-  }
-  const staged = state.submitLane.snapshot();
-  if (staged.length) add(state.activeSessionId ?? '', 'queue', [queueSignature(staged)]);
-  for (const id of drafts.draftSessions ?? []) add(id, 'draft');
-  for (const [key, run] of state.inlineShells ?? []) add(run.sessionId, 'shell', [key]);
-  for (const id of state.userTerminal?.activeSessionIds() ?? []) add(id, 'terminal');
-  const key = JSON.stringify([drafts.draftRevision, drafts.draftSignature, keys]);
+export function confirmQuit(ctx: Context, state: RuntimeState, drafts?: ExitDrafts): boolean {
+  const decision = inspectLeave(ctx, state, 'quit', undefined, drafts);
+  const previous = state.quitConfirmation;
+  state.quitConfirmation = undefined;
+  if (decision.kind === 'keep') return true;
   const now = Date.now();
-  if (!losses.length || (state.quitConfirmation?.key === key && state.quitConfirmation.expires > now)) return true;
-  state.quitConfirmation = { key, expires: now + 10_000 };
+  const window = state.releasedWindow ?? state.deliveredWindow;
+  if (decision.kind === 'confirm' && previous?.key === decision.key
+    && previous.window === window && previous.expires > now) {
+    return true;
+  }
+  const text = decision.kind === 'block' ? decision.hint : t('cmd.exit.cancelled', { items: decision.items });
   pushControlNew(state, {
     seq: RESYNC_CONTROL_SEQ, kind: 'command_result', control: true,
-    payload: { outcome: 'warning', text: t('cmd.exit.cancelled', { items: losses.join(' · ') }), quitCancelled: true },
+    payload: { outcome: 'warning', text, quitCancelled: true },
   });
+  if (decision.kind === 'confirm') state.quitConfirmation = { key: decision.key, expires: now + 10_000, window };
   return false;
 }
 
@@ -177,6 +157,7 @@ export function bindHostShutdown(
   };
   if (exit) process.on('SIGHUP', onHangup);
   const onExit = () => {
+    process.off('SIGHUP', onHangup);
     try {
       state.native?.dispose();
     } catch {
@@ -242,6 +223,7 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
     stopResumePickerWatch(state);
   });
   safeSurface('stop claim', () => state.claimController?.abort());
+  safeSurface('stop workspace', () => releaseWorkspace(state));
   safeSurface('mcp diagnostics', () => state.mcpDiagnostics?.close());
   state.mcpDiagnostics = undefined;
   safeSurface('thinking setting', () => state.thinkingSetting?.dispose());
@@ -263,6 +245,9 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
     if (typeof coordinator?.whenIdle === 'function') await coordinator.whenIdle();
   } catch (error) {
     fail(`transition idle wait failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  for (const result of await Promise.allSettled(state.releases?.values() ?? [])) {
+    if (result.status === 'rejected') fail(`session release failed: ${String(result.reason)}`);
   }
   // Sessions detached from the store/table by this teardown itself still need
   // their final flush; keep the exact objects until the coverage pass.
@@ -322,11 +307,13 @@ async function runTeardown(state: RuntimeState, cause: AgentCancelCause, logger:
       fail(`agent cancel/wait failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  // 2.5) Drain the submit lane before flushing the sessions.
-  try {
-    await state.submitLane.whenIdle();
-  } catch (error) {
-    fail(`submitLane.whenIdle failed: ${error instanceof Error ? error.message : String(error)}`);
+  // 2.5) Drain every retained FIFO, even if one was interrupted.
+  for (const entry of orderedEntries) {
+    try {
+      await entry.submitLane.whenIdle();
+    } catch (error) {
+      fail(`submitLane.whenIdle (${entry.sessionId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   // 3) flush EVERY session this process still owns (turn/end does not
   // guarantee persistence). A throw or `false` means durability is unproven:

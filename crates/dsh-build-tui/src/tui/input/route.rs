@@ -71,6 +71,26 @@ pub(crate) fn dispatch_chat_key(
     if surface == UiSurface::Workspace && model.handle_input_actions(key, shared, textarea) {
         return Consumed;
     }
+    if let Some(notice) = model.released_notice() {
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('r' | 'n'))
+        {
+            let command = if key.code == KeyCode::Char('r') {
+                "/resume"
+            } else {
+                "/new"
+            };
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .push(TuiAction::command_submit(command));
+        } else {
+            model.set_transient_notice(notice.to_owned());
+        }
+        return Consumed;
+    }
     if surface == UiSurface::Reader && model.reader_hidden_by_card() {
         return Consumed;
     }

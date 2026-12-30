@@ -5,11 +5,12 @@ import { enterChat, pushCommandResult } from '../lifecycle.js';
 import type { ReceiptSink } from './submission-receipt.js';
 import { inputLockSeq, pushControlNew } from './window-control.js';
 import { recordSessionOpened } from './session-badges.js';
-import { disposeChatBindings, disposeChatWindowForSwitch, ensureLiveEntry, unbindChatWindow } from './live-entry.js';
+import { disposeChatBindings, disposeChatWindowForSwitch, unbindChatWindow } from './live-entry.js';
 import { teardown } from './teardown.js';
 import { activeSessionOf, clearSessionWatermark, currentLiveEntryOf, liveTableOf, type LiveSessionEntry, type OpenCommittedReceipt } from './state.js';
 import { attachForkWorkspace, createOrResumeAgent, prepareAgentFork, resolveStartupScreenModePayload } from './session-startup.js';
 import { resumeGuardHint } from './resume-picker-runtime.js';
+import { inspectLeave } from './leave.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -27,12 +28,9 @@ import { EventBatcher } from '../batcher.js';
 import { foldTurnCopyText, PresentationProjector } from '../projection.js';
 import { attachmentImageLimits, submitWithImages } from '../attachments.js';
 import type { AdmitEncodedImages, AttachmentStoreLike, ImageLimitsPayload } from '../attachments.js';
-import { SubmitLane } from '../runtime/submit-lane.js';
 import { AgentTransitionCoordinator, describeTransitionError } from '../runtime/agent-transition.js';
-import { SubmissionQueueProjection, messageId } from '../runtime/submission-queue.js';
-import type { QueueItemKind } from '../runtime/submission-queue.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
-import type { JsonValue, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../types.js';
+import type { ExitDrafts, JsonValue, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../types.js';
 import {
   SettingsNamespaceSchema,
   normalizeLanguageSection,
@@ -85,7 +83,6 @@ import type { CommandOutcome, CommandRuntimeLike } from '../commands.js';
 import { GitInfoCache } from '../runtime/git-info.js';
 import { RuntimeSnapshotBuilder, RUNNING_JOB_STATUSES } from '../runtime/snapshot.js';
 import type { JobsLike, ProjectionsLike, SessionLike } from '../runtime/snapshot.js';
-import { durableTurnBlocksSwitch, evaluateResumeGuard } from '../runtime/resume-guard.js';
 import {
   dropViewportCheckpoint,
   readViewportPreview,
@@ -107,6 +104,7 @@ export interface ForkAdmission {
 
 /** 时间线和回退选择器确认时的会话、窗口代次与日志位置。 */
 export interface ForkActionIdentity {
+  values?: ExitDrafts;
   sessionId?: string;
   generation?: number;
   /** Durable Session Log seq represented by the Rust branch projection. */
@@ -219,9 +217,19 @@ export async function transitionToFork(
   const parentId = source.id;
   const sourceSettings = sourceEntry.configStore;
   const window = state.deliveredWindow;
+  const checkSource = () => inspectLeave(ctx, state, 'replace', sourceEntry.sessionId, opts?.identity?.values);
+  const decision = checkSource();
+  if (decision.kind === 'block') {
+    pushCommandResult(state, decision.hint, 'warning');
+    return;
+  }
   const assertCurrent = (released: boolean) => {
     if (state.disposed || state.deliveredWindow !== window ||
         currentLiveEntryOf(state) !== (released ? null : sourceEntry)) throw new Error(t('submit.expired'));
+    if (!released) {
+      const current = checkSource();
+      if (current.kind === 'block') throw new Error(current.hint);
+    }
   };
   const title = latestSessionTitle(source.snapshotEvents());
   const branchSource = { id: String(parentId), ...(title === undefined ? {} : { title }) };
@@ -237,11 +245,12 @@ export async function transitionToFork(
       pushCommandResult(state, t('fork.switching'));
     },
     quiesceSource: async () => {
+      assertCurrent(false);
       state.userTerminal?.hideFor(sourceHandle.agent);
       sourceHandle.agent.cancel({ kind: 'user' }, { keepInbox: true });
       await stopInlineShells(state, sourceEntry.sessionId);
       await sourceHandle.agent.whenIdle();
-      await state.submitLane.whenIdle();
+      await sourceEntry.submitLane.whenIdle();
     },
     flushSource: () => sessions.flush(source).then(() => undefined),
     forkChild: async () => {
@@ -358,31 +367,11 @@ function logSwitchCleanupFailures(logger: Logger, label: string, failures: reado
 }
 
 /**
- * `/resume` 确认后的唯一执行路径，「退出重启」已被本函数的**进程内
- * 切换** 取代。切换时保留会话，只改变当前观察目标。详见
- * docs/architecture.md#会话交接与恢复。
- *
- *   1) admission（resume-apply 分支已复核 resumeGuardHint 同集守卫；此处复核
- *      target 有效性——非当前会话、live 但**不在活会话表内** fail-closed、
- *      存在于 persistence 候选）；
- *   2) coordinator `transitionObserve`（switch-observe 相位序）——
- *      freeze input → sessions.flush source（落盘后旧会话才可被 resume，
- *      不变）→ register source（unbind 观察面，句柄+绑定整组活进
- *      活会话表；**零 cancel、零 dispose、零 clear**）→ 观察重绑 target
- *      （表内活会话 = 重绑现有句柄，不调 `createOrResumeAgent`/
- *      `agents.resume`；冷目标 = 既有 strict create/resume）→ enterChat
- *      全量重放（session_reset + initialEvents + chat_start 同批；
- *      sessionSwitch 标记让 Rust 用 per-session stash 换装 composer 草稿）→
- *      commit generation → restore input；
- *   3) 失败恢复（合同 6 三句逐字保留、机制改写）：register 前失败 = 仅恢复
- *      输入；register 后失败 = rollback = **重绑活的 source 句柄** + 重放批
- *      （不再从 persistence resume 回 source）；重绑 source 自身失败 →
- *      fatal → 既有 teardown（终端恢复）。
- *
- * 观察上限不变：任一时刻至多一个会话被投影（active_view 语义）；generation
- * delivery guard 沿用 ——旧 generation 的异步交付在窗口内全部被拒。
+ * 新建、列表确认和直达 ID 共用这条切换路径。先检查能否保留原输入，
+ * 再冻结输入、校验目标并刷盘。切走只解除观察绑定，后台实例继续工作。
+ * 目标若已在表内就重绑，冷目标交给宿主打开。窗口控制事件和重放交付后
+ * 才提交代次。失败时恢复原实例，或回到原来的只读列表。
  */
-
 export async function switchIntoSession(
   ctx: Context,
   config: PluginConfig,
@@ -390,16 +379,17 @@ export async function switchIntoSession(
   logger: Logger,
   targetSessionId: string | undefined,
   createNew?: () => Promise<AgentHandle>,
+  local?: ExitDrafts,
 ): Promise<OpenCommittedReceipt | undefined> {
   const sourceEntry = currentLiveEntryOf(state);
-  const sourceHandle = sourceEntry?.handle ?? null;
   const source = sourceEntry?.session ?? null;
+  const released = state.releasedWindow;
   const sessions = state.sessions;
   if (state.disposed || state.inputStopped || state.restartBusy === true) return;
-  if (sourceEntry === null || sourceHandle === null || source === null || sessions === null) return;
-  const sourceId = source.id;
+  if ((!sourceEntry && !released) || sessions === null) return;
+  const sourceId = source?.id;
 
-  const guard = resumeGuardHint(ctx, state);
+  const guard = resumeGuardHint(ctx, state, local);
   if (guard !== null) {
     pushCommandResult(state, guard, 'warning');
     return;
@@ -412,13 +402,8 @@ export async function switchIntoSession(
   // leave Rust locked without a transition.
   acquireInputLock(state, 'switch');
   try {
-    // Admission: target validity (r2-f12). The guard set (idle + no
-    // background job + empty queue + no pending approval/question) is the SAME
-    // evaluateResumeGuard set and runs in the resume-apply arm; the
-    // draft arm is now auto-stash (Rust per-session draft swap), not a blocker.
-    // the physical identity the switch itself observed for the cold
-    // target. The preview read is bound to THIS observation, never to the
-    // process-wide last-scan map.
+    // Bind a cold preview to this switch's observation of the on-disk
+    // revision, even if a later inventory scan updates the shared cache.
     let targetCheckpointKey: string | undefined;
     if (targetSessionId !== undefined) {
       if (targetSessionId === sourceId) {
@@ -506,11 +491,10 @@ export async function switchIntoSession(
         }
       }
     }
-    // A persistence read yields: external work or teardown can change the
-    // source even though new TUI submissions are frozen. Revalidate before
-    // any cancellation/disposal, with no await between this check and freeze.
+    // The source can change during a persistence read even with input frozen.
+    // Recheck its identity and the leave decision before unbinding.
     if (state.disposed || currentLiveEntryOf(state) !== sourceEntry) return;
-    const currentGuard = resumeGuardHint(ctx, state);
+    const currentGuard = resumeGuardHint(ctx, state, local);
     if (currentGuard !== null) {
       pushCommandResult(state, currentGuard, 'warning');
       return;
@@ -538,12 +522,13 @@ export async function switchIntoSession(
     // costs nothing.
     let preview: ViewportPreview | undefined;
     let previewWindow: { sessionId: string; generation: number } | undefined;
-    if (targetSessionId !== undefined
+    if (sourceEntry && targetSessionId !== undefined
       && resolveStartupScreenModePayload(state) !== 'minimal'
       && liveTableOf(state).get(targetSessionId)?.handle == null) {
       // bind the read to the identity THIS switch observed.
       preview = await readViewportPreview(ctx, targetSessionId, targetCheckpointKey).catch(() => undefined);
     }
+    if (state.disposed || currentLiveEntryOf(state) !== sourceEntry || state.releasedWindow !== released) return;
     let previewShown = false;
     const clearPreview = (): void => {
       if (!previewShown) return;
@@ -569,7 +554,7 @@ export async function switchIntoSession(
     };
     const outcome = await state.transitionCoordinator.transitionObserve<
       AgentHandle,
-      AgentHandle
+      AgentHandle | undefined
     >({
       freezeInput: () => {
         state.inputStopped = true;
@@ -580,16 +565,14 @@ export async function switchIntoSession(
       },
       // 落盘合同不变：flush 在登记之前 —— source 落盘后旧会话
       // 才可被 resume（回滚兜底也依赖已 flush 的日志）。
-      flushSource: () => sessions.flush(source).then(() => undefined),
-      // 登记 = unbind 观察面 + 条目已在表（切走零 cancel、零 dispose、
-      // 零 clear——源句柄与绑定整组留驻）。表内无登记（旧夹具/降级组合）时
-      // 从当前窗口补登记，语义同形。
+      flushSource: () => source ? sessions.flush(source).then(() => undefined) : undefined,
+      // 仅解绑源窗口。活会话仍持有句柄、队列和订阅。
       registerSource: () => {
         // source flush succeeded (this phase only runs after it), so the
         // optimistic target paint can no longer strand a source that was never
         // flushed. Rust stashes the source prefix before replacing the window.
+        if (!sourceEntry) return;
         showPreview();
-        const entry = sourceEntry ?? ensureLiveEntry(state, sourceHandle);
         // never drop this array. A source-side cleanup failure must be an
         // explicit source recovery/fatal decision BEFORE any target work;
         // otherwise the switch would continue into a duplicate-registration
@@ -598,7 +581,7 @@ export async function switchIntoSession(
         // abort before target create/bind so the coordinator can rebind the
         // existing living source through the normal rollback path.
         try {
-          sourceCleanupFailures = unbindChatWindow(state, entry);
+          sourceCleanupFailures = unbindChatWindow(state, sourceEntry);
         } catch (cleanupError) {
           sourceCleanupFailures = [describeTransitionError(cleanupError)];
         }
@@ -751,14 +734,17 @@ export async function switchIntoSession(
           );
         }
       },
-      // 合同 6（机制改写）：rollback = 重绑**活的** source 句柄 + 重放批
-      // （sessionSwitch 换装语义沿用；source 恒活，无 persistence resume）。
-      // 重绑 source 自身失败 → fatal fail closed → 统一 teardown。
+      // 回滚只能重绑原实例。只读窗口没有可重绑的源句柄。
       rebindSource: async () => {
-        const entry = sourceEntry ?? liveTableOf(state).get(String(sourceId));
-        if (entry === undefined) throw new Error('live source entry missing for rollback rebind');
-        await enterChat(ctx, config, state, logger, entry.handle, true, { sessionSwitch: true, restoreSettings: entry.configStore ?? undefined });
-        return entry.handle;
+        if (!sourceEntry) {
+          state.activeSessionId = null;
+          return;
+        }
+        if (liveTableOf(state).get(sourceEntry.sessionId) !== sourceEntry) throw new Error('live source entry missing for rollback rebind');
+        if (!await enterChat(ctx, config, state, logger, sourceEntry.handle, true, { sessionSwitch: true, restoreSettings: sourceEntry.configStore ?? undefined })) {
+          throw new Error('live source window could not be restored');
+        }
+        return sourceEntry.handle;
       },
       commitSource: () => undefined,
       restoreInput: () => {

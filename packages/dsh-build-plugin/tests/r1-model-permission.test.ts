@@ -12,7 +12,7 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands';
  * - image handshake: a text-only route rejects the image submit BEFORE
  *   admission (draft preserved, image-submit-rejected pushed, no followup).
  * same-lane ordering (Note 同一 FIFO): model-apply and image submit
- *   share `state.submitLane`, so the two directions cannot cross — a slow
+ *   share the session's submit lane, so the two directions cannot cross — a slow
  *   apply lets the later image submit read the NEW route; a slow admission
  *   lets the later apply switch route only AFTER the image completed.
  */
@@ -36,8 +36,6 @@ import { setUiLocale, t } from '../src/i18n.js';
 // This suite asserts Chinese UI text independently of the process locale.
 setUiLocale('zh');
 import type { PresentationEvent, TuiAction } from '../src/types.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf, activeModelSelectionOf, ModelFixture } from './helpers/window.js';
 
@@ -105,8 +103,6 @@ function makeState(opts: { ref: ModelFixture; revision?: number }): {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     workSurfaces: null,
@@ -331,7 +327,7 @@ test('missing storage retains the draft until explicit text-only delivery on a n
     attempt: 1, submissionId: 'img-with-text',
   };
   handleAction(ctx, {} as never, state, loggerStub(), action);
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.equal(followups.length, 0);
   const rejected = pushed.filter(e => e.kind === 'image-submit-rejected');
   assert.equal(rejected.length, 1);
@@ -344,7 +340,7 @@ test('missing storage retains the draft until explicit text-only delivery on a n
   for (let i = 0; i < 2; i++) {
     handleAction(ctx, {} as never, state, loggerStub(), { ...action, attempt: 2, scope: 'text-only' });
   }
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.equal(followups.length, 1);
   const message = followups[0] as { id: string; content: unknown[] };
   assert.deepEqual(message.content, [{ type: 'text', text: '带图文字' }]);
@@ -369,7 +365,7 @@ test('missing attachment storage restores the whole side question without sendin
     type: 'submit', text: 'Describe this [Image #1]', images: [{ mediaType: 'image/png', data: 'aGk=' }],
     attempt: 1, submissionId: 'side-image',
   });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(followups, []);
   assert.deepEqual(pushed.find(event => event.kind === 'image-submit-rejected')?.payload,
     { instance: windowOf(state)!.instance, attempt: 1, submissionId: 'side-image',
@@ -547,7 +543,7 @@ test('R1 submitBare overlay 标注 registry 视图快照；执行仍只装饰裸
   assert.ok(!pushed.some((e) => e.kind === 'permission_picker'), 'no picker for a paramd line');
 });
 
-// model-apply 与 image submit 共用 state.submitLane；两个方向的顺序
+// model-apply 与 image submit 共用同一会话的提交队列，两个方向的顺序
 // 都不能交叉：
 //   a) slow apply 在前 → 后到的 image submit 必须等 apply settle 后才
 //      进入 admission，读到的 current selection 是新 route；
@@ -751,7 +747,7 @@ test('lane identity guard：等待期间替换 handle agent 或 ref，旧 apply 
   });
 
   // 先入队一个 blocking task（模拟 slow image admission），占住 lane 槽位。
-  state.submitLane.enqueue(
+  windowOf(state)!.submitLane.enqueue(
     (): boolean => true,
     (): Promise<void> => blockTask as unknown as Promise<void>,
     (): void => {},

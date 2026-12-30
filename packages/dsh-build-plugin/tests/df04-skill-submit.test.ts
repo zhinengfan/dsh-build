@@ -16,8 +16,6 @@ import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig, PresentationEvent } from '../src/types.js';
 import { handleAction } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import { CommandBridge } from '../src/commands.js';
@@ -84,8 +82,6 @@ async function harness(options: { skillFound: boolean; lookupFails?: boolean }) 
     handle: { agent },
     tuiReady: true,
     native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     modelSelectionRef: { current: { provider: 'p', model: 'm' } },
     callbacks: {},
@@ -153,7 +149,7 @@ test('head skill with an image chip reuses ordinary admission + SubmitLane', asy
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
 
     assert.equal(h.messages.length, 1, 'exactly one ordinary user message');
     const content = h.messages[0]!.content;
@@ -195,7 +191,7 @@ test('a thrown skill lookup keeps the text draft and never calls the model', asy
       { type: 'command-submit', line: '/demo-skill', attempt: 1, submissionId: 'cmd-text-1' },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0, 'lookup failure is not a model message');
     const receipt = h.events.find(
       (event) => event.kind === 'submission-receipt'
@@ -233,7 +229,7 @@ test('a thrown skill lookup keeps image chips recoverable', async () => {
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0);
     const rejected = h.events.find(
       (event) => event.kind === 'image-submit-rejected'
@@ -262,7 +258,7 @@ test('unknown head slash with images is rejected back, never sent as text', asyn
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0, 'unknown never becomes a model message');
     const rejected = h.events.filter(
       (event) => event.kind === 'image-submit-rejected'

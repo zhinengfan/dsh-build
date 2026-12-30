@@ -85,7 +85,6 @@ import { permissionPresetDisplayName } from './commands.js';
 import { GitInfoCache } from './runtime/git-info.js';
 import { RuntimeSnapshotBuilder, RUNNING_JOB_STATUSES } from './runtime/snapshot.js';
 import type { JobsLike, ProjectionsLike, SessionLike } from './runtime/snapshot.js';
-import { durableTurnBlocksSwitch, evaluateResumeGuard } from './runtime/resume-guard.js';
 import { WorkSurfaceBridge } from './runtime/work-surfaces.js';
 import type { JobsSurface, SessionQuerySurface, SubagentSurface } from './runtime/work-surfaces.js';
 
@@ -689,9 +688,10 @@ export function refreshPermissionCatalogSurfaces(ctx: Context, state: RuntimeSta
 export function buildResyncEvent(
   session: SessionSnapshotSource,
   tools: ToolPresenter | null,
-  { window, fromSeq, origin }: { window: BoundWindow; fromSeq: number; origin: 'rust-request' | 'host-gap' },
+  { window, fromSeq, origin, log = session.snapshotEvents() }: {
+    window: BoundWindow; fromSeq: number; origin: 'rust-request' | 'host-gap'; log?: readonly SessionEvent[];
+  },
 ): PresentationEvent {
-  const log = session.snapshotEvents();
   const snapshot = new PresentationProjector(window.sessionId, session)
     // Send the complete folded snapshot. Rust chooses the earliest safe
     // suffix using the highest seq it actually applied; a bounded ingress may

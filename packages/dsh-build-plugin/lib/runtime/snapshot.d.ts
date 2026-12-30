@@ -5,7 +5,7 @@ import type { GoalStatus, PlanStatus } from './plan-goal.js';
 /** （切片份额）：其他活会话的实时状态（呈现 DTO —— 会话 id +
  * 状态布尔，零服务对象）。取数走唯一计算（session-startup
  * `liveSessionsStatusOf`：running = 宿主 `workspace/session-activity` 瀑布
- * 非空、waiting = 按会话待确认表非空），与 resume picker 载荷的
+ * 非空、waiting = 会话或侧聊有待处理项），与 resume picker 载荷的
  * `running`/`waiting` 字段同源（N 单一合同约束：一个计算、两个消费者，
  * 不建第二状态通道）。必须用 type alias（同 values 形状的
  * JsonValue 隐式索引签名约束）。 */

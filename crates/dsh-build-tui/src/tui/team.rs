@@ -45,13 +45,67 @@ pub(crate) struct TeamWorkspace {
 }
 
 impl TeamWorkspace {
-    pub(super) fn collect_quit_drafts(&self, drafts: &mut submission_recovery::QuitDrafts) {
+    pub(super) fn retire(
+        &mut self,
+        expired: impl Fn(Option<&str>) -> bool,
+    ) -> Vec<(String, DraftStash)> {
+        let mut copies = Vec::new();
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|key| expired(key.instance.as_deref()))
+        {
+            self.active = None;
+        }
+        self.members.retain(|key, view| {
+            if !expired(key.instance.as_deref()) {
+                return true;
+            }
+            let instance = view.model.instance.clone();
+            for draft in view
+                .model
+                .take_local_copies(&key.child, instance.as_deref(), Some(&view.textarea))
+                .into_iter()
+                .chain(view.submitted_draft.take())
+            {
+                copies.push((key.child.clone(), draft));
+            }
+            false
+        });
+        copies
+    }
+
+    pub(super) fn check_pending_submissions(&self, root: &TimelineModel, shared: &SharedState) {
+        for (key, view) in &self.members {
+            if key.parent == root.session_id
+                && key.instance == root.instance
+                && let Some(id) = &view.pending
+            {
+                shared
+                    .sink
+                    .lock()
+                    .unwrap()
+                    .push(submission_recovery::submission_query(
+                        id,
+                        view.pending_attempt,
+                        false,
+                    ));
+            }
+        }
+    }
+
+    pub(super) fn collect_leave_drafts(&self, drafts: &mut submission_recovery::LeaveDrafts) {
         for (key, view) in &self.members {
             let id = &key.child;
-            drafts.collect(&view.model, &view.textarea, Some(id), None);
-            if let Some(backup) = &view.submitted_draft {
-                drafts.add(id, ("member", &view.pending, &backup.text));
-            }
+            drafts.related(key.parent.as_deref(), |drafts| {
+                drafts.collect(&view.model, &view.textarea, Some(id), None);
+                if let Some(backup) = &view.submitted_draft {
+                    drafts.add(
+                        id,
+                        ("member", &view.pending, view.pending_attempt, &backup.text),
+                    );
+                }
+            });
         }
     }
 
@@ -196,6 +250,17 @@ impl TeamWorkspace {
     pub(crate) fn apply(&mut self, ev: &PresentationEvent, root: &mut TimelineModel) -> bool {
         match ev.kind.as_str() {
             kind::SESSION_RESET => {
+                // Only the host can prove an older parent has disappeared.
+                // A background parent is still entitled to its member receipts.
+                if let Some(live) = ev.payload["liveInstances"].as_array()
+                    && live.contains(&ev.payload["instance"])
+                {
+                    for (owner, draft) in
+                        self.retire(|instance| !live.iter().any(|id| id.as_str() == instance))
+                    {
+                        root.keep_local_copy(&owner, draft);
+                    }
+                }
                 self.job_reader = None;
                 self.active = None;
                 self.opening = None;
@@ -374,32 +439,71 @@ impl TeamWorkspace {
                 }
                 return true;
             }
-            "member_receipt" => {
-                if let Some(id) = payload_str(&ev.payload, "childSessionId")
-                    && root.session_id() == payload_str(&ev.payload, "sessionId").as_deref()
-                    && let Some(view) = self.members.get_mut(&MemberKey::new(root, id))
-                    && view.pending.as_deref()
-                        == payload_str(&ev.payload, "submissionId").as_deref()
-                    && view.pending.is_some()
-                    && super::submission_recovery::matches_receipt(
+            "member_receipt" | kind::SUBMISSION_STATUS => {
+                let direct = ev.kind == "member_receipt";
+                let (parent, child) = if direct {
+                    (
+                        ev.payload["sessionId"].as_str(),
+                        ev.payload["childSessionId"].as_str(),
+                    )
+                } else {
+                    (ev.session_id.as_deref(), ev.payload["recipient"].as_str())
+                };
+                let Some(id) = ev.payload["submissionId"].as_str() else {
+                    return direct;
+                };
+                let Some((key, view)) = self.members.iter_mut().find(|(key, view)| {
+                    key.parent == root.session_id
+                        && key.instance == root.instance
+                        && view.pending.as_deref() == Some(id)
+                }) else {
+                    return direct;
+                };
+                let status = ev.payload["acceptance"].as_str();
+                let unknown = status == Some("unknown");
+                if parent != root.session_id()
+                    || (child != Some(&key.child) && (child.is_some() || direct || !unknown))
+                    || !submission_recovery::matches_receipt(
                         root.instance.as_deref(),
                         view.pending_attempt,
                         &ev.payload,
                     )
                 {
-                    view.pending = None;
-                    let backup = view.submitted_draft.take();
-                    if ev.payload.get("accepted").and_then(|value| value.as_bool()) != Some(true) {
-                        if let Some(backup) = backup {
-                            view.model.apply_draft_stash(&mut view.textarea, backup);
-                        }
+                    return true;
+                }
+                let accepted = if direct {
+                    ev.payload["accepted"].as_bool()
+                } else {
+                    match status {
+                        Some("accepted") => Some(true),
+                        Some("not-accepted") => Some(false),
+                        _ => None,
+                    }
+                };
+                if !unknown && accepted.is_none() {
+                    return true;
+                }
+                view.pending = None;
+                if let Some(backup) = view.submitted_draft.take() {
+                    if unknown {
+                        root.keep_unknown_member(
+                            key.child.clone(),
+                            id.to_owned(),
+                            view.pending_attempt,
+                            backup,
+                            &ev.payload,
+                        );
+                        view.model
+                            .set_paste_notice(tr(k::SUBMIT_ACCEPTANCE_UNKNOWN));
+                    } else if accepted == Some(false) {
+                        view.model.apply_draft_stash(&mut view.textarea, backup);
                         view.model.set_paste_notice(
                             payload_str(&ev.payload, "reason")
                                 .unwrap_or_else(|| label("Input rejected", "输入被拒绝").into()),
                         );
                     }
-                    view.model.dirty = true;
                 }
+                view.model.dirty = true;
                 return true;
             }
             // Job snapshots already carry the request clock and actual outcome.
@@ -925,15 +1029,38 @@ mod tests {
         let other = reset("other", 4);
         workspace.apply(&other, &mut root);
         root.apply(&other);
+        workspace.check_pending_submissions(&root, &shared);
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
         workspace.apply(&receipt("source", 1), &mut root);
         workspace.apply(&receipt("other", 1), &mut root);
         assert!(workspace.members[&pending].pending.is_some());
         let back = reset("source", 5);
         workspace.apply(&back, &mut root);
         root.apply(&back);
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .bind(Some("root"), Some("source"), Some(5));
+        workspace.check_pending_submissions(&root, &shared);
+        let queries = shared.sink.lock().unwrap().drain();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].r#type, "submission-check");
+        assert_eq!(queries[0].submission_id, action.submission_id);
+        let status = |recipient, acceptance| {
+            let mut event = control(
+                kind::SUBMISSION_STATUS,
+                json!({"recipient":recipient,"acceptance":acceptance,"instance":"source",
+                    "submissionId":action.submission_id,"attempt":1}),
+            );
+            event.session_id = Some("root".into());
+            event
+        };
+        workspace.apply(&status("other-child", "accepted"), &mut root);
+        workspace.apply(&status("member", "pending"), &mut root);
         workspace.apply(&receipt("source", 2), &mut root);
         assert!(workspace.members[&pending].pending.is_some());
-        workspace.apply(&receipt("source", 1), &mut root);
+        workspace.apply(&status("member", "accepted"), &mut root);
         assert!(workspace.members[&pending].pending.is_none());
         let view = workspace.members.get_mut(&pending).unwrap();
         view.pending = action.submission_id.clone();
@@ -945,11 +1072,26 @@ mod tests {
         workspace.apply(&receipt("source", 2), &mut root);
         assert!(workspace.members[&pending].pending.is_none());
         let mut quit = TuiAction::quit();
-        root.attach_exit_drafts(&editor, &workspace, &mut quit);
+        root.attach_leave_drafts(&editor, &workspace, &mut quit, None);
         assert!(
             quit.values.is_none(),
             "no duplicate pending copy in the member composer"
         );
+        workspace
+            .members
+            .get_mut(&pending)
+            .unwrap()
+            .textarea
+            .set_text("unsubmitted");
+        let mut other = reset("replacement", 6);
+        other.payload["liveInstances"] = json!(["source", "replacement"]);
+        workspace.apply(&other, &mut root);
+        assert!(workspace.members.contains_key(&pending));
+        other.payload["liveInstances"] = json!(["replacement"]);
+        workspace.apply(&other, &mut root);
+        assert!(workspace.members.is_empty());
+        root.attach_leave_drafts(&editor, &workspace, &mut quit, None);
+        assert_eq!(json!(quit.values)["draftSessions"], json!(["member"]));
     }
 
     #[test]
@@ -972,7 +1114,7 @@ mod tests {
         workspace.active = None;
         let quit = |team: &TeamWorkspace| {
             let mut action = TuiAction::quit();
-            root.attach_exit_drafts(&editor, team, &mut action);
+            root.attach_leave_drafts(&editor, team, &mut action, None);
             json!(action.values)
         };
         let before = quit(&workspace);

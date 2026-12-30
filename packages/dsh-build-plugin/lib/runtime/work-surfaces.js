@@ -70,6 +70,19 @@ function describeMemberFailure(error) {
     }
     return error.message;
 }
+/** RC2 can throw after inserting the prompt (for example during wake).
+ * Only an explicit admission refusal makes the original safe to retry. */
+function memberRefused(error) {
+    if (!(error instanceof Error))
+        return false;
+    if ('code' in error && [
+        'gateway/bad-request', 'subagent/attachment-invalid', 'subagent/invalid-time-zone',
+        'subagent/not-resumable', 'subagent/unauthorized', 'subagent/delivery-unavailable',
+    ].includes(String(error.code)))
+        return true;
+    return error.cause instanceof Error && 'code' in error.cause
+        && (error.cause.code === 'ACTIVATION_LIMIT_REACHED' || error.cause.code === 'INPUT_CLOSED');
+}
 function subagentToJson(entry) {
     const out = {
         kind: entry.kind,
@@ -706,6 +719,7 @@ export class WorkSurfaceBridge {
         }
         const child = SessionId(action.childSessionId);
         const selected = this.transcript;
+        let invoked = false;
         try {
             const catalog = this.subagents.get(child);
             if (!this.exactRoot() || selected?.childSessionId !== child || !selected.interactive || !selected.ready
@@ -726,6 +740,7 @@ export class WorkSurfaceBridge {
             if (action.type === 'member-rename') {
                 if (resident === undefined)
                     throw new Error(t('ws.error.member_active_required'));
+                invoked = true;
                 await renameSession(resident.ctx, resident.session, action.text);
             }
             else {
@@ -736,15 +751,16 @@ export class WorkSurfaceBridge {
                     content.push({ type: 'image', mediaType: image.mediaType, data: image.data,
                         ...(image.name === undefined ? {} : { name: image.name }) });
                 }
+                invoked = true;
                 const receipt = await subagents.prompt({
                     requestId: randomUUID(),
                     childSessionId: child,
                     delivery: action.scope === 'steer' ? 'steer' : 'queue',
                     content,
                 }, this.abort.signal);
+                this.memberReceipt(action, settle, undefined, receipt.messageId);
                 if (this.transcript === selected)
                     this.bindTranscriptTail(selected);
-                this.memberReceipt(action, settle, undefined, receipt.messageId);
                 return;
             }
             this.memberReceipt(action, settle);
@@ -753,10 +769,10 @@ export class WorkSurfaceBridge {
             if (action.type === 'member-cancel')
                 this.error('interrupt', error);
             else
-                this.memberReceipt(action, settle, describeMemberFailure(error));
+                this.memberReceipt(action, settle, describeMemberFailure(error), undefined, invoked && !memberRefused(error));
         }
     }
-    memberReceipt(action, settle, reason, messageId) {
+    memberReceipt(action, settle, reason, messageId, unknown = false) {
         if (!settle && (this.disposed || !this.options.live()))
             return;
         (settle ?? this.options.push)({
@@ -767,7 +783,8 @@ export class WorkSurfaceBridge {
                 generation: this.options.generation,
                 childSessionId: action.childSessionId,
                 submissionId: action.submissionId,
-                ...(reason === undefined ? { accepted: true } : { accepted: false, reason }),
+                ...(reason === undefined ? { accepted: true }
+                    : unknown ? { acceptance: 'unknown', reason } : { accepted: false, reason }),
                 ...(messageId === undefined ? {} : { messageId }),
             },
             control: true,

@@ -17,6 +17,7 @@ use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::LazyLock;
 
 mod actions;
+mod detached;
 mod payload;
 mod preview;
 pub(crate) use preview::PreviewFile;
@@ -65,6 +66,8 @@ enum Delivery {
         can_send_text: bool,
     },
     Unknown,
+    /// The original handle has gone. This row can never be submitted.
+    Detached,
     ImagesOnly,
     /// A parked or unconfirmed edit is recoverable but never a retryable prompt.
     QueueEdit {
@@ -152,6 +155,19 @@ enum ShellSubmitKind {
     UserTerminal,
 }
 
+pub(super) fn submission_query(id: &str, attempt: u32, cancel: bool) -> TuiAction {
+    let mut action = TuiAction::cancel();
+    action.r#type = if cancel {
+        "submission-cancel"
+    } else {
+        "submission-check"
+    }
+    .into();
+    action.submission_id = Some(id.to_owned());
+    action.attempt = Some(attempt);
+    action
+}
+
 /// Host-provided recovery awaiting a free composer.
 #[derive(Debug, Clone, Default)]
 pub struct DraftRestore {
@@ -174,6 +190,7 @@ pub struct DraftRestore {
 /// All composer copies are addressed to the entry that submitted them.
 #[derive(Default)]
 pub(crate) struct SubmissionRecovery {
+    released: Option<String>,
     actions: Option<actions::InputActions>,
     pending_text_submits: Vec<PendingDraft>,
     pending_image_submits: Vec<PendingDraft>,
@@ -203,12 +220,33 @@ pub(crate) enum SwitchDraft {
 static DRAFT_HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 #[derive(Default)]
-pub(super) struct QuitDrafts {
+pub(super) struct LeaveDrafts {
     sessions: BTreeSet<String>,
+    roots: BTreeSet<String>,
+    forms: BTreeSet<String>,
     changes: Vec<u64>,
 }
 
-impl QuitDrafts {
+impl LeaveDrafts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    pub(super) fn related(&mut self, root: Option<&str>, collect: impl FnOnce(&mut Self)) {
+        let before = self.changes.len();
+        collect(self);
+        if self.changes.len() != before
+            && let Some(id) = root
+        {
+            self.roots.insert(id.to_owned());
+        }
+    }
+
+    pub(super) fn form(&mut self, owner: &str, revision: impl Hash) {
+        self.forms.insert(owner.to_owned());
+        self.add(owner, revision);
+    }
+
     pub(super) fn add(&mut self, owner: &str, revision: impl Hash) {
         self.sessions.insert(owner.to_owned());
         self.changes.push(DRAFT_HASH.hash_one((owner, revision)));
@@ -222,6 +260,37 @@ impl QuitDrafts {
         command: Option<&str>,
     ) {
         let recovery = &model.recovery;
+        model.collect_review_drafts(self);
+        if let Some(id) = owner {
+            if let Some(text) = recovery
+                .actions
+                .as_ref()
+                .and_then(actions::InputActions::edited_text)
+            {
+                self.form(id, ("input-edit", text));
+            }
+            for question in &model.questions {
+                if question.sent || question.review.is_some() {
+                    continue;
+                }
+                for answer in question.answers() {
+                    if answer.custom.is_some() || !answer.selected.is_empty() {
+                        self.form(
+                            id,
+                            (
+                                &question.binding.request_id,
+                                answer.id,
+                                answer.custom,
+                                answer.selected,
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(edit) = model.queue_editing() {
+                self.form(id, ("queue-edit", &edit.id, editor.text()));
+            }
+        }
         if let Some(id) = owner
             && (!editor.text().is_empty() || !model.image_chips().is_empty())
         {
@@ -249,32 +318,42 @@ impl QuitDrafts {
             }
         }
         for draft in &recovery.draft_restore {
-            if let Some(id) = draft.session_id.as_deref() {
+            if let Some(id) = draft.session_id.as_deref().or(owner) {
                 self.add(id, ("restore", &draft.text));
             }
         }
         // A side submission can precede its session binding. Its parent owns
         // the warning until the receipt settles that particular submission.
-        let mut pending = |session: Option<&str>, submission: &str| {
-            if Some(submission) != command {
-                self.add(
-                    session.or(owner).unwrap_or(submission),
-                    ("pending", submission),
-                );
-            }
-        };
+        let mut pending =
+            |session: Option<&str>, submission: &str, attempt: u32, draft: &DraftStash| {
+                if Some(submission) != command {
+                    let id = session.or(owner).unwrap_or(submission);
+                    if session.is_none() && !model.is_side_pane {
+                        self.forms.insert(id.to_owned());
+                    }
+                    self.add(id, ("pending", submission, attempt, &draft.text));
+                }
+            };
         for draft in recovery
             .pending_text_submits
             .iter()
+            .chain(&recovery.pending_image_submits)
             .chain(&recovery.text_submit_restore)
         {
-            pending(draft.session_id.as_deref(), &draft.submission_id);
-        }
-        for draft in &recovery.pending_image_submits {
-            pending(draft.session_id.as_deref(), &draft.submission_id);
+            pending(
+                draft.session_id.as_deref(),
+                &draft.submission_id,
+                draft.attempt,
+                &draft.draft,
+            );
         }
         for draft in &recovery.pending_shell_submits {
-            pending(draft.session_id.as_deref(), &draft.submission_id);
+            pending(
+                draft.session_id.as_deref(),
+                &draft.submission_id,
+                draft.attempt,
+                &draft.draft,
+            );
         }
     }
 }
@@ -471,21 +550,25 @@ impl SubmissionRecovery {
 }
 
 impl TimelineModel {
-    pub(super) fn attach_exit_drafts(
+    pub(super) fn attach_leave_drafts(
         &self,
         textarea: &TextArea,
         team: &team::TeamWorkspace,
         action: &mut TuiAction,
+        probing: Option<&str>,
     ) {
-        let mut drafts = QuitDrafts::default();
+        let mut drafts = LeaveDrafts::default();
         drafts.collect(
             self,
             textarea,
             self.session_id(),
             action.submission_id.as_deref(),
         );
-        self.side_chat.collect_quit_drafts(&mut drafts);
-        team.collect_quit_drafts(&mut drafts);
+        self.side_chat.collect_leave_drafts(&mut drafts);
+        team.collect_leave_drafts(&mut drafts);
+        if let Some(owner) = probing {
+            drafts.form(owner, "image-probe");
+        }
         if drafts.sessions.is_empty() {
             return;
         }
@@ -497,6 +580,12 @@ impl TimelineModel {
         }
         drafts.changes.sort_unstable();
         let signature = format!("{:016x}", DRAFT_HASH.hash_one(&drafts.changes));
+        if !drafts.roots.is_empty() {
+            values.insert("draftRoots".into(), serde_json::json!(drafts.roots));
+        }
+        if !drafts.forms.is_empty() {
+            values.insert("formSessions".into(), serde_json::json!(drafts.forms));
+        }
         values.insert("draftSessions".into(), serde_json::json!(drafts.sessions));
         values.insert("draftSignature".into(), signature.into());
     }
@@ -649,22 +738,43 @@ impl TimelineModel {
         if self.transient_notice_text() == Some(tr(k::NOTICE_DRAFT_CLEARED)) {
             self.transient_notice = None;
         }
-        self.recovery.prepare(PendingDraft {
+        let mut pending = self.pending_draft(submission_id, draft);
+        pending.command = action.r#type == "command-submit";
+        pending.attachments = action.images.is_some() || action.files.is_some();
+        self.recovery.prepare(pending);
+    }
+
+    pub(super) fn keep_unknown_member(
+        &mut self,
+        recipient: String,
+        id: String,
+        attempt: u32,
+        draft: DraftStash,
+        payload: &serde_json::Value,
+    ) {
+        let mut pending = self.pending_draft(id, draft);
+        pending.recipient = Some(recipient);
+        pending.attempt = attempt;
+        self.settle_draft(pending, payload, "unknown");
+    }
+
+    fn pending_draft(&self, submission_id: String, draft: DraftStash) -> PendingDraft {
+        PendingDraft {
             submission_id,
             session_id: self.session_id.clone(),
             instance: self.instance.clone(),
             attempt: crate::dto::INITIAL_ATTEMPT,
             draft_instance: self.draft_instance,
             submitted_at: self.recovery.draft_edit_revision,
-            command: action.r#type == "command-submit",
-            attachments: action.images.is_some() || action.files.is_some(),
+            command: false,
+            attachments: !draft.chips.is_empty(),
             phase: Delivery::Preparing,
             reason: String::new(),
             recipient: None,
             message_id: None,
             text_only: false,
             draft,
-        });
+        }
     }
 
     #[cfg(test)]
@@ -795,6 +905,45 @@ impl TimelineModel {
         }
     }
 
+    /// The sender cannot detect an acknowledged but lost receipt. Ask only
+    /// about copies still waiting on this exact handle after replay.
+    pub(super) fn check_pending_submissions(&self, shared: &SharedState) {
+        let Some(instance) = self.instance.as_deref() else {
+            return;
+        };
+        let check = |session: Option<&str>, owner: Option<&str>, id: &str, attempt: u32| {
+            if owner != Some(instance) || session != self.session_id() {
+                return;
+            }
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .push(submission_query(id, attempt, false));
+        };
+        for p in self
+            .recovery
+            .pending_text_submits
+            .iter()
+            .chain(&self.recovery.pending_image_submits)
+        {
+            check(
+                p.session_id.as_deref(),
+                p.instance.as_deref(),
+                &p.submission_id,
+                p.attempt,
+            );
+        }
+        for p in &self.recovery.pending_shell_submits {
+            check(
+                p.session_id.as_deref(),
+                p.instance.as_deref(),
+                &p.submission_id,
+                p.attempt,
+            );
+        }
+    }
+
     /// A status lookup never invokes an action. Only a positive result for the
     /// exact original receipt can resolve a previously unknown handoff.
     pub(super) fn check_submission_status(&mut self, payload: &serde_json::Value) {
@@ -825,7 +974,8 @@ impl TimelineModel {
             return;
         }
         let pending = if let Some(i) = self.recovery.text_submit_restore.iter().position(|p| {
-            p.phase == Delivery::Unknown
+            acceptance == "accepted"
+                && p.phase == Delivery::Unknown
                 && p.matches(id, payload)
                 && p.message_id
                     .as_deref()
@@ -842,6 +992,12 @@ impl TimelineModel {
         };
         if let Some(pending) = pending {
             self.settle_draft(pending, payload, acceptance);
+        } else if acceptance == "accepted" {
+            if self.recovery.take_shell_slot(id, payload).is_some() {
+                self.user_terminal.settle_request(id);
+            }
+        } else {
+            self.restore_pending_shell_submit(payload);
         }
     }
 
@@ -979,10 +1135,17 @@ impl TimelineModel {
             return;
         };
         self.user_terminal.settle_request(sid);
+        let unknown = payload["acceptance"] == "unknown";
         let reason = payload
             .get("reason")
             .and_then(|v| v.as_str())
-            .unwrap_or_else(|| tr(k::SHELL_SUBMIT_REJECTED))
+            .unwrap_or_else(|| {
+                tr(if unknown {
+                    k::SUBMIT_ACCEPTANCE_UNKNOWN
+                } else {
+                    k::SHELL_SUBMIT_REJECTED
+                })
+            })
             .to_string();
         let owner_is_current = self
             .restore_owner_is_current(pending.session_id.as_deref(), pending.instance.as_deref());
@@ -996,7 +1159,11 @@ impl TimelineModel {
             submitted_at: self.recovery.draft_edit_revision,
             command: false,
             attachments: false,
-            phase: Delivery::Shell,
+            phase: if unknown {
+                Delivery::Unknown
+            } else {
+                Delivery::Shell
+            },
             reason: reason.clone(),
             recipient: None,
             message_id: None,
@@ -1092,6 +1259,44 @@ mod ownership_tests {
             .with_control(true),
         );
         assert_eq!(model.instance.as_deref(), Some(instance));
+    }
+
+    #[test]
+    fn reconnect_queries_only_lost_copies_on_the_exact_handle_without_resubmitting() {
+        let mut model = TimelineModel::new();
+        let shared = SharedState::new();
+        bind(&mut model, "old", 1);
+        model.note_text_submit("old-op".into(), "hidden".into());
+        bind(&mut model, "new", 2);
+        model.note_text_submit("new-op".into(), "lost link".into());
+        model.note_shell_submit("shell".into(), "!date".into(), "date".into(), vec![], false);
+        model.check_pending_submissions(&shared);
+        let queries = shared.sink.lock().unwrap().drain();
+        assert_eq!(queries.len(), 2);
+        for (query, id) in queries.iter().zip(["new-op", "shell"]) {
+            assert_eq!(query.r#type, "submission-check");
+            assert_eq!(query.submission_id.as_deref(), Some(id));
+            assert_eq!(query.attempt, Some(1));
+            assert!(query.text.is_none() && query.line.is_none() && query.command.is_none());
+            model.check_submission_status(&json!({
+                "submissionId":id,"instance":"new","attempt":1,"acceptance":"unknown"
+            }));
+        }
+        assert_eq!(model.recovery.text_submit_restore.len(), 2);
+        assert!(
+            model
+                .recovery
+                .text_submit_restore
+                .iter()
+                .all(|p| p.phase == Delivery::Unknown)
+        );
+        model.check_pending_submissions(&shared);
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+        assert_eq!(model.recovery.pending_text_submits.len(), 1);
+        assert_eq!(
+            model.recovery.pending_text_submits[0].submission_id,
+            "old-op"
+        );
     }
 
     #[test]
