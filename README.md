@@ -27,7 +27,7 @@ dsh-build 为 DeepSeek Harness（DSH）提供轻量、简洁的终端界面。�
 
 ### 支持环境
 
-npm 包 [`@dsh-build/tui@0.2.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 包含以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
+[`@dsh-build/tui@0.3.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 的打包清单列出以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
 
 | 运行环境 | 原生模块 |
 |---|---|
@@ -104,7 +104,7 @@ npm rebuild --global --prefix "<目录>" --allow-scripts=pnpm pnpm
 
 ## 升级与卸载
 
-先退出 DSH。升级时，用原 profile 名重新运行[安装命令](#安装插件并启动)，保留 `--save-exact`。要安装其他版本，先确认它包含当前平台的模块，再把 `<插件版本>` 换成确切的版本号，避免使用 `^0.2.0-alpha.0` 这样的版本范围。
+先退出 DSH。升级时，用原 profile 名重新运行[安装命令](#安装插件并启动)，保留 `--save-exact`。要安装其他版本，先确认它包含当前平台的模块，再把 `<插件版本>` 换成确切的版本号，避免使用 `^0.3.0-alpha.0` 这样的版本范围。
 
 Intel Mac 和 Linux 首次试装没有旧版可回退。要撤销试装，[从隔离 profile 卸载插件](docs/development.md#卸载)或恢复原来的隔离 profile。
 
