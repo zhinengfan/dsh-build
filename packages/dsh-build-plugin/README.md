@@ -4,7 +4,7 @@
 
 ## 支持环境
 
-npm 包 [`@dsh-build/tui@0.2.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 包含以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
+[`@dsh-build/tui@0.3.0-alpha.0`](https://www.npmjs.com/package/@dsh-build/tui) 的打包清单列出以下四个原生模块。插件根据 Node.js 的平台和架构自动选择对应模块。
 
 | 运行环境 | 原生模块 |
 |---|---|
