@@ -9,6 +9,8 @@
 - macOS 需要 Xcode 命令行工具，包括 `lipo`、`otool` 和 `codesign`。
 - GNU Linux 需要 glibc ≥ 2.36、C 编译工具链和 binutils 提供的 `readelf`。
 
+在仓库内构建，让 Cargo 读取 `.cargo/config.toml`；若设置了 `RUSTC_WRAPPER`，须确保仍执行 `scripts/remap-rustc.sh`。切换构建环境后用新的构建目录，避免复用带本机路径的旧依赖。
+
 在 Bash 或 zsh 中克隆仓库。后续命令都从仓库根目录开始。
 
 ```sh
@@ -52,11 +54,8 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 
 只试装时，克隆仓库并在仓库根目录运行 `mise install node@24.22.3` 即可，无需编译本机模块。
 
-将可信的 CI 产物 `dsh-build-tui` 解压到空目录 `.artifacts/release/`。在该目录运行 `shasum -a 256 -c SHA256SUMS`（macOS）或 `sha256sum -c SHA256SUMS`（Linux），确认 `.tgz` 和 `manifest.json` 的摘要匹配。回到仓库根目录，用独立的 `DSH_HOME` 试装。启动前先看[安全说明](../SECURITY.md)。
+将可信的 CI 产物 `dsh-build-tui` 解压到空目录 `.artifacts/release/`。在该目录运行 `shasum -a 256 -c SHA256SUMS`（macOS）或 `sha256sum -c SHA256SUMS`（Linux），确认 `.tgz` 和 `manifest.json` 的摘要匹配。回到仓库根目录，用独立的 `DSH_HOME` 试装。启动前先看[安全说明](../SECURITY.md)和[安全与隐私](../README.md#安全与隐私)。
 
-- 在 POSIX 系统上，DSH 0.4.0-rc.2 的 `write`、`apply_patch` 添加文件和 `writeText` 新建文本时遵循启动进程的 `umask`。`022`、`027`、`077` 分别生成 `0644`、`0640`、`0600`。同机其他用户可能读到前两种文件。需要私有文件时，在启动前运行 `umask 077`，或使用只有本人能进入的目录。TUI 不改掩码或批量调整已有文件权限。
-- [安装回归测试](../tools/test-installed-file-modes.mjs)直接读取文件模式。三种掩码下，新建字节文件均为 `0600`，替换或移动 `0751` 文件后仍是 `0751`。插件复制临时文件和恢复预览缓存使用 `0600` 文件和 `0700` 目录。Git 差异通常只反映可执行位变化，核对全部权限请查看实际文件。
-- 应用内拖选或双击选词默认自动复制。远程连接或本机复制不可用时，插件可能通过 OSC 52 请求终端写入剪贴板。插件不用该协议读取剪贴板。要关闭自动复制，在 `/display` 的**环境**中关闭**选中后自动复制**并保存。英文界面中，该选项是 **Terminal** 下的 **Copy on select**。
 - 发送消息可能把内容传给模型服务并产生费用。首次检查只用 `/display` 打开**消息显示**面板，无需登录。
 - `DSH_HOME` 隔离配置和数据。工具仍能按你的权限读写文件和执行命令。不要在仓库根目录试跑有写入权限的任务。
 

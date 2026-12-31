@@ -84,6 +84,9 @@ class Check(unittest.TestCase):
             check(b'dirty-tree')
             git('commit', '-qm', 'clean')
             check(b'checked', code=0)
+            rejected = subprocess.run([sys.executable, '-B', str(CHECK), '--strict'], cwd=tmp, capture_output=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn(b'--strict', rejected.stderr)
             check(b'missing-binding-digest', '--tgz', 'fixture.tgz')
             check(b'digest-without-package', '--node-sha256', 'darwin-arm64=' + 'a' * 64)
             path.write_bytes(b'// Owner')
@@ -276,9 +279,13 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
     def test_public_package(self):
         path = gate['PLUGIN'] + 'package.json'
         plugin = json.loads((CHECK.parents[1] / path).read_bytes())
+        nvmrc = (CHECK.parents[1] / '.nvmrc').read_bytes()
 
-        def rules(manifest, name=path):
-            return [rule for _, rule in gate['metadata']({name: json.dumps(manifest).encode()})]
+        def rules(manifest, name=path, node_version=nvmrc):
+            files = {name: json.dumps(manifest).encode()}
+            if node_version is not None:
+                files['.nvmrc'] = node_version
+            return [rule for _, rule in gate['metadata'](files)]
 
         self.assertEqual(rules(plugin), [])
         self.assertEqual(rules({**plugin, 'version': '1.2.3-rc.0+build.1'}), [])
@@ -298,7 +305,7 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             self.assertIn('public-package', rules({**plugin, 'private': value}))
         for key, value in [('name', 'other'), ('os', ['linux']), ('cpu', ['arm64', 'arm64']),
                            ('homepage', 'https://example.org'), ('bugs', {'url': 'https://example.org'}),
-                           ('license', 'MIT'), ('engines', {'node': '>=24'}),
+                           ('license', 'MIT'),
                            ('keywords', []), ('keywords', [' ']), ('keywords', 'dsh'),
                            ('version', ''), ('version', 1), ('version', '1.2'), ('version', '1.2.3-01'),
                            ('repository', {**plugin['repository'], 'extra': True}),
@@ -314,6 +321,65 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
                      'publish', 'postpublish', 'prepack', 'postpack', 'pnpm:preinstall', 'pnpm:devPreinstall'):
             with self.subTest(hook=hook):
                 self.assertIn('install-hook', rules({**plugin, 'scripts': {hook: 'run'}}))
+
+    def test_node_version(self):
+        path = gate['PLUGIN'] + 'package.json'
+        plugin = json.loads((CHECK.parents[1] / path).read_bytes())
+
+        def rules(manifest, node_version):
+            files = {path: json.dumps(manifest).encode()}
+            if node_version is not None:
+                files['.nvmrc'] = node_version
+            return list(gate['metadata'](files))
+
+        for raw in (b'26.1.0', b'26.1.0\n', b' 26.1.0 \r\n'):
+            with self.subTest(raw=raw):
+                self.assertEqual(rules({**plugin, 'engines': {'node': '26.1.0'}}, raw), [])
+        for engines in ({'node': '26.1.1'}, {'node': '>=26'}, {'node': '26.1.0', 'npm': '12'}, {}, None):
+            manifest = {k: v for k, v in plugin.items() if k != 'engines'}
+            if engines is not None:
+                manifest['engines'] = engines
+            with self.subTest(engines=engines):
+                self.assertEqual(rules(manifest, b'26.1.0\n'), [(path, 'node-version')])
+        for raw in (None, b'', b'  \t\r\n', b'v26.1.0\n', b'>=26\n', b'26.1.0\n26.1.1\n', b'\xff'):
+            with self.subTest(invalid=raw):
+                self.assertEqual(rules(plugin, raw), [('.nvmrc', 'node-version')])
+        self.assertEqual(list(gate['metadata']({'.nvmrc': b' \n'})), [('.nvmrc', 'node-version')])
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
+                                *args], cwd=tmp, check=True, capture_output=True)
+
+            git('init', '-q')
+            manifest = Path(tmp) / path
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({**plugin, 'engines': {'node': '26.1.0'}}))
+            nvmrc = Path(tmp) / '.nvmrc'
+            nvmrc.write_text('26.1.0\n')
+            git('add', '.')
+            git('commit', '-qm', 'match')
+            ok = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(ok.returncode, 0)
+            self.assertIn(b'checked', ok.stdout)
+            nvmrc.write_text('26.1.1\n')
+            dirty = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(dirty.returncode, 1)
+            self.assertIn(b'dirty-tree', dirty.stdout)
+            self.assertNotIn(b'node-version', dirty.stdout)
+            git('commit', '-qam', 'mismatch')
+            bad = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn(b'node-version', bad.stdout)
+            nvmrc.write_text(' \n')
+            git('commit', '-qam', 'empty')
+            empty = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(empty.returncode, 1)
+            self.assertIn(b'node-version', empty.stdout)
+            nvmrc.unlink()
+            git('commit', '-qam', 'missing')
+            missing = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn(b'node-version', missing.stdout)
 
     def test_native_targets(self):
         self.assertEqual(TARGETS, {

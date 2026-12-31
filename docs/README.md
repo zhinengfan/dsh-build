@@ -22,4 +22,5 @@
 - [变更记录](../CHANGELOG.md)列出项目改动。
 - [架构](architecture.md)说明插件如何对接宿主和恢复历史。
 - [来源与许可](Reference/01-source-ledger.md)列出依赖版本、上游提交和许可文件。
-- [参与开发](../CONTRIBUTING.md)列出构建检查和[宿主升级步骤](../CONTRIBUTING.md#升级-dsh-宿主)。
+- [参与开发](../CONTRIBUTING.md)列出构建检查和提交要求。
+- [宿主升级手册](host-upgrade.md)说明升级 DSH 宿主时的版本锁定、隔离启动、会话数据保护和跨会话回归验证。

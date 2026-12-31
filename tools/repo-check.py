@@ -269,6 +269,19 @@ SEMVER = re.compile(rf'{NUMBER}\.{NUMBER}\.{NUMBER}(?:-{PRERELEASE}(?:\.{PRERELE
 
 
 def metadata(files):
+    nvmrc = files.get('.nvmrc')
+    nvmrc_version = None
+    if nvmrc is not None:
+        try:
+            text = nvmrc.decode().strip()
+        except UnicodeDecodeError:
+            text = ''
+        if SEMVER.fullmatch(text):
+            nvmrc_version = text
+        else:
+            yield '.nvmrc', 'node-version'
+    elif PLUGIN + 'package.json' in files:
+        yield '.nvmrc', 'node-version'
     for name, data in files.items():
         if name.endswith('/package.json') or name == 'package.json':
             obj = json.loads(data)
@@ -289,7 +302,7 @@ def metadata(files):
                 if (not targets or 'private' in obj or obj.get('name') != '@dsh-build/tui'
                         or obj.get('homepage') != 'https://github.com/zhinengfan/dsh-build#readme'
                         or obj.get('bugs') != {'url': 'https://github.com/zhinengfan/dsh-build/issues'}
-                        or obj.get('license') != 'Apache-2.0' or obj.get('engines') != {'node': '24.22.3'}
+                        or obj.get('license') != 'Apache-2.0'
                         or not isinstance(keywords, list) or not keywords
                         or not all(isinstance(word, str) and word.strip() for word in keywords)
                         or not isinstance(version, str) or not SEMVER.fullmatch(version)
@@ -297,6 +310,8 @@ def metadata(files):
                         or obj.get('repository') != {'type': 'git', 'directory': PLUGIN.rstrip('/'),
                                                      'url': 'git+https://github.com/zhinengfan/dsh-build.git'}):
                     yield name, 'public-package'
+                if nvmrc_version is not None and obj.get('engines') != {'node': nvmrc_version}:
+                    yield name, 'node-version'
             elif obj.get('private') is not True:
                 yield name, 'public-package'
             repo = str(obj.get('repository', ''))
@@ -506,7 +521,6 @@ def main():
     parser.add_argument('--tgz', type=Path)
     parser.add_argument('--node-sha256', action='append', default=[], metavar='KEY=SHA256',
                         help='Required once per shipped binding with --tgz.')
-    parser.add_argument('--strict', action='store_true', help='Strict checking is always enabled.')
     args = parser.parse_args()
     require(not args.node_sha256 or args.tgz, 'digest-without-package')
     require(not args.tgz or args.node_sha256, 'missing-binding-digest')
