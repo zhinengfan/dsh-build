@@ -20,6 +20,7 @@ CRATE = gate['CRATE']
 pack = runpy.run_path(str(CHECK.parents[1] / gate['PLUGIN'] / 'scripts/pack-notices.py'))
 DARWIN_WORDS = 'providerThinkingfs.routedecisionexitCodechannels'
 LINUX_WORDS = 'explicitquestionsc.other'
+AUX_POOL = struct.pack('<d', 100.0) + b'explicitevidencequestionstoppingaux.editsc.other'
 
 
 def package(data=b'good', name='package/a', **overrides):
@@ -162,6 +163,53 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
         # New translation keys can end in real top-level domains.
         suffixes = {word.split('.')[1] for word in gate['native_literals']() if '.' in word}
         self.assertLessEqual(suffixes, {'other', 'quote', 'retry', 'route'})
+
+    def test_native_aux_edit(self):
+        self.assertEqual(len(AUX_POOL), 56)
+        self.assertNotIn('aux.edit', gate['native_literals']())
+        pools = (AUX_POOL, b'\xff\xc3\xa9' + bytes(5) + AUX_POOL + b'\x1b[?2026h',
+                 b'x' + struct.pack('<d', 50.0) + bytes(7) + AUX_POOL,
+                 struct.pack('<d', 100.0) + b'provideraux.editsc.other')
+        for key in TARGETS:
+            binding = binding_path(key)
+            for i, pool in enumerate(pools):
+                with self.subTest(key=key, case=i):
+                    self.assertEqual(list(gate['sensitive'](pool, binding)), [])
+
+    def test_native_aux_edit_requires_both_keys(self):
+        scan = gate['sensitive']
+        binding = binding_path('linux-x64-gnu')
+        with patch.dict(scan.__globals__, aux_edit_declared=lambda: False):
+            self.assertIn('email', scan(AUX_POOL, binding))
+        missing = gate['native_literals']() - {'sc.other'}
+        with patch.dict(scan.__globals__, native_literals=lambda: missing):
+            self.assertIn('email', scan(AUX_POOL, binding))
+
+    def test_native_aux_edit_boundaries(self):
+        scan = gate['sensitive']
+        pool = AUX_POOL
+        cases = (
+            b'x' + pool, b'\xc3\xa9' + bytes(7) + pool, struct.pack('<d', 50.0) + pool[8:],
+            pool[1:], pool[:-1], pool[:-8], pool[:8] + pool[-16:], pool + b'provider', pool + b'\0' + pool,
+            pool.replace(b'aux.edit', b'mcp.test'), pool.replace(b'aux.edit', b'mcp.read'),
+            pool.replace(b'aux.edit', b'aux.live'), pool.replace(b'evidence', b'abcdefgh'),
+            pool.replace(b'sc.other', b'tl.retry'), pool.replace(b'@', b'%40'),
+            pool + b'.org', pool + b'%2Eorg', pool + b'@example.org', pool + b'%40example.org',
+            pool + b'+alias@example.org', pool + b'\0user@example.org',
+        )
+        for key in TARGETS:
+            binding = binding_path(key)
+            for i, case in enumerate(cases):
+                with self.subTest(key=key, case=i):
+                    self.assertIn('email', scan(case, binding))
+            self.assertIn('email', scan(pool.decode(), binding))
+            self.assertIn('private-reference', scan(pool + b'\0/' + b'home/runner/build', binding))
+            self.assertIn('secret', scan(pool + b'\0sk-' + b'x' * 20, binding))
+            self.assertIn('email', scan(pool, gate['PLUGIN'] + binding))
+        for path in ('a.txt', binding_path('unknown')):
+            self.assertIn('email', scan(pool, path))
+        for path in gate['CONTACT_SETS']:
+            self.assertIn('license-contacts', scan(pool, path))
 
     def test_native_email_boundaries(self):
         number = struct.pack('<d', 100.0).decode('ascii')
