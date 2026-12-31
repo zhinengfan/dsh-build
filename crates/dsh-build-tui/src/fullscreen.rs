@@ -1862,6 +1862,8 @@ pub struct PresentationModel {
     /// every node (a single-seq replacement per tool result made that scan
     /// quadratic over a long replay). Rebuilt when a node is removed.
     seq_nodes: HashMap<u32, Vec<usize>>,
+    /// Image offload controls can overtake their queued user message.
+    pending_user_updates: HashMap<u32, String>,
     /// True while a dedicated history batch is being folded. Projected entries
     /// and the render cache cannot be observed mid-batch, so their per-event
     /// maintenance is deferred to one rebuild at batch end (the plan's
@@ -2621,8 +2623,7 @@ mod gesture {
 mod timeline_layout_tests;
 mod viewport;
 
-impl PresentationModel {
-}
+impl PresentationModel {}
 
 /// projection shared by Minimal scrollback and Fullscreen Timeline.
 /// It only describes the DSH-owned outcome and recovery affordance; the TUI

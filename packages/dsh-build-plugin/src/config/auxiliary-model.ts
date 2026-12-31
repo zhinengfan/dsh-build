@@ -26,7 +26,7 @@ export type AuxiliaryId = 'shared' | TaskId;
 const ids: AuxiliaryId[] = ['shared', ...Object.keys(builtins) as TaskId[]];
 
 function identifier(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+  return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/u.test(value);
 }
 
 function fixed(value: unknown): value is Route {

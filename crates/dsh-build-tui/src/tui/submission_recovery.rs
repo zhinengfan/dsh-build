@@ -42,7 +42,7 @@ pub(crate) fn matches_receipt(
 
 /// The same original moves from the pending slot to the operation row.
 /// A retry moves it back with a fresh attempt. The editor never auto-claims it.
-struct PendingDraft {
+pub(super) struct PendingDraft {
     submission_id: String,
     session_id: Option<String>,
     instance: Option<String>,
@@ -67,7 +67,9 @@ enum Delivery {
     },
     Unknown,
     /// The original handle has gone. This row can never be submitted.
-    Detached,
+    Detached {
+        unknown: bool,
+    },
     ImagesOnly,
     /// A parked or unconfirmed edit is recoverable but never a retryable prompt.
     QueueEdit {
@@ -76,6 +78,16 @@ enum Delivery {
     },
     // A refused shell command may be edited, never replayed as a prompt.
     Shell,
+}
+
+impl Delivery {
+    fn detached(self) -> bool {
+        matches!(self, Self::Detached { .. })
+    }
+
+    fn unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::Detached { unknown: true })
+    }
 }
 
 impl PendingDraft {
@@ -902,7 +914,9 @@ impl TimelineModel {
             bind(&mut pending.session_id, &mut pending.instance);
         }
         for pending in &mut self.recovery.text_submit_restore {
-            bind(&mut pending.session_id, &mut pending.instance);
+            if !pending.phase.detached() {
+                bind(&mut pending.session_id, &mut pending.instance);
+            }
         }
     }
 

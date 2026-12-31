@@ -38,8 +38,10 @@ export async function canonicalDiff(path, fs = { lstat, realpath }) {
 }
 /** Only a deleted Git entry may have no current file. Verify actual read access, not a mode guess. */
 export async function inspectChangeFile(path, root, allowDeleted, fs = { lstat, realpath, stat, access }) {
+    if (!root || !isAbsolute(root) || !inside(root, path))
+        return { issue: 'outside' };
     const target = allowDeleted ? await canonicalDiff(path, fs) : await fs.realpath(path);
-    if (root && !inside(root, target))
+    if (!inside(root, target))
         return { issue: 'outside' };
     const info = await fs.stat(target).catch(error => {
         if (!allowDeleted || !missing(error))
@@ -56,7 +58,7 @@ export function unavailable(reason) {
     return { lines: [], unavailable: reason };
 }
 export function cleanDisplayText(value) {
-    return value.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, '�');
+    return value.replace(/[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/gu, '�');
 }
 export function previewIssue(file) {
     if (file.binary)

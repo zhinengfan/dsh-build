@@ -388,6 +388,8 @@ impl PresentationModel {
                     self.assistant_id = None;
                     self.thinking_id = None;
                     if let Some(text) = text {
+                        let updated = self.pending_user_updates.remove(&event.seq);
+                        let text = updated.as_deref().unwrap_or(text);
                         if !self.in_explicit_turn || self.turn_scope_closed {
                             self.open_turn_scope(None);
                         }
@@ -416,13 +418,14 @@ impl PresentationModel {
                         if let Some(node) = self.node_mut(id) {
                             node.user_source = source.clone();
                             // The host verifies UTF-8 ranges only for text-only user messages.
-                            node.user_text_only = event
-                                .payload
-                                .pointer("/raw/content")
-                                .and_then(|content| content.as_array())
-                                .is_none_or(|blocks| {
-                                    blocks.iter().all(|block| block["type"] == "text")
-                                });
+                            node.user_text_only = updated.is_none()
+                                && event
+                                    .payload
+                                    .pointer("/raw/content")
+                                    .and_then(|content| content.as_array())
+                                    .is_none_or(|blocks| {
+                                        blocks.iter().all(|block| block["type"] == "text")
+                                    });
                         }
                     }
                 }
@@ -1677,61 +1680,37 @@ impl PresentationModel {
         self.replay_tail_orphan_owed
     }
 
-    /// host-facts (MAJOR-1 fix): apply the read-only placeholder
-    /// update for a user message whose images were offloaded after the bubble
-    /// was already projected (live path; a pre-seeded replay fold marks
-    /// inline). Updates the EXISTING User node for that seq in place — never
-    /// a second bubble (a user_message re-delivery would append). Unknown
-    /// seqs fail open as a fresh User node (the update must never lose the
-    /// text). No follow/anchor reset: this is derived presentation, not a
-    /// human turn boundary.
-    ///
-    /// returns whether the node model actually changed — the caller marks
-    /// the fold non-stashable on a real edit, because the new body came from a
-    /// control frame and the durable watermark did not move.
+    /// Only the durable message may create a user row. Priority controls
+    /// received first supply its display text without changing input history.
     pub(crate) fn apply_user_update(&mut self, target_seq: u32, text: &str) -> bool {
+        let Some(&index) = self.seq_nodes.get(&target_seq).and_then(|indices| {
+            indices
+                .iter()
+                .find(|&&i| self.nodes[i].kind == FullscreenNodeKind::User)
+        }) else {
+            self.pending_user_updates
+                .insert(target_seq, text.to_owned());
+            return true;
+        };
         let foldable = crate::fullscreen::user_prompt_is_foldable(text);
         let collapsed = foldable && !self.standard_timeline();
-        if let Some(node) = self
-            .nodes
-            .iter_mut()
-            .find(|node| node.kind == FullscreenNodeKind::User && node.seq == target_seq)
-        {
-            if node.body == text && !node.user_text_only {
-                return false;
-            }
-            node.user_text_only = false;
-            node.foldable = foldable;
-            node.collapsed = if node.fold_touched {
-                foldable && node.collapsed
-            } else {
-                collapsed
-            };
-            node.body = text.to_string();
-            (node.body_lines, node.body_cells) = body_metrics(&node.body);
-            node.version += 1;
-            let id = node.id;
-            self.invalidate(id);
-            return true;
-        } else {
-            self.push_node_with(
-                target_seq,
-                FullscreenNodeKind::User,
-                "You",
-                text,
-                collapsed,
-                foldable,
-                true,
-                false,
-                false,
-                None,
-                None,
-                false,
-                None,
-                None,
-            );
-            return true;
+        let node = &mut self.nodes[index];
+        if node.body == text && !node.user_text_only {
+            return false;
         }
+        node.user_text_only = false;
+        node.foldable = foldable;
+        node.collapsed = if node.fold_touched {
+            foldable && node.collapsed
+        } else {
+            collapsed
+        };
+        node.body = text.to_string();
+        (node.body_lines, node.body_cells) = body_metrics(&node.body);
+        node.version += 1;
+        let id = node.id;
+        self.invalidate(id);
+        true
     }
 
     fn job_key(&self, id: &str, owner: Option<&str>) -> JobKey {

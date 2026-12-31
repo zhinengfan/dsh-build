@@ -90,7 +90,7 @@ impl TimelineModel {
                 && !matches!(
                     draft.phase,
                     Delivery::Unknown
-                        | Delivery::Detached
+                        | Delivery::Detached { .. }
                         | Delivery::Shell
                         | Delivery::QueueEdit { .. }
                 )

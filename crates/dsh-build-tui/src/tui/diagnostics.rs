@@ -295,10 +295,15 @@ impl TimelineModel {
             if let Some(delta) = step {
                 page.move_by(delta);
             } else if key.code == KeyCode::Esc {
-                if page.confirm.take().is_none() {
+                if page.confirm.take().is_some() {
+                    return vec![];
+                }
+                if page.filter.is_empty() {
                     self.mcp = None;
                     return vec![action("close", None, None)];
                 }
+                page.filter.clear();
+                page.settle();
             } else if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press {
                 let confirming = page.confirm.take();
                 if let Some(r) = page.row().filter(|r| !r.busy) {
@@ -463,6 +468,20 @@ mod doctor_tests {
 
     fn press(model: &mut TimelineModel, code: KeyCode) -> Vec<TuiAction> {
         model.diagnostic_key(&KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn mcp_escape_dismisses_confirmation_then_clears_search_then_closes() {
+        let mut model = TimelineModel::new();
+        model.mcp = Some(McpPage::new(""));
+        press(&mut model, KeyCode::Char('a'));
+        model.mcp.as_mut().unwrap().confirm = Some(("a".into(), 4));
+        assert!(press(&mut model, KeyCode::Esc).is_empty());
+        assert_eq!(model.mcp.as_ref().unwrap().filter, "a");
+        assert!(press(&mut model, KeyCode::Esc).is_empty());
+        assert!(model.mcp.as_ref().unwrap().filter.is_empty());
+        assert_eq!(press(&mut model, KeyCode::Esc).len(), 1);
+        assert!(model.mcp.is_none());
     }
 
     #[test]

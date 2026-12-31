@@ -11,7 +11,7 @@ const builtins = {
 };
 const ids = ['shared', ...Object.keys(builtins)];
 function identifier(value) {
-    return typeof value === 'string' && !!value.trim() && !/[\x00-\x1f\x7f]/.test(value);
+    return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/u.test(value);
 }
 function fixed(value) {
     return !!value && typeof value === 'object' && Object.keys(value).length === 2

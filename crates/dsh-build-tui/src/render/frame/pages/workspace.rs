@@ -666,6 +666,7 @@ pub(in crate::render::frame) fn render(
                 panel.input.is_empty(),
                 true,
             ),
+            Preview if panel.saving() => format!("↑↓ {}", tr(k::SHEET_SCROLL_ROWS)),
             Preview => key_hints(
                 width,
                 &[

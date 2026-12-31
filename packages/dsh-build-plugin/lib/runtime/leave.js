@@ -125,10 +125,31 @@ export function inspectLeave(ctx, state, reason, id = state.activeSessionId ?? '
         if (pane)
             inspectPane(pane, handle.agent.id);
     }
-    if (all) {
+    if (all || reason === 'delete') {
         try {
-            for (const agent of ctx.get('agents')?.list() ?? [])
-                visit(agent);
+            const agents = ctx.get('agents')?.list();
+            if (!agents && !all)
+                add(id, 'unreadable');
+            for (const agent of agents ?? []) {
+                if (all || agent.id === id) {
+                    visit(agent);
+                    continue;
+                }
+                try {
+                    const header = agent.session.header;
+                    if (header.origin !== 'subagent')
+                        continue;
+                    // RC2 keeps the live root even when an intermediate creator has left.
+                    const owner = header.parentSession === id ? id : ctx.get('subagents')?.rootOf(agent).id;
+                    if (!owner)
+                        add(agent.id, 'unreadable');
+                    else if (owner === id)
+                        visit(agent);
+                }
+                catch {
+                    add(agent.id, 'unreadable');
+                }
+            }
         }
         catch {
             add(id, 'unreadable');

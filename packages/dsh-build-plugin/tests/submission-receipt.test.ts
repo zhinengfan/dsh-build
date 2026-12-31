@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '@deepseek-ai/cordis';
+import { t as translate } from '../src/i18n.js';
 import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { liveTableOf, type RuntimeState } from '../src/runtime/state.js';
@@ -245,19 +246,44 @@ test('retired native IDs stay retired while pending, ambiguous and cross-pane re
   assert.equal(opaque.begin('opaque-0', 1).finish, undefined);
 });
 
+test('a main rejection can be retried after compaction but unknown delivery cannot', () => {
+  const ledger = new SubmissionLedger();
+  const id = (n: number) => `img-${process.pid}-${n}`;
+  ledger.begin(id(1), 1).finish!({ acceptance: 'not-accepted' });
+  ledger.begin(id(2), 1).finish!({ acceptance: 'unknown' });
+  for (let n = 3; n <= 1024; n++) ledger.begin(id(n), 1).finish!({ acceptance: 'accepted' });
+  assert.equal(ledger.begin(id(1), 1).finish, undefined);
+  assert.equal(ledger.begin(id(2), 2).finish, undefined);
+  assert.ok(ledger.begin(id(1), 2).finish!({ acceptance: 'accepted' }));
+});
+
+test('an opaque arrival cannot retire an unseen older native submission', () => {
+  const ledger = new SubmissionLedger();
+  const later = `text-${process.pid}-100`;
+  ledger.begin(later, 1).finish!({ acceptance: 'accepted' });
+  for (let i = 0; i < 511; i++) ledger.begin('opaque-' + i, 1).finish!();
+  assert.equal(ledger.begin('overflow', 1).reason, 'full');
+  assert.equal(ledger.canBegin(`text-${process.pid}-99`, 1), true);
+  assert.equal(ledger.begin(later, 1).finish, undefined);
+});
+
 test('a full ledger and a retired retry refuse undispatched work without locking the composer', async t => {
   const h = await harness('success');
   t.after(() => h.ctx.fiber.dispose());
   const { entry, action, onAction } = nativeHarness(h);
   const ledger = entry.submissions;
   const first = 'text-' + process.pid + '-1';
-  ledger.begin(first, 1).finish!({ acceptance: 'not-accepted' });
-  for (let i = 0; i < 512; i++) ledger.begin('pinned-' + i, 1).finish!({ acceptance: 'unknown' });
+  ledger.begin(first, 1).finish!({ acceptance: 'accepted' });
+  for (let i = 0; i < 511; i++) ledger.begin('pinned-' + i, 1).finish!({ acceptance: 'unknown' });
+  ledger.begin(`text-${process.pid}-2`, 1).finish!({ acceptance: 'unknown' });
   assert.equal(ledger.lookup(first), undefined);
   for (const [submissionId, attempt] of [[first, 2], ['next', 1]] as const) {
     onAction({ ...action, submissionId, attempt });
     assert.equal(h.events.at(-1)?.kind, 'submission-status');
-    assert.partialDeepStrictEqual(h.events.at(-1)?.payload, { submissionId, attempt, acceptance: 'not-accepted' });
+    assert.partialDeepStrictEqual(h.events.at(-1)?.payload, {
+      submissionId, attempt, acceptance: 'not-accepted',
+      reason: translate(submissionId === first ? 'submit.retired' : 'submit.full'),
+    });
   }
   assert.equal(h.calls.length, 0);
   assert.equal(ledger.unresolved().unknown.length, 512);

@@ -37,14 +37,7 @@ export declare class PresentationProjector {
      * never rewritten).
      */
     private readonly offloadedImages;
-    /**
-     * Content-block arrays of already-projected image-bearing user messages,
-     * by seq (references into the authoritative log — no copies). The offload
-     * handler needs the original attachment names and the plain-text
-     * projection source for its late updates; only image-bearing messages are
-     * retained (they are the only possible targets).
-     */
-    private readonly imageUserContent;
+    private readonly imageUserMessages;
     /**
      * The offload marks each emitted user-message projection already carried,
      * by seq. The offload handler queues a late update only when a target was

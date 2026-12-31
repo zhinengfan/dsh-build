@@ -7,7 +7,8 @@ impl PendingDraft {
             Delivery::Preparing => k::INPUT_PREPARING,
             Delivery::Rejected { .. } | Delivery::Shell => k::INPUT_NOT_ACCEPTED,
             Delivery::Unknown => k::INPUT_UNKNOWN,
-            Delivery::Detached => k::INPUT_RELEASED,
+            Delivery::Detached { unknown: true } => k::INPUT_DETACHED_UNKNOWN,
+            Delivery::Detached { unknown: false } => k::INPUT_RELEASED,
             Delivery::QueueEdit { write: Some(_), .. } => k::INPUT_QUEUE_SAVING,
             Delivery::QueueEdit { write: None, .. } => k::INPUT_QUEUE_EDIT,
             Delivery::ImagesOnly => k::INPUT_ONLY_IMAGES,
@@ -201,7 +202,7 @@ impl TimelineModel {
                 title.push_str(&format!(" → {}", one_line(to, width)));
             }
             detail = one_line(&p.draft.text, width);
-            notice = if p.phase == Delivery::Unknown {
+            notice = if p.phase.unknown() {
                 let record = format!(
                     "{} · {}",
                     p.message_id.as_ref().unwrap_or(&p.submission_id),
@@ -244,7 +245,7 @@ impl TimelineModel {
         if let Some(choice) = menu.confirm {
             notice = tr(if choice == Choice::Remove {
                 k::INPUT_CONFIRM_REMOVE
-            } else if p.is_some_and(|p| p.phase == Delivery::Unknown) {
+            } else if p.is_some_and(|p| p.phase.unknown()) {
                 k::INPUT_UNKNOWN_CONFIRM
             } else {
                 k::INPUT_CONFIRM_DISCARD

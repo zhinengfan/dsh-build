@@ -1478,13 +1478,14 @@ export interface LoginAttemptPayload {
     };
     browser?: {
         message: string;
+        canCancel: boolean;
         url?: string;
         code?: string;
         expiresAt?: number;
     };
     completing?: {
         message: string;
-        canCancel?: boolean;
+        canCancel: boolean;
     };
     settled?: {
         outcome: 'authorized' | 'cancelled' | 'failed';

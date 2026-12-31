@@ -146,6 +146,34 @@ impl Harness {
 }
 
 #[test]
+fn model_search_matches_visible_labels_internal_modes_and_resolved_routes() {
+    use dsh_build_tui::i18n::{Locale, set_locale};
+    for (locale, query) in [
+        (Locale::En, "sHaReD"),
+        (Locale::Zh, "跟共用"),
+        (Locale::Zh, "auxiliary"),
+        (Locale::Zh, "local/main"),
+    ] {
+        set_locale(locale);
+        let mut h = Harness::new(view(1));
+        h.local(&[Down, Enter]);
+        for c in query.chars() {
+            h.local(&[Char(c)]);
+        }
+        if query == "local/main" {
+            h.local(&[Down]);
+        }
+        h.local(&[Down, Enter]);
+        let preview = h.action(Enter, "auxiliary-preview");
+        assert_eq!(
+            serde_json::to_value(&preview.values).unwrap()["model"],
+            "auxiliary",
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn live_tasks_and_unregistered_preferences_are_separate_in_both_modes() {
     for mode in ["fullscreen", "minimal"] {
         let mut h = Harness::new(view(1));

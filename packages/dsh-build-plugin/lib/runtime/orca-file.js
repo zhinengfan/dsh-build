@@ -100,23 +100,8 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
     else if (repo.repoStatus !== 'repo' || !repo.worktreeRoot) {
         return fail(t('orca.file.root'));
     }
-    const path = resolve(cwd, args.path);
     const label = cleanDisplayText(args.path);
     const rejectPath = () => fail(t('orca.file.outside', { path: label }));
-    let file;
-    let gitRoot;
-    try {
-        gitRoot = repo.worktreeRoot && await deps.realpath(repo.worktreeRoot);
-        file = await inspectChangeFile(path, gitRoot, action === 'diff', deps);
-        if (file.issue === 'outside')
-            return rejectPath();
-        if (file.issue === 'notFile')
-            return fail(t('orca.file.notFile', { path: label }));
-    }
-    catch (error) {
-        return fail(t(missing(error) ? 'orca.file.missing' : 'orca.file.access', { path: label }));
-    }
-    const { target, info } = file;
     const cmd = env.ORCA_CLI_COMMAND?.trim() || 'orca';
     if (cmd !== 'orca' && (!isAbsolute(cmd) || !cmd.endsWith('/orca') || cmd.includes('\0'))) {
         return fail(t('orca.file.unverified'));
@@ -132,10 +117,30 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
         const dir = await deps.realpath(cwd).catch(() => undefined);
         if (!root || !dir || (repo.dir && repo.dir !== dir))
             return fail(t('orca.file.unverified'));
-        const rel = relative(root, target);
-        if (!inside(root, target) || (root !== dir && !inside(root, dir)))
+        if (root !== dir && !inside(root, dir))
             return rejectPath();
-        const argv = ['file', action, '--path', rel.split(sep).join('/'), '--worktree', workspace.selector];
+        const path = resolve(dir, args.path);
+        const gitRoot = repo.worktreeRoot ? await deps.realpath(repo.worktreeRoot).catch(() => undefined) : root;
+        if (!gitRoot)
+            return fail(t('orca.file.unverified'));
+        if (!inside(root, path) || !inside(gitRoot, path))
+            return rejectPath();
+        // The workspace may itself be a subdirectory of the Git worktree.
+        const fileRoot = inside(gitRoot, root) ? root : gitRoot;
+        let file;
+        try {
+            file = await inspectChangeFile(path, fileRoot, action === 'diff', deps);
+        }
+        catch (error) {
+            return fail(t(missing(error) ? 'orca.file.missing' : 'orca.file.access', { path: label }));
+        }
+        if (file.issue === 'outside')
+            return rejectPath();
+        if (file.issue === 'notFile')
+            return fail(t('orca.file.notFile', { path: label }));
+        const { target, info } = file;
+        const rel = relative(root, target).split(sep).join('/');
+        const argv = ['file', action, `--path=${rel}`, `--worktree=${workspace.selector}`];
         if (action === 'diff') {
             // Picker rows already identify their side. A direct path or timeline row
             // uses the index only when there is no unstaged change.
@@ -149,9 +154,9 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
             if (staged)
                 argv.push('--staged');
         }
-        // Recheck after Orca discovery and Git I/O. A symlink or file may have
+        // Recheck before opening, including after Git I/O. A symlink or file may have
         // been replaced while the commands were running.
-        const current = await inspectChangeFile(path, gitRoot, action === 'diff', deps).catch(() => undefined);
+        const current = await inspectChangeFile(path, fileRoot, action === 'diff', deps).catch(() => undefined);
         if (!current || current.issue || current.target !== target
             || !!current.info !== !!info || current.info?.dev !== info?.dev || current.info?.ino !== info?.ino
             || await deps.realpath(workspace.path).catch(() => undefined) !== root) {
@@ -166,7 +171,7 @@ export async function runOrcaFile(action, input, cwd, signal, deps = {
         if (signal?.aborted)
             return fail(t('orca.file.cancelled'));
         if (missing(error))
-            return fail(t('orca.file.cli', { cmd }));
+            return fail(t('orca.file.cli', { cmd: cleanDisplayText(cmd) }));
         if (error instanceof Error && 'killed' in error && error.killed)
             return fail(t('orca.file.timeout'));
         if (error instanceof Error && [error.message, 'stdout' in error && error.stdout, 'stderr' in error && error.stderr]

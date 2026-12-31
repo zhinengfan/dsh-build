@@ -60,7 +60,7 @@ impl TeamWorkspace {
     pub(super) fn retire(
         &mut self,
         expired: impl Fn(Option<&str>) -> bool,
-    ) -> Vec<(String, DraftStash)> {
+    ) -> Vec<submission_recovery::PendingDraft> {
         let mut copies = Vec::new();
         if self
             .active
@@ -74,13 +74,13 @@ impl TeamWorkspace {
                 return true;
             }
             let instance = view.model.instance.clone();
-            for draft in view
-                .model
-                .take_local_copies(&key.child, instance.as_deref(), Some(&view.textarea))
-                .into_iter()
-                .chain(view.submitted_draft.take())
-            {
-                copies.push((key.child.clone(), draft));
+            copies.extend(view.model.take_local_copies(
+                &key.child,
+                instance.as_deref(),
+                Some(&view.textarea),
+            ));
+            if let Some(draft) = view.submitted_draft.take() {
+                copies.push(view.model.local_draft(&key.child, draft));
             }
             false
         });
@@ -284,10 +284,10 @@ impl TeamWorkspace {
                 if let Some(live) = ev.payload["liveInstances"].as_array()
                     && live.contains(&ev.payload["instance"])
                 {
-                    for (owner, draft) in
+                    for draft in
                         self.retire(|instance| !live.iter().any(|id| id.as_str() == instance))
                     {
-                        root.keep_local_copy(&owner, draft);
+                        root.keep_local_copy(draft);
                     }
                 }
                 self.job_reader = None;

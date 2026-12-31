@@ -264,3 +264,15 @@ test('same-size edits and deletion invalidate a valid boot config', async t => {
   await rm(configPath);
   assert.equal((await probeOrcaHooks(restarted))?.orcaHooksActive, false);
 });
+
+test('doctor sanitizes labels, badges, routing names and error detail in both report forms', async () => {
+  const reportView = await report({ env: {}, home: '' }, 'en', {
+    mcpManager: { list: () => [{ name: 'mcp\u202e\x9b', status: { state: 'failed' } }] },
+    pluginManager: { listBundles: () => [{
+      name: 'bundle\u200b', version: '1.0\u2066', enabled: true, installed: true, error: { code: 'token=hidden-fixture' },
+    }] },
+  });
+  assert.ok(reportView.items.some(row => row.mcpServer?.startsWith('mcp')));
+  assert.ok(reportView.attention.some(row => row.label.startsWith('bundle')));
+  assert.doesNotMatch(JSON.stringify(reportView), /[\x9b\u202e\u200b\u2066]|hidden-fixture/);
+});

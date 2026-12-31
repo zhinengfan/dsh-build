@@ -1,3 +1,4 @@
+import { diagnosticText } from './runtime/model-diagnostics.js';
 import { t } from './i18n.js';
 import type { ToolResultLike } from './tools.js';
 import type { JsonValue } from './types.js';
@@ -77,7 +78,7 @@ const incomplete = '\n\nThe search index covers only part of the stored history.
 const capped = '\n\nResult cap reached. Narrow the query or add filters to find additional matches.';
 
 function shortId(id: string): string {
-  return Array.from(id.replace(/^session-/, '')).slice(0, 8).join('');
+  return Array.from(diagnosticText(id.replace(/^session-/, ''))).slice(0, 8).join('');
 }
 
 function searchSummary(name: 'session_search' | 'session_event_search', text: string) {
@@ -133,7 +134,7 @@ export function historyResultView(name: HistoryTool, result: ToolResultLike, cal
     if (search.target) {
       title += ' · ' + (search.target === callerId ? t('history.before_step') : shortId(search.target));
     }
-    sessionHistory = { preview: search.preview, notice: search.notice };
+    sessionHistory = { preview: search.preview.map(diagnosticText), notice: search.notice };
   } else {
     const frame = {
       session_trace: /^Session (\S+) — [^\n]*\nCreated: [^\n]+\nAvailability: /,

@@ -25,6 +25,21 @@ pub(crate) enum Source {
     Fixed(Route),
 }
 
+pub(crate) fn mode(name: &str) -> &str {
+    match name {
+        "primary" => tr(k::AUX_PRIMARY),
+        "auxiliary" => tr(k::AUX_FOLLOW),
+        _ => name,
+    }
+}
+
+pub(crate) fn source(item: &Source) -> String {
+    match item {
+        Source::Mode(name) => mode(name).to_owned(),
+        Source::Fixed(route) => route.name(),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preference {
@@ -360,34 +375,30 @@ impl Panel {
         None
     }
 
-    pub fn route_options(&self) -> impl Iterator<Item = (Option<Source>, bool)> {
+    pub fn route_options(&self) -> impl Iterator<Item = (Option<Source>, bool, String)> {
         let filter = self.filter.text().to_lowercase();
         let mode_filter = filter.clone();
-        let modes = self
-            .row()
-            .sources
-            .iter()
-            .filter(move |item| {
-                mode_filter.is_empty()
-                    || match &item.source {
-                        Source::Mode(mode) => mode.contains(&mode_filter),
-                        Source::Fixed(route) => route.name().to_lowercase().contains(&mode_filter),
-                    }
-            })
-            .map(|item| (item.model.clone(), item.issue.is_some()));
-        let fixed = self
-            .view
-            .models
-            .iter()
-            .filter(move |model| {
-                filter.is_empty() || model.route.name().to_lowercase().contains(&filter)
-            })
-            .map(|model| {
+        let modes = self.row().sources.iter().filter_map(move |item| {
+            let name = match &item.model {
+                Some(model) => source(model),
+                None => format!("{} · {}", tr(k::SETTINGS_INHERITED), source(&item.source)),
+            };
+            let matches = mode_filter.is_empty()
+                || name.to_lowercase().contains(&mode_filter)
+                || matches!(&item.source, Source::Mode(mode) if mode.to_lowercase().contains(&mode_filter))
+                || item.route.as_ref().is_some_and(|route| route.name().to_lowercase().contains(&mode_filter));
+            matches.then(|| (item.model.clone(), item.issue.is_some(), name))
+        });
+        let fixed = self.view.models.iter().filter_map(move |model| {
+            let name = model.route.name();
+            (filter.is_empty() || name.to_lowercase().contains(&filter)).then(|| {
                 (
                     Some(Source::Fixed(model.route.clone())),
                     model.issue.is_some(),
+                    name,
                 )
-            });
+            })
+        });
         modes.chain(fixed)
     }
 
@@ -401,7 +412,7 @@ impl Panel {
                 .collect(),
             Page::Model => self
                 .route_options()
-                .map(|(model, _)| Target::Route(model))
+                .map(|(model, ..)| Target::Route(model))
                 .collect(),
             Page::Effort => std::iter::once(Target::Effort(None))
                 .chain(

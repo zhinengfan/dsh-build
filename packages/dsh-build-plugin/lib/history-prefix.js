@@ -25,7 +25,7 @@
  */
 import { createHash } from 'node:crypto';
 // Shared by warm history and disk previews of the same presentation frames.
-export const HISTORY_PROJECTION_VERSION = 7;
+export const HISTORY_PROJECTION_VERSION = 8;
 /**
  * The complete canonical form of one prefix frame: every field that can change
  * what the fold renders. `JSON.stringify` gives a deterministic encoding of the

@@ -1,5 +1,5 @@
 import type { PresentationEvent } from './types.js';
-export declare const HISTORY_PROJECTION_VERSION = 7;
+export declare const HISTORY_PROJECTION_VERSION = 8;
 /**
  * Digest of every durable prefix frame (`seq <= upToSeq`, excluding the
  * resync/control sentinel) plus the projection version. Stable for a given

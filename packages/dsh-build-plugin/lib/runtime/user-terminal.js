@@ -3,10 +3,11 @@ import { ReadableStream } from 'node:stream/web';
 import { CommandId } from '@deepseek-ai/dsh-commands';
 import { TERMINAL_SUBMIT_COMMAND } from '../event-fold.js';
 import { brandString } from '@deepseek-ai/dsh-brand';
+import { diagnosticText } from './model-diagnostics.js';
 import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 function reason(error) {
-    return error instanceof Error ? error.message : String(error);
+    return diagnosticText(error instanceof Error ? error.message : String(error));
 }
 function dimensions(limits, cols, rows) {
     return {
@@ -254,7 +255,7 @@ export class UserTerminalBridge {
             agent.session.append('command/done', { commandId, kind: 'success' });
         }
         catch (error) {
-            this.ctx.logger.warn('Could not record the accepted Shell input in the Session Log', error);
+            this.ctx.logger.warn('Could not record the accepted Shell input in the Session Log', reason(error));
             // The write already took effect. A history failure cannot reject or
             // re-stage the command.
             this.emit('command_result', { text: t('terminal.history_failed'), outcome: 'warning' }, String(agent.id));
@@ -288,7 +289,7 @@ export class UserTerminalBridge {
         this.emit('user_terminal_state', {
             ...identity, state: info.state === 'running' ? 'running' : 'exited', writable,
             exitCode: info.exitCode,
-            ...(detail === undefined ? {} : { message: detail }),
+            ...(detail === undefined ? {} : { message: diagnosticText(detail) }),
         }, identity.sessionId);
     }
     async follow(attachment, size) {

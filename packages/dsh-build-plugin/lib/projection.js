@@ -61,6 +61,7 @@
  */
 import { BlockAssembler, assistantStreamFirstTokenTime, expandAssistantStream } from '@deepseek-ai/dsh-llm';
 import { deriveTurnTokenUsage } from '@deepseek-ai/dsh-token-meter/client';
+import { COMPOSER_META_KEY } from './attachments.js';
 import { turnChanges } from './runtime/turn-changes.js';
 import { presentedFiles } from './runtime/deliverables.js';
 import { t } from './i18n.js';
@@ -141,51 +142,71 @@ function imageNameAt(content, index) {
     }
     return null;
 }
-/**
- * visible text projection of a USER message content-block array.
- * Text blocks join verbatim; each `image` block renders as a one-per-message
- * numbered `[Image N]` marker so an image-carrying prompt stays visible in
- * the timeline (the committed user turn must not silently lose
- * its images; the durable bytes live in the DSH attachments store). Blocks
- * keep their order, e.g. `[Image 1]` + caption or caption + `[Image 2]`.
- * Host-facts: an offloaded image renders the offloaded marker
- * `[Image N · 已卸载 · <attachment.name>]` — the numbering still counts it
- * (the host's depth-first offload indexes count offloaded blocks too), and
- * the name comes from the block's own attachment ref (the only durable
- * identity the placeholder has; paths exist solely in wire text). Offload
- * state is read from EITHER source that can know it: the derived-shape block
- * flag (`offloaded: true`, what `deriveMessages()` produces — also the shape
- * of the `foldTurnCopyText` oracle) or the projector's offload state folded
- * from `image/offload` events (`offloadedIndexes` — the raw-event path,
- * MAJOR-1: raw `user/message` events never carry the flag). Returns
- * null when the payload has no visible content blocks.
- */
-function userMessageTextFromContentBlocks(content, offloadedIndexes) {
+function composerImages(content, meta) {
+    const composer = meta?.[COMPOSER_META_KEY];
+    if (composer?.version !== 1 || !Array.isArray(composer.images))
+        return;
+    const byBlock = new Map();
+    const numbers = new Set();
+    for (const image of composer.images) {
+        if (!Number.isSafeInteger(image?.blockIndex) || image.blockIndex < 0 ||
+            !isImageBlock(content[image.blockIndex]) || byBlock.has(image.blockIndex) ||
+            !Number.isSafeInteger(image.displayNumber) || image.displayNumber <= 0 ||
+            numbers.has(image.displayNumber) ||
+            !Number.isSafeInteger(image.tokenOrdinal) || image.tokenOrdinal < 0)
+            return;
+        byBlock.set(image.blockIndex, image);
+        numbers.add(image.displayNumber);
+    }
+    return byBlock;
+}
+// Block positions identify chips, while the host counts only images for offload.
+// Keep a block marker until its exact occurrence is found in the original text.
+function userMessageText(message, offloadedIndexes) {
+    const content = message?.content;
     if (!Array.isArray(content))
         return null;
+    const images = composerImages(content, message.meta);
+    const anchors = images && new Map();
     const parts = [];
     let imageCount = 0;
-    for (const block of content) {
-        if (block === null || typeof block !== 'object')
-            continue;
-        const type = block.type;
-        if (type === 'text' && typeof block.text === 'string') {
-            parts.push(block.text);
+    for (const [index, block] of content.entries()) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+            parts[index] = block.text;
         }
-        else if (type === 'file') {
-            parts.push(`[📎 ${contentAttachmentName(block) ?? t('timeline.file')}]`);
+        else if (block?.type === 'file') {
+            parts[index] = `[📎 ${contentAttachmentName(block) ?? t('timeline.file')}]`;
         }
-        else if (type === 'image') {
+        else if (block?.type === 'image') {
+            const image = images?.get(index);
+            const offloaded = block.offloaded === true || offloadedIndexes?.has(imageCount);
             imageCount += 1;
-            const offloaded = block.offloaded === true ||
-                (offloadedIndexes?.has(imageCount - 1) ?? false);
-            if (offloaded) {
-                const name = contentAttachmentName(block);
-                parts.push(`[Image ${imageCount}${t('timeline.image_offloaded')}${name !== null ? ` · ${name}` : ''}]`);
-            }
-            else {
-                parts.push(`[Image ${imageCount}]`);
-            }
+            const label = image ? `#${image.displayNumber}` : imageCount;
+            const name = offloaded ? contentAttachmentName(block) : null;
+            parts[index] = offloaded
+                ? `[Image ${label}${t('timeline.image_offloaded')}${name !== null ? ` · ${name}` : ''}]`
+                : `[Image ${label}]`;
+            if (image)
+                anchors?.set(`[Image ${label}]`, { blockIndex: index, remaining: image.tokenOrdinal });
+        }
+    }
+    if (anchors?.size) {
+        for (const [index, block] of content.entries()) {
+            if (block?.type !== 'text' || typeof block.text !== 'string')
+                continue;
+            parts[index] = parts[index].replace(/\[Image #[1-9]\d*\]/g, token => {
+                const anchor = anchors.get(token);
+                if (!anchor)
+                    return token;
+                if (anchor.remaining > 0) {
+                    anchor.remaining--;
+                    return token;
+                }
+                anchors.delete(token);
+                const marker = parts[anchor.blockIndex];
+                parts[anchor.blockIndex] = '';
+                return marker;
+            });
         }
     }
     return parts.length > 0 ? parts.join('') : null;
@@ -581,14 +602,8 @@ export class PresentationProjector {
      * never rewritten).
      */
     offloadedImages = new Map();
-    /**
-     * Content-block arrays of already-projected image-bearing user messages,
-     * by seq (references into the authoritative log — no copies). The offload
-     * handler needs the original attachment names and the plain-text
-     * projection source for its late updates; only image-bearing messages are
-     * retained (they are the only possible targets).
-     */
-    imageUserContent = new Map();
+    // Re-project late offloads from the same immutable content and composer metadata.
+    imageUserMessages = new Map();
     /**
      * The offload marks each emitted user-message projection already carried,
      * by seq. The offload handler queues a late update only when a target was
@@ -657,20 +672,20 @@ export class PresentationProjector {
         this.mergeOffloadTargets(targets);
         const resolved = [];
         for (const { seq, imageIndexes } of targets) {
-            const content = this.imageUserContent.get(seq);
+            const message = this.imageUserMessages.get(seq);
             // Names come from the original image blocks themselves (read-only);
             // indexes without a matching block resolve to nothing.
             const names = imageIndexes
-                .map((index) => imageNameAt(content, index))
+                .map((index) => imageNameAt(message?.content, index))
                 .filter((name) => name !== null);
             if (names.length > 0)
                 resolved.push({ seq, names });
             const emitted = this.emittedOffloadMarks.get(seq);
             const alreadyShown = emitted !== undefined && imageIndexes.every((index) => emitted.has(index));
-            if (alreadyShown || content === undefined)
+            if (alreadyShown || message === undefined)
                 continue;
             const marks = this.offloadedImages.get(seq);
-            const text = userMessageTextFromContentBlocks(content, marks);
+            const text = userMessageText(message, marks);
             if (text === null)
                 continue;
             this.emittedOffloadMarks.set(seq, new Set(marks));
@@ -884,9 +899,6 @@ export class PresentationProjector {
             return this.projectImageOffload(event);
         switch (base.kind) {
             case 'user_message': {
-                // user messages carry image blocks when submitted with
-                // composer image chips — project them as visible `[Image N]`
-                // markers in block order (text-only messages keep the old path).
                 const data = event.data;
                 const content = data?.content;
                 const source = data?.source;
@@ -900,12 +912,12 @@ export class PresentationProjector {
                 // showed, so a later `image/offload` knows whether a deferred update
                 // is needed (live path; a pre-seeded fold already shows the marks).
                 if (Array.isArray(content) && content.some((block) => isImageBlock(block))) {
-                    this.imageUserContent.set(event.seq, content);
+                    this.imageUserMessages.set(event.seq, data);
                     const marks = this.offloadedImages.get(event.seq);
                     if (marks !== undefined)
                         this.emittedOffloadMarks.set(event.seq, new Set(marks));
                 }
-                const text = userMessageTextFromContentBlocks(content, this.offloadedImages.get(event.seq));
+                const text = userMessageText(data, this.offloadedImages.get(event.seq));
                 if (text !== null) {
                     const payload = { content: text };
                     // retain the complete original message data (id/role/content

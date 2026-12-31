@@ -209,8 +209,7 @@ impl TimelineModel {
                 use crate::login_picker::LoginPhase;
                 match picker.phase {
                     LoginPhase::Listing => picker.details.is_some() || picker.filter.is_empty(),
-                    LoginPhase::WaitingBrowser => true,
-                    LoginPhase::Completing => picker.can_cancel_completion,
+                    LoginPhase::WaitingBrowser | LoginPhase::Completing => picker.can_cancel,
                     _ => false,
                 }
             }),

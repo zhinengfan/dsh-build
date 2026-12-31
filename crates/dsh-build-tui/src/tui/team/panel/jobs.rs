@@ -59,35 +59,40 @@ impl OutputPage {
                     text.push('\n');
                 }
             }
-            let base = text.len();
-            let mut start = base;
-            text.push_str(&line.text);
             let gutter = line.at.checked_ilog10().unwrap_or(0) as usize + 3;
-            let mut at = (gutter < width).then_some(line.at);
-            let mut used = if at.is_some() { gutter } else { 0 };
-            if used + display_width(&line.text) > width || line.text.contains('\t') {
-                for (pos, cluster) in line.text.grapheme_indices(true) {
-                    let cells = if cluster == "\t" {
-                        4
-                    } else {
-                        display_width(cluster)
-                    };
-                    if used > 0 && used + cells > width {
-                        let end = base + pos;
-                        rows.push(OutputRow::Text {
-                            at: at.take(),
-                            bytes: start..end,
-                        });
-                        start = end;
-                        used = 0;
-                    }
-                    used += cells;
+            for (index, segment) in line.text.split('\n').enumerate() {
+                if index > 0 {
+                    text.push('\n');
                 }
+                let base = text.len();
+                let mut start = base;
+                text.push_str(segment);
+                let mut at = (index == 0 && gutter < width).then_some(line.at);
+                let mut used = if at.is_some() { gutter } else { 0 };
+                if used + display_width(segment) > width || segment.contains('\t') {
+                    for (pos, cluster) in segment.grapheme_indices(true) {
+                        let cells = if cluster == "\t" {
+                            4
+                        } else {
+                            display_width(cluster)
+                        };
+                        if used > 0 && used + cells > width {
+                            let end = base + pos;
+                            rows.push(OutputRow::Text {
+                                at: at.take(),
+                                bytes: start..end,
+                            });
+                            start = end;
+                            used = 0;
+                        }
+                        used += cells;
+                    }
+                }
+                rows.push(OutputRow::Text {
+                    at,
+                    bytes: start..text.len(),
+                });
             }
-            rows.push(OutputRow::Text {
-                at,
-                bytes: start..text.len(),
-            });
             text.push_str(line.delimiter);
         }
         Self { width, text, rows }
@@ -690,5 +695,31 @@ impl TeamPanel {
         layout.set_row_count(count);
         paint_scroll_thumb(frame, layout.scrollbar, range, count);
         Some(layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carriage_returns_are_scrollable_rows_without_invented_offsets() {
+        let chunks = [JobChunkDto {
+            at: 0,
+            text: "0%\r30%\r\r100%\r\ndone".into(),
+            channel: None,
+            gap_before: false,
+        }];
+        let page = OutputPage::new(&chunks, 0, 12);
+        let rows = page
+            .rows
+            .iter()
+            .map(|row| page.render(row).to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, ["0| 0%", "30%", "", "100%", "14| done"]);
+        assert_eq!(page.text, "0%\n30%\n\n100%\r\ndone");
+        let narrow = OutputPage::new(&chunks, 0, 3);
+        assert_eq!(narrow.text, page.text);
+        assert_eq!(narrow.rows.len(), 7);
     }
 }

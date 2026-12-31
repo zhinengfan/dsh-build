@@ -129,6 +129,42 @@ test('cold locations use only a current projection and release their read lease,
   assert.equal(disposed, 3);
 });
 
+test('workspace reads the inspected live or cold policy, never the active session override', async t => {
+  const { ctx, state, services } = await fixture(t);
+  const host = new WorkspaceHost(ctx, state, { sessionId: 'cold' });
+  const target = { id: 'cold', header: { id: 'cold' } };
+  services.sessions = { get: () => target };
+  services.sandboxPolicy = {
+    defaultMode: 'workspace-write',
+    resolve: ({ session }: { session: unknown }) => ({ mode: session === target ? 'workspace-write' : 'read-only' }),
+  };
+  const readOnly = async () => (await host.listWorkspaces()).actual.readOnly;
+  assert.equal(await readOnly(), false);
+  delete services.sessions;
+  const meta = { registered: true, error: false, seq: 6 };
+  const values: { sandboxMode: string | null } = { sandboxMode: 'read-only' };
+  let disposed = 0;
+  services.sessionQuery = {
+    observeSession: async (id: string) => ({
+      cursor: 6, header: { id }, [Symbol.dispose]() { disposed++; },
+      projections: { asOfSeq: 6, values, meta: { sandboxMode: meta } },
+    }),
+  };
+  assert.equal(await readOnly(), true);
+  values.sandboxMode = 'danger-full-access';
+  assert.equal(await readOnly(), false);
+  values.sandboxMode = null;
+  assert.equal(await readOnly(), false);
+  meta.error = true;
+  assert.equal(await readOnly(), true);
+  meta.error = false;
+  meta.seq = 5;
+  assert.equal(await readOnly(), true);
+  assert.equal(disposed, 5);
+  delete services.sessionQuery;
+  assert.equal(await readOnly(), true);
+});
+
 test('physical validation checks new entries, canonicalizes aliases and keeps missing stored paths in order', async t => {
   const { root, main, extra, nested, missing, alias, before } = await fixture(t);
   const file = join(root, 'file');

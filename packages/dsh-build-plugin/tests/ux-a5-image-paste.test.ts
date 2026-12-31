@@ -25,7 +25,7 @@ import { admitEncodedImages, type AttachmentStore } from '@deepseek-ai/dsh-attac
 import { setUiLocale } from '../src/i18n.js';
 import { attachmentImageLimits, submitWithImages } from '../src/attachments.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
-import { PresentationProjector } from '../src/projection.js';
+import { foldTurnCopyText, PresentationProjector } from '../src/projection.js';
 
 setUiLocale('zh');
 
@@ -404,6 +404,59 @@ test('a declining submit callback yields a dropped outcome (nothing counts as se
   });
   assert.equal(outcome.kind, 'dropped');
   assert.equal(attempts.length, 1, 'the delivery hop decides once');
+});
+
+test('composer projection preserves literals and uses block identity for live offload, replay and copy', () => {
+  const content = [
+    { type: 'text', text: 'literal [Image #7] ' },
+    { type: 'image', attachment: { ...REF, name: 'four.png' } },
+    { type: 'text', text: '[Image #7] oo ' },
+    { type: 'image', attachment: { ...REF, name: 'seven.png' } },
+    { type: 'text', text: '[Image #4] [Image #7]' },
+  ];
+  const meta = { 'dsh-build/composer': { version: 1, images: [
+    { blockIndex: 3, displayNumber: 7, tokenOrdinal: 1 },
+    { blockIndex: 1, displayNumber: 4, tokenOrdinal: 0 },
+  ] } };
+  const start = sessionEvent('turn/start', 1, { turn: 1 });
+  const message = sessionEvent('user/message', 2, { content, meta, source: { kind: 'user' } });
+  const offload = sessionEvent('image/offload', 3, { targets: [{ seq: 2, imageIndexes: [1] }] });
+  const original = structuredClone(message.data);
+  const before = 'literal [Image #7] [Image #7] oo [Image #4] [Image #7]';
+  const after = 'literal [Image #7] [Image #7 · 已卸载 · seven.png] oo [Image #4] [Image #7]';
+  const live = new PresentationProjector();
+  assert.equal((live.project(message).payload as { content: string }).content, before);
+  assert.equal(foldTurnCopyText([start, message], 1), before);
+  live.project(offload);
+  assert.deepEqual(live.drainDeferredUserUpdates().map(e => e.payload), [{ seq: 2, content: after }]);
+  live.project(offload);
+  assert.deepEqual(live.drainDeferredUserUpdates(), []);
+  const replay = new PresentationProjector();
+  const [projected] = replay.fold([message, offload]);
+  assert.equal((projected!.payload as { content: string }).content, after);
+  assert.deepEqual(replay.drainDeferredUserUpdates(), []);
+  assert.equal(foldTurnCopyText([start, message, offload], 1), after);
+  assert.deepEqual(message.data, original);
+});
+
+test('composer anchors appear once, with fallbacks for image-only and unowned text', () => {
+  const image = { type: 'image', attachment: REF };
+  const identity = { blockIndex: 0, displayNumber: 1, tokenOrdinal: 0 };
+  const render = (text: string, images: unknown[], version = 1) => {
+    const event = sessionEvent('user/message', 1, {
+      content: [image, ...(text ? [{ type: 'text', text }] : [])],
+      meta: { 'dsh-build/composer': { version, images } },
+    });
+    return (new PresentationProjector().project(event).payload as { content: string }).content;
+  };
+  assert.equal(render('[Image #1] oo', [identity]), '[Image #1] oo');
+  assert.equal(render('[Image #1] ', [identity]), '[Image #1] ');
+  assert.equal(render('', [{ ...identity, displayNumber: 9 }]), '[Image #9]');
+  assert.equal(render('[Image #1]', [{ ...identity, tokenOrdinal: 1 }]), '[Image #1][Image #1]');
+  for (const invalid of [null, { ...identity, blockIndex: 1 }, { ...identity, tokenOrdinal: -1 }]) {
+    assert.equal(render('[Image #1]', [invalid]), '[Image 1][Image #1]');
+  }
+  assert.equal(render('[Image #1]', [identity], 2), '[Image 1][Image #1]');
 });
 
 test('user_message projection renders image blocks as ordered [Image N] markers', () => {

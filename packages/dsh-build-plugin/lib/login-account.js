@@ -327,20 +327,21 @@ export class AccountLoginBridge {
         switch (attempt.phase) {
             case 'initializing':
                 // 无 URL 等待：completing 过渡相承载（「正在发起登录」），无 browser 段。
-                this.pushPhase({ phase: 'completing', completing: { message: t('login.account.initializing') } });
+                this.pushPhase({ phase: 'completing', completing: { message: t('login.account.initializing'), canCancel: true } });
                 break;
             case 'waiting-browser':
                 this.pushPhase({
                     phase: 'waiting_browser',
                     browser: {
                         message: t('login.account.browser'),
+                        canCancel: true,
                         ...(attempt.authorizeUrl === undefined ? {} : { url: attempt.authorizeUrl }),
                         ...(attempt.expiresAt === undefined ? {} : { expiresAt: attempt.expiresAt }),
                     },
                 });
                 break;
             case 'exchanging':
-                this.pushPhase({ phase: 'completing', completing: { message: t('login.account.completing') } });
+                this.pushPhase({ phase: 'completing', completing: { message: t('login.account.completing'), canCancel: true } });
                 break;
             case 'committing':
                 this.pushPhase({
