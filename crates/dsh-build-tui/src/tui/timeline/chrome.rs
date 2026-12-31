@@ -129,10 +129,7 @@ impl TimelineModel {
         // 回放先入 pending（commit pass 原子 print-once），frontier barrier
         // 在其后落位 —— 回放内容在 barrier 之前，照常可打印。
         self.replay_settled_history();
-        if self.running_tool_count() > 0
-            || self.has_pending_approval()
-            || !self.questions.is_empty()
-        {
+        if self.running_tool_count() > 0 || self.waiting_for_user() {
             self.block_frontier();
         }
     }
@@ -590,7 +587,7 @@ impl TimelineModel {
                 HintOutcome::Neutral => (String::new(), p.text_primary, true),
             };
             let mut style = Style::default().fg(color);
-            if neutral {
+            if neutral && crate::theme::color_support() != crate::theme::ColorSupport::Mono {
                 style = style.add_modifier(Modifier::DIM);
             }
             Line::from(Span::styled(format!("{prefix}{text}"), style))
@@ -641,6 +638,7 @@ impl TimelineModel {
             multiline: self.multiline,
             focus,
             timeline_enter: self.timeline_enter(),
+            timeline_fork: self.presentation.fork_selected_turn().is_some(),
             has_stash: self.has_draft_stash(),
             question_scroll: self
                 .questions
@@ -700,6 +698,13 @@ impl TimelineModel {
         let resized = self.terminal_area != Some(area);
         self.terminal_area = Some(area);
         if resized {
+            self.sheet.page_click.clear();
+            if let Some(prompt) = self.sheet.delete.as_mut() {
+                prompt.reset();
+            }
+            if let Some(panel) = self.sheet.workspace.as_mut() {
+                panel.discard = false;
+            }
             self.clear_status_hover();
             // The pointer is over a reflowed frame: a completion hover from
             // the old geometry is stale until the next motion event.
@@ -747,8 +752,17 @@ impl TimelineModel {
             .is_some_and(|area| area.width < 24 || area.height < 7)
     }
 
-    pub(crate) fn selection_modal_hidden(&self) -> bool {
+    pub(crate) fn selection_modal_tiny(&self) -> bool {
         self.selection_modal_open() && self.tiny_terminal()
+    }
+
+    pub(crate) fn selection_modal_hidden(&self) -> bool {
+        // The draft decision can still own the screen when the directory list cannot fit.
+        self.selection_modal_tiny()
+            && (self.sheet.help.is_some()
+                || !self.sheet.workspace.as_ref().is_some_and(|panel| {
+                    panel.page == crate::tui::workspace::WorkspacePage::Discard
+                }))
     }
 
     /// 速查在极小窗下不可见：与选择模态同一条门槛，但它是只读模态、没有
@@ -999,7 +1013,15 @@ impl TimelineModel {
             Some(self.queue_focused_hint())
         } else if self.fullscreen_focus() == FullscreenFocus::Timeline {
             use crate::shortcuts::TimelineEnter;
-            Some(match self.timeline_enter() {
+            let branch = self.presentation.selected_branch();
+            if matches!(
+                branch,
+                Some(Err(crate::fullscreen::BranchUnavailable::Interrupted))
+            ) {
+                return vec![Line::styled(tr(k::FORK_INTERRUPTED), crate::theme::muted())];
+            }
+            let fork = matches!(branch, Some(Ok(_)));
+            let detail = match self.timeline_enter() {
                 TimelineEnter::OrcaFile => {
                     crate::diff_picker::file_hint(width, &[k::KEYS_ORCA_FILE])
                 }
@@ -1022,11 +1044,16 @@ impl TimelineModel {
                             copy: !view.reading_selection && view.can_copy_timeline(),
                             details: node.is_some() && !view.selected_is_group(),
                             collapsed: view.selected_fold_state(),
-                            fork: view.fork_selected_turn().is_some(),
+                            fork,
                         };
                         return vec![crate::shortcuts::quote_hint_line(width, context)];
                     }
                 }
+            };
+            Some(if fork {
+                format!("f {}   {detail}", tr(k::HINT_FORK))
+            } else {
+                detail
             })
         } else if self.history_browsing() {
             Some(tr(k::KEYS_HISTORY_BROWSING).to_string())
@@ -1125,14 +1152,23 @@ impl TimelineModel {
 
     /// Live notices that sit above the composer independently of Statusline.
     pub fn composer_context_line(&self) -> Option<Line<'static>> {
-        let text = if self.queue_editing.is_some() {
+        let text = if self.sheet.runtime.card_quiet_hint() {
+            tr(k::CARD_REPEAT).to_string()
+        } else if self.queue_editing.is_some() {
             tr(k::INFO_QUEUE_EDITING).to_string()
         } else {
-            [self.goal_status_label(), self.other_sessions_status()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" · ")
+            let behind_card = (self.has_plan_review() || !self.question_focused())
+                .then(|| self.question_context())
+                .filter(|label| !label.is_empty());
+            [
+                behind_card,
+                self.goal_status_label(),
+                self.other_sessions_status(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
         };
         (!text.is_empty())
             .then(|| Line::from(Span::styled(self.fit_bar_text(text), crate::theme::muted())))

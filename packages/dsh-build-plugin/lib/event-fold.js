@@ -1,3 +1,4 @@
+import { diagnosticText, failureFacts, settlementFacts } from './runtime/model-diagnostics.js';
 import { SIDE_CLOSED_RECORD, SHELL_EXIT_RECORD } from './types.js';
 export const TERMINAL_SUBMIT_COMMAND = '!shell';
 /**
@@ -15,17 +16,8 @@ const KIND_MAP = {
     'developer/message': 'developer_message',
     'workspace/changes': 'workspace_changes',
     'deliverables/presented': 'session_meta',
-    // DSH 0.1.5 replaced the durable `assistant/chunk` log event with two
-    // records: the process-live `agent/assistant-stream` bus frames (subscribed
-    // directly by the plugin, never folded here) and the durable
-    // `assistant/attempt` — one compact, lossless stream record per attempt that
-    // settled without a model message (failed / retried / cancelled). The
-    // projector expands it back into the same full-text `assistant_chunk`
-    // projection, so the attempt's text survives replay exactly as chunk runs
-    // used to. Old v1 logs are migrated to v2 by the host, which rewrites
-    // `assistant/chunk` runs into `assistant/attempt` (see
-    // `dsh-session-format-v1-to-v2`) — the old chunk shape cannot reach the fold.
-    'assistant/attempt': 'assistant_chunk',
+    // Durable attempts must not enter the replaceable live-delta slot.
+    'assistant/attempt': 'assistant_attempt',
     'assistant/message': 'assistant_message',
     'tool/call': 'tool_call',
     'tool/result': 'tool_result',
@@ -47,7 +39,7 @@ const KIND_MAP = {
     [SHELL_EXIT_RECORD]: 'session_meta',
     [SIDE_CLOSED_RECORD]: 'session_meta',
     'approval/asked': 'approval_request',
-    // approval/decided settles a pending approval node (committed frontier).
+    // These IDs pair log records only. Live callbacks travel on the control channel.
     'approval/decided': 'approval_decided',
     // DSH-owned provider retry lifecycle: Rust only projects the
     // runtime state; it never implements retry/backoff policy.
@@ -158,6 +150,20 @@ export function toPresentationEvent(event) {
         ? 'shell_prompt'
         : KIND_MAP[event.type] ?? event.type;
     let payload = event.data;
+    if ((event.type === 'assistant/attempt' || event.type === 'assistant/message') && event.data) {
+        const { stream: _stream, ...fields } = event.data;
+        payload = { ...fields, ...settlementFacts(event) };
+    }
+    else if (event.type === 'turn/end' && event.data?.reason?.kind === 'error' && event.data.reason.error !== undefined) {
+        payload = { turn: event.data.turn, reason: { kind: 'error', error: failureFacts(event.data.reason.error) } };
+    }
+    else if (kind === 'llm_retry' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        payload = { ...payload, failure: failureFacts(payload.failure) };
+    }
+    else if (kind === 'compaction_end' && payload && typeof payload === 'object' && !Array.isArray(payload)
+        && typeof payload.error === 'string') {
+        payload = { ...payload, error: diagnosticText(payload.error) };
+    }
     if (kind === 'system_message' || kind === 'developer_message') {
         // Retain the complete source data beside the display text. This is a
         // presentation DTO, not a rewrite of the immutable Session Log.

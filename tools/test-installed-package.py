@@ -30,6 +30,82 @@ if (methods.some(name => typeof binding[name] !== 'function') || 'startTuiHeadle
 binding.debugStats()
 """
 
+# Exercise the same profile resolver as the launcher. A matching path or
+# package version alone does not prove the host and plugin share instances.
+SHARED_EXPORTS = r"""
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+
+const [cli, installed, name] = process.argv.slice(1)
+const host = import.meta.resolve('@deepseek-ai/dsh/profile-boot', pathToFileURL(cli).href)
+const plugin = pathToFileURL(installed).href
+const { prepareProfile, INSTALL_ANCHOR } = await import(host)
+const { Context } = await import(import.meta.resolve('@deepseek-ai/cordis', host))
+const boot = await import(import.meta.resolve('@deepseek-ai/dsh-app-boot', host))
+const profile = prepareProfile(name)
+assert.equal(profile.skippedBundles.length, 0)
+assert.ok(profile.layers.some(layer => layer.packageName === '@dsh-build/tui'))
+const manifest = JSON.parse(readFileSync(new URL('../package.json', plugin), 'utf8'))
+assert.ok(!Object.hasOwn(manifest.engines, 'dsh'))
+assert.equal(boot.evaluatePluginCompatibility(manifest), undefined)
+for (const peer of ['@deepseek-ai/dsh', '@deepseek-ai/dsh-session']) {
+  const copy = structuredClone(manifest)
+  copy.peerDependencies[peer] = '0.0.0'
+  const issue = boot.evaluatePluginCompatibility(copy)
+  assert.equal(issue?.exempted, false)
+  assert.deepEqual(issue.requirements, { [peer]: '0.0.0' })
+}
+
+const modules = {
+  '@deepseek-ai/cordis': ['Context', 'Service', 'Fiber', 'resolveConfig'],
+  '@deepseek-ai/schemastery': ['default'],
+  '@deepseek-ai/dsh-agent': ['AgentRegistry', 'installModelSelection'],
+  '@deepseek-ai/dsh-llm': ['BlockAssembler', 'createUserMessage', 'LlmAdapter'],
+  '@deepseek-ai/dsh-session': ['SessionForkError', 'SessionId', 'KNOWN_SESSION_EVENT_TYPES'],
+  '@deepseek-ai/dsh-tools/pipeline': ['ToolStep', 'AgentToolRegistry'],
+  '@deepseek-ai/dsh-session-data': ['ReadonlyArraySessionData'],
+  '@deepseek-ai/dsh-session-store': ['SessionStore', 'appendPluginRecord'],
+  '@deepseek-ai/dsh-session-projection': ['SessionProjectionRegistry'],
+  '@deepseek-ai/dsh-session-persistence': ['SessionAlreadyOwnedError'],
+  '@deepseek-ai/dsh-user-questions': ['UserQuestionError'],
+  '@deepseek-ai/dsh-attachment': ['admitEncodedImages'],
+  '@deepseek-ai/dsh-api-terminal-controller': ['TerminalController'],
+  '@deepseek-ai/dsh-session-query': ['SessionQueryEngine'],
+  '@deepseek-ai/dsh-session-search': ['SessionSearchError'],
+  '@deepseek-ai/dsh-settings': ['SettingsConflictError', 'SettingsForms'],
+  '@deepseek-ai/dsh-workspace': ['WorkspaceSessionReleaseTimeoutError'],
+  '@deepseek-ai/dsh-jobs': ['JobRegistry'],
+  '@deepseek-ai/dsh-tool-present': ['apply'],
+  '@deepseek-ai/dsh-file-reference-local': ['LocalFileReferenceService'],
+  '@deepseek-ai/dsh-agent-preset-registry': ['AgentPresetRegistry'],
+  '@deepseek-ai/dsh-authorization': ['AuthorizationDeclinedError'],
+  '@deepseek-ai/dsh-tools': ['defineTool'],
+  '@deepseek-ai/dsh-commands': ['parseCommand'],
+  '@deepseek-ai/dsh-token-meter/client': ['deriveTurnTokenUsage'],
+}
+const ctx = new Context()
+try {
+  const resolution = await boot.createRuntimeResolution({ installAnchor: INSTALL_ANCHOR, profile })
+  await ctx.plugin(boot.PluginPackages, { resolution })
+  await import(plugin)
+  let checked = 0
+  for (const [specifier, keys] of Object.entries(modules)) {
+    const a = await import(import.meta.resolve(specifier, host))
+    const b = await import(import.meta.resolve(specifier, plugin))
+    for (const key of keys) {
+      const label = specifier + '.' + key
+      assert.ok(a[key] !== null && ['function', 'object'].includes(typeof a[key]), label)
+      assert.ok(Object.is(a[key], b[key]), label)
+      checked++
+    }
+  }
+  assert.equal(checked, 36)
+} finally {
+  await ctx.fiber.dispose()
+}
+"""
+
 
 def require(ok, reason):
     if not ok:
@@ -59,8 +135,8 @@ def child(root, env, command, **streams):
                 require(not exited, 'child processes remained after exit')
 
 
-def run(root, env, name, command, timeout):
-    with child(root, env, command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) as proc:
+def run(root, env, name, command, timeout, *, umask=-1):
+    with child(root, env, command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, umask=umask) as proc:
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -170,11 +246,21 @@ def smoke(args, root):
     path = root / relative
     require(path.resolve() == path and hashlib.sha256(path.read_bytes()).hexdigest() == args.node_sha256,
             'installed native binding mismatch')
+    run(root, env, 'shared exports (25 modules, 36 references) and compatibility',
+        ['node', '--experimental-import-meta-resolve', '--input-type=module', '-e', SHARED_EXPORTS,
+         dsh.resolve(), root / plugin / 'lib/index.js', PROFILE], 30)
     run(root, env, 'release API', ['node', '-e', API, path, args.target_key], 15)
 
     for sig in (None, signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         terminal(root, env, dsh, sig)
     terminal(root, env, dsh, disconnect=True)
+    modes = Path(__file__).with_name('test-installed-file-modes.mjs').resolve()
+    for mask, expected in ((0o022, '0644'), (0o077, '0600'), (0o027, '0640')):
+        copy = root / f'permissions-{mask:03o}'
+        isolated = environment(copy, dsh)
+        shutil.copytree(root / profile, copy / profile, symlinks=True)
+        run(copy, isolated, f'file creation umask {mask:03o} → {expected}',
+            ['node', '--experimental-import-meta-resolve', modes, dsh.resolve(), PROFILE, expected], 45, umask=mask)
     for code in ('E_NATIVE_MISSING', 'E_NATIVE_DLOPEN'):
         copy = root / code
         isolated = environment(copy, dsh)

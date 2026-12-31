@@ -17,9 +17,9 @@ export function registerTuiCommands(
   // `/quit` 是 `/exit` 的第二个名字。注册表没有 alias，按
   // `/fullscreen`+`/full` 的双注册模式让两个 token 各自进入 registry、共享
   // 同一 handler —— 菜单发现与执行同源，Rust 不持命令名子集。
-  const exitHandler = (): { kind: 'success'; text: string } => {
+  const exitHandler = (): { kind: 'success' } => {
     onExit();
-    return { kind: 'success', text: t('cmd.exit.done') };
+    return { kind: 'success' };
   };
   for (const name of ['exit', 'quit'] as const) {
     registerCommand({
@@ -132,7 +132,7 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       })
-      // /fork 取最近的 turn/end，结束原因不限。时间线 f 只允许成功回合。
+      // /fork 取最近的 turn/end，结束原因不限。时间线 f 另查正文和中断恢复状态。
       // 命令参数由 execute 传给子会话作为可编辑、未发送的草稿。
       // `/fork` 裸 Enter 立即执行。fork 只带
       // input hint 时，菜单 Enter 走 grok 带参链（token 补全尾随空格 → 菜单
@@ -191,6 +191,10 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
+    if (options.openAuxiliary) registerCommand({
+      name: 'aux-model', description: t('cmd.aux-model.desc'), submitBare: true,
+      handler: () => { options.openAuxiliary?.(); return { kind: 'success' }; },
+    });
     // `/model [name] [effort]` —— 无参推扁平列表
       // picker（全目录条目 + provider 行元数据）；带参在 execute 拦截臂
       // 直切（与 /jump /fork 同款， registry 语义不变：解析/补全仍
@@ -203,7 +207,8 @@ export function registerTuiCommands(
         input: { hint: t('cmd.model.hint') },
         submitBare: true,
         handler: async () => {
-          pushControl(await options.modelPickerEvent());
+          const picker = await options.modelPickerEvent();
+          if (picker) pushControl(picker);
           return { kind: 'success' };
         },
       })
@@ -320,14 +325,11 @@ export function registerTuiCommands(
     if (options.tasksEvent !== undefined) registerCommand({
         name: 'team',
         description: t('cmd.tasks.desc'),
-        input: { hint: 'on' },
         submitBare: true,
         takesOverInput: true,
-        handler: async invocation => {
-          const input = invocation?.rawInput.trim() ?? '';
-          if (input !== '' && input !== 'on') return { kind: 'error', text: t('team.usage') };
+        handler: invocation => {
+          if (invocation?.rawInput.trim()) return { kind: 'error', text: t('team.usage') };
           pushControl(options.tasksEvent!());
-          if (input === 'on') await options.enableTeam?.();
           return { kind: 'success' };
         },
       });
@@ -341,7 +343,7 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
-    if (options.steerText !== undefined) registerCommand({
+    if (options.canSteer) registerCommand({
         name: 'steer',
         sideScope: 'steer',
         description: t('cmd.steer.desc'),
@@ -371,11 +373,27 @@ export function registerTuiCommands(
           return { kind: 'success' };
         },
       });
+    const openWorkspace = options.openWorkspace;
+    if (openWorkspace && !options.sidePane) {
+      registerCommand({
+        name: 'workspace',
+        description: t('cmd.workspace.desc'),
+        handler: async () => {
+          await openWorkspace();
+          return { kind: 'success' };
+        },
+      });
+    }
     if (options.resumePickerEvent !== undefined) {
       const openSessionPicker = async (): Promise<{ kind: 'success' | 'error'; text?: string }> => {
         const hint = options.resumeGuardHint?.() ?? null;
         if (hint !== null) return { kind: 'error', text: hint };
-        pushControl(await options.resumePickerEvent!());
+        const frame = await options.resumePickerEvent!().catch(error => {
+          // Closing or replacing a picker retires the read silently. A real
+          // failure still follows the command's error path.
+          if (!(error instanceof DOMException && error.name === 'AbortError')) throw error;
+        });
+        if (frame) pushControl(frame);
         return { kind: 'success' };
       };
       for (const alias of ['resume', 'sessions'] as const) {

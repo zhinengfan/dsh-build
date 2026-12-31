@@ -295,7 +295,7 @@ fn ctrl_t_opens_and_closes_team_without_changing_mode_or_draft() {
 }
 
 #[test]
-fn team_workbench_mode_requires_an_explicit_action_and_close_confirmation() {
+fn team_workbench_mode_requires_a_preview_and_confirmation_in_both_directions() {
     let shared = SharedState::new();
     let mut textarea = xai_ratatui_textarea::TextArea::new();
     let mut model = TimelineModel::new();
@@ -305,7 +305,8 @@ fn team_workbench_mode_requires_an_explicit_action_and_close_confirmation() {
             json!({
                 "sessionId":"parent", "generation":1, "revision":revision,
                 "initial":false, "jobs":[], "subagents":[],
-                "team":{"available":true, "enabled":enabled, "saving":false, "tasks":[]}
+                "team":{"available":true, "enabled":enabled, "saving":false, "tasks":[],
+                        "mode": {"revision": revision, "profile": "demo", "access": "available", "stage": "idle"},}
             }),
         )
     };
@@ -320,6 +321,13 @@ fn team_workbench_mode_requires_an_explicit_action_and_close_confirmation() {
     assert!(shared.sink.lock().unwrap().drain().is_empty());
 
     press(mode_key, KeyModifiers::NONE, &mut textarea, &mut model);
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+    press(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        &mut textarea,
+        &mut model,
+    );
     let enable = shared.sink.lock().unwrap().drain();
     assert_eq!(enable.len(), 1);
     assert_eq!(enable[0].r#type, "team-mode");
@@ -327,7 +335,9 @@ fn team_workbench_mode_requires_an_explicit_action_and_close_confirmation() {
     assert_eq!(enable[0].session_id.as_deref(), Some("parent"));
     assert_eq!(enable[0].generation, Some(1));
 
+    assert_eq!(enable[0].revision, Some(1));
     model.apply(&team(2, true));
+    press(KeyCode::Esc, KeyModifiers::NONE, &mut textarea, &mut model);
     press(toggle, KeyModifiers::CONTROL, &mut textarea, &mut model);
     assert!(!model.selection_modal_open());
     press(toggle, KeyModifiers::CONTROL, &mut textarea, &mut model);
@@ -354,6 +364,7 @@ fn team_workbench_mode_requires_an_explicit_action_and_close_confirmation() {
     assert_eq!(disable[0].scope.as_deref(), Some("disable"));
     assert_eq!(disable[0].session_id.as_deref(), Some("parent"));
     assert_eq!(disable[0].generation, Some(1));
+    assert_eq!(disable[0].revision, Some(2));
 }
 
 #[test]
@@ -582,7 +593,7 @@ fn fullscreen_persistent_running_row_renders_above_the_composer_and_reverts() {
     for (revision, jobs) in [
         (
             1,
-            json!([{"id":"job-1","kind":"bash","label":"sleep","status":"running","origin":"background","reported":false}]),
+            json!([{"id":"job-1","kind":"bash","label":"sleep","status":"running","origin": "tool", "owner": "parent", "scope": "current","reported":false}]),
         ),
         (2, json!([])),
     ] {
@@ -801,8 +812,8 @@ fn compressed_approval_keeps_both_decision_rows_visible() {
         model.apply(&PresentationEvent::new(
             6,
             kind::APPROVAL_REQUEST,
-            json!({"toolName": "bash", "callId": "approval-c"}),
-        ));
+            json!({"requestId":"ap-test","revision":1,"toolName": "bash", "callId": "approval-c"}),
+        ).with_control(true));
         let mut textarea = xai_ratatui_textarea::TextArea::new();
         let mut terminal = fullscreen_terminal(FrameBackend::new(80, height));
         render_frame(

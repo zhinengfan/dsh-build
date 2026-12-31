@@ -28,6 +28,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
+import type { SessionSearchOptions, SessionSearchQuery } from '@deepseek-ai/dsh-session-search';
 
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
@@ -42,11 +43,10 @@ import {
   releaseResumeSnapshot,
   requestResumePickerLoadAll,
 } from '../src/runtime/session-startup.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RepoIdentityResolver, type CwdIdentity } from '../src/runtime/repo-identity.js';
 import { SessionCatalog } from '../src/runtime/session-catalog.js';
+import { runResumeSearch } from '../src/runtime/resume-picker-runtime.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
@@ -65,12 +65,16 @@ function loggerStub(): Logger {
 }
 
 interface PickerPayload {
+  frameRevision?: number;
   revision?: number;
   snapshotId?: number;
   notice?: string;
   sessions?: Array<Record<string, unknown>>;
   currentSessionId?: string;
   remainingState?: string;
+  searchIncomplete?: boolean;
+  projectScopeIncomplete?: boolean;
+  worktreeScopeIncomplete?: boolean;
 }
 
 interface Harness {
@@ -187,16 +191,14 @@ function makeHarness(options: {
     getListMetadata: () => ({ blank: false }),
     async observeSession(id: string) { return pickerObservation((await this.readSession(id)).events, id === 'session-draft'); },
     readSession: async (id: string) => ({ events: sessionLogs[String(id)] ?? [{ type: 'user/message' }] }),
-    searchSessions: async (
-      _request: { query: string },
-      exec?: { signal?: AbortSignal },
-    ) => {
-      searchSignals.push(exec?.signal);
-      // 挂起直到 abort（close 的 abort 语义由这个信号观测）。
-      await new Promise<void>((resolve) => {
-        exec?.signal?.addEventListener('abort', () => resolve());
-      });
-      return { items: [] };
+    searchSessions(): never { throw new Error('metadata service cannot search'); },
+  };
+  const sessionSearch = {
+    capabilities: () => ({ enabled: true, indexedFields: ['prompt'], maxLimit: 20 }),
+    async *stream(_request: unknown, { signal }: { signal: AbortSignal }) {
+      searchSignals.push(signal);
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve()));
+      yield { type: 'done', hasMore: false, complete: true };
     },
   };
   const ctx = {
@@ -220,6 +222,7 @@ function makeHarness(options: {
       }
       if (name === 'sessionProjections') return pickerProjections;
       if (name === 'sessionQuery') return sessionQuery;
+      if (name === 'sessionSearch') return sessionSearch;
       return undefined;
     },
     on: () => () => false,
@@ -265,8 +268,6 @@ function makeHarness(options: {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     // 打开寿命登记的 token 基座。
@@ -306,6 +307,16 @@ const openPicker = async (harness: Harness): Promise<PickerPayload> => {
   pushControlNew(harness.state, event);
   return event.payload as unknown as PickerPayload;
 };
+
+function searchAction(frame: PickerPayload, queryRevision = 1, scopeRevision = 0): Extract<TuiAction, { type: 'resume-search' }> {
+  return {
+    type: 'resume-search', query: 'flaky', revision: frame.revision!, snapshotId: frame.snapshotId!,
+    searchScope: {
+      queryRevision, scopeRevision, sourceFrameRevision: frame.frameRevision!, waitingForScope: false,
+      includeSessionIds: frame.sessions!.map(row => String(row.sessionId)),
+    },
+  };
+}
 
 const pickerCount = (harness: Harness): number =>
   harness.pushed.filter((e) => e.kind === 'resume_picker').length;
@@ -471,14 +482,16 @@ test('toggle-pin 对已归档行被宿主拒绝（竞态兜底）：分类呈现
   assert.match(payload?.notice ?? '', /已归档，置顶被拒绝/);
 });
 
-test('toggle-pin 无 token（旧生成端）在有寿命时按 id+分类核对后照常工作', async () => {
+test('an open picker refuses a mutation missing its snapshot ID even with the current revision', async () => {
   const harness = makeHarness();
-  await openPicker(harness);
-  const payload = await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real' });
-  assert.deepEqual(harness.calls, ['pin:session-real'], '处理端先行迁移：无 token 不拒绝合法请求');
+  const frame = await openPicker(harness);
+  await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real', revision: frame.revision });
+  assert.deepEqual(harness.calls, []);
+  assert.equal(pickerCount(harness), 1);
+  const payload = await act(harness, { type: 'resume-toggle-pin', sessionId: 'session-real', snapshotId: frame.snapshotId });
+  assert.deepEqual(harness.calls, ['pin:session-real']);
   assert.match(payload?.notice ?? '', /已置顶/);
 });
-
 
 test('resume-close 释放寿命：迟到的动作与回推不得重开面板', async () => {
   const harness = makeHarness();
@@ -505,11 +518,7 @@ test('resume-close 释放寿命：迟到的动作与回推不得重开面板', a
 test('resume-close abort 在飞搜索：结果与 building 之后不再有帧', async () => {
   const harness = makeHarness();
   const frame = await openPicker(harness);
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: frame.revision ?? 0,
-  });
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(frame));
   await settle();
   assert.equal(harness.searchSignals.length, 1, '搜索已发出');
   const signal = harness.searchSignals[0];
@@ -589,7 +598,7 @@ test('resume-apply 结束寿命：之后迟到的动作被拒（提交/拒绝都
   const before = pickerCount(harness);
   // 缺 id 的畸形 apply（既有拒绝路径 + resume_complete），寿命同样被释放。
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-apply',
+    type: 'resume-apply', requestId: 'resume-1',
   } as TuiAction);
   await settle();
   assert.ok(
@@ -662,12 +671,12 @@ test('无绑定会话：currentSessionId 不发（Rust fail-open 不猜）', asy
 test('close 与在飞构建竞速：迟到回推整帧丢弃，且不留下幽灵活寿命（R3 §4）', async () => {
   const gate = deferredListGate();
   const harness = makeHarness({ deferredList: gate });
-  await openPicker(harness); // 首开（list() 第 1 次调用：直通）。
+  const frame = await openPicker(harness); // 首开（list() 第 1 次调用：直通）。
   const before = pickerCount(harness);
   // 动作往返重推（list() 第 2 次调用：挂起在构建中段）。
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
     type: 'resume-toggle-pin',
-    sessionId: 'session-real',
+    sessionId: 'session-real', snapshotId: frame.snapshotId, revision: frame.revision,
   });
   await gate.entered;
   // 构建在飞时 close 到达：寿命就此终止。
@@ -960,11 +969,12 @@ test('守卫④：行分类不符 —— toggle-pin 对已判草稿的行 fail-o
   assert.equal(payload?.notice, t('resume.stale_refused'));
 });
 
-test('从未登记寿命的组合（旧生成端/降级路径）保持既有行为：token 缺失不拒绝', async () => {
+test('a mutation cannot open or write through a picker that never existed', async () => {
   const harness = makeHarness();
-  const payload = await act(harness, { type: 'resume-pin', sessionId: 'session-real' });
-  assert.deepEqual(harness.calls, ['pin:session-real'], '无寿命可对 → 行内权威守卫照跑');
-  assert.match(payload?.notice ?? '', /已置顶/);
+  await act(harness, { type: 'resume-pin', sessionId: 'session-real' });
+  await act(harness, { type: 'resume-pin', sessionId: 'session-real', snapshotId: 1 });
+  assert.deepEqual(harness.calls, []);
+  assert.equal(pickerCount(harness), 0);
 });
 
 // revision optional 迁移（处理端半边）：resume-search 缺/过期 token 一律丢 ─
@@ -985,8 +995,7 @@ test('resume-search 过期 revision：照旧丢弃（既有合同）', async () 
   const harness = makeHarness();
   const frame = await openPicker(harness);
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
+    ...searchAction(frame),
     revision: (frame.revision ?? 1) - 1,
   });
   await settle();
@@ -1479,6 +1488,7 @@ test('全量 gather 期间宿主 pin 再变化：不会被误记为已观察，�
 
 test('轻量刷新：live 标题与活动未读就地更新，零 Session Log 读取且序不变', async () => {
   const harness = refreshHarness();
+  bindTestWindow(harness.state);
   const first = await openPicker(harness);
   const listCallsAfterOpen = harness.listCalls;
   const readCalls: string[] = [];
@@ -1545,11 +1555,7 @@ test('动作重推在飞时 resume-search 仍按已落地 revision 发起（不�
   );
   // Rust 此刻也只持有旧 revision；搜索必须能用，而不是被预留号判 stale。
   const before = harness.searchSignals.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before + 1, '搜索没有被误丢');
   const building = harness.pushed
@@ -1595,11 +1601,7 @@ test('动作重推构建异常失败后，搜索仍用已落地 revision 工作�
     '失败构建没有推帧',
   );
   const before = harness.searchSignals.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before + 1, '失败后搜索仍能发起（不会永久失效）');
   releaseResumeSnapshot(harness.state);
@@ -1617,11 +1619,7 @@ test('面板关闭后迟到的 resume-search 被拒绝（不再无面板起搜�
   assert.equal(liveResumeSnapshot(harness.state), undefined, '寿命已结束');
   const before = harness.searchSignals.length;
   const pushedBefore = harness.pushed.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: first.revision,
-  } as TuiAction);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, searchAction(first));
   await settle();
   assert.equal(harness.searchSignals.length, before, '关闭后没有发起搜索');
   assert.equal(harness.pushed.length, pushedBefore, '关闭后没有回推搜索帧');
@@ -1648,6 +1646,7 @@ test('宿主 pin/归档变化立即采用新序：置顶浮顶、取消置顶回
 
 test('1s watch：轻量刷新按活动点亮未读（不读日志），store 变化才全量重推', async () => {
   const harness = refreshHarness();
+  bindTestWindow(harness.state);
   // 带 logger 打开 → 启动打开期 watch（1s 轻量投影 + pin/归档 getter 比对）。
   const frame = await buildResumePickerControlEvent(
     harness.ctx,
@@ -1795,6 +1794,7 @@ test('pin/archive getter 不可用不把异常当空集：保留最近一次可�
   } as unknown as Context;
   const blind = (await buildResumePickerRefreshEvent(blindCtx, harness.state))
     ?.payload as unknown as PickerPayload;
+  assert.equal(blind.searchIncomplete, true);
   assert.deepEqual(
     orderedIds(blind),
     ['s2', 's1', 's3'],
@@ -1838,4 +1838,248 @@ test('打开后新增的会话在本次寿命内取得稳定位置：后到的�
     [[0], [1], [2], [3]],
     '寿命缓存记住每个会话的兄弟位置（视图缓存，非持久权威）',
   );
+});
+
+test('同词切筛选与清空取消上一请求，迟到的查询、范围和面板不能中断当前搜索', async () => {
+  const harness = makeHarness();
+  const frame = await openPicker(harness);
+  const send = (action: TuiAction) => handleAction(harness.ctx, harness.config, harness.state, harness.logger, action);
+  send(searchAction(frame));
+  send(searchAction(frame, 1, 1));
+  assert.equal(harness.searchSignals[0]?.aborted, true);
+  send(searchAction(frame, 1, 0));
+  send(searchAction(frame, 0, 2));
+  send({ ...searchAction(frame, 2, 2), snapshotId: 99 });
+  assert.equal(harness.searchSignals.length, 2);
+  assert.equal(harness.searchSignals[1]?.aborted, false);
+  send({ ...searchAction(frame, 2, 1), query: '' });
+  assert.equal(harness.searchSignals[1]?.aborted, true);
+  send(searchAction(frame, 1, 1));
+  await settle();
+  const results = harness.pushed.filter(e => e.kind === 'resume_search_results');
+  assert.equal(results.length, 3);
+  assert.deepEqual(results.at(-1)?.payload, {
+    query: '', revision: frame.revision, snapshotId: frame.snapshotId, queryRevision: 2, scopeRevision: 1,
+    sourceFrameRevision: frame.frameRevision, resultFrameRevision: 1, items: [],
+  });
+  releaseResumeSnapshot(harness.state);
+});
+
+for (const action of ['close', 'reopen', 'switch', 'exit'] as const) {
+  test('an outstanding initial read cannot publish after ' + action, async () => {
+    const gate = deferredListGate([1]);
+    const h = refreshHarness(gate);
+    const { sessionId, instance } = bindTestWindow(h.state)!;
+    h.state.deliveredWindow = { sessionId, instance, generation: 1 };
+    const old = buildResumePickerControlEvent(h.ctx, h.state);
+    const rejected = assert.rejects(old, /superseded|abort/i);
+    await gate.entered;
+    const signal = h.state.resumeFrameRead!.signal;
+    if (action === 'close') releaseResumeSnapshot(h.state);
+    if (action === 'switch') h.state.deliveredWindow = { sessionId, instance, generation: 2 };
+    if (action === 'exit') h.state.disposed = true;
+    const newer = action === 'reopen' ? await buildResumePickerControlEvent(h.ctx, h.state) : undefined;
+    if (action === 'close' || action === 'reopen') assert.equal(signal.aborted, true);
+    gate.release();
+    await rejected;
+    assert.equal(h.state.resumeFrameRead, undefined);
+    assert.equal(liveResumeSnapshot(h.state)?.snapshotId, (newer?.payload as PickerPayload | undefined)?.snapshotId);
+    assert.deepEqual(h.pushed, []);
+    releaseResumeSnapshot(h.state);
+  });
+}
+
+test('a refresh reading the same session cannot commit after a display generation change', async () => {
+  const gate = deferredListGate([2]);
+  const h = refreshHarness(gate);
+  const { sessionId, instance } = bindTestWindow(h.state)!;
+  h.state.deliveredWindow = { sessionId, instance, generation: 1 };
+  await openPicker(h);
+  const previous = liveResumeSnapshot(h.state)!;
+  const revision = previous.revision;
+  const refresh = buildResumePickerRefreshEvent(h.ctx, h.state);
+  await gate.entered;
+  h.state.deliveredWindow = { sessionId, instance, generation: 2 };
+  gate.release();
+  assert.equal(await refresh, undefined);
+  assert.equal(liveResumeSnapshot(h.state), undefined);
+  assert.equal(previous.revision, revision);
+  releaseResumeSnapshot(h.state);
+});
+
+test('a new full read aborts the previous read even before the newer list has returned', async () => {
+  const gate = deferredListGate([2, 3]);
+  const h = refreshHarness(gate);
+  await openPicker(h);
+  const first = buildResumePickerRefreshEvent(h.ctx, h.state);
+  await gate.entered;
+  const signal = h.state.resumeFrameRead!.signal;
+  const second = buildResumePickerRefreshEvent(h.ctx, h.state);
+  assert.equal(signal.aborted, true);
+  assert.equal(h.state.resumeFrameRead!.signal.aborted, false);
+  gate.release();
+  assert.equal(await first, undefined);
+  assert.ok(await second);
+  assert.equal(h.state.resumeFrameRead, undefined);
+  releaseResumeSnapshot(h.state);
+});
+
+function searchResults(h: Harness) {
+  return h.pushed.filter(e => e.kind === 'resume_search_results').map(e => e.payload as Record<string, unknown>);
+}
+
+test('首屏未展开的目录可能属于当前项目，空范围不发全文请求也不冒充完整', async t => {
+  t.mock.method(RepoIdentityResolver.prototype, 'resolve', async (cwd: string) => ({
+    dirStatus: 'dir', repoStatus: 'repo', dir: cwd, worktreeRoot: cwd, commonDir: cwd,
+  }));
+  const h = makeHarness({ persistedHeaders: [
+    { header: { id: 'local', cwd: '/here' } },
+    { header: { id: 'no-dir' } },
+    { header: { id: 'hidden', origin: 'side' } },
+  ] });
+  t.after(() => releaseResumeSnapshot(h.state));
+  bindTestWindow(h.state, { session: { id: 'local', header: { id: 'local', cwd: '/here' } } });
+  const event = await buildResumePickerControlEvent(h.ctx, h.state, undefined, h.logger);
+  const first = event.payload as unknown as PickerPayload;
+  assert.deepEqual(orderedIds(first), ['local']);
+  assert.equal(first.projectScopeIncomplete, true);
+  assert.equal(first.worktreeScopeIncomplete, true);
+  const request = searchAction(first);
+  request.searchScope.includeSessionIds = ['hidden', 'no-dir'];
+  request.searchScope.scopeIncomplete = true;
+  await runResumeSearch(h.ctx, h.state, request);
+  assert.deepEqual(h.searchSignals, []);
+  assert.equal(searchResults(h).at(-1)?.scopeIncomplete, true);
+  assert.deepEqual(searchResults(h).at(-1)?.items, []);
+});
+
+test('续查绑定已经发布的查询、范围、会话池与最后一帧，换词和关闭会撤销未完成的读', async () => {
+  const h = makeHarness();
+  const frame = await openPicker(h);
+  const initial = searchAction(frame);
+  initial.searchScope.includeSessionIds = ['session-real', 'session-real', 'missing'];
+  const requests: SessionSearchQuery[] = [];
+  const gate = deferredListGate([2]);
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream(request: SessionSearchQuery, options: SessionSearchOptions) {
+      requests.push(request);
+      h.searchSignals.push(options.signal);
+      await gate.gate()();
+      yield { type: 'matches', items: ['missing', 'session-real', 'session-archived'].map(sessionId => ({
+        sessionId, match: { field: 'prompt', seq: 0, time: 1, snippet: 'snippet', highlights: [] },
+      })) };
+      yield { type: 'done', complete: true, hasMore: true };
+    },
+  });
+  const run = (action: typeof initial) => runResumeSearch(h.ctx, h.state, action);
+  const results = () => searchResults(h);
+  await run(initial);
+  assert.deepEqual(requests[0]?.includeSessionIds, ['session-real']);
+  assert.deepEqual(results().at(-1)?.items, [
+    { sessionId: 'session-real', field: 'prompt', seq: 0, time: 1, snippet: 'snippet' },
+  ]);
+  const more = {
+    ...initial,
+    searchScope: {
+      ...initial.searchScope, followUp: 'more' as const, resultFrameRevision: Number(results().at(-1)?.resultFrameRevision),
+    },
+  };
+  for (const changed of [
+    { queryRevision: 2 }, { scopeRevision: 1 }, { sourceFrameRevision: 0 }, { resultFrameRevision: 1 },
+    { includeSessionIds: ['session-archived'] }, { waitingForScope: true }, { followUp: 'retry' as const },
+  ]) await run({ ...more, searchScope: { ...more.searchScope, ...changed } });
+  await run({ ...more, query: 'other' });
+  await run({ ...more, snapshotId: more.snapshotId + 1 });
+  assert.equal(requests.length, 1);
+  const active = run(more);
+  await gate.entered;
+  await run(more);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1]?.excludeSessionIds, ['session-real']);
+  assert.equal(h.searchSignals[1], h.searchSignals[0]);
+  const before = results().length;
+  await run({ ...searchAction(frame, 2), query: 'other' });
+  assert.equal(h.searchSignals[1]?.aborted, true);
+  gate.release();
+  await active;
+  await run(more);
+  assert.equal(requests.length, 3);
+  assert.ok(results().slice(before).every(result => result.queryRevision === 2));
+  releaseResumeSnapshot(h.state);
+  assert.equal(h.searchSignals[2]?.aborted, true);
+  await run({ ...more, searchScope: { ...more.searchScope, queryRevision: 2 } });
+  assert.equal(requests.length, 3);
+});
+
+test('续查遇到结果帧漂移、范围变化或读已撤销时按原请求返回过期帧', async t => {
+  const h = makeHarness();
+  t.after(() => releaseResumeSnapshot(h.state));
+  const initial = searchAction(await openPicker(h));
+  initial.searchScope.includeSessionIds = ['session-real'];
+  let calls = 0;
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream() {
+      calls++;
+      yield { type: 'matches', items: [
+        { sessionId: 'session-real', match: { field: 'prompt', seq: 0, time: 1, snippet: 'snippet', highlights: [] } },
+      ] };
+      yield { type: 'done', complete: false, hasMore: true, progress: { state: 'indexing' } };
+    },
+  });
+  await runResumeSearch(h.ctx, h.state, initial);
+  const frame = Number(searchResults(h).at(-1)?.resultFrameRevision);
+  for (const changed of [{ resultFrameRevision: frame - 1 }, { includeSessionIds: [] }, {}]) {
+    if (!Object.keys(changed).length) h.state.resumeSearch!.controller.abort();
+    for (const followUp of ['more', 'retry'] as const) {
+      const searchScope = { ...initial.searchScope, followUp, resultFrameRevision: frame, ...changed };
+      const before = searchResults(h).length;
+      await runResumeSearch(h.ctx, h.state, { ...initial, searchScope });
+      assert.equal(searchResults(h).length, before + 1);
+      assert.deepEqual(searchResults(h).at(-1), {
+        query: initial.query, revision: initial.revision, snapshotId: initial.snapshotId,
+        queryRevision: searchScope.queryRevision, scopeRevision: searchScope.scopeRevision,
+        sourceFrameRevision: searchScope.sourceFrameRevision, resultFrameRevision: searchScope.resultFrameRevision,
+        followUpExpired: true,
+      });
+    }
+  }
+  assert.equal(calls, 1);
+});
+
+test('改词、补查和供应商故障不会把查询或错误详情写进日志，已有命中保留', async () => {
+  const h = makeHarness();
+  const frame = await openPicker(h);
+  const logs: unknown[][] = [];
+  const capture = (...args: unknown[]) => logs.push(args);
+  Object.assign(h.logger, { error: capture, info: capture, warn: capture, debug: capture });
+  const query = 'private-query-marker';
+  let calls = 0;
+  Object.assign(h.ctx.get('sessionSearch')!, {
+    async *stream(_request: SessionSearchQuery, { continuation }: SessionSearchOptions) {
+      calls++;
+      if (continuation) throw new Error('secret-provider-detail ' + query);
+      yield { type: 'matches', items: [{
+        sessionId: 'session-real', match: { field: 'response', seq: 3, time: 1, snippet: 'ok', highlights: [] },
+      }] };
+      yield { type: 'done', complete: false, hasMore: false, progress: { state: 'indexing' } };
+    },
+  });
+  const action = { ...searchAction(frame), query };
+  const send = (request: typeof action) => handleAction(h.ctx, h.config, h.state, h.logger, request);
+  const last = () => searchResults(h).at(-1)!;
+  send(action);
+  await settle();
+  const retry = { ...action.searchScope, followUp: 'retry' as const, resultFrameRevision: Number(last().resultFrameRevision) };
+  send({ ...action, searchScope: retry });
+  await settle();
+  assert.equal(calls, 2);
+  assert.match(String(last().error), /失败/);
+  assert.equal(last().retryAfterMs, undefined);
+  assert.equal(last().resultFrameRevision, retry.resultFrameRevision + 1);
+  assert.deepEqual(last().items, [{ sessionId: 'session-real', field: 'response', seq: 3, time: 1, snippet: 'ok' }]);
+  send({ ...searchAction(frame, 2), query: '' });
+  await settle();
+  assert.doesNotMatch(JSON.stringify(logs), /private-query-marker|secret-provider-detail/);
+  assert.doesNotMatch(JSON.stringify(h.pushed), /secret-provider-detail/);
+  releaseResumeSnapshot(h.state);
 });

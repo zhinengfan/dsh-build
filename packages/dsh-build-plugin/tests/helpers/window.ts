@@ -6,6 +6,10 @@
  * entry through the same exported table + read-view seam, so a fixture exercises
  * the production ownership path rather than a parallel state shape.
  */
+import { randomUUID } from 'node:crypto';
+import { SubmissionLedger } from '../../src/runtime/submission-receipt.js';
+import { SubmitLane } from '../../src/runtime/submit-lane.js';
+import { SubmissionQueueProjection } from '../../src/runtime/submission-queue.js';
 import type { AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import type { Session } from '@deepseek-ai/dsh-session';
@@ -113,9 +117,13 @@ export function bindTestWindow(state: RuntimeState, fields: TestWindowFields = {
   let entry = table.get(sessionId);
   if (entry === undefined) {
     const effectiveSession = ensureSessionShape(session ?? stubSession(sessionId), sessionId);
-    const effectiveHandle = legacyHandle ?? ({ agent: { session: effectiveSession, cancel() {}, whenIdle: async () => {} } } as unknown as AgentHandle);
+    const effectiveHandle = legacyHandle ?? ({ async dispose() {}, agent: { session: effectiveSession, cancel() {}, whenIdle: async () => {} } } as unknown as AgentHandle);
     entry = {
       sessionId,
+      instance: randomUUID(),
+      submissions: new SubmissionLedger(),
+      submitLane: new SubmitLane(),
+      queueProjection: new SubmissionQueueProjection(),
       session: effectiveSession,
       handle: effectiveHandle,
       modelSelectionIntent: 0,
@@ -167,6 +175,9 @@ export function bindTestWindow(state: RuntimeState, fields: TestWindowFields = {
     if (fields[key] !== undefined) (entry as unknown as Record<string, unknown>)[key] = fields[key];
   }
   state.activeSessionId = sessionId;
+  if (state.deliveredWindow?.sessionId === sessionId && state.deliveredWindow.instance === undefined) {
+    state.deliveredWindow = { ...state.deliveredWindow, instance: entry.instance };
+  }
   installWindowReadViews(state);
   return entry;
 }

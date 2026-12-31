@@ -70,8 +70,13 @@ test('attachmentImageLimits reads the store face and validates it', () => {
     maxImageBytes: 4096,
     maxImagesPerMessage: 2,
   });
-  // 未组合 / 面缺失 / 面畸形 → undefined（Rust 回落 store 默认，绝不放严）。
+  // 未组合 / 面缺失 / 面畸形 → undefined（终端跳过预检）。
   assert.equal(attachmentImageLimits(undefined), undefined);
+  for (const value of [0, -1, Infinity, NaN, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null, undefined]) {
+    for (const key of ['maxImageBytes', 'maxImagesPerMessage']) {
+      assert.equal(attachmentImageLimits({ ...withLimits, imageLimits: { ...withLimits.imageLimits, [key]: value } } as AttachmentStoreLike), undefined);
+    }
+  }
   assert.equal(
     attachmentImageLimits({ saveImages: async () => [] } as AttachmentStoreLike),
     undefined,

@@ -32,7 +32,7 @@ pub(super) fn handle_composer_control_keys(
         // （parity plan）：Composer
         // 焦点下 `Ctrl+R` 复用**现成的** `/resume` 命令 —— 只发官方
         // `command-submit /resume`，由同一个 registry handler 跑同一
-        // `resumeGuardHint`（transition / 前台 shell / 队列）并推同一个
+        // `resumeGuardHint`（切换中、未完成表单、队列读取失败）并推同一个
         // `resume_picker` 控制事件；不另建 picker、不另立命令路径。模态、
         // 阻塞卡、Viewer/transcript/工作面与 Timeline 焦点都在前面的臂先
         // 消费，本臂只在 composer 真正拥有输入时可达；输入锁存活时与
@@ -101,7 +101,9 @@ pub(super) fn handle_composer_control_keys(
             kind: KeyEventKind::Press,
             ..
         } => {
-            if composer_owns_text_input(model) || model.queue_editing().is_some() {
+            if model.queue_editing().is_some() {
+                model.park_queue_edit(textarea);
+            } else if composer_owns_text_input(model) {
                 clear_composer_draft(textarea, model);
             }
         }
@@ -161,7 +163,7 @@ pub(super) fn handle_composer_submit_keys(
             model.multiline = !model.multiline;
             model.dirty = true;
         }
-        // Restore this session’s stash into a blank composer.
+        // Empty restores, nonempty swaps both complete drafts.
         KeyEvent {
             code: KeyCode::Char('s'),
             modifiers: KeyModifiers::CONTROL,
@@ -171,29 +173,12 @@ pub(super) fn handle_composer_submit_keys(
             && model.queue_editing().is_none()
             && model.has_draft_stash() =>
         {
-            if model.restore_draft_stash(textarea) {
-                model.close_composer_menus();
-                model.shell_mode = textarea.text().starts_with('!');
-                model.transient_notice = None;
-            } else {
-                model.command_hint = Some(CommandHint::new(
-                    tr(k::PASTE_STASH_KEPT),
-                    HintOutcome::Neutral,
-                ));
-            }
+            model.restore_draft_stash(textarea);
             model.dirty = true;
         }
-        // queue live edit：编辑态的所有 Enter 变体在
-        // 这里统一截留，绝不让通用 composer 发送臂把编辑中的队列文本当作
-        // 新消息/steer 发出（文本以 `!` 开头时更不会执行 shell）。
-        // - 裸 Enter：结束编辑（修改已实时写回；host 用最终写回的真实结果
-        //   反馈成功/失败），还原编辑前草稿。
-        // - Shift/Alt+Enter：换行（与 multiline 开关无关；契约固定）。
-        // - Ctrl+Enter：忽略，既不发送也不执行 shell。
-        // 裸 Enter 的优先级：paste chip 展开 > 行尾 `\` 续行 > 结束编辑 —
-        // 与通用 composer 的 / 语义保持一致，经典终端把
-        // Shift+Enter 折叠成裸 Enter 时 `\` 续行仍可用。
-        // 守卫按编辑态本身判定，不叠 `composer_owns_text_input`。
+        // The queue editor never submits a new message or executes a shell.
+        // A plain Enter expands a paste chip, handles a backslash newline,
+        // or writes the original row once. Shift/Alt+Enter insert newlines.
         KeyEvent {
             code: KeyCode::Enter,
             modifiers,
@@ -315,8 +300,7 @@ pub(super) fn handle_composer_escape_ladders(
             model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
             model.dirty = true;
         }
-        // queue live edit：Esc 结束编辑并保留修改（修改已逐键写回
-        // 队列），随后还原编辑前草稿；它绝不取消整条队列消息（那是 x）。
+        // Esc requests one versioned save and restores the pre-edit draft.
         // 拦截位于 busy-Esc 取消之前。守卫不叠焦点判定。
         KeyEvent {
             code: KeyCode::Esc,
@@ -330,9 +314,6 @@ pub(super) fn handle_composer_escape_ladders(
             if let Some(action) = model.finish_queue_edit(textarea) {
                 shared.sink.lock().unwrap().push(action);
             }
-            if !model.queue().items().is_empty() {
-                model.open_queue();
-            }
             model.dirty = true;
         }
         KeyEvent {
@@ -345,7 +326,7 @@ pub(super) fn handle_composer_escape_ladders(
                 panel.request_leave();
                 return KeyDisposition::Consumed;
             }
-            if !model.cancelling && (model.agent_busy() || model.blocking_parked) {
+            if !model.cancelling && (model.agent_busy() || model.waiting_for_user()) {
                 model.rewind_esc_armed = None;
                 let mut action = TuiAction::cancel();
                 action.session_id = model.session_id().map(str::to_owned);
@@ -354,7 +335,7 @@ pub(super) fn handle_composer_escape_ladders(
                 model.dirty = true;
             } else if !model.is_side_pane
                 && !model.agent_busy()
-                && !model.blocking_parked
+                && !model.waiting_for_user()
                 && !model.cancelling
                 && textarea.text().is_empty()
                 && !model.input_lock_alive()
@@ -387,11 +368,16 @@ pub(super) fn clear_composer_draft(textarea: &mut TextArea, model: &mut Timeline
         return;
     }
     if model.queue_editing().is_none() {
+        if model.has_draft_stash() {
+            model.set_transient_notice(tr(k::PASTE_STASH_KEPT));
+            return;
+        }
         model.stash_draft(textarea);
         model.set_transient_notice(tr(k::NOTICE_DRAFT_CLEARED));
     }
     model.history_close();
     textarea.set_text("");
+    textarea.clear_history();
     model.clear_image_chips();
     model.reference_chips.clear();
     model.file_references.dismiss();

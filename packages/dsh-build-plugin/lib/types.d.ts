@@ -1,36 +1,18 @@
 import type { ThemeSetting } from "./config/theme.js";
 /**
- * dsh-build — binding contract types (TS half of the wire contract).
- *
- * These types are the JS side of the agreed in-process binding contract
- * (see docs/architecture.md#语言边界 and the
- * The Rust crate `dsh-build-tui` must match them exactly:
- *
- *   startTui({ initialEvents, onAction }): void
- *   pushEvents(events): void
- *   disposevoid
- *
- * PresentationEvent = { seq, kind, payload, control? }
- * TuiAction       = { type:'submit', text, images? } | { type:'cancel' } | { type:'quit' }
- *                 | { type:'resize', cols, rows }  (merge-extensible; see TuiAction)
+ * PresentationEvent and TuiAction are the two directions of the in-process
+ * bridge. NativeBinding is the plugin-facing interface. NativeAddon in
+ * native.ts adds the protocol handshake and one target per control batch.
  */
 import type { SelectedFile } from './runtime/command-attachments.js';
+import type { AuxiliaryDraft } from './config/auxiliary-model.js';
 import type { Volatile } from '@deepseek-ai/cordis';
 import type { LanguageSetting } from './config/language.js';
 import type { DisplayItemId, DisplayPresetId } from './config/display-catalog.js';
 import type { ScopeId } from './config/scopes.js';
 import type { JobOutputThrottleSetting, SessionStartupSetting, StartupModeSetting } from './config/schema.js';
 import type { StatusItemId } from './config/status-catalog.js';
-/**
- * dsh-build declares its own producer kind in the merge-extensible
- * `MessageSourceMap` (0.1.7-rc.2 contract: "each producer declares its own
- * `kind` in its own module; there is no shared catch-all `plugin` kind"). The
- * manual-shell carrier `user/message`s use `source: { kind: 'dsh-build' }` —
- * the structured provenance the old `{ kind: 'plugin', plugin: 'dsh-build' }`
- * carried — and consumers fall through unknown kinds (the carrier text states
- * the provenance explicitly as well).
- */
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
     interface MessageSourceMap {
         'dsh-build': {
             kind: 'dsh-build';
@@ -45,7 +27,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | {
     [key: string]: JsonValue;
 };
 /** Presentation kinds derived from DSH SessionEvent types (fold-only mapping). */
-export type PresentationKind = 'user_message' | 'system_message' | 'developer_message' | 'workspace_changes' | 'assistant_chunk' | 'assistant_message' | 'tool_call' | 'tool_result' | 'step' | 'turn' | 'approval_request' | 'approval_decided' | 'llm_retry' | 'llm_retry_started'
+export type PresentationKind = 'user_message' | 'system_message' | 'developer_message' | 'workspace_changes' | 'assistant_chunk' | 'assistant_attempt' | 'assistant_message' | 'tool_call' | 'tool_result' | 'step' | 'turn' | 'approval_request' | 'approval_decided' | 'llm_retry' | 'llm_retry_started'
 /**
  * Compaction lifecycle events (start/summary/end/prune), declared-merged
  * into SessionEventMap by the installed host's `@deepseek-ai/dsh-compaction`
@@ -119,7 +101,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * options?: [{ label, description? }] }] }`. The answer returns via the
  * `question-answer` action.
  */
- | 'question' | 'plan_review_settled'
+ | 'question' | 'question_settled' | 'plan_review_settled'
 /**
  * Control-only kind: the current `ctx.commands` registry view.
  * Payload:
@@ -219,7 +201,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * including aborted and failed turns. An active turn has no row.
  * The boundary includes the selected `turn/end` event. Confirmation
  * returns the boundary via `rewind-apply`. The separate Timeline `f`
- * shortcut uses `pply` and requires a successful turn.
+ * shortcut additionally requires a saved reply and excludes crash repair.
  */
  | 'rewind_picker'
 /**
@@ -246,7 +228,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  */
  | 'status_snapshot'
 /** Model catalog, effort choices and results of a catalog row lookup. */
- | 'model_picker'
+ | 'model_picker' | 'auxiliary_picker'
 /**
  * Control-only kind: the current exact-route model capability for the
  * composer gate + status line. Payload `{ provider: string, model: string,
@@ -339,7 +321,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * Ctrl+D includes other drafts in the current scope. Unclassified rows
  * stay visible. The picker sends the selected id and open-life tokens.
  */
- | 'resume_picker'
+ | 'resume_picker' | 'resume_delete' | 'workspace_panel' | 'resume_workspace'
 /**
  * Control-only kind: open the `/settings` overlay.
  * Payload `{ fields: [{ id, label, kind: 'bool'|'enum', value, options? }],
@@ -349,14 +331,8 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  */
  | 'settings_picker' | 'config_save_result'
 /**
- * Control-only kind: `/resume` full-text search
- * results for one query. Payload `{ query, revision, items: [{ sessionId,
- * snippet }], building?, error? }` — `items` only ANNOTATES rows the picker
- * already holds (unknown ids are dropped); the local title/id filter stays
- * authoritative for which rows are visible. `building: true` is pushed
- * immediately (the first search opens/builds the index) and must render as a
- * loading line; `error` carries a neutral one-liner when search is
- * unavailable (the picker then falls back to local title matching only).
+ * A complete, versioned replacement for this picker's search annotations.
+ * See SearchSnapshot. Only in-scope IDs already held by the picker can match.
  */
  | 'resume_search_results'
 /** Admission/transition has settled; Rust releases its modal input latch. */
@@ -368,7 +344,7 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * keeps the composer EDITABLE but submit-class Enter preserves the draft
  * (no clear, no action) with a visible hint. Release contract: only the
  * matching `input_unlock`, or a natural self-heal control
- * (`session_reset` / `chat_start` / `resume_complete`) — no deadlock path.
+ * (`session_reset` / `chat_start`) — no deadlock path.
  */
  | 'input_lock'
 /**
@@ -424,6 +400,8 @@ export type PresentationKind = 'user_message' | 'system_message' | 'developer_me
  * is durable — one standalone task node keyed by the real jobId.
  */
  | 'job_output'
+/** Non-consuming retained output for one open job detail, scoped by requestId. */
+ | 'job_detail_output'
 /**
  * Control-only kind (`/login`): ONE FULL
  * login-surface snapshot per state change — Rust drops frames whose
@@ -613,11 +591,26 @@ export declare function isEligibleActivityEvent(event: ActivityEventLike): boole
  * 无合格活动」的 baseline 哨兵，两套坐标不得混用）。
  */
 export declare function maxActivitySeqOf(events: readonly ActivityEventLike[]): number | undefined;
-/** Actions the Rust TUI may emit back into Cordis. */
+/** History replay and preview address. */
 export interface DisplayWindow {
     sessionId: string;
     generation: number;
 }
+export interface EntryAddress {
+    readonly sessionId: string;
+    readonly instance: string;
+}
+/** History uses DisplayWindow. Actions and control batches also name the live handle. */
+export type BoundWindow = DisplayWindow & EntryAddress;
+export type View = BoundWindow & {
+    pane: 'main' | 'side' | 'member';
+};
+export type RequestBinding = EntryAddress & {
+    kind: 'approval' | 'question' | 'plan-review';
+    requestId: string;
+    revision: number;
+    callId?: string;
+};
 export type ModelPickerScope = 'session' | 'profile';
 export type ConfigSurface = 'settings' | 'display' | 'status';
 export type ConfigSaveField = {
@@ -629,11 +622,27 @@ export type ConfigSaveScope = {
     /** Oldest outstanding preview in the originating window at the time of this edit. */
     pendingFrom?: number;
 };
+export type ModelDrafts = {
+    imageDrafts?: string[];
+    imageOnly?: boolean;
+};
+/** Only identities and opaque, process-local change tokens leave the editor. */
+export type ExitDrafts = {
+    draftSessions?: string[];
+    draftRevision?: number;
+    draftSignature?: string;
+    draftRoots?: string[];
+    formSessions?: string[];
+};
 export type TuiAction = PaneAction & {
+    origin?: View;
+    /** Only a submission has attempts. Queue row ids name existing messages. */
+    attempt?: number;
     sideWindow?: {
         parent: string;
         generation: number;
         child?: string;
+        opening?: string;
     };
 };
 export type MessageQuote = {
@@ -650,7 +659,39 @@ export type MessageQuote = {
         endByte: number;
     };
 };
-type PaneAction = {
+type PaneAction = ({
+    type: 'resume-delete';
+    sessionId: string;
+    requestId: string;
+    values?: ExitDrafts;
+} & ({
+    scope: 'prepare';
+    snapshotId: number;
+    revision: number;
+} | {
+    scope: 'confirm' | 'cancel' | 'refresh';
+})) | {
+    type: 'workspace';
+    scope: 'read' | 'stage' | 'preview' | 'save' | 'create' | 'close';
+    snapshotId: number;
+    revision: number;
+    rowId: string;
+    values: ExitDrafts & {
+        scopeRevision: number;
+        paths?: string[];
+        previewRevision?: number;
+    };
+} | {
+    type: 'resume-workspace';
+    scope: 'describe' | 'open';
+    snapshotId: number;
+    revision: number;
+    sessionId: string;
+    requestId: string;
+    values: {
+        scopeRevision: number;
+    };
+} | {
     type: 'mcp';
     scope: 'open' | 'close' | 'probe' | 'restart';
     text?: string;
@@ -676,7 +717,16 @@ type PaneAction = {
      */
     submissionId?: string;
     /** action-specific delivery scope. Missing preserves queue default. */
-    scope?: 'queue' | 'steer';
+    scope?: 'queue' | 'steer' | 'text-only';
+} | {
+    type: 'submission-model';
+    submissionId: string;
+    attempt: number;
+    requestId: string;
+} | {
+    type: 'submission-check' | 'submission-cancel';
+    submissionId: string;
+    attempt: number;
 } | ({
     type: 'agent-preset-open';
 } & DisplayWindow & ({
@@ -688,6 +738,7 @@ type PaneAction = {
 })) | ({
     type: 'agent-preset-apply';
     preset: string;
+    values?: ExitDrafts;
 } & DisplayWindow & ({
     scope: 'session' | 'session-and-default';
 } | {
@@ -699,6 +750,7 @@ type PaneAction = {
 } | {
     type: 'quit';
     reason?: 'hangup';
+    values?: ExitDrafts;
 } | {
     type: 'fatal';
     text: string;
@@ -728,6 +780,8 @@ type PaneAction = {
  */
  | {
     type: 'resume-apply';
+    requestId: string;
+    values?: ExitDrafts;
     sessionId?: string;
     /** open-life tokens: the producing modal's snapshot/revision. */
     snapshotId?: number;
@@ -740,6 +794,7 @@ type PaneAction = {
  */
  | {
     type: 'resume-archive';
+    values?: ExitDrafts;
     sessionId?: string;
     snapshotId?: number;
     revision?: number;
@@ -750,6 +805,7 @@ type PaneAction = {
  */
  | {
     type: 'resume-unarchive';
+    values?: ExitDrafts;
     sessionId?: string;
     snapshotId?: number;
     revision?: number;
@@ -826,20 +882,21 @@ type PaneAction = {
  | {
     type: 'resume-hover';
     sessionId?: string;
-}
-/**
- * `/resume` 全文搜索请求：Rust 的搜索输入行每次
- * 提交查询时发出。`revision` 必填且必须等于当前面板的 revision ——
- * 处理端不再把缺失的 revision 默认成当前值（ optional 迁移：
- * 缺 token/过期 token 一律丢弃）。宿主立刻回一帧 `building: true`，再用
- * 官方 `ctx.sessionQuery.searchSessions` 的结果回推 `resume-search-results`；
- * 取消靠 AbortController + (query, revision) 双条件，旧查询的结果永远丢弃。
- */
- | {
+} | {
     type: 'resume-search';
     query: string;
     revision: number;
-    snapshotId?: number;
+    snapshotId: number;
+    searchScope: {
+        queryRevision: number;
+        scopeRevision: number;
+        sourceFrameRevision: number;
+        includeSessionIds: string[];
+        waitingForScope: boolean;
+        scopeIncomplete?: boolean;
+        followUp?: 'more' | 'retry';
+        resultFrameRevision?: number;
+    };
 }
 /**
  * `/login`（contract）：listing 的 Enter。`revision` 必须等于 Rust
@@ -877,27 +934,24 @@ type PaneAction = {
     type: 'login-close';
     revision: number;
 }
-/** Approval answer: `approvalKey` echoes the pending approval node. */
+/** approvalKey echoes a real callId only. The nonce identifies the callback. */
  | {
     type: 'approve';
-    approvalKey: string;
+    approvalKey?: string;
+    requestId: string;
+    revision: number;
 } | {
     type: 'deny';
-    approvalKey: string;
-}
-/**
- * Approval request cancellation (grok permission-prompt Ctrl+C): the
- * bridge resolves the request with DSH `'cancelled'` — the tool is denied
- * with an approval-cancelled reason while the turn keeps going.
- */
- | {
-    type: 'approval-cancel';
-    approvalKey: string;
+    approvalKey?: string;
+    requestId: string;
+    revision: number;
 }
 /** Ask-User-Question answer: one answer item per question. */
  | {
     type: 'question-answer';
     requestId: string;
+    approvalKey?: string;
+    revision: number;
     answers: Array<{
         id: string;
         selected: string[];
@@ -908,6 +962,7 @@ type PaneAction = {
     requestId: string;
     sessionId: string;
     generation: number;
+    revision: number;
     value: 'approve' | 'continue' | 'close';
     text?: string;
     approvalKey?: string;
@@ -919,6 +974,8 @@ type PaneAction = {
  */
  | {
     type: 'command-submit';
+    scope?: 'text-only';
+    values?: ExitDrafts & ModelDrafts;
     line: string;
     images?: SubmitImagePayload[];
     files?: SelectedFile[];
@@ -967,22 +1024,15 @@ type PaneAction = {
         showTimeline: boolean;
     };
 }
-/**
- * Timeline `f` selects a successful turn's inclusive `turn/end` sequence.
- * With no boundary, use the latest `turn/end` regardless of reason, as
- * `/fork` does. The host creates a child with `readonlyView().fork(childId, { at })`.
- * （外部）：`sessionId` + `generation` 是 Rust 构造点
- * 盖上的 surface identity（模型当前持有的 session id 与从 session_reset /
- * 快照学到的 generation）。TS admission（admitForkBoundary →
- * admitBranchIdentity）按合同对 exact active session / 当前 generation
- * 做 fail-closed 重验证；缺章仅容忍于「从未发过 session_reset 且 generation
- * 仍为 0」的直启窗口。
- */
+/** The timeline always names an inclusive turn/end and its source window.
+ * Slash commands and rewind select their own cuts. */
  | {
     type: 'fork-apply';
-    boundary?: number;
-    sessionId?: string;
-    generation?: number;
+    values?: ExitDrafts;
+    scope: 'timeline';
+    boundary: number;
+    sessionId: string;
+    generation: number;
     /** Durable Session Log seq represented by the Rust projection. */
     projectionRevision?: number;
 }
@@ -997,23 +1047,38 @@ type PaneAction = {
 /**
  * Confirm the selected turn's inclusive `turn/end` sequence. The turn
  * may have succeeded, been aborted, or ended in an error.
- * The host uses the same transition as `pply` to create and enter
- * the child. The original session and its history remain available.
- *
- * 同 `pply` —— Rust 构造点盖 session id + generation 章，TS
- * admission fail-closed 重验证。
  */
  | {
     type: 'rewind-apply';
+    values?: ExitDrafts;
     boundary: number;
     sessionId?: string;
     generation?: number;
     /** Durable Session Log seq represented by the rewind picker. */
     projectionRevision?: number;
+} | {
+    type: 'model-close';
+    snapshotId: number;
+} | {
+    type: 'auxiliary-close' | 'auxiliary-refresh';
+    snapshotId: number;
+} | {
+    type: 'auxiliary-preview';
+    snapshotId: number;
+    revision: number;
+    requestId: string;
+    rowId: string;
+    values: AuxiliaryDraft;
+} | {
+    type: 'auxiliary-apply';
+    snapshotId: number;
+    revision: number;
+    requestId: string;
 }
 /** Resolve a catalog row. The response echoes the request and catalog revision. */
  | {
     type: 'model-pick-model';
+    snapshotId: number;
     requestId: string;
     provider: string;
     model: string;
@@ -1023,12 +1088,14 @@ type PaneAction = {
 /**
  * `/model` picker — final apply: the user confirmed the exact route
  * (provider + model + optional reasoning effort) at the picker's `revision`.
- * The host saves the selection, re-emits `model_detail` and pushes a
- * `command_result` confirmation. Since the direct-switch paths
- * (`/model <name> [effort]`, `/effort <level>`) reuse the same apply body.
+ * Only explicit profile scope requests a default write. The request stays open
+ * until an apply, error, image conflict or refreshed snapshot arrives.
  */
  | {
     type: 'model-apply';
+    snapshotId: number;
+    requestId: string;
+    values?: ModelDrafts;
     provider: string;
     model: string;
     reasoningEffort?: string;
@@ -1073,7 +1140,8 @@ type PaneAction = {
     attachmentId: string;
 } | ({
     type: 'team-mode';
-    scope: 'enable' | 'disable';
+    scope: 'enable' | 'disable' | 'retry-default' | 'confirm-default';
+    revision: number;
 } & DisplayWindow) | ({
     type: 'member-submit';
     childSessionId: string;
@@ -1089,85 +1157,55 @@ type PaneAction = {
     childSessionId: string;
     submissionId: string;
     text: string;
-} & DisplayWindow) | {
+} & DisplayWindow) | ({
     type: 'job-kill';
     jobId: string;
-} | {
+} & DisplayWindow) | ({
+    type: 'job-follow';
+    requestId: string;
+    jobId?: string;
+    rowKey?: string;
+} & DisplayWindow) | ({
     type: 'subagent-interrupt';
     childSessionId: string;
-} | ({
+} & DisplayWindow) | ({
     type: 'subagent-transcript-open';
     childSessionId: string;
 } & Partial<DisplayWindow>) | {
     type: 'subagent-transcript-close';
     childSessionId: string;
-} | {
-    type: 'queue-cancel';
-    submissionId: string;
-} | {
-    type: 'queue-steer';
-    submissionId: string;
 }
-/**
- * 队列行级 `[edit]` — 请求解析该条全文（staged 提交
- * 或持久 Inbox 条目）并回推 `queue_edit_load` 控制事件供 Rust 回装
- * composer（Grok EditSelected 同语义）。
- */
+/** The version is issued for a particular immutable Inbox message or staged draft. */
  | {
-    type: 'queue-edit';
+    type: 'queue-cancel' | 'queue-steer' | 'queue-edit' | 'queue-view' | 'queue-send-now';
     submissionId: string;
+    snapshotId: number;
 } | {
-    type: 'queue-view';
-    submissionId: string;
-}
-/**
- * queue live edit: write the composer's current text back to the
- * same queue row IN PLACE (staged lane draft / Inbox `next-turn` via
- * `Inbox.replace` with the same id). Sent on every composer change while
- * editing; it never creates a second queue and never reorders the row.
- * Empty text is ignored (the row keeps its last non-empty content).
- * `scope: 'final'` marks the write emitted when the user finished editing:
- * the host reports `unchanged` when the row already holds the text (no
- * success toast), `updated` after a real replace/lane edit, and answers
- * every result through `queue_edit_sync_result` with `revision` (the Rust
- * write sequence) so stale results can be dropped.
- */
- | {
     type: 'queue-edit-sync';
     submissionId: string;
+    snapshotId: number;
     text: string;
     scope?: 'final' | 'final-changed';
-    /** Rust edit write sequence; echoed in `queue_edit_sync_result.seq`. */
-    revision?: number;
+    /** Write sequence, independent of the version read on entry. */
+    revision: number;
 }
-/**
- * 队列行级 `[Send now]` — 官方 seam 组合立即派发该条
- * （运行中：remove + steer；空闲：remove + followup）。
- */
- | {
-    type: 'queue-send-now';
-    submissionId: string;
-}
-/**
- * Stage 4：a failed turn left unclaimed queue rows. Re-dispatch only the
- * rows still unclaimed in the live Inbox (never a claimed/started identity),
- * and report the host's real per-row result.
- *
- * These two act on the WHOLE remaining queue, so they carry the producing
- * window's exact identity (`sessionId` + the last applied `generation`). The
- * host fails closed when it is missing or no longer the delivered window
- * (session switch, same-session generation bump, frozen transition).
- */
+/** Ask the stamped Agent to wake its Inbox. The host alone claims and delivers rows. */
  | {
     type: 'queue-resume-unclaimed';
     sessionId?: string;
     generation?: number;
 }
-/** Stage 4：clear only unclaimed rows (staged drafts + Inbox next-turn). */
+/** The exact ordered scope the user confirmed on the second press. */
  | {
     type: 'queue-clear-unclaimed';
     sessionId?: string;
     generation?: number;
+    values?: {
+        rows: {
+            id: string;
+            revision: number;
+        }[];
+    };
 } | {
     type: 'diff-picker';
     scope: 'refresh' | 'close' | 'cancel';
@@ -1312,10 +1350,7 @@ export interface PickerSession {
      * 每个会话都给一个值；未知就用 `unknown`，绝不冒充成正常或非 Git。
      */
     gitStatus?: ResumeGitStatus;
-    /**
-     * 全文搜索命中片段：仅当该行命中当前查询时由
-     * `resume-search-results` 补上，供 Rust 在行下渲染一行 dim 摘要。
-     */
+    /** 可选的行摘要。查询中的片段只取自当前的 resume_search_results。 */
     snippet?: string;
     /** Parent fork lineage identity, when present in the immutable header. */
     parentSession?: string;
@@ -1364,17 +1399,13 @@ export interface PickerSession {
      */
     unreadDescendantCount?: number;
     /**
-     * （运行徽标 `▶`）：宿主 `workspace/session-activity` 家族
+     * （运行徽标 `◆`）：宿主 `workspace/session-activity` 家族
      * （turn/job/subagent/schedule）合并结果对该会话**非空**。
      * 只在确证非空时下发 `true`：查询 seam 缺失/抛错一律省略（fail-open），
      * 绝不伪造 `false` 冒充已计算。
      */
     running?: boolean;
-    /**
-     * **形状预留，不计算**（单一合同：字段名与载荷位置从
-     * 第一天就在 DTO，忙时切换〔分批第 5 批〕才计算填充）。宿主 activity 结果
-     * 不携带待确认事实，精确判据未定 —— 恒省略，渲染侧自然缺失。
-     */
+    /** 待处理（`?`）涵盖本会话和侧聊的请求、队列、待核对的交付与待领取的 Shell 结果。 */
     waiting?: boolean;
 }
 /**
@@ -1462,7 +1493,7 @@ export interface LoginAttemptPayload {
         tone: 'success' | 'neutral' | 'error';
     };
 }
-/** Runtime surface of the compiled napi module (must match Rust exports exactly). */
+/** In-process adapter. The native boundary adds one control header per batch. */
 export interface NativeBinding {
     startTui(options: {
         initialEvents: PresentationEvent[];
@@ -1658,6 +1689,8 @@ export interface PluginConfig {
     sessionList?: Volatile<import('./config/user-settings.js').SessionListState | undefined>;
     /** Resume this persisted session id instead of creating a fresh session. */
     resumeSessionId?: string;
+    /** Optional startup workspace ID. Never derived from the current directory. */
+    workspaceId?: string;
     /** Explicit provider route override (default: `agentDefaultModel.currentSelection()`). */
     provider?: string;
     /** Explicit model id override (default: `agentDefaultModel.currentSelection()`). */

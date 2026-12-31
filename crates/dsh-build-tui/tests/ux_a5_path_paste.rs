@@ -293,13 +293,14 @@ fn unsupported_format_keeps_the_path_and_gives_one_notice() {
 }
 
 #[test]
-fn too_small_and_too_large_images_degrade_with_a_notice() {
+fn path_images_use_the_host_byte_limit_without_a_minimum_side() {
     let scratch = Scratch::new();
     let small = scratch.write("tiny.png", &png(4, 4));
     let mut model = TimelineModel::new();
     let mut textarea = TextArea::new();
     handle_paste(&small.display().to_string(), &mut textarea, &mut model);
-    assert_eq!(textarea.text(), format!("{} ", canonical(&small).display()));
+    assert_eq!(textarea.text(), "[Image #1] ");
+    assert_eq!(model.image_chips().len(), 1);
 
     let mut huge = png(32, 16);
     huge.resize(200, 0);
@@ -309,6 +310,29 @@ fn too_small_and_too_large_images_degrade_with_a_notice() {
     set_limits(&mut model, 100, 20);
     handle_paste(&big.display().to_string(), &mut textarea, &mut model);
     assert_eq!(textarea.text(), format!("{} ", canonical(&big).display()));
+}
+
+#[test]
+fn path_without_limits_keeps_the_selected_bytes_when_the_file_changes() {
+    use base64::Engine;
+    let scratch = Scratch::new();
+    let mut bytes = png(512, 20000);
+    bytes.resize(20 * 1024 * 1024 + 1, 0xab);
+    let path = scratch.write("long.png", &bytes);
+    let mut model = TimelineModel::new();
+    let mut editor = TextArea::new();
+    handle_paste(&path.display().to_string(), &mut editor, &mut model);
+    assert_eq!(model.image_chips().len(), 1);
+    std::fs::write(&path, png(1, 1)).unwrap();
+    let images = model.drain_submit_images(&mut editor);
+    assert_eq!(images.len(), 1);
+    assert!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&images[0].data)
+            .unwrap()
+            == bytes
+    );
+    assert_eq!(std::fs::read(path).unwrap(), png(1, 1));
 }
 
 #[test]

@@ -33,8 +33,6 @@ import { LoginProfileEnabler } from '../src/login-profile.js';
 import type { LoginProfileSettingsSeam } from '../src/login-profile.js';
 import { buildLogoutListingEvent, buildLogoutTargets, buildLogoutUnreadableEvent, LogoutTargetsUnreadableError, runLogout } from '../src/login-logout.js';
 import type { LogoutCredentialsSeam, LogoutSettingsSeam } from '../src/login-logout.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { JsonValue, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
@@ -404,8 +402,6 @@ function makeHarness(surface: SurfaceOptions = {}): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;

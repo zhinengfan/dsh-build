@@ -130,8 +130,9 @@ export async function refreshViewportCheckpoint(
   frames: readonly PresentationEvent[],
   observedKey?: string,
   session?: Session,
+  current: () => boolean = () => true,
 ): Promise<void> {
-  if (frames.length === 0) return;
+  if (!current() || frames.length === 0) return;
   const presenter = presenterFingerprintFor(ctx);
   if (presenter === undefined) return;
   try {
@@ -142,16 +143,17 @@ export async function refreshViewportCheckpoint(
     const flushed = await sessions?.flush(session).catch(() => false);
     // `true` means every durability listener settled — the buffered events
     // are in durable storage. Anything else is no proof: skip the write.
-    if (flushed !== true) return;
+    if (flushed !== true || !current()) return;
     const persistence = ctx.get('sessionPersistence') as { flush?(): Promise<void> } | undefined;
     await persistence?.flush?.().catch(() => {});
+    if (!current()) return;
     const key = await observeViewportIdentity(ctx, sessionId);
     if (key === undefined) return;
     // The identity must be the one the frames were read against. If the
     // caller could not prove it, or it changed, skip the write.
-    if (observedKey !== key) return;
+    if (observedKey !== key || !current()) return;
     const checkpoint = await store();
-    await checkpoint?.write(sessionId, key, presenter, frames);
+    if (current()) await checkpoint?.write(sessionId, key, presenter, frames);
   } catch {
     // A disposable cache never reports; the bind has already succeeded.
   }

@@ -255,7 +255,14 @@ pub(crate) fn format_status_value(id: &str, v: &serde_json::Value) -> Option<Str
         "llmTime" => num_u64(v).map(|ms| tw!(k::STATUS_LLM_TIME, "d" => format_duration(ms))),
         "toolTime" => num_u64(v).map(|ms| tw!(k::STATUS_TOOL_TIME, "d" => format_duration(ms))),
         "avgTTFT" => num_u64(v).map(|ms| tw!(k::STATUS_AVG_TTFT, "d" => format_ttft(ms))),
-        "tokPerSec" => num_u64(v).map(|n| format!("{n} tok/s")),
+        "tokPerSec" => v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| {
+            let rate = if n > 0.0 && n < 0.05 {
+                "<0.1".to_owned()
+            } else {
+                trim_decimals(n)
+            };
+            format!("{rate} tok/s")
+        }),
         "cacheHit" => num_u64(v).map(|pct| tw!(k::STATUS_CACHE_HIT, "pct" => pct)),
         "inputTokens" => num_u64(v).map(|n| tw!(k::STATUS_INPUT_TOKENS, "n" => format_human(n))),
         "outputTokens" => num_u64(v).map(|n| tw!(k::STATUS_OUTPUT_TOKENS, "n" => format_human(n))),

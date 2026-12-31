@@ -8,12 +8,16 @@ use ratatui::{
 };
 use serde::Deserialize;
 
-use crate::tui::sheet_controller::{
-    DocDialogAction, DocDialogController, ListSheetAction, ListSheetController,
-};
+use crate::tui::sheet_controller::{ListSheetAction, ListSheetController};
 use crate::work_surfaces::{JobSnapshot, SubagentSnapshot};
 
 use super::*;
+
+mod jobs;
+mod members;
+mod mode;
+use jobs::JobReader;
+use mode::{ModeDialog, ModeSnapshot};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,7 +26,7 @@ struct TeamState {
     enabled: bool,
     available: bool,
     saving: bool,
-    save_error: Option<String>,
+    mode: Option<ModeSnapshot>,
     failure: Option<String>,
     tasks: Vec<SharedTask>,
 }
@@ -53,6 +57,7 @@ struct SharedTask {
 pub(super) struct Board {
     #[serde(flatten)]
     pub(super) work: WorkSurfaceSnapshot,
+    counts: Option<members::Counts>,
     /// Absent = the host published no Team capability at all (older log, or a
     /// legal jobs-only host). Defaulting to `available: false` keeps the single
     /// workbench — its Commands tab still hosts background jobs — instead of
@@ -132,12 +137,14 @@ pub(crate) struct TeamPanel {
     /// Identity the open detail belongs to; prevents a snapshot from silently
     /// binding the detail view to another row.
     detail_id: Option<String>,
+    reader: Option<JobReader>,
+    job_error: Option<(String, String)>,
     /// Wrapped-detail scroll position and the last rendered metrics used to
     /// clamp it (actual body height and wrapped line count).
     detail_scroll: usize,
     detail_max_scroll: usize,
     detail_page: usize,
-    confirm_off: bool,
+    mode_dialog: Option<ModeDialog>,
     footer: Rect,
     body: Rect,
     breadcrumb: Rect,
@@ -160,10 +167,12 @@ impl TeamPanel {
             hide_history: false,
             detail: false,
             detail_id: None,
+            reader: None,
+            job_error: None,
             detail_scroll: 0,
             detail_max_scroll: 0,
             detail_page: 0,
-            confirm_off: false,
+            mode_dialog: None,
             footer: Rect::default(),
             body: Rect::default(),
             breadcrumb: Rect::default(),
@@ -238,6 +247,7 @@ impl TeamPanel {
                     panel.hide_history = false;
                 }
                 panel.board = board;
+                panel.sync_mode();
                 let rows = panel.rows();
                 let was_stale = panel.selection_stale;
                 let (next, stale, selected_id) = if was_stale {
@@ -301,10 +311,12 @@ impl TeamPanel {
         let was_open = self.detail;
         self.detail = false;
         self.detail_id = None;
+        self.reader = None;
         self.detail_scroll = 0;
         self.detail_max_scroll = 0;
         self.detail_page = 0;
         if was_open {
+            self.job_error = None;
             // Returning from a detail always follows the selected row at the
             // current painted size, rather than trusting a stale viewport
             // range from before a resize/reorder.
@@ -347,10 +359,10 @@ impl TeamPanel {
             Tab::Members => {
                 let members = &self.board.work.subagents;
                 let mut rows = Vec::new();
-                for group in ["resident", "unknown", "exited"] {
+                for group in ["resident", "unknown", "exited", "readonly"] {
                     let grouped: Vec<_> = members
                         .iter()
-                        .filter(|m| residency_key(m.residency.as_deref()) == group)
+                        .filter(|m| m.member_group() == group)
                         .collect();
                     if grouped.is_empty() {
                         continue;
@@ -377,9 +389,14 @@ impl TeamPanel {
             return None;
         }
         let rows = self.rows();
-        let total = self.board.work.subagents.len();
+        let total = self.board.member_count();
         const WIDE_CONTENT: usize = 72;
         let compact = usize::from(area.width.saturating_sub(4)) < WIDE_CONTENT || area.height <= 9;
+        let summary = self.member_summary(if compact {
+            usize::from(area.width.saturating_sub(2))
+        } else {
+            WIDE_CONTENT
+        });
         let blocked = self
             .board
             .team
@@ -403,7 +420,7 @@ impl TeamPanel {
                 .iter()
                 .all(|m| residency_key(m.residency.as_deref()) == "exited");
 
-        let spec = SheetFrameSpec {
+        let mut spec = SheetFrameSpec {
             title: if compact {
                 String::new()
             } else {
@@ -414,10 +431,7 @@ impl TeamPanel {
             } else {
                 self.tab_capsules()
             },
-            footer: (!compact).then(|| {
-                self.hint_text()
-                    .map_or_else(|| self.member_footer(WIDE_CONTENT), str::to_owned)
-            }),
+            footer: (!compact).then(String::new),
             preferred_width: if compact {
                 usize::from(area.width)
             } else {
@@ -426,7 +440,11 @@ impl TeamPanel {
             preferred_rows: if compact {
                 usize::from(area.height)
             } else {
-                rows.len().max(1) + 2 + usize::from(no_residents) + usize::from(blocked)
+                rows.len().max(1)
+                    + summary.len()
+                    + 2
+                    + usize::from(no_residents)
+                    + usize::from(blocked)
             },
             row_count: rows.len(),
             ..Default::default()
@@ -434,6 +452,12 @@ impl TeamPanel {
         let mut layout = SheetFrameLayout::compute(area, &spec);
         if layout.panel.is_empty() {
             return Some(layout);
+        }
+        if let Some(rect) = layout.footer {
+            spec.footer = Some(self.hint_text().map_or_else(
+                || self.member_footer(usize::from(rect.width)),
+                str::to_owned,
+            ));
         }
         paint_sheet_frame(frame, &layout, &spec);
         if compact {
@@ -468,6 +492,15 @@ impl TeamPanel {
                 badge,
                 Rect::new(layout.panel.right() - 1 - w, layout.header.y, w, 1),
             );
+        }
+        for line in summary {
+            let body = &mut layout.body;
+            if body.height <= 1 {
+                break;
+            }
+            frame.render_widget(line, Rect::new(body.x, body.y, body.width, 1));
+            body.y += 1;
+            body.height -= 1;
         }
         layout.set_row_count(rows.len());
         let width = usize::from(layout.body.width);
@@ -520,8 +553,8 @@ impl TeamPanel {
                 .map(|(index, row)| match row {
                     Row::Group(group, count) => self.group_line(group, *count, width),
                     Row::Member(member) => {
-                        let inline_group = (sticky_group && index == window.start)
-                            .then(|| residency_key(member.residency.as_deref()));
+                        let inline_group =
+                            (sticky_group && index == window.start).then(|| member.member_group());
                         member.line(
                             width,
                             compact,
@@ -573,6 +606,7 @@ impl TeamPanel {
             format!("{current}/{visible}")
         };
         let page = match self.tab {
+            Tab::Members if total != self.board.member_count() => label("Records", "记录"),
             Tab::Members => label("Members", "成员"),
             Tab::Tasks => label("Shared tasks", "共享任务"),
             Tab::Jobs => label("Commands", "后台命令"),
@@ -733,6 +767,7 @@ impl TeamPanel {
         let mut chosen = Vec::new();
         if let Some(enter) = commands.enter {
             let action = match enter {
+                Enter::Member(id) if self.board.interactive(id).is_some() => label("Chat", "对话"),
                 Enter::Member(_) => tr(k::SHEET_TEAM_ENTER),
                 Enter::Detail => tr(k::SHEET_TEAM_DETAIL),
                 Enter::Enable => tr(k::SHEET_TEAM_ENABLE),
@@ -741,12 +776,11 @@ impl TeamPanel {
         }
         chosen.push(tr(k::SHEET_CLOSE_HINT).to_string());
         let mut extras = Vec::new();
-        if self.tab == Tab::Members && self.has_history() {
-            extras.push(if self.hide_history {
-                label("h Show", "h 展开").to_string()
-            } else {
-                label("h Hide", "h 收起").to_string()
-            });
+        if self.can_retry_default() {
+            extras.push(label("r Retry default", "r 重试默认").to_string());
+        }
+        if matches!(commands.interrupt, Some(Target::Member(_))) {
+            extras.push(label("Ctrl+X Stop", "Ctrl+X 打断").to_string());
         }
         if let Some(mode) = commands.mode {
             extras.push(match mode {
@@ -754,12 +788,15 @@ impl TeamPanel {
                 ModeChange::Disable => label("m Off", "m 关闭").to_string(),
             });
         }
-        match commands.interrupt {
-            Some(Target::Job(_)) => extras.push(format!("Ctrl+X {}", tr(k::SHEET_TEAM_STOP))),
-            Some(Target::Member(_)) => {
-                extras.push(format!("Ctrl+X {}", tr(k::SHEET_TEAM_INTERRUPT)))
-            }
-            None => {}
+        if self.tab == Tab::Members && self.has_history() {
+            extras.push(if self.hide_history {
+                label("h Show", "h 展开").to_string()
+            } else {
+                label("h Hide", "h 收起").to_string()
+            });
+        }
+        if matches!(commands.interrupt, Some(Target::Job(_))) {
+            extras.push(format!("Ctrl+X {}", tr(k::SHEET_TEAM_STOP)));
         }
         if self.tab == Tab::Members {
             extras.push(format!("Ctrl+T {}", tr(k::SHEET_TEAM_HIDE)));
@@ -880,6 +917,7 @@ impl TeamPanel {
     fn group_line(&self, group: &str, count: usize, width: usize) -> Line<'static> {
         let (symbol, hint, style) = match group {
             "resident" => ("●", "", theme::panel_heading()),
+            "readonly" => ("·", "", theme::tool_object_style()),
             "exited" if self.hide_history => {
                 ("▸", label("h Show", "h 展开"), theme::tool_object_style())
             }
@@ -944,18 +982,27 @@ impl TeamPanel {
     }
 
     pub(crate) fn can_open_help(&self) -> bool {
-        !self.confirm_off && !self.board.team.saving
+        self.mode_dialog.is_none() && !self.board.team.saving
     }
 
     pub(crate) fn outside_close(&mut self) {
         if self.can_open_help() {
-            self.open = false;
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        self.job_error = None;
+        self.open = false;
+        if self.tab == Tab::Jobs {
+            self.close_detail();
+        } else {
             self.reset_detail_scroll();
         }
     }
 
     pub(crate) fn select_tab(&mut self, index: usize) {
-        if self.confirm_off {
+        if self.mode_dialog.is_some() {
             return;
         }
         let Some(&tab) = [Tab::Members, Tab::Tasks, Tab::Jobs].get(index) else {
@@ -964,6 +1011,7 @@ impl TeamPanel {
         if self.tab == tab {
             return;
         }
+        self.job_error = None;
         self.close_detail();
         self.tab = tab;
         self.selection = 0;
@@ -982,43 +1030,34 @@ impl TeamPanel {
         self.select_tab((index + if reverse { 2 } else { 1 }) % 3);
     }
 
-    pub(crate) fn background_counts(&self) -> (usize, usize) {
-        let members = self
+    pub(crate) fn background_counts(&self) -> (usize, usize, usize) {
+        let (members, external) = self
             .board
             .work
             .subagents
             .iter()
             .filter(|member| member_is_running(member))
-            .count();
+            .fold((0, 0), |(members, external), member| {
+                if member.mode == "external" {
+                    (members, external + 1)
+                } else {
+                    (members + 1, external)
+                }
+            });
         let commands = self
             .board
             .work
             .jobs
             .iter()
-            .filter(|job| {
-                job.origin.as_deref() != Some("foreground")
-                    && matches!(job.status.as_str(), "running" | "stopping")
-            })
+            .filter(|job| job.active_for(&self.board.work.session_id))
             .count();
-        (members, commands)
+        (members, commands, external)
     }
 
     pub(super) fn stamp(&self, mut action: TuiAction) -> TuiAction {
         action.session_id = Some(self.board.work.session_id.clone());
         action.generation = i64::try_from(self.board.work.generation).ok();
         action
-    }
-
-    fn mode_change(&self) -> Option<ModeChange> {
-        (self.tab == Tab::Members
-            && !self.is_member()
-            && self.board.team.available
-            && !self.board.team.saving)
-            .then_some(if self.board.team.enabled {
-                ModeChange::Disable
-            } else {
-                ModeChange::Enable
-            })
     }
 
     /// Detail actions resolve by the stable detail identity in the current
@@ -1057,9 +1096,7 @@ impl TeamPanel {
             match row {
                 Some(Row::Member(member)) if member.can_open() => {
                     commands.enter = Some(Enter::Member(&member.id));
-                    // Preserve the original f99587a3 Ctrl+X admission: the turn
-                    // field drives display only, never interrupt eligibility.
-                    if member.activity == "running" && member.mode == "continuable" {
+                    if member.can_stop && member.mode == "continuable" {
                         commands.interrupt = Some(Target::Member(&member.id));
                     }
                 }
@@ -1081,7 +1118,10 @@ impl TeamPanel {
                 }
                 Some(Row::Job(job)) => {
                     commands.enter = Some(Enter::Detail);
-                    if job.status == "running" {
+                    if job.active_for(&self.board.work.session_id)
+                        && job.status == "running"
+                        && job.stop_requested_at.is_none()
+                    {
                         commands.interrupt = Some(Target::Job(&job.id));
                     }
                 }
@@ -1096,6 +1136,13 @@ impl TeamPanel {
 
     fn member_footer(&self, width: usize) -> String {
         let mut keys = Vec::new();
+        let commands = self.commands();
+        if self.can_retry_default() {
+            keys.push(label("r Retry default", "r 重试默认"));
+        }
+        if matches!(commands.interrupt, Some(Target::Member(_))) {
+            keys.push(label("Ctrl+X Stop", "Ctrl+X 打断"));
+        }
         if self.has_history() {
             keys.push(if self.hide_history {
                 label("h Show", "h 展开")
@@ -1103,7 +1150,6 @@ impl TeamPanel {
                 label("h Hide", "h 收起")
             });
         }
-        let commands = self.commands();
         if let Some(mode) = commands.mode {
             keys.push(match mode {
                 ModeChange::Enable => label("m On", "m 启用"),
@@ -1111,6 +1157,9 @@ impl TeamPanel {
             });
         }
         match commands.enter {
+            Some(Enter::Member(id)) if self.board.interactive(id).is_some() => {
+                keys.push(label("Enter Chat", "Enter 对话"))
+            }
             Some(Enter::Member(_)) => keys.push(match crate::i18n::locale() {
                 crate::i18n::Locale::Zh => "Enter 查看记录",
                 crate::i18n::Locale::En => "Enter View record",
@@ -1153,12 +1202,7 @@ impl TeamPanel {
                 body: label("Task", "任务").to_string(),
                 status: label("Status", "状态").to_string(),
             },
-            Tab::Jobs => crate::render::sheet::ListSheetColumnRow {
-                leading: Vec::new(),
-                body: label("Command", "命令").to_string(),
-                status: label("Status", "状态").to_string(),
-            },
-            Tab::Members => crate::render::sheet::ListSheetColumnRow::default(),
+            Tab::Jobs | Tab::Members => crate::render::sheet::ListSheetColumnRow::default(),
         }
     }
 
@@ -1198,13 +1242,8 @@ impl TeamPanel {
 
     pub(crate) fn shortcuts(&self, width: u16) -> (Vec<Shortcut>, Vec<Shortcut>) {
         use crate::i18n::{k, tr};
-        if self.confirm_off {
-            let mut footer = Vec::new();
-            if matches!(self.mode_change(), Some(ModeChange::Disable)) {
-                footer.push(("Enter", tr(k::SHEET_TEAM_CONFIRM)));
-            }
-            footer.push(("Esc", tr(k::SHEET_BACK)));
-            return (Vec::new(), footer);
+        if self.mode_dialog.is_some() {
+            return (Vec::new(), vec![("Esc", tr(k::SHEET_BACK))]);
         }
         let fit = |text: &'static str, short: &'static str| {
             if self.tab == Tab::Members && selection::display_width(text) > usize::from(width) {
@@ -1225,8 +1264,11 @@ impl TeamPanel {
                 ("Home/End", tr(k::SHEET_TEAM_DETAIL_SCROLL_ENDS)),
                 (label("Wheel", "滚轮"), tr(k::SHEET_TEAM_DETAIL_SCROLL)),
             ];
+            if self.reader.as_ref().is_some_and(JobReader::can_copy) {
+                help.push(("y", label("Copy output", "复制输出")));
+            }
             if matches!(commands.interrupt, Some(Target::Job(_))) {
-                help.push(("Ctrl+X", tr(k::SHEET_TEAM_STOP)));
+                help.push(("Ctrl+X", label("Request stop", "请求中断")));
             } else if matches!(commands.interrupt, Some(Target::Member(_))) {
                 help.push((
                     "Ctrl+X",
@@ -1250,6 +1292,12 @@ impl TeamPanel {
                 },
             ));
         }
+        if self.can_retry_default() {
+            footer.push((
+                "r",
+                label("Retry new root default only", "仅重试新根默认值"),
+            ));
+        }
         if let Some(mode) = commands.mode {
             footer.push((
                 "m",
@@ -1263,6 +1311,9 @@ impl TeamPanel {
             ));
         }
         match commands.enter {
+            Some(Enter::Member(id)) if self.board.interactive(id).is_some() => {
+                footer.push(("Enter", label("Chat", "对话")))
+            }
             Some(Enter::Member(_)) => {
                 footer.push(("Enter", fit(tr(k::SHEET_TEAM_ENTER), label("View", "查看"))))
             }
@@ -1270,7 +1321,7 @@ impl TeamPanel {
             _ => {}
         }
         if matches!(commands.interrupt, Some(Target::Job(_))) {
-            footer.push(("Ctrl+X", tr(k::SHEET_TEAM_STOP)));
+            footer.push(("Ctrl+X", label("Stop by ID", "按 ID 中断")));
         }
         footer.push(("Ctrl+T", tr(k::SHEET_TEAM_HIDE)));
 
@@ -1313,25 +1364,6 @@ impl TeamPanel {
         (help, footer)
     }
 
-    fn change_mode(&mut self, change: ModeChange) -> Option<TuiAction> {
-        if matches!(change, ModeChange::Disable) && !self.confirm_off {
-            self.confirm_off = true;
-            self.open = true;
-            return None;
-        }
-        self.confirm_off = false;
-        let mut action = TuiAction::cancel();
-        action.r#type = "team-mode".into();
-        action.scope = Some(
-            match change {
-                ModeChange::Enable => "enable",
-                ModeChange::Disable => "disable",
-            }
-            .into(),
-        );
-        Some(self.stamp(action))
-    }
-
     fn open_member(&self, child: &str) -> TuiAction {
         self.stamp(TuiAction::subagent_transcript_open(child))
     }
@@ -1366,33 +1398,24 @@ impl TeamPanel {
                 };
                 self.detail = true;
                 self.detail_id = Some(id);
+                self.reader = self.open_job_reader();
                 Navigation::Stay
             }
-            Some(Enter::Enable) => self
-                .change_mode(ModeChange::Enable)
-                .map_or(Navigation::Stay, Navigation::Send),
+            Some(Enter::Enable) => self.preview_mode(ModeChange::Enable),
             None => Navigation::Stay,
         }
     }
 
     pub(super) fn key(&mut self, key: &KeyEvent) -> Navigation {
-        if self.confirm_off {
-            return match DocDialogController::handle_key(key, false) {
-                DocDialogAction::Confirm => self
-                    .mode_change()
-                    .filter(|change| matches!(change, ModeChange::Disable))
-                    .and_then(|change| self.change_mode(change))
-                    .map_or(Navigation::Stay, Navigation::Send),
-                DocDialogAction::Back => {
-                    self.confirm_off = false;
-                    Navigation::Stay
-                }
-                _ => Navigation::Stay,
-            };
+        if self.mode_dialog.is_some() {
+            return self.mode_key(key);
         }
         if self.detail && !self.selection_stale {
             let page = self.detail_page.max(1) as isize;
             match key.code {
+                KeyCode::Char('y') if key.modifiers.is_empty() && self.reader.is_some() => {
+                    return self.copy_job_output();
+                }
                 KeyCode::Up => {
                     self.scroll_detail_by(-1);
                     return Navigation::Stay;
@@ -1425,8 +1448,7 @@ impl TeamPanel {
             return Navigation::Stay;
         }
         if crate::shortcuts::is_team_shortcut(key) {
-            self.open = false;
-            self.reset_detail_scroll();
+            self.close();
             return Navigation::Stay;
         }
         if key.modifiers == KeyModifiers::CONTROL {
@@ -1438,13 +1460,17 @@ impl TeamPanel {
                     }
                     None => {}
                 },
-                KeyCode::Char('x') => {
+                KeyCode::Char('x') if key.kind == KeyEventKind::Press => {
                     if !self.detail && self.reveal_selection() {
                         return Navigation::Stay;
                     }
                     if let Some(target) = self.commands().interrupt {
                         let action = match target {
-                            Target::Job(id) => TuiAction::job_kill(id),
+                            Target::Job(id) => {
+                                let action = TuiAction::job_kill(id);
+                                self.job_error = None;
+                                action
+                            }
                             Target::Member(id) => TuiAction::subagent_interrupt(id),
                         };
                         return Navigation::Send(self.stamp(action));
@@ -1461,18 +1487,25 @@ impl TeamPanel {
             self.move_tab(direction < 0);
             return Navigation::Stay;
         }
-        if !key.modifiers.is_empty() {
+        if !key.modifiers.is_empty()
+            || (key.kind != KeyEventKind::Press
+                && matches!(
+                    action,
+                    ListSheetAction::Text('m' | 'r') | ListSheetAction::Confirm
+                ))
+        {
             return Navigation::Stay;
         }
         match action {
             ListSheetAction::Back if self.detail => self.close_detail(),
-            ListSheetAction::Back => self.open = false,
+            ListSheetAction::Back => self.close(),
             ListSheetAction::Text('m') => {
-                return self
-                    .commands()
-                    .mode
-                    .and_then(|change| self.change_mode(change))
-                    .map_or(Navigation::Stay, Navigation::Send);
+                if let Some(change) = self.commands().mode {
+                    return self.preview_mode(change);
+                }
+            }
+            ListSheetAction::Text('r') if self.can_retry_default() => {
+                return self.submit_mode("retry-default");
             }
             ListSheetAction::Page(direction) => {
                 self.move_selection(direction * self.body.height.max(1) as isize);
@@ -1584,6 +1617,9 @@ impl TeamPanel {
             .filter(|row| !matches!(row, Row::Group(..)))
             .map(|row| row.identity().to_string());
         drop(rows);
+        if self.selected_id != next_id || self.selection_stale {
+            self.job_error = None;
+        }
         self.selection = next;
         self.selected_id = next_id;
         self.selection_stale = false;
@@ -1609,7 +1645,7 @@ impl TeamPanel {
     ) {
         use crate::tui::ui_runtime::{UiIntent, UiLeaf};
 
-        if self.confirm_off || self.body.is_empty() {
+        if self.mode_dialog.is_some() || self.body.is_empty() {
             return;
         }
         UiLeaf::default()
@@ -1658,7 +1694,7 @@ impl TeamPanel {
     }
 
     pub(super) fn click_row(&mut self, id: &str) -> Navigation {
-        if self.confirm_off {
+        if self.mode_dialog.is_some() {
             return Navigation::Stay;
         }
         let Some(index) = self.rows().iter().position(|row| row.identity() == id) else {
@@ -1676,6 +1712,7 @@ impl TeamPanel {
         // First click on a stale/other row explicitly reselects it; only a
         // subsequent click on the selected row activates, so a stale detail can
         // never act on the replacement row by one click.
+        self.job_error = None;
         self.selection = index;
         self.selection_stale = false;
         self.selected_id = Some(id.to_string());
@@ -1685,10 +1722,7 @@ impl TeamPanel {
     }
 
     pub(super) fn scroll_rows(&mut self, delta: isize) {
-        if self.confirm_off {
-            return;
-        }
-        if self.detail && !self.selection_stale {
+        if self.mode_dialog.is_some() || (self.detail && !self.selection_stale) {
             self.scroll_detail_by(delta);
             return;
         }
@@ -1710,7 +1744,7 @@ impl TeamPanel {
             self.selection,
             self.viewport,
             self.detail,
-            self.confirm_off,
+            self.mode_dialog,
         )
     }
 
@@ -1740,28 +1774,31 @@ impl TeamPanel {
         let Some((id, name)) = self.member_path.last() else {
             return;
         };
-        let status = self
-            .board
-            .work
-            .subagents
-            .iter()
-            .find(|member| &member.id == id)
-            .map(|member| {
-                if let Some(reason) = &member.reason {
-                    return reason.clone();
-                }
-                let mode = member_mode_label(&member.mode);
-                match member_activity_label(member) {
-                    Some(activity) => format!("{activity} · {mode}"),
-                    None => format!("{} · {mode}", residency_label("exited")),
-                }
-            })
-            .unwrap_or_else(|| tr(k::ACTIVITY_UNKNOWN).to_string());
-        let text = if crate::i18n::locale() == crate::i18n::Locale::Zh {
-            format!("← Esc 返回主会话 │ 成员：{name}（{status}） │ /stop 停止本轮")
+        let member = self.board.interactive(id);
+        let activity = member.map_or(tr(k::ACTIVITY_UNKNOWN), |row| {
+            member_activity_label(row).unwrap_or_else(|| residency_label("exited"))
+        });
+        let width = usize::from(area.width);
+        let stop = if member.is_some_and(|row| row.can_stop) {
+            " · /stop"
         } else {
-            format!("← Esc back to main │ Member: {name} ({status}) │ /stop stop this turn")
+            ""
         };
+        let mut prefix = label("Esc Back · ", "Esc 返回 · ");
+        let mut suffix = format!(" · {activity}{stop}");
+        if width >= 72
+            && let Some(row) = member
+        {
+            prefix = label("← Esc back to main │ Member: ", "← Esc 返回主会话 │ 成员：");
+            suffix = format!(" · {activity} · {}{stop}", row.source_label(true));
+        }
+        if selection::display_width(prefix) + selection::display_width(&suffix) + 8 > width {
+            prefix = "Esc · ";
+            suffix = format!(" · {activity}{stop}");
+        }
+        let room = width
+            .saturating_sub(selection::display_width(prefix) + selection::display_width(&suffix));
+        let text = format!("{prefix}{}{suffix}", selection::truncate(name, room));
         frame.render_widget(Paragraph::new(text), area);
     }
 
@@ -1776,10 +1813,6 @@ impl TeamPanel {
             + 2
     }
 
-    pub(crate) fn is_confirm_off(&self) -> bool {
-        self.confirm_off
-    }
-
     pub(crate) fn is_detail(&self) -> bool {
         self.detail && !self.selection_stale
     }
@@ -1791,13 +1824,6 @@ impl TeamPanel {
     pub(crate) fn sync_viewport(&mut self, body: Rect, viewport: crate::list_input::ListViewport) {
         self.body = body;
         self.viewport = viewport;
-    }
-
-    pub(crate) fn confirm_off_message(&self) -> &'static str {
-        label(
-            "Turn off Team? Existing members and tasks are kept.",
-            "关闭 Team？保留已有成员和任务。",
-        )
     }
 
     pub(crate) fn empty_message(&self) -> &'static str {
@@ -1822,10 +1848,10 @@ impl TeamPanel {
         }
     }
 
-    pub(crate) fn detail_text(&self) -> Option<String> {
+    pub(crate) fn detail_text(&self, width: u16) -> Option<String> {
         match self.detail_row()? {
             Row::Task(task) => Some(task.details()),
-            Row::Job(job) => Some(job_details(job)),
+            Row::Job(job) => Some(self.job_details(job, width)),
             _ => None,
         }
     }
@@ -1839,7 +1865,7 @@ impl TeamPanel {
         }
         self.notice
             .as_deref()
-            .or(self.board.team.save_error.as_deref())
+            .or_else(|| self.mode_hint())
             .or(self.board.team.failure.as_deref())
     }
 
@@ -1859,14 +1885,7 @@ impl TeamPanel {
                         current: task.status == "in_progress",
                         indent: 0,
                     },
-                    Row::Job(job) => crate::render::sheet::ListSheetRow {
-                        label: job.label.clone(),
-                        detail: Some(job_status_label(&job.status)),
-                        badge: None,
-                        selected,
-                        current: job.status == "running",
-                        indent: 0,
-                    },
+                    Row::Job(_) => unreachable!(),
                 }
             })
             .collect()
@@ -1881,12 +1900,7 @@ impl TeamPanel {
                     body: task.subject.clone(),
                     status: task.state_label().to_string(),
                 }),
-                Row::Job(job) => Some(crate::render::sheet::ListSheetColumnRow {
-                    leading: Vec::new(),
-                    body: job.label.clone(),
-                    status: job_status_label(&job.status),
-                }),
-                Row::Group(..) | Row::Member(_) => None,
+                Row::Job(_) | Row::Group(..) | Row::Member(_) => None,
             })
             .collect()
     }
@@ -1978,9 +1992,17 @@ struct MemberStatus {
 }
 
 impl SubagentSnapshot {
-    fn status(&self, _compact: bool, selected: bool) -> MemberStatus {
+    fn member_group(&self) -> &'static str {
+        if self.mode == "external" || (self.mode == "one-shot" && self.residency.is_none()) {
+            "readonly"
+        } else {
+            residency_key(self.residency.as_deref())
+        }
+    }
+
+    fn status(&self, compact: bool, selected: bool) -> MemberStatus {
         let muted = theme::tool_object_style();
-        let group = residency_key(self.residency.as_deref());
+        let group = self.member_group();
         let (icon, accent) = match group {
             "resident" => match self.turn.as_deref() {
                 Some("output") | Some("running") => ("●", theme::team_success(selected)),
@@ -1988,12 +2010,15 @@ impl SubagentSnapshot {
                 _ => ("?", muted),
             },
             "exited" => ("×", muted),
+            "readonly" => ("·", muted),
             _ => ("?", muted),
         };
         MemberStatus {
             icon,
             accent,
-            activity: if self.reason.is_some() {
+            activity: if self.reason.is_some()
+                || (compact && group == "readonly" && self.activity == "inactive")
+            {
                 None
             } else {
                 member_activity_label(self)
@@ -2063,6 +2088,17 @@ impl SubagentSnapshot {
                 used = 0;
             }
         }
+        if self.can_open() {
+            let source = self.source_label(compact);
+            let raw = if right.is_empty() {
+                source
+            } else {
+                format!(" · {source}")
+            };
+            let suffix = selection::truncate(&raw, space.saturating_sub(used + MIN_NAME));
+            used += selection::display_width(&suffix);
+            right.push(Span::styled(suffix, muted));
+        }
         let budget = space.saturating_sub(used);
         let name = if selection::display_width(name) > budget {
             selection::truncate(name, budget)
@@ -2098,7 +2134,7 @@ impl Row<'_> {
             Self::Group(group, _) => group,
             Self::Member(child) => &child.id,
             Self::Task(task) => &task.id,
-            Self::Job(job) => &job.id,
+            Self::Job(job) => job.row_key.as_deref().unwrap_or(&job.id),
         }
     }
 }
@@ -2115,6 +2151,7 @@ pub(crate) fn residency_label(group: &str) -> &'static str {
     match group {
         "resident" => tr(k::MEMBER_GROUP_RESIDENT),
         "exited" => tr(k::MEMBER_GROUP_EXITED),
+        "readonly" => label("Read-only delegations", "只读委派"),
         _ => tr(k::MEMBER_GROUP_UNKNOWN),
     }
 }
@@ -2133,7 +2170,7 @@ pub(crate) fn transcript_activity_label(activity: &str) -> &'static str {
 }
 
 fn member_is_running(member: &SubagentSnapshot) -> bool {
-    if member.reason.is_some() {
+    if member.kind != "child" || member.reason.is_some() {
         return false;
     }
     match residency_key(member.residency.as_deref()) {
@@ -2181,38 +2218,6 @@ fn first_selectable(rows: &[Row<'_>], preferred: usize) -> usize {
                 .map(|(index, _)| index)
         })
         .unwrap_or(0)
-}
-
-fn job_status_label(status: &str) -> String {
-    match status {
-        "running" => tr(k::JOB_STATUS_RUNNING),
-        "stopping" => tr(k::JOB_STATUS_STOPPING),
-        "completed" => tr(k::JOB_STATUS_COMPLETED),
-        "failed" => tr(k::JOB_STATUS_FAILED),
-        "killed" => tr(k::JOB_STATUS_KILLED),
-        other => other,
-    }
-    .to_string()
-}
-
-fn job_details(job: &JobSnapshot) -> String {
-    let mut lines = vec![
-        job.label.clone(),
-        format!(
-            "{}: {}",
-            label("Status", "状态"),
-            job_status_label(&job.status)
-        ),
-    ];
-    if let Some(detail) = job
-        .detail
-        .as_deref()
-        .filter(|detail| !detail.trim().is_empty())
-    {
-        lines.push(detail.to_string());
-    }
-    lines.push(job.id.clone());
-    lines.join("\n")
 }
 
 impl SharedTask {

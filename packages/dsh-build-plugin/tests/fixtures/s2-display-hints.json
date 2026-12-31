@@ -124,13 +124,14 @@
         "content": [
           {
             "type": "text",
-            "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+            "text": "CHILD-OUTPUT"
           }
         ],
         "source": {
           "kind": "subagent-settled",
           "form": "notice",
-          "summary": "child finished",
+          "summary": "Background subagent child was stopped before it finished.",
+          "stopReason": "aborted",
           "senderSessionId": "child-abcdef123456"
         }
       }
@@ -546,20 +547,21 @@
       "seq": 6,
       "kind": "user_message",
       "payload": {
-        "content": "CHILD-OUTPUT\nStructured result: {\"ok\":true}",
+        "content": "CHILD-OUTPUT",
         "raw": {
           "id": "u6",
           "role": "user",
           "content": [
             {
               "type": "text",
-              "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+              "text": "CHILD-OUTPUT"
             }
           ],
           "source": {
             "kind": "subagent-settled",
             "form": "notice",
-            "summary": "child finished",
+            "summary": "Background subagent child was stopped before it finished.",
+            "stopReason": "aborted",
             "senderSessionId": "child-abcdef123456"
           }
         },
@@ -567,28 +569,30 @@
         "source": {
           "kind": "subagent-settled",
           "form": "notice",
-          "summary": "child finished",
+          "summary": "Background subagent child was stopped before it finished.",
+          "stopReason": "aborted",
           "senderSessionId": "child-abcdef123456"
         }
       },
       "time": 6000,
       "display": {
         "item": "user",
-        "label": "Subagent settled · child-ab · child finished",
-        "body": "CHILD-OUTPUT\nStructured result: {\"ok\":true}",
+        "label": "Subagent settled · child-ab · aborted · Background subagent child was stopped before it finished.",
+        "body": "CHILD-OUTPUT",
         "raw": {
           "id": "u6",
           "role": "user",
           "content": [
             {
               "type": "text",
-              "text": "CHILD-OUTPUT\nStructured result: {\"ok\":true}"
+              "text": "CHILD-OUTPUT"
             }
           ],
           "source": {
             "kind": "subagent-settled",
             "form": "notice",
-            "summary": "child finished",
+            "summary": "Background subagent child was stopped before it finished.",
+            "stopReason": "aborted",
             "senderSessionId": "child-abcdef123456"
           }
         }

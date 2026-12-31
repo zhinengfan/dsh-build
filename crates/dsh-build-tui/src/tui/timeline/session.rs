@@ -18,7 +18,7 @@ fn is_preview_kind(kind: &str) -> bool {
     matches!(
         kind,
         kind::USER_MESSAGE
-            | kind::ASSISTANT_CHUNK
+            | kind::ASSISTANT_ATTEMPT
             | kind::ASSISTANT_MESSAGE
             | kind::TOOL_CALL
             | kind::TOOL_RESULT
@@ -160,9 +160,10 @@ impl TimelineModel {
         // handle is not attached yet, input stays latched, and the hint is the
         // only cue that the visible tail is still speculative.
         let loading = self.resume_loading.take();
+        self.remember_reading_position();
         self.reset_session_projection();
         self.resume_loading = loading;
-        self.adopt_session_identity(Some(incoming.to_owned()));
+        self.adopt_session_identity(Some(incoming.to_owned()), None);
         self.generation = Some(incoming_generation);
         self.presentation.set_session_id(self.session_id.clone());
         self.presentation.begin_history_fold();
@@ -259,49 +260,13 @@ impl TimelineModel {
         &mut self,
         ev: &PresentationEvent,
         mutation: Option<&PresentationMutation>,
-        render_minimal: bool,
-        _durable: bool,
     ) -> bool {
-        let _ = ev;
         match mutation {
-            None if ev.kind == kind::QUESTION => {
-                // Control event from the ctx.userQuestions bridge.
-                if let Some(mut question) = PendingQuestion::from_payload(&ev.payload) {
-                    let is_plan_review = question.review.is_some();
-                    if is_plan_review
-                        && self
-                            .questions
-                            .iter()
-                            .any(|pending| pending.request_id == question.request_id)
-                    {
-                        return true;
-                    }
-                    self.restore_plan_review(&mut question);
-                    // One active question request at a time in practice.
-                    self.questions.retain(|q| !q.is_answered());
-                    if let Some(previous) = self.questions.last_mut() {
-                        previous.paste_target = None;
-                    }
-                    self.questions.push(question);
-                    // 同 ApprovalRequest——新问题即新键盘所有权。
-                    self.reset_blocking_park();
-                    // The host tool already holds the live frontier for a
-                    // Its re-push can precede the historical log.
-                    if render_minimal && !is_plan_review {
-                        self.block_frontier();
-                    }
-                }
-                true
-            }
-            None if ev.kind == kind::PLAN_REVIEW_SETTLED => {
-                if let Some(request_id) = ev.payload.get("requestId").and_then(|id| id.as_str()) {
-                    self.settle_plan_review(request_id);
-                }
-                true
-            }
             None if ev.kind == kind::SESSION_RESET => {
                 let previous_session = self.session_id.clone();
                 let previous_generation = self.generation;
+                let leaving_review = self.has_plan_review();
+                self.remember_reading_position();
                 // Unit 5B: the real hydration for the previewed window has
                 // arrived. The reset replaces the optimistic rows wholesale;
                 // do not treat the frame as a rollback of the preview.
@@ -313,8 +278,20 @@ impl TimelineModel {
                     .and_then(|v| v.as_str())
                     .map(String::from);
                 self.reset_session_projection();
-                self.adopt_session_identity(incoming_session);
+                self.resume_writing();
+                self.presentation.pending_reading = incoming_session
+                    .as_deref()
+                    .and_then(|id| self.reading_positions.take(id));
+                self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 self.generation = ev.payload.get("generation").and_then(|v| v.as_u64());
+                if leaving_review
+                    && previous_session != self.session_id
+                    && let Some(id) = &previous_session
+                {
+                    self.set_transient_notice(
+                        tw!(k::PLAN_REVIEW_AWAY, "id" => crate::selection::truncate(id, 16)),
+                    );
+                }
                 if previous_session != self.session_id || previous_generation != self.generation {
                     self.config_saves = Default::default();
                 }
@@ -341,24 +318,31 @@ impl TimelineModel {
                 self.permission_ring = None;
                 self.brand_cwd = None;
                 self.pending_branch_notice = None;
-                // resume-existing 会话内切换（`sessionSwitch` 标记
-                // 由 TS 只在 /resume 切换路径携带；fork/rewind 不带 —— 草稿
-                // 随 fork 存活是既有合同）。换装 = 由恢复域排定 switch 副本
-                // （帧循环顶部无条件消费）：目标会话有 stash 条目则恢复之，
-                // 否则清空 composer（旧草稿已在 resume-apply 时归源会话所有，
-                // 不得泄漏到目标会话）。
-                if ev.payload.get("sessionSwitch").and_then(|v| v.as_bool()) == Some(true) {
-                    if ev
-                        .payload
-                        .get("awaitResumeCommit")
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
+                // Each window owns its draft. A fresh branch starts empty
+                // unless its command supplied an explicit prefill.
+                let previous = std::mem::take(&mut self.resume_wait);
+                if ev.payload["sessionSwitch"] == true {
+                    if let Some(id) = ev.payload["resumeRequestId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        && let Some(target) = crate::bridge::BoundWindow::from_payload(&ev.payload)
+                        && match &previous {
+                            ResumeWait::AwaitingAck {
+                                op_id, target_id, ..
+                            } => id == op_id && *target_id == target.window.session_id,
+                            ResumeWait::InstallingDraft {
+                                op_id, target: old, ..
+                            } => id == op_id && old == &target,
+                            ResumeWait::Idle => true,
+                        }
                     {
-                        self.resume_target =
-                            crate::bridge::DisplayWindow::from_payload(&ev.payload);
+                        self.resume_wait = ResumeWait::InstallingDraft {
+                            op_id: id.to_owned(),
+                            target,
+                            since: Instant::now(),
+                        };
                         self.recovery.schedule_switch(SwitchDraft::Hold);
-                        if self.resume_target.is_some()
-                            && previous_session != self.session_id
+                        if previous_session != self.session_id
                             && self.screen_mode == ScreenMode::Minimal
                         {
                             self.queue_commit(PendingCommit::Marker(tr(k::MINIMAL_RESUMED).into()));
@@ -366,6 +350,12 @@ impl TimelineModel {
                     } else {
                         self.recovery.schedule_switch(SwitchDraft::Restore);
                     }
+                } else if previous.active() {
+                    self.recovery.schedule_switch(SwitchDraft::Restore);
+                }
+                if previous.active() && !self.resume_wait.active() {
+                    self.recovery
+                        .settle_resume(self.session_id.as_deref(), false);
                 }
                 // `/fork <指令>` 成功进入子会话
                 // 后，指令直接成为输入框里真实、可编辑、未发送的草稿 —— 不再
@@ -388,7 +378,9 @@ impl TimelineModel {
             }
             None if ev.kind == kind::CHAT_START => {
                 let chat = ChatStart::from_payload(&ev.payload);
+                self.presentation.fork_allowed = ev.payload["forkAllowed"].as_bool() == Some(true);
                 let previous_session_id = self.session_id.clone();
+                let previous_instance = self.instance.clone();
                 let previous_generation = self.generation;
                 // the chat-start control carries the session cwd as an
                 // optional presentation string (never a Context
@@ -396,7 +388,7 @@ impl TimelineModel {
                 // completion; missing → the process-cwd fallback at use time.
                 self.session_cwd = chat.cwd.filter(|cwd| !cwd.is_empty());
                 let incoming_session = chat.session_id;
-                self.adopt_session_identity(incoming_session);
+                self.adopt_session_identity(incoming_session, ev.payload["instance"].as_str());
                 // bind the presentation model's inherited-ship fence
                 // to the session whose replay/live events follow this control.
                 self.presentation.set_session_id(self.session_id.clone());
@@ -411,8 +403,16 @@ impl TimelineModel {
                 if let Some(value) = chat.generation {
                     self.generation = Some(value);
                 }
-                if previous_session_id != self.session_id || previous_generation != self.generation
+                if previous_session_id != self.session_id
+                    || previous_generation != self.generation
+                    || previous_instance != self.instance
                 {
+                    if self.resume_wait.active() {
+                        self.resume_wait = ResumeWait::Idle;
+                        self.recovery.schedule_switch(SwitchDraft::Restore);
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), false);
+                    }
                     self.config_saves = Default::default();
                 }
                 if (previous_session_id != self.session_id
@@ -592,21 +592,48 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::RESUME_COMPLETE => {
-                let committed = crate::bridge::DisplayWindow::from_payload(&ev.payload);
-                if let Some(target) = &self.resume_target {
-                    if committed.as_ref() != Some(target) {
-                        return true;
+                let data = &ev.payload;
+                let Some(id) = data["requestId"].as_str() else {
+                    return true;
+                };
+                match &self.resume_wait {
+                    ResumeWait::AwaitingAck {
+                        op_id,
+                        source_instance,
+                        generation,
+                        ..
+                    } if id == op_id
+                        && data["rejected"] == true
+                        && source_instance.is_some()
+                        && generation.is_some()
+                        && data["sourceInstance"].as_str() == source_instance.as_deref()
+                        && data["sourceGeneration"].as_u64() == *generation
+                        && self.instance == *source_instance
+                        && self.generation == *generation =>
+                    {
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), false);
                     }
-                    self.resume_target = None;
-                    self.recovery.schedule_switch(SwitchDraft::Restore);
+                    ResumeWait::InstallingDraft { op_id, target, .. }
+                        if id == op_id
+                            && data["rejected"] != true
+                            && self.instance.as_ref() == Some(&target.instance)
+                            && self.session_id.as_ref() == Some(&target.window.session_id)
+                            && self.generation == u64::try_from(target.window.generation).ok()
+                            && crate::bridge::BoundWindow::from_payload(data).as_ref()
+                                == Some(target) =>
+                    {
+                        self.recovery.schedule_switch(SwitchDraft::Restore);
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), true);
+                    }
+                    _ => return true,
                 }
-                self.recovery
-                    .settle_resume(self.session_id.as_deref(), committed.is_some());
-                self.resume_pending = false;
-                // natural release — resume admission has
-                // settled (committed OR rejected), so a switch lock's purpose
-                // is fulfilled either way (self-heal, see field doc).
-                self.clear_input_lock();
+                self.resume_wait = ResumeWait::Idle;
+                if self.transient_notice_text() == Some(tr(k::RESUME_WAIT_UNKNOWN)) {
+                    self.transient_notice = None;
+                }
+                self.dirty = true;
                 true
             }
             None if ev.kind == kind::INPUT_LOCK => {
@@ -640,6 +667,10 @@ impl TimelineModel {
             }
             None if ev.kind == kind::DRAFT_RESTORE => {
                 self.apply_draft_restore_control(ev);
+                true
+            }
+            None if ev.kind == kind::SUBMISSION_STATUS => {
+                self.check_submission_status(&ev.payload);
                 true
             }
             None if ev.kind == kind::SUBMISSION_RECEIPT => {
@@ -683,14 +714,22 @@ impl TimelineModel {
         }
     }
 
+    pub(super) fn remember_reading_position(&mut self) {
+        if self.screen_mode == ScreenMode::Fullscreen
+            && self.preview_window.is_none()
+            && !self.preview_fold
+            && !self.presentation.nodes().is_empty()
+            && let Some(id) = self.session_id.as_deref()
+        {
+            self.reading_positions
+                .remember(id, self.presentation.reading_position());
+        }
+    }
+
     /// Apply the missing suffix from an authoritative Session Log snapshot.
     /// The already-settled prefix remains in native scrollback; only events
     /// from the reported gap onward are projected again.
     pub fn apply_resync_snapshot(&mut self, events: &[PresentationEvent]) {
-        // resync 是一次重建——replay 之前的
-        // park 标志描述的卡片可能根本不在快照路径上；先摘掉，replay 内的
-        // ApprovalRequest/question 自会重新建立键盘所有权（新卡即新所有权）。
-        //
         // resync suffix semantics (NOT a clear-and-rebuild): the snapshot
         // the host sends back is the authoritative missing suffix (events at
         // and after `replay_from_seq`), not the full session. The model has
@@ -706,7 +745,6 @@ impl TimelineModel {
         //       gap (the dedup set is gone, the pending would re-push).
         // So we ONLY replay the missing suffix — the existing state already
         // encodes every event the snapshot doesn't carry.
-        self.reset_blocking_park();
         for event in events {
             self.apply(event);
         }
@@ -725,18 +763,31 @@ impl TimelineModel {
     /// the user switches back. Only copies with no provable owner (created
     /// before any identity was known) are dropped on a genuine id change;
     /// keeping them would let an unowned draft leak into the new session.
-    /// Same-id resets (rollback to the live source) stay conservative, and a
+    /// Same-entry resets (rollback to the live source) stay conservative, and a
     /// missing or empty id is malformed / unproven: both preserve the known
     /// identity and editor epoch instead of manufacturing a
     /// `None`/empty identity that a later same-id `chat_start` would misread
     /// as a change.
-    fn adopt_session_identity(&mut self, incoming: Option<String>) {
+    fn adopt_session_identity(&mut self, incoming: Option<String>, instance: Option<&str>) {
         let Some(incoming) = incoming.filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.session_id.as_deref() == Some(incoming.as_str()) {
+        let same_id = self.session_id.as_deref() == Some(incoming.as_str());
+        let reopened = self
+            .instance
+            .as_deref()
+            .zip(instance)
+            .is_some_and(|(old, new)| old != new);
+        if same_id && !reopened {
+            // First authoritative bind following a preview or a new side drawer.
+            if self.instance.is_none() && instance.is_some() {
+                self.clear_interactions();
+                self.instance = instance.map(str::to_owned);
+            }
             return;
         }
+        self.clear_interactions();
+        self.instance = instance.map(str::to_owned);
         self.side_chat.hide();
         self.user_terminal.reset();
         self.prompt_history.clear();
@@ -754,10 +805,6 @@ impl TimelineModel {
         // unowned elements as literal placeholder text.
         self.clear_image_chips();
         self.recovery.retain_owned_copies();
-        // A new editor context: revision equality no longer describes the
-        // same draft, so a copy submitted in the previous session uses the
-        // composer-empty guard after the user switches back.
-        self.recovery.advance_epoch();
         self.reference_chips.clear();
         self.session_id = Some(incoming);
     }
@@ -770,7 +817,6 @@ impl TimelineModel {
     /// - visibility
     /// - commands, command_mru (command registry)
     /// - multiline (composer)
-    /// - image_limits (attachment store face)
     ///
     /// Everything derived from the OLD session is cleared:
     /// - presentation (nodes/entries/index/selection/focus/scroll/viewer)
@@ -782,7 +828,7 @@ impl TimelineModel {
     /// - pickers (config, fork, rewind, model, permission)
     /// - shell projection state (shell_blocks, shell_committed, notices)
     /// - hidden_unknown, unknown_count
-    /// - session_cwd, image_chips, model_capability
+    /// - session_cwd, image_chips, image_limits, model_capability
     /// - esc arms, quit_confirm, blocking_parked
     ///
     /// Called from `apply()` on the `session_reset` control event. The new
@@ -790,6 +836,7 @@ impl TimelineModel {
     /// this control (ingress drains control first), so the presentation model
     /// is rebuilt from the child's prefix immediately.
     pub fn reset_session_projection(&mut self) {
+        self.image_limits = ImageLimits::default();
         self.draft_instance = super::super::composer_references::next_instance();
         self.prompt_history.clear();
         self.shell_history_ids.clear();
@@ -827,7 +874,6 @@ impl TimelineModel {
 
         // Pending commits and frontier.
         self.pending.clear();
-        self.resume_target = None;
         self.preview_window = None;
         self.brand_replay_through = None;
         self.frontier_barrier = None;
@@ -836,9 +882,7 @@ impl TimelineModel {
         self.minimal_unfinished_card_ids.clear();
 
         // Approval / questions / retry.
-        self.approvals.clear();
-        self.stash_plan_reviews();
-        self.questions.clear();
+        self.clear_interactions();
         self.retry = RetryState::default();
 
         // Turn/step tracking and watermark.
@@ -855,6 +899,13 @@ impl TimelineModel {
         self.status_last_mouse = None;
 
         // Pickers (all session-bound overlays).
+        self.sheet.workspace = None;
+        self.sheet.workspace_close = None;
+        self.sheet.delete = None;
+        self.sheet.decision = None;
+        self.sheet.runtime.transition_key = None;
+        self.sheet.action_row = None;
+        self.close_sheet_help();
         self.usage_modal = None;
         self.picker = None;
         self.rewind_picker = None;
@@ -917,9 +968,6 @@ impl TimelineModel {
         // 编辑中的 composer 文本保留为普通草稿；stash 保留供 Ctrl+S。
         // 编辑前快照同属旧会话的编辑流，一并丢弃。
         self.queue_editing = None;
-        // No recovery slot: the pre-edit composer draft is
-        // what survives; a lost final write is reported, not replayed.
-        self.queue_edit_receipt = None;
         self.queue_edit_restore = None;
         self.pending_queue_edit_load.clear();
         self.pending_queue_edit_exit = false;
@@ -974,10 +1022,10 @@ impl TimelineModel {
 
         // Model capability (session route).
         self.model_capability = "unknown".into();
+        self.model_catalog_revision = 0;
 
         // Esc arms and blocking state.
         self.quit_confirm_armed = None;
-        self.blocking_parked = false;
 
         // state belongs to the OLD session.
         self.cancelling = false;

@@ -33,18 +33,27 @@ pub const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
 /// `Id` 是面板自己的命中 id（行下标、目标 id…）：只有**同一落点**的第二次
 /// 单击才算双击；点到别处会重新起算，因此不会把两次无关点击连成一次执行。
 /// 双击后状态清空，连续三击不会连发两次执行。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClickTracker<Id> {
     last: Option<(Id, Instant)>,
 }
 
-impl<Id: PartialEq> ClickTracker<Id> {
+impl<Id> Default for ClickTracker<Id> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<Id> ClickTracker<Id> {
     pub const fn new() -> Self {
         Self { last: None }
     }
 
     /// 记录一次单击；返回 `true` = 与上一次同一落点且落在双击窗口内。
-    pub fn click(&mut self, id: Id) -> bool {
+    pub fn click(&mut self, id: Id) -> bool
+    where
+        Id: PartialEq,
+    {
         let double = self
             .last
             .as_ref()

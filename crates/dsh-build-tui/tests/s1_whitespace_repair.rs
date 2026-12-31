@@ -65,14 +65,19 @@ fn reg(seq: u32, job: &str, id: &str) -> PresentationEvent {
 }
 
 fn batch_chunks(job: &str, chunks: &[(&str, &str)], flags: Value) -> PresentationEvent {
+    let mut at = 0;
     let chunks: Vec<Value> = chunks
         .iter()
-        .map(|(channel, text)| json!({ "at": 0, "text": text, "channel": channel }))
+        .map(|(channel, text)| {
+            let chunk = json!({ "at": at, "text": text, "channel": channel });
+            at += text.len();
+            chunk
+        })
         .collect();
     let mut payload = json!({
         "sessionId": "parent", "generation": 1, "jobId": job,
         "jobOwner": "parent", "jobKind": "bash", "jobLabel": format!("label-{job}"),
-        "chunks": chunks, "fromTotal": 0, "toTotal": 32,
+        "chunks": chunks, "fromTotal": 0, "toTotal": at,
         "lossy": false, "channels": ["stdout"],
     });
     if let Some(object) = flags.as_object() {

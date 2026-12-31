@@ -16,17 +16,10 @@
  *   The ImageAttachmentRef it returns is the ONLY thing that goes into the
  *   message content — the durable copy lives in the attachments store, never
  *   in the TUI or this plugin (no second truth).
- * Degradation is visible: when the attachments store is not
- *   composed (the `ctx.get('attachments')` handle is missing — a deployment
- *   choice, see the UX backlog 降级语义), the message falls back to a
- *   text-only submit (grok's downgrade semantics) AND a `command_result`
- *   notice says so. Admission refusals (AttachmentError codes such as
- *   IMAGE_TOO_LARGE / TOO_MANY_IMAGES / INVALID_IMAGE_BASE64) are surfaced
- *   as `command_result` and the message is NOT sent — no silent text-only
- *   substitution that would pretend the images never existed.
- * Rust only ever saw presentation-domain bytes: by the time
- *   a ref exists, the bytes belong to DSH.
+ * - An unavailable store keeps the whole draft until an explicit text-only
+ *   action. Local copies remain in the composer, never in the session log.
  */
+import { t } from './i18n.js';
 /** The normal UserMessage meta key used for composer recovery identity. */
 export const COMPOSER_META_KEY = 'dsh-build/composer';
 /**
@@ -66,8 +59,7 @@ export function composerImageMeta(images) {
 /** Read the store's `imageLimits` face (dsh-attachment `AttachmentStore`
  * exposes `imageLimits` — the limit constants are deployment-resolved and may
  * change without a TUI rebuild). Malformed/absent values yield `undefined`
- * and the Rust side falls back to the store defaults, so an unreadable DTO is
- * never stricter than the host gate. */
+ * so the composer skips preflight and defers to the host. */
 export function attachmentImageLimits(store) {
     const limits = store?.imageLimits;
     if (limits === undefined || limits === null)
@@ -75,31 +67,33 @@ export function attachmentImageLimits(store) {
     const maxImageBytes = limits.maxImageBytes;
     const maxImagesPerMessage = limits.maxImagesPerMessage;
     if (typeof maxImageBytes !== 'number' ||
-        !Number.isFinite(maxImageBytes) ||
+        !Number.isSafeInteger(maxImageBytes) ||
         maxImageBytes <= 0 ||
         typeof maxImagesPerMessage !== 'number' ||
-        !Number.isFinite(maxImagesPerMessage) ||
+        !Number.isSafeInteger(maxImagesPerMessage) ||
         maxImagesPerMessage <= 0) {
         return undefined;
     }
     return { maxImageBytes, maxImagesPerMessage };
 }
-/** Error shape of the official seam (`AttachmentError` — code-routed,
- * deliberately not prototype-checked, per the dsh-attachment contract). */
-function errorCode(error) {
-    if (error !== null && typeof error === 'object') {
-        const code = error.code;
-        if (typeof code === 'string')
-            return code;
-    }
-    return null;
+/** A plain host error can cross the bridge without its Error prototype. */
+function attachmentFailure(error) {
+    const data = error && typeof error === 'object' ? error : {};
+    const code = typeof data.code === 'string' ? data.code : 'ATTACHMENT_ERROR';
+    const message = typeof data.message === 'string' ? data.message : String(error);
+    return { code, message };
+}
+function validImageRef(ref) {
+    return typeof ref?.attachmentId === 'string' && ref.attachmentId.trim().length > 0
+        && typeof ref.mediaType === 'string' && ref.mediaType.length > 0
+        && [ref.bytes, ref.width, ref.height].every(n => Number.isSafeInteger(n) && n > 0);
 }
 /**
  * Remove only the placeholder occurrences owned by the submitted images.
  *
  * The Rust composer keeps `[Image #N]` anchors in the outgoing text, so an
  * image-only draft arrives as `"[Image #1] "` rather than `""`. For the
- * no-store fallback we must not treat those anchors as prose (that would send
+ * text-only choice we must not treat those anchors as prose (that would send
  * a phantom text message with no image). `tokenOrdinal` identifies one exact
  * occurrence, so a literal `[Image #N]` the user typed is preserved.
  */
@@ -148,47 +142,25 @@ export function stripSubmittedImageAnchors(text, images) {
  *   during admission already ran cancel/whenIdle/flush; a followup after that
  *   would start a new turn against a stale agent). A declined submit yields
  *   the `dropped` outcome and reaches nobody.
- * - With no attachments store the approved fallback sends non-empty text
- *   alone and drops the images: `degraded.textSent: true` says that text was
- *   delivered, so the caller must consume the pending copy without restoring
- *   that text while still bringing the unsent chips back (chip-only restore).
- *   An image-only draft sends nothing (`textSent: false`) and stays fully
- *   restorable. Both notices say the images were not sent and that the image
- *   draft was kept.
- * - `notify` receives the user-facing Chinese feedback lines (the caller
- *   renders them as `command_result` — degraded/refused submits must be
- *   visible).
- * - `log` receives diagnostic lines (host logger only, never stdout —
- *   the terminal belongs to the TUI).
+ * - Only explicit text-only delivery strips owned anchors. An image-only
+ *   draft can never create a phantom text prompt.
  */
 export async function submitWithImages(deps) {
     const { store, admit, submit, text, images, notify, log } = deps;
     const trimmed = text.trim();
-    if (store === undefined || typeof store.saveImages !== 'function') {
-        // 的降级语义：attachments store 未组合 → 带文字时按纯文本发送
-        // （grok 同款），不阻断普通提交 —— 但降级这件事本身可见。
-        // 只有真的投递成功才说“已降级发送”；图片-only 不发送任何东西，也就不
-        // 能声称发送过（chips 由调用方按未发送草稿保留）。Composer 的
-        // `[Image #N]` 锚是 chip 身份，不是正文：先按 displayNumber/tokenOrdinal
-        // 去掉本次图片拥有的 occurrence，剩下的才是要发送的文字。
-        const body = stripSubmittedImageAnchors(text, images).trim();
-        log(`attachments store unavailable; degraded image submit (${images.length} image(s) dropped, ${body.length} text chars kept)`);
-        if (body.length > 0) {
-            if (submit([{ type: 'text', text }]) === false) {
-                return { kind: 'dropped', reason: 'submit declined (agent no longer live)' };
+    if (deps.textOnly || typeof store?.saveImages !== 'function') {
+        const body = stripSubmittedImageAnchors(text, images);
+        const canSendText = body.trim().length > 0;
+        if (deps.textOnly && canSendText) {
+            if (submit([{ type: 'text', text: body }]) === false) {
+                return { kind: 'dropped', reason: t('submit.expired') };
             }
-            notify('附件服务未组合，图片未发送（已降级为纯文本提交；输入框为空时恢复图片草稿）');
-            return { kind: 'degraded', refCount: 0, textSent: true, reason: 'attachments store unavailable' };
+            notify(t('image.text_only'));
+            return { kind: 'text-only' };
         }
-        // Image-only draft with no store: nothing to submit, and the notice must
-        // say the images were not sent rather than that a text submit happened.
-        notify('附件服务未组合，图片未发送（输入框为空时恢复图片草稿）');
-        return {
-            kind: 'degraded',
-            refCount: 0,
-            textSent: false,
-            reason: 'attachments store unavailable (image-only draft)',
-        };
+        const reason = t('image.no_store');
+        notify(reason);
+        return { kind: 'unavailable', reason, canSendText };
     }
     let refs;
     try {
@@ -197,16 +169,23 @@ export async function submitWithImages(deps) {
             : { mediaType: image.mediaType, data: image.data, name: image.name }));
     }
     catch (error) {
-        const code = errorCode(error) ?? 'ATTACHMENT_ERROR';
-        const message = error instanceof Error ? error.message : String(error);
+        const { code, message } = attachmentFailure(error);
         // 拒绝可见：admission 拒绝 = 消息不发送 + 明确告知原因。
         // DSH admission codes: TOO_MANY_IMAGES / IMAGES_TOO_LARGE /
         // UNSUPPORTED_IMAGE_TYPE / INVALID_IMAGE_BASE64 / INVALID_IMAGE /
         // IMAGE_TYPE_MISMATCH / IMAGE_TOO_LARGE / IMAGE_TOO_MANY_PIXELS /
         // IMAGE_DIMENSION_TOO_LARGE.
-        notify(`图片提交被拒绝（${code}）：${message} 本次消息未发送，请调整后重试`);
-        log(`admission refused image submit: code=${code} message=${message}`);
+        notify(t('image.refused', { code, message }));
+        log('image admission refused');
         return { kind: 'rejected', reason: `${code}: ${message}` };
+    }
+    // Check the requested positions. Iterating the returned array alone
+    // would skip holes and could send a caption with only some of its images.
+    const missing = images.flatMap((image, i) => validImageRef(refs?.[i]) ? [] : ['#' + (image.displayNumber ?? i + 1)]);
+    if (!Array.isArray(refs) || refs.length !== images.length || missing.length) {
+        const reason = [...missing, t('image.incomplete')].join(' ');
+        notify(reason);
+        return { kind: 'rejected', reason };
     }
     const content = refs.map((ref) => ({ type: 'image', attachment: ref }));
     if (trimmed.length > 0) {

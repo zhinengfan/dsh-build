@@ -1,12 +1,12 @@
 import type { ThemeSetting } from "../config/theme.js";
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { Session, SessionStore } from '@deepseek-ai/dsh-session';
-import type { AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
+import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent';
 import type { EventBatcher } from '../batcher.js';
 import type { SubmitLane } from '../runtime/submit-lane.js';
 import type { AgentTransitionCoordinator } from '../runtime/agent-transition.js';
 import type { SubmissionQueueProjection } from '../runtime/submission-queue.js';
-import type { DisplayWindow, NativeBinding, TuiAction } from '../types.js';
+import type { BoundWindow, EntryAddress, NativeBinding, TuiAction } from '../types.js';
 import type { JobOutputThrottleSetting, SessionStartupSetting, StartupModeSetting, ThinkingDefault } from '../config/schema.js';
 import type { DisplayEffective } from '../config/display-catalog.js';
 import type { LanguageSetting } from '../config/language.js';
@@ -18,8 +18,11 @@ import type { ApprovalAnswerer } from '../approval.js';
 import type { QuestionBridge } from '../questions.js';
 import type { CommandBridge, ModelSwitchOutcome, ThinkingCommandOutcome } from '../commands.js';
 import type { RuntimeSnapshotBuilder } from '../runtime/snapshot.js';
-import type { MemberRuns, WorkSurfaceBridge } from '../runtime/work-surfaces.js';
+import type { MemberRuns } from './team-session.js';
+import type { TeamMode } from './team-mode.js';
+import type { WorkSurfaceBridge } from '../runtime/work-surfaces.js';
 import type { ConsoleCapture } from './console-capture.js';
+import type { ResumeSearch } from './resume-search.js';
 import type { PersistedSessionRecord } from '../session-picker.js';
 
 /**
@@ -42,7 +45,7 @@ export interface ResumePickerWatch {
 
 /** Process callbacks supplied by the composition root before chat entry. */
 export interface RuntimeCallbacks {
-  onAction(action: TuiAction): void;
+  onAction(action: TuiAction): boolean;
   modelDirectSwitch(name: string, effort: string | undefined): Promise<ModelSwitchOutcome>;
   effortCommand(arg: string | undefined): Promise<ModelSwitchOutcome>;
   thinkingCommand(mode: 'on' | 'off' | undefined): Promise<ThinkingCommandOutcome>;
@@ -64,9 +67,11 @@ export interface OpenCommittedReceipt {
  * 整体留驻，直到显式停止/归档或进程退出。`RuntimeState` 上
  * 不再有这些字段的扁平副本；`activeSessionId` 只是当前窗口的**选择器**。
  */
-export interface LiveSessionEntry {
-  /** Plain-string session id（`String(session.id)`；branded SessionId 不进键）。 */
-  sessionId: string;
+export interface LiveSessionEntry extends EntryAddress {
+  readonly submissions: import('./submission-receipt.js').SubmissionLedger;
+  /** FIFO, claim receipts and edits follow this handle, including while hidden. */
+  readonly submitLane: SubmitLane;
+  readonly queueProjection: SubmissionQueueProjection;
   session: Session;
   handle: AgentHandle;
   /**
@@ -95,6 +100,9 @@ export interface LiveSessionEntry {
   disposeListener: (() => boolean) | null;
   disposeStreamWatch: (() => boolean) | null;
   memberRuns?: MemberRuns;
+  teamMode?: TeamMode;
+  /** Local stop-request times survive a rebind, never a new agent instance. */
+  jobStops?: Map<string, number>;
   disposeMemberRuns?: () => void;
   toolPresenter: ToolPresenter | null;
   approvalAnswerer: ApprovalAnswerer | null;
@@ -158,7 +166,6 @@ export interface TeardownResult {
 export interface RuntimeState {
   mcpDiagnostics?: import('./mcp-diagnostics.js').McpDiagnostics;
   // Composition, lifecycle, and host services
-  refreshDeliverables?: (agent: import('@deepseek-ai/dsh-agent').Agent) => void;
   presentEnabled?: boolean;
   /** Unset only before composition; retained through agent/session rebinds. */
   callbacks?: RuntimeCallbacks;
@@ -169,6 +176,11 @@ export interface RuntimeState {
    * exit with a different code while the first flush is still in flight.
    */
   teardownRun?: Promise<TeardownResult> | null;
+  releases?: Map<AgentHandle, Promise<void>>;
+  /** The old terminal can still copy its drafts and select a new owner. */
+  releasedWindow?: BoundWindow & { deleted: boolean };
+  quitConfirmation?: { key: string; expires: number; window: RuntimeState['deliveredWindow'] };
+  exitRequested?: boolean;
   /** The one async bootstrap; teardown waits for it before coverage. */
   bootstrapRun?: Promise<void> | null;
   claimController?: AbortController;
@@ -280,6 +292,8 @@ export interface RuntimeState {
    * 同源；旧 revision 的结果直接丢弃（面板已换内容）。
    */
   resumePickerRevision: number;
+  /** One list read, cancellable even before the first snapshot exists. */
+  resumeFrameRead?: AbortController;
   /**
    * `/resume` 面板的**帧新鲜度**令牌（每次推送自增，后台刷新也推进）。
    * 与 `resumePickerRevision`（动作/搜索令牌）分开：后台刷新不推进动作令牌，
@@ -288,18 +302,21 @@ export interface RuntimeState {
   resumePickerFrameRevision: number;
   /** `/resume` 打开寿命的后台刷新定时器（关闭/提交/重置时停止）。 */
   resumePickerWatch: ResumePickerWatch | null;
-  /**
-   * 正在进行的 `/resume` 全文搜索：query + revision + 取消句柄。新查询会
-   * abort 旧查询，旧结果因 (query, revision) 不匹配而被丢弃（stale drop）。
-   */
-  resumeSearch: { query: string; revision: number; controller: AbortController } | null;
+  resumeSearch: {
+    queryRevision: number;
+    scopeRevision: number;
+    sourceFrameRevision: number;
+    resultFrameRevision: number;
+    controller: AbortController;
+    search?: ResumeSearch;
+  } | null;
 
   // Live sessions, window transitions, and input ownership
   /**
    * 活会话表 —— 切走不再拆源，每个保活会话的句柄+绑定+桥表
    * 整组活在这里（单活动_观察_，多活动_句柄_；条目结构见
    * {@link LiveSessionEntry}）。可选字段：`index.ts` 组合根与既有测试夹具未
-   * 列时按惰性初始化处理（`liveTableOf`，同 `projectionFor` 的 house 先例）。
+   * 列时按惰性初始化处理（`liveTableOf`）。
    * 无淘汰（N 合同原文「活到显式停止/归档或进程退出」；内存驻留单调增长是
    * 已登记的关注项，N Risks 1）。
    */
@@ -320,9 +337,9 @@ export interface RuntimeState {
    */
   activeSessionId: string | null;
   /** one shared single-active-agent transition coordinator. */
-  transitionCoordinator: AgentTransitionCoordinator<AgentHandle, AgentHandle>;
+  transitionCoordinator: AgentTransitionCoordinator;
   /** Last window accepted by native. A preparing bind can change activeSessionId first. */
-  deliveredWindow: DisplayWindow | null;
+  deliveredWindow: BoundWindow | null;
   /** True while an in-process session switch (resume-apply) is running. */
   restartBusy: boolean;
   inputStopped: boolean;
@@ -333,16 +350,6 @@ export interface RuntimeState {
    * this field keeps every lock request-ID closed exactly once.
    */
   inputLockRequestId: string | null;
-
-  // Composer and queue
-  /**
-   * Serialized user-message submit lane — image
-   * admission latency must never let a later submit overtake an earlier one
-   * (DSH queues followups in call order).
-   */
-  submitLane: SubmitLane;
-  /** presentation metadata + Inbox/local-staging merge (never durable authority). */
-  queueProjection: SubmissionQueueProjection;
 
   // Status projections
   accountBalance?: import('./account-balance.js').AccountBalance;
@@ -368,8 +375,7 @@ export interface RuntimeState {
   readonly lastSeq: number;
 }
 
-/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建；同
- * `projectionFor` 的 house 先例 —— 生产路径全部经 bind/teardown 走这里）。 */
+/** 活会话表惰性取表（组合根与测试夹具未列 `liveSessions` 时现建）。 */
 export function liveTableOf(state: RuntimeState): Map<string, LiveSessionEntry> {
   return state.liveSessions ?? (state.liveSessions = new Map<string, LiveSessionEntry>());
 }
@@ -455,8 +461,7 @@ export function advanceSessionWatermark(state: RuntimeState, sessionId: string, 
   table.set(sessionId, Math.max(table.get(sessionId) ?? -1, seq));
 }
 
-/** 按会话清账（幂等）。清账点 = 切换 dispose 路径（disposeSourceHandle 清
- * 源会话、cleanupTarget 清失败目标）—— 账目不跨绑定残留。 */
+/** 会话释放或换用新句柄时清账。仅切换可见窗口时保留水位。 */
 export function clearSessionWatermark(state: RuntimeState, sessionId: string): void {
   state.sessionWatermarks?.delete(sessionId);
 }
@@ -488,8 +493,7 @@ export interface SessionPendingConfirmations {
  * 按会话待确认表 —— 每个活会话的未决审批 key 与未决提问
  * requestId 的**计算视图**，读源是各条目桥自己的 pending 账（waterfall
  * promise 的归属登记；不落第二份状态、无锁步维护）。N 合同 3/4 的「零永久
- * 搁置可枚举」核查面 + 切片内状态行提示段（`waiting` 半字段）的唯一
- * 数据源： 按「该会话是否有挂起审批/提问」消费本视图，不得另建账本。
+ * 搁置可枚举」核查面。状态行和会话列表从这里读取未决审批与提问。
  * 进程重启 = 全新内存态（桥与表都为空；N 合同 4 尾半：提问随请求消失、
  * 不做持久化恢复）。 */
 export function pendingConfirmationsOf(state: RuntimeState): SessionPendingConfirmations[] {

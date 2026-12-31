@@ -48,18 +48,6 @@ pub use crate::terminal::kitty::{
 /// card can keep the global Ctrl+C segment when no bar can show it.
 pub(crate) const CHROME_FREE_MAX_HEIGHT: u16 = 16;
 
-/// composer image preflight (grok min-side semantics + DSH admission
-/// limits): the TUI rejects early with a visible notice; the DSH attachments
-/// admission remains the authoritative gate for whatever reaches it. The byte
-/// and count caps are RUNTIME values carried by the `chat_start` DTO
-/// (`imageLimits`, read from the host's attachment store defaults — 0.1.5-rc.1
-/// `dsh-attachment-local` composes at 20 MiB / 20 images, not the stale
-/// 3.5 MiB snapshot); the constants below are only the fallback for an absent
-/// DTO, and they match the store defaults so an absent DTO is never stricter
-/// than the host gate.
-const MIN_IMAGE_SIDE_PX: u32 = 8;
-const DEFAULT_IMAGE_MAX_BYTES: usize = 20 * 1024 * 1024; // 20 MiB (dsh-attachment-local default).
-
 /// Debug-able newtype over the clipboard trait object (`dyn ClipboardSource`
 /// has no Debug bound; the handle identity is all the log needs).
 pub struct ClipboardSourceHandle(pub Arc<dyn crate::clipboard::ClipboardSource>);
@@ -149,11 +137,6 @@ impl<B: Backend + std::io::Write> std::io::Write for FixedSizeBackend<B> {
     }
 }
 
-
-
-
-
-
 /// Replay accepted startup typeahead before the terminal has drawn its first frame.
 pub fn handle_key(
     key: &KeyEvent,
@@ -161,7 +144,7 @@ pub fn handle_key(
     textarea: &mut TextArea,
     model: &mut TimelineModel,
 ) {
-    if !forward_terminal_key(key, shared, model) {
+    if !forward_terminal_key(key, shared, model) && !model.sheet.runtime.transition_tail(key) {
         handle_routed_key(model.keyboard_surface(), key, shared, textarea, model);
     }
 }
@@ -177,6 +160,7 @@ fn forward_terminal_key(key: &KeyEvent, shared: &SharedState, model: &mut Timeli
         || (key.code == KeyCode::Right && key.modifiers == KeyModifiers::ALT))
         && key.kind == crossterm::event::KeyEventKind::Press
         && composer_owns_text_input(model)
+        && !model.input_actions_open()
         && !(model.menu_open() && model.command_menu_focused)
         && model.keyboard_surface() == ui_runtime::UiSurface::Workspace
         && let (Some(id), Some(generation)) = (&model.session_id, model.generation)
@@ -235,7 +219,6 @@ fn handle_routed_key(
         model.close_composer_menus();
     }
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
     // 悬停摘要只在鼠标停留期间存在：任何键盘输入都恢复常规底部提示条，
     // 输入/模态行为不因一次悬停而被替换文案。
     model.clear_status_hover();
@@ -244,7 +227,7 @@ fn handle_routed_key(
     if !is_quit_key(key) {
         model.quit_confirm_armed = None;
     }
-    if model.resume_pending && !is_quit_key(key) {
+    if model.resume_wait.active() && !is_quit_key(key) {
         return;
     }
     // between the Enter on a `takesOverInput` command
@@ -295,13 +278,13 @@ fn handle_routed_key(
     if had_overlay && !model.quit_blocked() && model.command_hint == previous_hint {
         model.command_hint = None;
     }
-    if composer_owns_text_input(model)
+    if !model.input_actions_open()
+        && composer_owns_text_input(model)
         && let Some(action) = model.update_file_reference(textarea)
     {
         shared.sink.lock().unwrap().push(action);
     }
 }
-
 
 mod composer_references;
 mod input;
@@ -311,14 +294,20 @@ pub use crate::tui::paste::*;
 pub use crate::tui::pickers::*;
 pub use crate::tui::runtime::*;
 pub use crate::tui::shell::*;
-pub use crate::tui::submission_recovery::{DraftRestore, PendingImageSubmit, PendingShellSubmit};
+pub use crate::tui::submission_recovery::{DraftRestore, PendingShellSubmit};
 pub use crate::tui::widgets::*;
 
 pub(crate) use crate::tui::prelude::*;
 
+pub(crate) mod auxiliary;
 pub(crate) mod diagnostics;
 pub mod history_cache;
 pub(crate) mod modal_sheet;
+mod page_actions;
+pub(crate) mod session_delete;
+pub(crate) mod workspace;
+pub use session_delete::DeleteDecision;
+pub use workspace::{DirectoryState, WorkspaceDirectory, WorkspaceSnapshot};
 mod model;
 /// 曾在 ↑ 历史回看激活期间把 composer 冻结在 1 编辑行
 /// （Grok `desired_height_frozen_during_history_browse` 同门：逐条踩到不同

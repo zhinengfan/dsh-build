@@ -18,6 +18,7 @@
 //! |---|---|
 //! | `user_message` | `{ "content": string }` or `"string"` (raw text) |
 //! | `assistant_chunk` | `{ "text": string, "thinking"?: string }` or `"string"` (full projection, replace semantics) |
+//! | `assistant_attempt` | Durable settlement with turn, step, optional finish and uncommitted text. |
 //! | `assistant_message` | `{ "content": string, "thinking"?: string }` or `"string"` (final text; settles the frontier) |
 //! | `tool_call` | `{ "name": string, "callId"?: string, "arguments"?: string, "view": object, "turn"?: number, "step"?: number }` — `arguments` is the model-produced raw JSON string verbatim (complete detail source) |
 //! | `tool_result` | `{ "name": string, "callId"?: string, "view": object, "error"?: true, "isError"?: boolean, "reason"?: string, "rawContent"?: ContentBlock, "rawMeta"?: object, "errorName"?: string, "errorCode"?: string, "arguments"?: string }` — host-facts: `reason` is the raw user-facing deny reason, present only when the host sent one (never an empty string): `isError`/`rawContent`/`rawMeta` preserve the durable result facts beside the presenter view, and each field is absent when the host sent none (never a fabricated exit code, duration or success) |
@@ -57,6 +58,7 @@ pub const ORCA_HOOKS_ACTIVE: &str = "orcaHooksActive";
 pub mod kind {
     pub const USER_MESSAGE: &str = "user_message";
     pub const ASSISTANT_CHUNK: &str = "assistant_chunk";
+    pub const ASSISTANT_ATTEMPT: &str = "assistant_attempt";
     pub const ASSISTANT_MESSAGE: &str = "assistant_message";
     pub const TOOL_CALL: &str = "tool_call";
     pub const TOOL_RESULT: &str = "tool_result";
@@ -142,7 +144,7 @@ pub mod kind {
     /// The boundary is the inclusive source sequence of that `turn/end`.
     /// Rust returns the selected boundary via `rewind-apply` for TypeScript
     /// to validate against the current session. The separate Timeline `f`
-    /// shortcut uses `pply` and requires a successful turn.
+    /// shortcut additionally requires a saved reply and excludes crash repair.
     pub const REWIND_PICKER: &str = "rewind_picker";
     /// Control-only kind: open the `/jump` turn-navigation
     /// overlay. Payload `{ target?: number }` — the pre-highlighted turn from
@@ -154,18 +156,12 @@ pub mod kind {
     /// Keep the current query and selection across revisions. Search results
     /// belong to a single revision. A missing draft flag means unknown.
     pub const RESUME_PICKER: &str = "resume_picker";
-    /// Control-only kind (`/resume` 全文搜索): one query's search results.
-    /// Payload `{ query, revision, items: [{ sessionId, snippet }], building?,
-    /// error? }` — `items` only ANNOTATES rows the picker already holds
-    /// (unknown ids are dropped: the row list stays the single authority on
-    /// which sessions exist), `building: true` means the search is in flight
-    /// (the FIRST search opens/builds the index, so it can take seconds → the
-    /// picker renders a loading line instead of looking frozen), and `error`
-    /// is a neutral one-liner already localized by TS (the local title/id
-    /// filter keeps working; the host sends `items: []` in that case). A frame
-    /// whose `query` or `revision` differs from the picker's current pair is
-    /// STALE and is ignored completely (the host drops stale ones too — belt
-    /// and braces).
+    pub const WORKSPACE_PANEL: &str = "workspace_panel";
+    pub const RESUME_WORKSPACE: &str = "resume_workspace";
+    pub const RESUME_DELETE: &str = "resume_delete";
+    /// Versioned search snapshot for the open picker. Each frame replaces
+    /// the annotations on known rows, including partial results on failure.
+    /// The index coverage and ability to request another batch are independent.
     pub const RESUME_SEARCH_RESULTS: &str = "resume_search_results";
     /// Control-only kind (`/login` `/logout`): the login modal overlay's
     /// FULL-SNAPSHOT frame. One event carries the whole attempt; every state
@@ -219,7 +215,7 @@ pub mod kind {
     /// the Rust composer stays EDITABLE but submit-class Enter keeps the draft
     /// (no clear, no action) and re-arms the localized "switching" hint.
     /// Release contract: only the matching `input_unlock`, or a natural
-    /// self-heal control (`session_reset` / `chat_start` / `resume_complete`
+    /// self-heal control (`session_reset` / `chat_start`
     /// — see the TimelineModel lock field for why those are deadlock-free).
     pub const INPUT_LOCK: &str = "input_lock";
     /// Control-only kind: releases the input lock.
@@ -243,6 +239,7 @@ pub mod kind {
     /// Submission-ID-paired text handoff receipt. Acceptance is accepted,
     /// not-accepted, or unknown; no receipt ever triggers automatic resending.
     pub const SUBMISSION_RECEIPT: &str = "submission-receipt";
+    pub const SUBMISSION_STATUS: &str = "submission-status";
     /// Control-only kind (Phase 2): current status-line values from the
     /// runtime snapshot lane. Payload `{ revision: number, asOfSeq: number,
     /// values: { workdir?, gitBranch?, .. } }` —— 缺失字段 = 数据不可用，
@@ -267,12 +264,14 @@ pub mod kind {
     /// Payload: `{ sessionId: string, generation?: number, sessionSwitch?: true,
     /// draftPrefill?: string }` — presentation identity only.
     pub const SESSION_RESET: &str = "session_reset";
+    pub const SESSION_RELEASED: &str = "session_released";
     /// Control-only kind (never a durable log entry): an Ask-User-Question is
     /// pending (the `ctx.userQuestions` provider bridge). Payload:
     /// `{ requestId, questions: [{ id, question, detail?, header?,
     /// multiSelect?, options?: [{ label, description? }] }] }`; the answer
     /// returns via the `question-answer` action.
     pub const QUESTION: &str = "question";
+    pub const QUESTION_SETTLED: &str = "question_settled";
     pub const PLAN_REVIEW_SETTLED: &str = "plan_review_settled";
     /// Durable retry projection: `llm/retry` — the DSH runtime
     /// scheduled a provider retry; the TUI only projects the state.
@@ -300,20 +299,11 @@ pub mod kind {
     /// Team panel in both screen modes. The retired Tasks dock no longer has
     /// an open event of its own (stage 3).
     pub const TASKS_PANE_OPEN: &str = "tasks_pane_open";
-    /// （Grok queue_edit.rs:276-314 锚点）：TS 已解析出待编
-    /// 辑队列条目的全文，请求 Rust 回装 composer 进入编辑态。控制事件（永不
-    /// 入 Session Log fold）；payload `{ id, text }`。
+    /// Control-only, addressed to the live instance and immutable row version.
     pub const QUEUE_EDIT_LOAD: &str = "queue_edit_load";
-    /// TS answered one `queue-edit-sync` attempt with the
-    /// authoritative outcome. Control-only; payload `{ id, status }` where
-    /// `status` is `gone` when the row can no longer be written. Rust marks the
-    /// edit's last write as failed and shows an honest warning instead of
-    /// claiming success.
     pub const QUEUE_EDIT_SYNC_RESULT: &str = "queue_edit_sync_result";
-    /// the full text of a large queued message is
-    /// fetched only when the user opens the viewer. Control-only; payload
-    /// `{ id, text }`; never enters the durable fold.
     pub const QUEUE_VIEW_LOAD: &str = "queue_view_load";
+    pub const QUEUE_CLEAR_RESULT: &str = "queue_clear_result";
     pub const DIFF_PICKER: &str = "diff_picker";
     pub const DIFF_PREVIEW: &str = "diff_preview";
     /// cancellable `@` completion results guarded by revision.
@@ -363,6 +353,7 @@ pub mod kind {
     /// `{ provider?, model?, reasoningEffort? }` and is the composer-gate
     /// baseline.
     pub const MODEL_PICKER: &str = "model_picker";
+    pub const AUXILIARY_PICKER: &str = "auxiliary_picker";
     /// Control-only kind: the current exact-route capability for the
     /// composer gate + status. Payload `{ provider: string, model: string,
     /// reasoningEffort?: string, capability: 'supported'|'unsupported'|'unknown',
@@ -435,6 +426,7 @@ pub mod kind {
     /// `tool/result`, never a Session Log write (只读通知档). Payload is
     /// parsed by `work_surfaces::parse_job_output`.
     pub const JOB_OUTPUT: &str = "job_output";
+    pub const JOB_DETAIL_OUTPUT: &str = "job_detail_output";
     /// durable job registration (`JobRegisteredData` verbatim). Establishes
     /// the execution relation `(owner session, exact callId) ↔ jobId`; parsed
     /// by `work_surfaces::parse_job_fact` and folded by the shared execution
@@ -627,6 +619,57 @@ pub struct SideWindow {
     pub parent: String,
     pub generation: i64,
     pub child: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening: Option<String>,
+}
+
+#[napi(string_enum)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Pane {
+    #[napi(value = "main")]
+    Main,
+    #[napi(value = "side")]
+    Side,
+    #[napi(value = "member")]
+    Member,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionOrigin {
+    pub session_id: String,
+    pub instance: String,
+    pub generation: i64,
+    pub pane: Pane,
+}
+
+/// Filtered session IDs before title/content matching or viewport clipping.
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSearchScope {
+    pub query_revision: u32,
+    pub scope_revision: u32,
+    pub source_frame_revision: u32,
+    pub include_session_ids: Vec<String>,
+    pub waiting_for_scope: bool,
+    pub scope_incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_frame_revision: Option<u32>,
+}
+
+pub(crate) const INITIAL_ATTEMPT: u32 = 1;
+
+/// All composers, including menu shortcuts, share one process-local sequence.
+/// Image counters and wall clock fragments can repeat across windows.
+pub(crate) fn next_submission_id(kind: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{kind}-{}-{seq}", std::process::id())
 }
 
 /// Action flowing Rust → JS (`onAction` callback). Type strings are stable:
@@ -634,6 +677,10 @@ pub struct SideWindow {
 #[napi(object)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TuiAction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ActionOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
     #[serde(rename = "type")]
     pub r#type: String,
     /// `submit` — the text the user submitted from the textarea.
@@ -652,11 +699,13 @@ pub struct TuiAction {
     /// `job-kill` — the process-live DSH job id.
     #[serde(rename = "jobId")]
     pub job_id: Option<String>,
+    #[serde(rename = "rowKey", skip_serializing_if = "Option::is_none")]
+    pub row_key: Option<String>,
     /// `subagent-*` — the child session id from the current descendant catalog.
     #[serde(rename = "childSessionId")]
     pub child_session_id: Option<String>,
-    /// `approve`/`deny` — the user answered the pending approval node; the
-    /// key echoes the node's `callId` (fallback `toolName`).
+    /// Optional host callId. The request nonce is required even when this is absent.
+    #[serde(rename = "approvalKey")]
     pub approval_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
@@ -680,12 +729,8 @@ pub struct TuiAction {
     /// Action-specific scope. `config-save` identifies the configuration panel.
     /// `submit` uses `queue` or `steer` to identify the submission intent.
     pub scope: Option<String>,
-    /// Inclusive source sequence of a `turn/end` for `pply` and
-    /// `rewind-apply`. `Some(n)` includes the event at sequence `n`.
-    /// For `pply`, `None` uses the latest `turn/end`, as `/fork` does.
-    /// A rewind selection always supplies a boundary. The picker includes
-    /// aborted and failed turns as well as successful ones.
-    /// Only Timeline `f` restricts selection to successful turns.
+    /// Both `fork-apply` and `rewind-apply` require the selected `turn/end`
+    /// sequence. `/fork` selects its own cut in the command handler.
     pub boundary: Option<u32>,
     /// Encoded images accompanying a composer submission.
     pub images: Option<Vec<SubmitImage>>,
@@ -719,12 +764,14 @@ pub struct TuiAction {
     /// **every** query change; the host aborts the previous call and drops
     /// stale results, so live search is safe.
     pub query: Option<String>,
+    #[serde(rename = "searchScope", skip_serializing_if = "Option::is_none")]
+    pub search_scope: Option<ResumeSearchScope>,
     /// `model-apply` — echoes the `model_picker` `revision` the user was
     /// looking at; the host drops the apply if the current picker revision
     /// differs. `resume-search` — echoes the `resume_picker` payload
     /// revision the picker currently holds (host drops stale revisions).
     pub revision: Option<u32>,
-    /// `pply` / `rewind-apply` (外部) — 构造点
+    /// `fork-apply` / `rewind-apply` (外部) — 构造点
     /// 盖上的 surface generation（模型从 `session_reset` 载荷学到的最后一个
     /// generation；从未收到时为 `None`）。TS admission（`admitForkBoundary`
     /// `admitBranchIdentity`）按合同「确认 action 必须重新验证 exact
@@ -733,7 +780,7 @@ pub struct TuiAction {
     /// 可见拒绝，不依赖宿主创建分支时兜底。
     #[serde(rename = "generation")]
     pub generation: Option<i64>,
-    /// `pply` / `rewind-apply` — the durable Session Log sequence at
+    /// `fork-apply` / `rewind-apply` — the durable Session Log sequence at
     /// which Rust constructed the branch action. This is the authoritative
     /// projection cut checked by TS admission; it is intentionally distinct
     /// from picker/settings/search revisions.
@@ -827,6 +874,23 @@ pub struct QuestionAnswerItem {
     pub custom: Option<String>,
 }
 
+/// Interactive control identity inside one bound window. The action sink adds
+/// the window's session, instance, generation and pane before delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RequestBinding {
+    pub request_id: String,
+    pub revision: u32,
+    pub call_id: Option<String>,
+}
+
+impl RequestBinding {
+    pub(crate) fn read(payload: &serde_json::Value) -> Option<Self> {
+        let binding = Self::deserialize(payload).ok()?;
+        (!binding.request_id.trim().is_empty()).then_some(binding)
+    }
+}
+
 impl TuiAction {
     /// Native UI failure, delivered only after run_tui releases the terminal.
     pub fn fatal(error: &std::io::Error) -> Self {
@@ -850,6 +914,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -869,9 +934,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -907,8 +975,7 @@ impl TuiAction {
         action
     }
 
-    /// Stage 4：a failed turn left unclaimed queue rows. Re-dispatch only
-    /// rows the host has not claimed (never a claimed/started identity).
+    /// Request one wake of the stamped Agent without mutating its Inbox.
     pub fn queue_resume_unclaimed() -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-resume-unclaimed".into();
@@ -932,41 +999,27 @@ impl TuiAction {
         action
     }
 
-    /// queue live edit：把 composer 当前文本写回同一条真实队列
-    /// 行（staged lane 草稿原位更新 / Inbox `next-turn` 同 id `replace`）。
-    /// 编辑期间每次变化发送；不新建第二队列、不改变队列位置。空文本由
-    /// Rust 侧跳过，不会写进队列。`seq` 是该编辑内单调递增的写回序号，host
-    /// 在 `queue_edit_sync_result` 中原样回传，供 Rust 丢弃迟到的旧结果。
-    pub fn queue_edit_sync(
-        submission_id: impl Into<String>,
-        text: impl Into<String>,
-        seq: u32,
-    ) -> Self {
+    /// A single explicit save. The host checks the version and echoes the
+    /// write sequence, including if the row was taken during the edit.
+    pub fn queue_edit_sync(edit: &crate::tui::QueueEditState, text: String, seq: u32) -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-edit-sync".into();
-        action.submission_id = Some(submission_id.into());
-        action.text = Some(text.into());
+        action.submission_id = Some(edit.id.clone());
+        action.snapshot_id = edit.revision;
+        action.scope = Some(
+            if text == edit.original {
+                "final"
+            } else {
+                "final-changed"
+            }
+            .into(),
+        );
+        action.text = Some(text);
         action.revision = Some(seq);
         action
     }
 
-    /// Final live-edit write when the user finishes with Esc/Enter. The host
-    /// deduplicates identical text, then answers success/failure from the real
-    /// `Inbox.replace`/lane result; only this final write is toasted. Carrying
-    /// it as a scope keeps the action shape stable and makes the receipt honest
-    /// (Rust never assumes the last per-keystroke write succeeded).
-    pub fn queue_edit_sync_final(
-        submission_id: impl Into<String>,
-        text: impl Into<String>,
-        seq: u32,
-    ) -> Self {
-        let mut action = Self::queue_edit_sync(submission_id, text, seq);
-        action.scope = Some("final".into());
-        action
-    }
-
-    /// `[Send now]` —— TS 侧提升该条立即派发（官方 seam
-    /// 组合：remove + steer 运行中 / remove + followup 空闲）。
+    /// Promote a next-turn row only while the Agent can accept a steer.
     pub fn queue_send_now(submission_id: impl Into<String>) -> Self {
         let mut action = Self::cancel();
         action.r#type = "queue-send-now".into();
@@ -1069,6 +1122,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1086,9 +1140,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1118,6 +1175,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1137,9 +1195,12 @@ impl TuiAction {
             model: Some(model.into()),
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1171,6 +1232,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1190,9 +1252,12 @@ impl TuiAction {
             model: Some(model.into()),
             reasoning_effort,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1216,6 +1281,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1235,9 +1301,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1261,6 +1330,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1280,9 +1350,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1306,6 +1379,7 @@ impl TuiAction {
             rows: Some(rows),
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1325,9 +1399,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1356,6 +1433,7 @@ impl TuiAction {
             rows: None,
             session_id,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1375,9 +1453,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1407,6 +1488,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1426,9 +1508,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: Some(query.into()),
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1457,6 +1542,7 @@ impl TuiAction {
             rows: None,
             session_id,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1476,9 +1562,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1504,6 +1593,7 @@ impl TuiAction {
             rows: None,
             session_id: Some(session_id.into()),
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1523,9 +1613,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1555,6 +1648,7 @@ impl TuiAction {
             rows: None,
             session_id: Some(session_id.into()),
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1574,9 +1668,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1608,6 +1705,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1627,9 +1725,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1659,6 +1760,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1678,9 +1780,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1704,6 +1809,7 @@ impl TuiAction {
             rows: None,
             session_id: Some(session_id.into()),
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1723,9 +1829,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1749,6 +1858,7 @@ impl TuiAction {
             rows: None,
             session_id: Some(session_id.into()),
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1768,9 +1878,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1799,6 +1912,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1818,9 +1932,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1848,6 +1965,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1867,9 +1985,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1897,6 +2018,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1916,9 +2038,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1944,6 +2069,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -1963,9 +2089,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -1989,6 +2118,7 @@ impl TuiAction {
             rows: None,
             session_id,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2008,9 +2138,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2026,103 +2159,16 @@ impl TuiAction {
         }
     }
 
-    /// `approval-cancel` — the user cancelled the pending approval request
-    /// (grok permission-prompt Ctrl+C / approval card Ctrl+C on an empty
-    /// draft). The TS bridge resolves the request with DSH `'cancelled'`:
-    /// the tool is denied with an approval-cancelled reason (it does not run)
-    /// while the turn itself keeps going.
-    pub fn approval_cancel(key: impl Into<String>) -> Self {
-        Self {
-            r#type: "approval-cancel".into(),
-            text: None,
-            cols: None,
-            rows: None,
-            session_id: None,
-            job_id: None,
-            child_session_id: None,
-            approval_key: Some(key.into()),
-            request_id: None,
-            answers: None,
-            line: None,
-            from_seq: None,
-            preset: None,
-            items: None,
-            scope: None,
-            boundary: None,
-            images: None,
-            files: None,
-            submission_id: None,
-            command: None,
-            background: None,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            query: None,
-            revision: None,
-            generation: None,
-            projection_revision: None,
-            side_window: None,
-            values: None,
-            armed_current: None,
-            row_id: None,
-            value: None,
-            snapshot_id: None,
-            terminal_id: None,
-            attachment_id: None,
-            data: None,
-            view: None,
-            status: None,
-            reason: None,
-        }
-    }
-
-    pub fn approval(approve: bool, key: impl Into<String>) -> Self {
+    pub(crate) fn approval(approve: bool, binding: &RequestBinding) -> Self {
         Self {
             r#type: if approve { "approve" } else { "deny" }.into(),
-            text: None,
-            cols: None,
-            rows: None,
-            session_id: None,
-            job_id: None,
-            child_session_id: None,
-            approval_key: Some(key.into()),
-            request_id: None,
             answers: None,
-            line: None,
-            from_seq: None,
-            preset: None,
-            items: None,
-            scope: None,
-            boundary: None,
-            images: None,
-            files: None,
-            submission_id: None,
-            command: None,
-            background: None,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            query: None,
-            revision: None,
-            generation: None,
-            projection_revision: None,
-            side_window: None,
-            values: None,
-            armed_current: None,
-            row_id: None,
-            value: None,
-            snapshot_id: None,
-            terminal_id: None,
-            attachment_id: None,
-            data: None,
-            view: None,
-            status: None,
-            reason: None,
+            ..Self::question_answer(binding, Vec::new())
         }
     }
 
-    pub fn question_answer(
-        request_id: impl Into<String>,
+    pub(crate) fn question_answer(
+        binding: &RequestBinding,
         answers: Vec<QuestionAnswerItem>,
     ) -> Self {
         Self {
@@ -2132,9 +2178,10 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
-            approval_key: None,
-            request_id: Some(request_id.into()),
+            approval_key: binding.call_id.clone(),
+            request_id: Some(binding.request_id.clone()),
             answers: Some(answers),
             line: None,
             from_seq: None,
@@ -2151,9 +2198,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
-            revision: None,
+            search_scope: None,
+            revision: Some(binding.revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2170,8 +2220,7 @@ impl TuiAction {
     }
 
     pub(crate) fn plan_review_decision(
-        request_id: &str,
-        call_id: Option<&str>,
+        binding: &RequestBinding,
         session_id: &str,
         generation: i64,
         value: &str,
@@ -2181,11 +2230,10 @@ impl TuiAction {
             r#type: "plan-review-decision".into(),
             text,
             session_id: Some(session_id.into()),
-            approval_key: call_id.map(String::from),
             answers: None,
             generation: Some(generation),
             value: Some(value.into()),
-            ..Self::question_answer(request_id, Vec::new())
+            ..Self::question_answer(binding, Vec::new())
         }
     }
 
@@ -2197,6 +2245,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2209,16 +2258,19 @@ impl TuiAction {
             boundary: None,
             images: None,
             files: None,
-            submission_id: None,
+            submission_id: Some(next_submission_id("cmd")),
             command: None,
             background: None,
             provider: None,
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2253,6 +2305,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2272,9 +2325,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: Some(revision),
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current,
@@ -2298,6 +2354,7 @@ impl TuiAction {
             rows: None,
             session_id: Some(window.session_id.clone()),
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2317,9 +2374,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: Some(window.generation),
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2356,6 +2416,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2375,9 +2436,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: Some(HashMap::from([(
                 "showTimeline".into(),
@@ -2405,6 +2469,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2424,9 +2489,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: Some(values),
             armed_current: None,
@@ -2442,10 +2510,8 @@ impl TuiAction {
         }
     }
 
-    /// Timeline `f` selects a successful turn’s inclusive `turn/end` seq.
-    /// Without a selection, TypeScript uses the last ended turn and owns
-    /// both the host fork and the in-process transition.
-    pub fn fork_apply(boundary: Option<u32>) -> Self {
+    /// The timeline always selects a specific inclusive `turn/end` sequence.
+    pub fn fork_apply(boundary: u32) -> Self {
         Self {
             r#type: "fork-apply".into(),
             text: None,
@@ -2453,6 +2519,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2461,8 +2528,8 @@ impl TuiAction {
             from_seq: None,
             preset: None,
             items: None,
-            scope: None,
-            boundary,
+            scope: Some("timeline".into()),
+            boundary: Some(boundary),
             images: None,
             files: None,
             submission_id: None,
@@ -2472,9 +2539,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2501,6 +2571,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2520,9 +2591,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2549,6 +2623,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2568,9 +2643,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2598,6 +2676,7 @@ impl TuiAction {
             rows: None,
             session_id: None,
             job_id: None,
+            row_key: None,
             child_session_id: None,
             approval_key: None,
             request_id: None,
@@ -2615,9 +2694,12 @@ impl TuiAction {
             model: None,
             reasoning_effort: None,
             query: None,
+            search_scope: None,
             revision: None,
             generation: None,
             projection_revision: None,
+            origin: None,
+            attempt: None,
             side_window: None,
             values: None,
             armed_current: None,
@@ -2639,6 +2721,17 @@ impl TuiAction {
     ) -> Self {
         let mut action = Self::shell_execute(submission_id, command);
         action.background = Some(true);
+        action
+    }
+
+    pub(crate) fn job_follow(job: Option<(&str, &str)>, request_id: String) -> Self {
+        let mut action = Self::cancel();
+        action.r#type = "job-follow".into();
+        if let Some((id, row_key)) = job {
+            action.job_id = Some(id.to_owned());
+            action.row_key = Some(row_key.to_owned());
+        }
+        action.request_id = Some(request_id);
         action
     }
 

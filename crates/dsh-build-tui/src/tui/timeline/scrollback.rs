@@ -448,14 +448,13 @@ impl TimelineModel {
     }
 
     pub(crate) fn release_frontier_if_unblocked(&mut self) {
-        if self.running_tool_count() == 0 && self.approvals.is_empty() && self.questions.is_empty()
-        {
+        if self.running_tool_count() == 0 && !self.waiting_for_user() {
             self.frontier_barrier = None;
         }
     }
 
     fn visible_commit_len(&self) -> usize {
-        if self.resume_target.is_some() {
+        if self.resume_wait.installing() {
             return 0;
         }
         self.frontier_barrier
@@ -869,20 +868,18 @@ impl TimelineModel {
                     // at the current column count — permanently losing the tail
                     // (widening or a mode switch replayed the same cut). Wrapped
                     // content survives replay, resize and mode switches.
-                    let mut rows = crate::tui::widgets::wrap_line(
-                        &Line::from(Span::styled(text.clone(), style)),
-                        width.max(1),
-                    );
+                    let mut line = Line::from(Span::styled(text.clone(), style));
+                    if *failed
+                        && crate::theme::color_support() == crate::theme::ColorSupport::Mono
+                        && (!*missing_image || line.width() + "[ERROR] ".len() <= width)
+                    {
+                        line.spans.insert(
+                            0,
+                            Span::styled("[ERROR] ", crate::theme::error_badge_style()),
+                        );
+                    }
+                    let mut rows = crate::tui::widgets::wrap_line(&line, width.max(1));
                     if *failed {
-                        if crate::theme::color_support() == crate::theme::ColorSupport::Mono
-                            && let Some(first) = rows.first_mut()
-                            && (!*missing_image || first.width() + "[ERROR] ".len() <= width)
-                        {
-                            first.spans.insert(
-                                0,
-                                Span::styled("[ERROR] ", crate::theme::error_badge_style()),
-                            );
-                        }
                         if *missing_image {
                             rows.extend(crate::fullscreen::missing_image_rows(
                                 width,

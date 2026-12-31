@@ -4,6 +4,7 @@ use super::*;
 
 use std::sync::Arc;
 
+use crate::blocks::QuestionPhase;
 use crate::list_input::QUERY_CURSOR;
 
 use crate::dto::control::ChatStartImageLimits;
@@ -64,71 +65,53 @@ pub(crate) fn append_question_cancel_hint(line: &mut Line<'static>, cancel: &'st
     ));
 }
 
-/// Hint segments for the current item — only keys that really do something:
-/// A free-text question names the caret and its paste gesture. A choice
-/// question past nine options says the digits stop at 9.
-/// `Space` only toggles while `Enter`/digits select the cursored option and
-/// advance (or submit on the last item), Esc is named by what it would do
-/// next, and while the body scrolls `↑↓` is the scroll gesture rather than a
-/// cursor move.
-fn question_hint_segments(
-    item: &QuestionItem,
-    freeform: bool,
-    later_items: bool,
-    multiple_items: bool,
-    scrolling: bool,
-) -> Vec<&'static str> {
+/// Show the keys owned by the focused row. In the custom editor, digits,
+/// spaces and "s" are input, and horizontal arrows move the caret.
+fn question_hint_segments(question: &PendingQuestion, scrolling: bool) -> Vec<&'static str> {
+    let Some(item) = question.current_item() else {
+        return Vec::new();
+    };
     let options = item.options.len();
-    let digits_end = options > QUESTION_DIGIT_SHORTCUTS;
+    let later = question.current_index + 1 < question.items.len();
+    let multiple = question.items.len() > 1;
     let mut parts = Vec::new();
     if scrolling {
         parts.push(tr(k::KEYS_QUESTION_SCROLL_KEYS));
-        if options > 1 {
-            parts.push(tr(k::KEYS_QUESTION_TAB_MOVE));
-        }
-    } else if options > 1 {
-        parts.push(tr(k::KEYS_QUESTION_MOVE));
     }
-    if options == 0 {
-        if multiple_items {
+    if options > 0 {
+        parts.push(tr(if scrolling {
+            k::KEYS_QUESTION_TAB_MOVE
+        } else {
+            k::KEYS_QUESTION_MOVE
+        }));
+    }
+    if question.cursor_on_custom() {
+        if multiple && options == 0 {
             parts.push(tr(k::KEYS_QUESTION_INPUT_SWITCH));
         }
         parts.push(tr(k::KEYS_QUESTION_INPUT_EDIT));
-        parts.push(if later_items {
-            tr(k::KEYS_QUESTION_INPUT_NEXT)
+        parts.push(tr(if later {
+            k::KEYS_QUESTION_INPUT_NEXT
         } else {
-            tr(k::KEYS_QUESTION_INPUT_SUBMIT)
-        });
+            k::KEYS_QUESTION_INPUT_SUBMIT
+        }));
+        parts.push(tr(k::KEYS_QUESTION_PARK));
+        parts.push(tr(k::KEYS_QUESTION_PARK_INPUT));
     } else {
-        // Space toggles the cursor option; Enter/digits select it and move on.
         parts.push(tr(k::KEYS_QUESTION_TOGGLE));
-        parts.push(if later_items {
-            if digits_end {
-                tr(k::KEYS_QUESTION_NEXT_DIGITS)
-            } else {
-                tr(k::KEYS_QUESTION_NEXT)
-            }
-        } else if item.multi_select {
-            if digits_end {
-                tr(k::KEYS_QUESTION_SUBMIT_DIGITS)
-            } else {
-                tr(k::KEYS_QUESTION_SUBMIT)
-            }
-        } else if digits_end {
-            tr(k::KEYS_QUESTION_PICK_DIGITS)
-        } else {
-            tr(k::KEYS_QUESTION_PICK)
-        });
-    }
-    if options > 0 && multiple_items {
-        parts.push(tr(k::KEYS_QUESTION_SWITCH));
-    }
-    if options > 0 {
-        parts.push(tr(k::KEYS_QUESTION_SKIP));
-    }
-    parts.push(tr(k::KEYS_QUESTION_PARK));
-    if options == 0 && freeform {
-        parts.push(tr(k::KEYS_QUESTION_CLEAR_INPUT));
+        parts.push(tr(match (later, options > QUESTION_DIGIT_SHORTCUTS) {
+            (true, true) => k::KEYS_QUESTION_NEXT_DIGITS,
+            (true, false) => k::KEYS_QUESTION_NEXT,
+            (false, true) => k::KEYS_QUESTION_PICK_DIGITS,
+            (false, false) => k::KEYS_QUESTION_PICK,
+        }));
+        if multiple {
+            parts.push(tr(k::KEYS_QUESTION_SWITCH));
+        }
+        if !item.approval {
+            parts.push(tr(k::KEYS_QUESTION_SKIP));
+        }
+        parts.push(tr(k::KEYS_QUESTION_PARK));
     }
     parts
 }
@@ -192,21 +175,93 @@ fn freeform_answer_line(
     ])
 }
 
-/// Actionable Fullscreen question only. Option rows keep the digit shortcut,
-/// a blank, then the radio marker (`○` unselected / `●` selected); the
-/// keyboard cursor is the full-row band the renderer paints, so it never
-/// doubles as the selected marker. `parked` renders the Tab-return hint
-/// instead of the card keys (Esc ladder). Option labels precede optional
-/// detail so a constrained responsive layout never shows stale context while
-/// hiding the keys that the current item will consume.
+fn question_state(question: &PendingQuestion) -> String {
+    if question.sent {
+        return tr(k::QUESTION_WAIT).to_owned();
+    }
+    let key = match question.phase {
+        QuestionPhase::Blocking if question.held => k::QUESTION_HELD,
+        QuestionPhase::Blocking => {
+            let Some(deadline) = question.expires_at else {
+                return String::new();
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            return tw!(k::QUESTION_TIMEOUT, "n" => deadline.saturating_sub(now).div_ceil(1000));
+        }
+        QuestionPhase::Timed => k::QUESTION_ACTIVE,
+        QuestionPhase::Open => k::QUESTION_OPEN,
+        QuestionPhase::Continued if question.may_wake => k::QUESTION_WAKE,
+        QuestionPhase::Continued => k::QUESTION_CONTINUED,
+        QuestionPhase::Queued => k::QUESTION_QUEUED,
+        QuestionPhase::Claimed => k::QUESTION_CLAIMED,
+        QuestionPhase::Unknown => k::QUESTION_UNKNOWN,
+        QuestionPhase::Expired => k::QUESTION_EXPIRED,
+    };
+    tr(key).to_owned()
+}
+
+fn question_review_keys(question: &PendingQuestion) -> &'static str {
+    tr(if question.phase == QuestionPhase::Expired {
+        k::QUESTION_EXPIRED_KEYS
+    } else if question.preview && !question.sent {
+        k::QUESTION_REVIEW_KEYS
+    } else {
+        k::QUESTION_READ_KEYS
+    })
+}
+
+fn question_summary(question: &PendingQuestion, parked: bool, state: String) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if question.preview && !question.sent {
+        lines.push(Line::styled(tr(k::QUESTION_PREVIEW), crate::theme::focus()));
+    }
+    if !state.is_empty() {
+        lines.push(Line::styled(state, crate::theme::focus()));
+    }
+    if !parked || question.phase.blocking() {
+        for (item, answer) in question.items.iter().zip(question.answers()) {
+            let mut parts = answer.selected;
+            parts.extend(answer.custom);
+            let label = if parts.is_empty() && question.preview {
+                tr(k::QUESTION_SKIPPED).to_owned()
+            } else {
+                parts.join(" · ")
+            };
+            lines.push(Line::from(item.question.clone()));
+            if !label.is_empty() {
+                lines.push(Line::styled(format!("  {label}"), crate::theme::focus()));
+            }
+        }
+    }
+    let keys = if parked {
+        tr(k::KEYS_TAB_RETURN_CARD)
+    } else {
+        question_review_keys(question)
+    };
+    lines.push(Line::styled(keys, question_secondary_style()));
+    lines
+}
+
 pub(crate) fn current_question_lines(
     question: &PendingQuestion,
     parked: bool,
     width: usize,
+    context: String,
 ) -> Vec<Line<'static>> {
     let Some(item) = question.items.get(question.current_index) else {
         return Vec::new();
     };
+    let state = [context, question_state(question)]
+        .into_iter()
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !question.editing() || (parked && !question.phase.blocking()) {
+        return question_summary(question, parked, state);
+    }
     let palette = crate::theme::palette();
     let marker = item
         .header
@@ -214,7 +269,12 @@ pub(crate) fn current_question_lines(
         .map_or_else(String::new, |header| format!(" · {header}"));
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "{} [{}/{}{}] {}",
+            "{}{} [{}/{}{}] {}",
+            if state.is_empty() {
+                state
+            } else {
+                format!("{state} · ")
+            },
             if question.items.len() > 1 {
                 "◀ ▶"
             } else {
@@ -229,12 +289,7 @@ pub(crate) fn current_question_lines(
             .fg(palette.accent_focus)
             .add_modifier(Modifier::BOLD),
     ))];
-    let selections = question
-        .selections
-        .get(question.current_index)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let freeform = question.current_freeform();
+    let selections = question.selected();
     for (option_index, option) in item.options.iter().enumerate() {
         let selected = selections.contains(&option_index);
         let cursor = !parked && question.option_cursor == option_index;
@@ -290,13 +345,7 @@ pub(crate) fn current_question_lines(
             question_secondary_style(),
         )));
     } else {
-        lines.push(question_hint_line(&question_hint_segments(
-            item,
-            !freeform.is_empty(),
-            question.current_index + 1 < question.items.len(),
-            question.items.len() > 1,
-            false,
-        )));
+        lines.push(question_hint_line(&question_hint_segments(question, false)));
     }
     lines
 }
@@ -388,15 +437,31 @@ fn question_row_starts(logical: &[Line<'static>], width: usize) -> Vec<usize> {
     starts
 }
 
-/// Fill the focused option's physical rows — including every wrapped
-/// continuation row — out to the card content width so a long or multi-line
-/// option reads as one highlighted block; the accent gutter stays outside it. The shared selection seam maps both the
-/// background and every foreground: the label,
-/// radio glyph and secondary description keep their own foreground roles.
+/// Paint the text band only. A line-level inverse style would also invert
+/// the focus marker and the accent added after wrapping.
+fn selected_card_row(mut row: Line<'static>, width: usize) -> Line<'static> {
+    let mut marker = None;
+    if let Some(first) = row.spans.first_mut() {
+        let glyph = crate::theme::single_cell(|g| &g.selection_bar);
+        if let Some(rest) = first.content.strip_prefix(glyph) {
+            first.content = rest.to_owned().into();
+            marker = Some(Span::styled(
+                glyph,
+                crate::theme::focus().remove_modifier(Modifier::REVERSED | Modifier::DIM),
+            ));
+        }
+    }
+    let mut selected =
+        crate::selection::selected(row, width.saturating_sub(usize::from(marker.is_some())));
+    for span in &mut selected.spans {
+        span.style = selected.style.patch(span.style);
+    }
+    Line::from(marker.into_iter().chain(selected.spans).collect::<Vec<_>>())
+}
+
 fn paint_question_focus(rows: &mut [Line<'static>], start: usize, count: usize, width: usize) {
-    let width = width.max(1);
     for row in rows.iter_mut().skip(start).take(count) {
-        *row = crate::selection::selected(row.clone(), width);
+        *row = selected_card_row(std::mem::take(row), width.max(1));
     }
 }
 
@@ -423,25 +488,16 @@ fn question_scroll_footer(
             ),
         ]);
     }
-    let freeform = !question.current_freeform().is_empty();
-    let parts = question
-        .items
-        .get(question.current_index)
-        .map(|item| {
-            question_hint_segments(
-                item,
-                freeform,
-                question.current_index + 1 < question.items.len(),
-                question.items.len() > 1,
-                true,
-            )
-            .join("  ")
-        })
-        .unwrap_or_default();
-    let mut spans = vec![range];
-    if !parts.is_empty() {
-        spans.push(Span::styled(parts, question_secondary_style()));
+    if !question.editing() {
+        let keys = if question.layout.area.is_empty() {
+            question_review_keys(question)
+        } else {
+            tr(k::KEYS_QUESTION_SCROLL_KEYS)
+        };
+        return Line::from(vec![range, Span::styled(keys, question_secondary_style())]);
     }
+    let mut spans = vec![range];
+    spans.extend(question_hint_line(&question_hint_segments(question, true)).spans);
     Line::from(spans)
 }
 
@@ -456,6 +512,16 @@ pub(crate) fn question_buttons(
     let mut buttons = Line::default();
     let actions: &[_] = if parked {
         &[(k::KEYS_TAB_RETURN_CARD, Restore)]
+    } else if question.phase == QuestionPhase::Expired {
+        &[(k::SHEET_CLOSE_HINT, Park)]
+    } else if question.preview && !question.sent {
+        &[
+            (k::QUESTION_SEND, Submit),
+            (k::QUESTION_REVISE, Edit),
+            (k::KEYS_QUESTION_PARK, Park),
+        ]
+    } else if !question.editing() || question.current_item().is_some_and(|item| item.approval) {
+        &[(k::KEYS_QUESTION_PARK, Park)]
     } else if !question.show_confirm() {
         &[(k::QUESTION_SKIP, Skip), (k::QUESTION_PARK, Park)]
     } else {
@@ -486,7 +552,7 @@ pub(crate) fn question_buttons(
             buttons.push_span(" ");
         }
     }
-    if !parked {
+    if !parked && question.editing() {
         let budget = question_content_width(width);
         let mut column = buttons.width();
         for span in footer.spans.drain(..) {
@@ -511,6 +577,8 @@ fn bind_question_rows(
     button_offset: usize,
 ) {
     use crate::blocks::QuestionTarget::*;
+    let selectable = question.editing() && (!parked || question.phase.blocking());
+    let custom = question.freeform_editor().is_some();
     let layout = &mut question.layout;
     layout.targets.clear();
     layout.item = question.current_index;
@@ -521,6 +589,9 @@ fn bind_question_rows(
     }
     let count = question.items[question.current_index].options.len();
     for row in 0..body_height {
+        if !selectable {
+            break;
+        }
         let physical = row + question.scroll_offset;
         let logical = starts.partition_point(|&start| start <= physical);
         let y = area.y + row as u16;
@@ -532,7 +603,10 @@ fn bind_question_rows(
                 ));
             }
         }
-        if let Some(i) = logical.checked_sub(2).filter(|&i| i <= count) {
+        if let Some(i) = logical
+            .checked_sub(2)
+            .filter(|&i| i < count || (i == count && custom))
+        {
             layout.targets.push((
                 Rect::new(area.x, y, area.width, 1),
                 if i == count { Custom } else { Option(i) },
@@ -565,12 +639,13 @@ pub(crate) fn question_window(
     width: usize,
     height: usize,
     cancel_hint: Option<&'static str>,
+    context: String,
 ) -> Vec<Line<'static>> {
     if height == 0 {
         question.hint_shown = false;
         return Vec::new();
     }
-    let mut logical = current_question_lines(question, parked, width);
+    let mut logical = current_question_lines(question, parked, width, context);
     let Some(mut footer) = logical.pop() else {
         question.hint_shown = false;
         return Vec::new();
@@ -582,10 +657,11 @@ pub(crate) fn question_window(
     // row count. The key handler reads these to refuse answering an option
     // that the last frame did not show.
     let starts = question_row_starts(&logical, width);
-    let option_count = question
-        .items
-        .get(question.current_index)
-        .map_or(0, |item| item.options.len());
+    let option_count = if question.editing() {
+        question.current_item().map_or(0, |item| item.options.len())
+    } else {
+        0
+    };
     let has_freeform = question.freeform_editor().is_some();
     let selectable_rows = option_count + usize::from(has_freeform && option_count > 0);
     question.option_rows = (0..option_count)
@@ -593,7 +669,7 @@ pub(crate) fn question_window(
         .collect();
     let mut body = question_rows(&logical, width);
     question.body_rows = body.len();
-    let focus = (!parked && question.option_cursor < selectable_rows)
+    let focus = (!parked && question.editing() && question.option_cursor < selectable_rows)
         .then(|| starts.get(1 + question.option_cursor).copied())
         .flatten()
         .map(|start| {
@@ -634,7 +710,14 @@ pub(crate) fn question_window(
     if let Some(cancel) = cancel_hint {
         append_question_cancel_hint(&mut measure, cancel);
     }
-    let range_width = format!("{}-{}/{}  ↑↓", body.len(), body.len(), body.len()).width();
+    let range_width = format!(
+        "{}-{}/{}  {}",
+        body.len(),
+        body.len(),
+        body.len(),
+        tr(k::KEYS_QUESTION_SCROLL_KEYS)
+    )
+    .width();
     let separate_range = interactive
         && height >= 3
         && content_width < buttons.last().map_or(0, |(x, w, _)| x + w + 1) + range_width;
@@ -673,23 +756,35 @@ pub(crate) fn question_window(
     if let Some(cancel) = cancel_hint {
         append_question_cancel_hint(&mut footer, cancel);
     }
-    if interactive && !separate_range {
-        let range = footer.spans.first().filter(|_| parked).cloned();
-        question_buttons(question, &mut footer, parked, width);
-        if let Some(range) = range {
-            footer.push_span(range);
-        }
-    }
     let mut visible: Vec<_> = body
         .into_iter()
         .skip(question.scroll_offset)
         .take(body_height)
         .collect();
-    if separate_range {
-        visible.push(truncate_line(footer, content_width));
+    if interactive && footer_take > 0 {
         let mut controls = Line::default();
         question_buttons(question, &mut controls, parked, width);
-        visible.push(controls);
+        let mut line = if separate_range {
+            Line::default()
+        } else {
+            std::mem::take(&mut controls)
+        };
+        // Keep the range and whole key/verb pairs. The buttons already
+        // include the parked card's return key.
+        for span in footer
+            .spans
+            .into_iter()
+            .take(if parked { 1 } else { usize::MAX })
+        {
+            if line.width() + span.width() > content_width {
+                break;
+            }
+            line.push_span(span);
+        }
+        visible.push(line);
+        if separate_range {
+            visible.push(controls);
+        }
     } else {
         visible.extend(
             wrap_line(&footer, content_width)
@@ -736,6 +831,7 @@ fn approval_accent_rows(rows: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 pub(crate) fn approval_card_lines(
     approval: &PendingApproval,
+    position: (usize, usize),
     parked: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -744,7 +840,10 @@ pub(crate) fn approval_card_lines(
     } else {
         width.saturating_sub(QUESTION_ACCENT_COLS)
     };
-    let mut lines = approval_card_header(approval);
+    let mut lines = vec![Line::styled(
+        approval_title(approval, position, content_width),
+        approval_header_style(),
+    )];
     lines.extend(approval_card_body(approval, content_width));
     if let Some(expand) = approval_expand_hint(approval, parked) {
         lines.push(expand);
@@ -753,17 +852,24 @@ pub(crate) fn approval_card_lines(
         lines.push(collapse);
     }
     lines.extend(approval_card_choices(approval, parked, content_width));
-    lines.push(approval_card_hint(parked));
+    lines.push(approval_card_hint(parked, position.1, content_width));
     approval_accent_rows(lines)
 }
 
-fn approval_card_header(approval: &PendingApproval) -> Vec<Line<'static>> {
-    vec![Line::from(Span::styled(
-        format!("? approval · {}", approval.tool_name),
-        Style::default()
-            .fg(crate::theme::palette().warning)
-            .add_modifier(Modifier::BOLD),
-    ))]
+fn approval_title(card: &PendingApproval, (index, count): (usize, usize), width: usize) -> String {
+    let id = crate::selection::truncate(&card.binding.request_id, 12);
+    let tool = if card.tool_name == "apply_patch" {
+        tr(k::PATCH_APPROVAL)
+    } else {
+        &card.tool_name
+    };
+    let title = if count > 1 {
+        let other = tw!(k::APPROVAL_COLLAPSED, "n" => count - 1);
+        format!("? [{index}/{count}] {other} · {tool} · {id}")
+    } else {
+        format!("? approval · {tool} · {id}")
+    };
+    crate::selection::truncate(&title, width)
 }
 
 /// Folded preview shows at most this many summary lines; the rest is counted
@@ -780,14 +886,6 @@ fn approval_preview_rest(rest: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn approval_body_width(approval: &PendingApproval, width: usize) -> usize {
-    if approval.tool_name == "apply_patch" {
-        width.saturating_sub(QUESTION_ACCENT_COLS).max(1)
-    } else {
-        width
-    }
-}
-
 fn patch_overview(targets: &[String], width: usize) -> String {
     let count = targets.len().min(3);
     let more = if targets.len() > count { " …" } else { "" };
@@ -800,10 +898,26 @@ fn patch_overview(targets: &[String], width: usize) -> String {
 }
 
 fn approval_card_body(approval: &PendingApproval, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let reason = match crate::i18n::locale() {
+        crate::i18n::Locale::Zh => approval.reason_zh.as_ref().or(approval.reason.as_ref()),
+        crate::i18n::Locale::En => approval.reason.as_ref(),
+    };
+    let call = approval
+        .binding
+        .call_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| Line::styled(format!("  callId · {id}"), crate::theme::muted()));
+    if approval.preview.is_none() {
+        lines.push(Line::styled(
+            tr(k::APPROVAL_UNVERIFIED),
+            crate::theme::muted(),
+        ));
+    }
     if approval.tool_name == "apply_patch"
         && let Some(preview) = &approval.preview
     {
-        let mut lines = Vec::new();
         if approval.expanded
             && let Some(raw) = &approval.argument_lines
         {
@@ -831,20 +945,18 @@ fn approval_card_body(approval: &PendingApproval, width: usize) -> Vec<Line<'sta
                 }
             }
         }
-        if let Some(reason) = &approval.reason {
+        if let Some(reason) = reason {
             lines.push(Line::from(Span::styled(
                 reason.clone(),
                 crate::theme::muted(),
             )));
         }
+        lines.extend(call);
         return lines;
     }
-    let mut lines = Vec::new();
-    if let Some(reason) = &approval.reason {
-        lines.push(Line::from(Span::styled(
-            reason.clone(),
-            crate::theme::muted(),
-        )));
+    lines.extend(call);
+    if let Some(reason) = reason {
+        lines.push(Line::styled(reason.clone(), crate::theme::muted()));
     }
     // 参数预览（折叠面）：第 1 行 = 命令（accent_tool），第 2 行起 = 摘要
     // dim；超过 5 行折叠为计数行（宁短不溢出阻塞面预算）。展开面把摘要
@@ -858,10 +970,13 @@ fn approval_card_body(approval: &PendingApproval, width: usize) -> Vec<Line<'sta
     {
         let command = command.trim();
         if !command.is_empty() {
-            lines.push(Line::from(Span::styled(
-                tw!(k::APPROVAL_EXEC, "cmd" => command),
-                Style::default().fg(crate::theme::palette().accent_tool),
-            )));
+            lines.insert(
+                0,
+                Line::from(Span::styled(
+                    tw!(k::APPROVAL_EXEC, "cmd" => command),
+                    Style::default().fg(crate::theme::palette().accent_tool),
+                )),
+            );
         }
         if approval.expanded
             && let Some(argument_lines) = &approval.argument_lines
@@ -1059,7 +1174,7 @@ fn approval_card_choices(
         // Only the two decision rows are options: the reason/arguments body is
         // rendered as plain text elsewhere and never receives the focus band.
         lines.push(if cursor && !mono && width != usize::MAX {
-            crate::selection::selected(line, width)
+            selected_card_row(line, width)
         } else {
             line
         });
@@ -1067,25 +1182,33 @@ fn approval_card_choices(
     lines
 }
 
-/// The card's own keys; without a persistent bar (Minimal) the card also keeps
-/// the global Ctrl+C segment that the bar would otherwise name, so the gesture
-/// is never lost.
-fn approval_card_hint(parked: bool) -> Line<'static> {
-    let text = if parked {
-        format!("  {}", tr(k::KEYS_TAB_RETURN_CARD))
+fn approval_card_hint(parked: bool, count: usize, width: usize) -> Line<'static> {
+    let key = if parked {
+        k::KEYS_TAB_RETURN_CARD
+    } else if count > 1 {
+        k::APPROVAL_GROUP
     } else {
-        tr(k::KEYS_APPROVAL).to_owned()
+        k::KEYS_APPROVAL
     };
-    Line::from(Span::styled(text, crate::theme::muted()))
+    let text = tr(key);
+    let text = if text.width() <= width {
+        text
+    } else {
+        tr(k::KEYS_QUESTION_PARK)
+    };
+    Line::styled(
+        crate::selection::truncate(text, width),
+        crate::theme::muted(),
+    )
 }
 
 /// Physical (width-wrapped) row count of the whole approval card — the
 /// Fullscreen layout budget uses this so a long expanded argument body pushes
 /// the timeline instead of being silently clipped horizontally. The expanded
-/// body is taken from the width-keyed cache so the layout pass never
+/// body is taken from the per-width, per-language cache so the layout pass never
 /// re-parses/re-wraps a huge argument payload on every frame.
 pub(crate) fn approval_rows(approval: &mut PendingApproval, parked: bool, width: usize) -> usize {
-    let width = approval_body_width(approval, width);
+    let width = width.saturating_sub(QUESTION_ACCENT_COLS).max(1);
     let expanded =
         approval.expanded && approval.argument_lines.is_some() && approval.preview.is_some();
     let body_rows = if expanded {
@@ -1104,7 +1227,7 @@ pub(crate) fn approval_rows(approval: &mut PendingApproval, parked: bool, width:
     } else {
         usize::from(approval_expand_hint(approval, parked).is_some())
     };
-    if patch_buttons_fit(approval, width) {
+    if patch_buttons_fit(approval, width + QUESTION_ACCENT_COLS) {
         return body_rows + 2;
     }
     1 + body_rows + footer_rows + 2 + 1
@@ -1145,8 +1268,9 @@ fn wrap_approval_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> 
 /// arguments). Keyed by width: resize re-wraps once, scrolling and height
 /// budgeting reuse the same rows.
 fn expanded_body_rows(approval: &mut PendingApproval, width: usize) -> Arc<Vec<Line<'static>>> {
-    if let Some((cached_width, rows)) = &approval.argument_wrap
-        && *cached_width == width
+    let key = (width, crate::i18n::locale());
+    if let Some((cached, rows)) = &approval.argument_wrap
+        && *cached == key
     {
         return Arc::clone(rows);
     }
@@ -1155,7 +1279,7 @@ fn expanded_body_rows(approval: &mut PendingApproval, width: usize) -> Arc<Vec<L
         .flat_map(|line| wrap_approval_line(line, width))
         .collect();
     let rows = Arc::new(rows);
-    approval.argument_wrap = Some((width, Arc::clone(&rows)));
+    approval.argument_wrap = Some((key, Arc::clone(&rows)));
     rows
 }
 
@@ -1184,6 +1308,7 @@ struct ApprovalViewport {
 /// 时状态行给出可见区间/PgUp/Dn，绝不假装正文已完整可见。
 pub(crate) fn approval_window(
     approval: &mut PendingApproval,
+    position: (usize, usize),
     parked: bool,
     width: usize,
     height: usize,
@@ -1228,23 +1353,28 @@ pub(crate) fn approval_window(
                 break;
             }
             let selected = index == approval.cursor;
-            let mark = if selected { "▸" } else { " " };
+            let mark = if selected {
+                crate::theme::single_cell(|g| &g.selection_bar)
+            } else {
+                " "
+            };
             let span = Span::styled(
-                format!("{mark}{key} {label}{}", if index >= 2 { "" } else { " " }),
+                format!("{key} {label}{}", if index >= 2 { "" } else { " " }),
                 crate::theme::inline_approval_choice_style(selected),
             );
-            if row.width() + span.width() > content_width {
+            if row.width() + 1 + span.width() > content_width {
                 break;
             }
             approval.buttons.push((
                 Rect::new(
                     (QUESTION_ACCENT_COLS + row.width()) as u16,
                     0,
-                    span.width() as u16,
+                    (span.width() + 1) as u16,
                     1,
                 ),
                 event,
             ));
+            row.push_span(Span::styled(mark, crate::theme::focus()));
             row.spans.push(span);
         }
         vec![row]
@@ -1265,7 +1395,7 @@ pub(crate) fn approval_window(
         approval.hint_shown = false;
         return approval_accent_rows(choices.into_iter().take(height).collect());
     }
-    let width = approval_body_width(approval, width);
+    let width = width.saturating_sub(QUESTION_ACCENT_COLS).max(1);
     let expanded =
         approval.expanded && approval.argument_lines.is_some() && approval.preview.is_some();
     let body = if expanded {
@@ -1321,14 +1451,28 @@ pub(crate) fn approval_window(
     };
     let mut out = Vec::with_capacity(height);
     if patch {
-        let mut header = format!("? {}", tr(k::PATCH_APPROVAL));
-        if max_scroll > 0 {
-            header.push_str(&format!(" · {}-{end}/{body_len} · PgUp/Dn", start + 1));
-        }
-        out.push(Line::styled(header, approval_header_style()));
+        let range = if max_scroll > 0 {
+            format!(
+                " · {}-{end}/{body_len} · {}",
+                start + 1,
+                tr(k::APPROVAL_PAGE)
+            )
+        } else {
+            String::new()
+        };
+        let header = approval_title(
+            approval,
+            position,
+            content_width.saturating_sub(range.width()),
+        );
+        out.push(Line::styled(
+            format!("{header}{range}"),
+            approval_header_style(),
+        ));
     } else {
         out.push(approval_status_line(
             approval,
+            position,
             parked,
             content_width,
             expanded,
@@ -1345,7 +1489,7 @@ pub(crate) fn approval_window(
     }
     out.extend(choices);
     if show_hint {
-        out.push(approval_card_hint(parked));
+        out.push(approval_card_hint(parked, position.1, content_width));
     }
     approval_accent_rows(out)
 }
@@ -1356,13 +1500,17 @@ pub(crate) fn approval_window(
 /// before the full `approval · tool` label.
 fn approval_status_line(
     approval: &PendingApproval,
+    position: (usize, usize),
     parked: bool,
     width: usize,
     expanded: bool,
     view: ApprovalViewport,
 ) -> Line<'static> {
+    let header = approval_title(approval, position, width);
     let tool = approval.tool_name.trim();
-    let header = format!("? approval · {tool}");
+    if position.1 > 1 && view.rows > 0 {
+        return Line::styled(header, approval_header_style());
+    }
     if parked {
         return fit_approval_text(vec![header], width, approval_header_style());
     }
@@ -1527,11 +1675,7 @@ pub(crate) fn transcript_model_label(events: &[PresentationEvent]) -> Option<Str
     label
 }
 
-/// runtime image admission limits (presentation numbers only — red
-/// line 4). Carried by the host in the `chat_start` control payload
-/// (`imageLimits: { maxImageBytes, maxImagesPerMessage }`, read from the
-/// attachment store); `Default` matches the 0.1.5-rc.1 `dsh-attachment-local`
-/// defaults so an absent DTO is never stricter than the host gate.
+/// Only a complete pair of positive, JS-safe integers enables preflight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageLimits {
     pub max_bytes: usize,
@@ -1825,32 +1969,29 @@ impl PickerModel {
 }
 
 impl ImageLimits {
-    /// Convert the decoded `chat_start.imageLimits` view; absent/malformed
-    /// fields (and non-positive numbers) keep the defaults (the host gate
-    /// stays authoritative at submit time).
     pub(crate) fn from_chat_start(wire: Option<&ChatStartImageLimits>) -> Self {
-        let mut limits = Self::default();
-        let Some(wire) = wire else {
-            return limits;
+        let limit = |n: u64| {
+            (1..(1u64 << 53))
+                .contains(&n)
+                .then(|| usize::try_from(n).ok())
+                .flatten()
         };
-        if let Some(bytes) = wire.max_image_bytes {
-            if bytes > 0 {
-                limits.max_bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-            }
-        }
-        if let Some(count) = wire.max_images_per_message {
-            if count > 0 {
-                limits.max_count = usize::try_from(count).unwrap_or(usize::MAX);
-            }
-        }
-        limits
+        wire.and_then(|w| {
+            Some(Self {
+                max_bytes: limit(w.max_image_bytes?)?,
+                max_count: limit(w.max_images_per_message?)?,
+            })
+        })
+        .unwrap_or_default()
     }
 }
+
 impl Default for ImageLimits {
     fn default() -> Self {
         Self {
-            max_bytes: DEFAULT_IMAGE_MAX_BYTES,
-            max_count: DEFAULT_IMAGE_MAX_COUNT,
+            // With no policy, no representable payload exceeds these bounds.
+            max_bytes: usize::MAX,
+            max_count: usize::MAX,
         }
     }
 }

@@ -473,6 +473,7 @@ pub(crate) fn adapt_buffer(buffer: &mut ratatui::buffer::Buffer, area: ratatui::
         if level == ColorSupport::Mono {
             cell.fg = Color::Reset;
             cell.bg = Color::Reset;
+            cell.modifier.remove(ratatui::style::Modifier::DIM);
         } else {
             for color in [&mut cell.fg, &mut cell.bg] {
                 if matches!(*color, Color::Rgb(..)) {
@@ -662,6 +663,72 @@ pub(crate) fn selected_button_style() -> Style {
     }
 }
 
+/// Text and focused button for an irreversible decision. A terminal with
+/// its own palette supplies the contrast through reverse video.
+pub(crate) fn destructive_styles() -> (Style, Style) {
+    use ratatui::style::Modifier;
+    let level = color_support();
+    if level == ColorSupport::Mono || active_theme() == ThemeId::Terminal {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        return (bold, bold.add_modifier(Modifier::REVERSED));
+    }
+    let (ink, background, foreground) = match level {
+        ColorSupport::Ansi16 => (Color::LightRed, Color::Red, Color::White),
+        ColorSupport::Ansi256 => (Color::Indexed(167), Color::Indexed(88), Color::Indexed(231)),
+        _ => match active_theme() {
+            ThemeId::Gruvbox => (
+                Color::Rgb(196, 92, 82),
+                Color::Rgb(108, 46, 40),
+                Color::Rgb(245, 232, 230),
+            ),
+            ThemeId::Nord => (
+                Color::Rgb(184, 101, 109),
+                Color::Rgb(100, 52, 57),
+                Color::Rgb(243, 232, 234),
+            ),
+            ThemeId::TokyoNight => (
+                Color::Rgb(200, 100, 117),
+                Color::Rgb(109, 48, 60),
+                Color::Rgb(244, 232, 234),
+            ),
+            _ => (
+                Color::Rgb(201, 103, 112),
+                Color::Rgb(110, 49, 57),
+                Color::Rgb(244, 230, 232),
+            ),
+        },
+    };
+    (
+        Style::default().fg(ink),
+        Style::default()
+            .bg(background)
+            .fg(foreground)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+pub(crate) fn page_border() -> Style {
+    let color = match active_theme() {
+        ThemeId::Catppuccin => Color::Rgb(111, 154, 214),
+        ThemeId::Gruvbox => Color::Rgb(131, 165, 152),
+        ThemeId::Nord => Color::Rgb(129, 161, 193),
+        ThemeId::TokyoNight => Color::Rgb(122, 162, 247),
+        _ => return panel_border(),
+    };
+    Style::default().fg(color_at(color, color_support()))
+}
+
+pub(crate) fn page_warning() -> Style {
+    let color = match active_theme() {
+        ThemeId::Catppuccin => Color::Rgb(201, 157, 74),
+        ThemeId::Gruvbox => Color::Rgb(207, 158, 60),
+        ThemeId::Nord => Color::Rgb(207, 179, 118),
+        ThemeId::TokyoNight => Color::Rgb(207, 163, 99),
+        _ => return warning(),
+    };
+    Style::default().fg(color_at(color, color_support()))
+}
+
 pub(crate) fn inline_approval_choice_style(selected: bool) -> Style {
     use ratatui::style::Modifier;
     if color_support() == ColorSupport::Mono {
@@ -679,9 +746,12 @@ pub(crate) fn inline_approval_choice_style(selected: bool) -> Style {
 
 pub(crate) fn dim_style() -> Style {
     use ratatui::style::Modifier;
-    Style::default()
-        .fg(palette().text_secondary)
-        .add_modifier(Modifier::DIM)
+    let style = Style::default().fg(palette().text_secondary);
+    if color_support() == ColorSupport::Mono {
+        style
+    } else {
+        style.add_modifier(Modifier::DIM)
+    }
 }
 
 pub(crate) fn apply_backdrop_dim(
@@ -690,6 +760,9 @@ pub(crate) fn apply_backdrop_dim(
     panel: ratatui::layout::Rect,
 ) {
     use ratatui::style::Modifier;
+    if color_support() == ColorSupport::Mono {
+        return;
+    }
     for pos in area.positions() {
         if !panel.contains(pos) {
             buffer[pos].modifier.insert(Modifier::DIM);
@@ -789,6 +862,11 @@ pub(crate) fn team_success(selected: bool) -> Style {
         return style.fg(fg);
     }
     style
+}
+
+/// Secondary labels must stay legible against both the panel and the focus band.
+pub(crate) fn panel_caption() -> Style {
+    Style::default().fg(palette().tool_object)
 }
 
 pub(crate) fn panel_border() -> Style {
@@ -1008,31 +1086,6 @@ pub fn hover_style() -> Style {
 
 pub(crate) fn sheet_hover_style() -> Style {
     hover_style()
-}
-
-pub(crate) fn choice_focus_styles() -> (Style, Style) {
-    let level = color_support();
-    let selected = selection_row_style_at(level);
-    if selected
-        .add_modifier
-        .contains(ratatui::style::Modifier::REVERSED)
-    {
-        return (selected, hover_style());
-    }
-    let id = active_theme();
-    let theme = id.theme();
-    let (focus, hover) = match id {
-        ThemeId::Catppuccin => (Color::Rgb(29, 41, 61), Color::Rgb(23, 31, 46)),
-        ThemeId::Nord => (Color::Rgb(67, 76, 94), Color::Rgb(67, 74, 89)),
-        _ => (
-            theme.secondary,
-            ratcn::color::dim(theme.secondary, theme.surface, 45),
-        ),
-    };
-    (
-        Style::default().bg(color_at(focus, level)),
-        Style::default().bg(color_at(hover, level)),
-    )
 }
 
 pub(crate) fn current_choice_name() -> Style {
@@ -1294,6 +1347,15 @@ pub const GLYPHS: GlyphSet = GlyphSet {
     },
 };
 
+pub(crate) fn single_cell(which: fn(&GlyphSet) -> &Glyph) -> &'static str {
+    let value = glyph(which);
+    if unicode_width::UnicodeWidthStr::width(value) == 1 {
+        value
+    } else {
+        which(&GLYPHS).ascii
+    }
+}
+
 /// 进程缓存 glyph 集（探测稳定，与 palette 同一 OnceLock 约定）。
 pub fn glyphs() -> &'static GlyphSet {
     &GLYPHS
@@ -1407,6 +1469,22 @@ mod tests {
             }
         }
         assert_eq!(palette(), before);
+    }
+
+    #[test]
+    fn mono_adaptation_removes_faint_text_and_keeps_focus_and_emphasis() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
+        let area = Rect::new(0, 0, 1, 1);
+        let mut buffer = Buffer::empty(area);
+        let emphasis = Modifier::BOLD | Modifier::REVERSED;
+        buffer[(0, 0)].modifier = emphasis | Modifier::DIM;
+        adapt_buffer(&mut buffer, area);
+        let cell = &buffer[(0, 0)];
+        assert!(cell.modifier.contains(emphasis));
+        assert_eq!(
+            cell.modifier.contains(Modifier::DIM),
+            color_support() != ColorSupport::Mono
+        );
     }
 
     #[test]

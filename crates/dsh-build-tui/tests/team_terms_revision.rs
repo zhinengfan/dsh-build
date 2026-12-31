@@ -198,6 +198,7 @@ fn snapshot(
             "sessionId": "parent", "generation": 1, "revision": rev, "initial": false,
             "jobs": jobs, "subagents": members,
             "team": { "available": true, "enabled": true, "saving": false,
+                      "mode": {"revision": rev, "profile": "demo", "access": "available", "stage": "idle"},
                       "tasks": tasks, "capacity": capacity }
         }),
     )
@@ -208,6 +209,10 @@ fn status_locale(rev: u64, code: &str) -> PresentationEvent {
         kind::STATUS_SNAPSHOT,
         json!({ "revision": rev, "asOfSeq": 0, "values": { "locale": code } }),
     )
+}
+
+fn marker_cell_end(row: &[String], needle: &str) -> usize {
+    marker_cell_x(row, needle) + unicode_width::UnicodeWidthStr::width(needle)
 }
 
 fn marker_cell_x(row: &[String], needle: &str) -> usize {
@@ -268,15 +273,24 @@ fn detail_body_lines(frame: &FrameBackend) -> Vec<String> {
             let text = parts[1].replace('▏', "").trim().to_string();
             if text.is_empty()
                 || text.starts_with("Esc ")
+                || text.starts_with("Ctrl+X ")
                 || text.starts_with("? / Esc")
                 || text.starts_with("Enter ")
             {
                 None
             } else {
-                Some(text)
+                Some(text.strip_prefix("ID ").unwrap_or(&text).trim().to_owned())
             }
         })
         .collect()
+}
+
+fn back_hint(is_task: bool) -> &'static str {
+    if is_task {
+        "Esc返回上一层"
+    } else {
+        "Esc返"
+    }
 }
 
 #[test]
@@ -313,7 +327,8 @@ fn member_groups_activity_mapping_and_singular_footer() {
     let screen = copy_text(&rendered(&mut model, 130, 40).rows());
     for expected in [
         "驻留中(3)",
-        "驻留未知(5)",
+        "驻留未知(3)",
+        "只读委派(2)",
         "已退出(1)",
         "驻留空闲空闲",
         "驻留运行运行中",
@@ -356,18 +371,23 @@ fn member_groups_activity_mapping_and_singular_footer() {
     );
     // Footer counts use the same member/running wording and English singulars;
     // exited rows never contribute to the live running count.
-    assert!(screen.contains("3成员运行中"), "{screen}");
+    assert!(
+        screen.contains("2成员运行中") && screen.contains("1外部委派运行中"),
+        "{screen}"
+    );
     i18n::set_locale(Locale::En);
     let en = copy_text(&rendered(&mut model, 130, 40).rows());
     for expected in [
         "Resident(3)",
-        "Residencyunknown(5)",
+        "Residencyunknown(3)",
+        "Read-onlydelegations(2)",
         "Exited(1)",
         "Streaming",
         "Running",
         "Noactivity",
         "Idle",
-        "3membersrunning",
+        "2membersrunning",
+        "Externalrunning·1",
     ] {
         assert!(en.contains(expected), "missing {expected}: {en}");
     }
@@ -377,7 +397,7 @@ fn member_groups_activity_mapping_and_singular_footer() {
     one.apply(&snapshot(
         1,
         json!([{ "id": "a", "kind": "child", "label": "A", "activity": "running", "mode": "continuable" }]),
-        json!([{ "id": "j", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "background" }]),
+        json!([{ "id": "j", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" }]),
         json!([]),
         json!({"running": 1, "limit": 8}),
     ));
@@ -399,11 +419,11 @@ fn member_groups_activity_mapping_and_singular_footer() {
 fn transcript_header_maps_activity_and_localizes_mode() {
     i18n::set_locale(Locale::Zh);
     let cases = [
-        ("running", "continuable", "可继续", "运行中"),
-        ("inactive", "one-shot", "一次性", "暂无活动"),
-        ("idle", "external", "外部", "空闲"),
+        ("running", "continuable", "成员 · 只读", "运行中"),
+        ("inactive", "one-shot", "一次性 · 只读", "暂无活动"),
+        ("idle", "external", "外部 · 只读", "空闲"),
         ("", "mysterious", "未知", "未知"),
-        ("new-state", "continuable", "可继续", "未知"),
+        ("new-state", "continuable", "成员 · 只读", "未知"),
     ];
     for (activity, mode, mode_label, activity_label) in cases {
         let mut model = TimelineModel::new();
@@ -474,7 +494,7 @@ fn transcript_header_maps_activity_and_localizes_mode() {
     );
     let header = model.transcript_lines(100, 10)[0].to_string();
     assert!(
-        header.contains("resumable") && header.contains("Idle"),
+        header.contains("Read only") && header.contains("Idle"),
         "{header}"
     );
     i18n::set_locale(Locale::Zh);
@@ -716,9 +736,9 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
             1,
             json!(members),
             json!([
-                { "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "background" },
-                { "id": "j2", "kind": "bash", "label": "sleep 90", "status": "completed", "origin": "background" },
-                { "id": "j3", "kind": "bash", "label": "sleep 120", "status": "failed", "origin": "background" }
+                { "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" },
+                { "id": "j2", "kind": "bash", "label": "sleep 90", "status": "completed", "origin": "tool", "owner": "parent", "scope": "record" },
+                { "id": "j3", "kind": "bash", "label": "sleep 120", "status": "failed", "origin": "tool", "owner": "parent", "scope": "record" }
             ]),
             json!([
                 { "id": "task-1", "subject": "短任务", "description": "d1", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": [] },
@@ -871,21 +891,21 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
         let jobs = copy_text(&jobs_rows);
         let job_top = jobs_rows
             .iter()
-            .find(|row| row.contains('╭'))
+            .find(|row| row.contains('┌'))
             .expect("job top border");
         assert!(
-            job_top.starts_with('╭') && job_top.ends_with('╮'),
+            job_top.starts_with('┌') && job_top.ends_with('┐'),
             "compact job panel spans the full width: {job_top:?} {jobs_rows:?}"
         );
         let job_bottom = jobs_rows
             .iter()
-            .find(|row| row.contains('╰'))
+            .find(|row| row.contains('└'))
             .expect("job bottom border");
         assert!(
-            job_bottom.trim_start().starts_with('╰') && job_bottom.trim_end().ends_with('╯'),
+            job_bottom.trim_start().starts_with('└') && job_bottom.trim_end().ends_with('┘'),
             "job panel bottom border reaches both corners: {job_bottom:?}"
         );
-        let inner_bottom: String = job_bottom.chars().filter(|c| !" ╰╯".contains(*c)).collect();
+        let inner_bottom: String = job_bottom.chars().filter(|c| !" └┘".contains(*c)).collect();
         assert!(
             inner_bottom.chars().all(|c| c == '─'),
             "job bottom border clean: {job_bottom:?}"
@@ -906,10 +926,14 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
                 } else {
                     "EnterDetails"
                 })
-                && jobs.contains(esc),
+                && jobs.contains(if locale == Locale::Zh {
+                    "Esc关闭"
+                } else {
+                    "EscClose"
+                }),
             "{jobs}"
         );
-        let jx1 = marker_cell_x(
+        let jx1 = marker_cell_end(
             &job_frame.cell_row(
                 jobs_rows
                     .iter()
@@ -922,7 +946,7 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
                 "Running"
             },
         );
-        let jx2 = marker_cell_x(
+        let jx2 = marker_cell_end(
             &job_frame.cell_row(
                 jobs_rows
                     .iter()
@@ -935,7 +959,7 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
                 "Completed"
             },
         );
-        let jx3 = marker_cell_x(
+        let jx3 = marker_cell_end(
             &job_frame.cell_row(
                 jobs_rows
                     .iter()
@@ -949,7 +973,7 @@ fn compact_44x7_keeps_border_priorities_and_three_tabs() {
             },
         );
         assert_eq!(jx1, jx2);
-        assert_eq!(jx1, jx3, "compact job status column left start is fixed");
+        assert_eq!(jx1, jx3, "compact job statuses are right aligned");
         // Detail for a task shows the original untruncated text.
         press(&mut model, &mut editor, key(KeyCode::Tab)); // wraps to Members
         press(&mut model, &mut editor, key(KeyCode::Tab)); // Tasks
@@ -973,10 +997,10 @@ fn task_command_columns_align_status_and_keep_full_detail() {
         { "id": "task-2", "subject": "短", "description": "task two", "status": "completed", "ready": true, "blockedBy": [], "writeScopeWarnings": [] }
     ]);
     let jobs = json!([
-        { "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "background", "detail": "job detail sixty" },
-        { "id": "j2", "kind": "bash", "label": "sleep 90", "status": "completed", "origin": "background" },
-        { "id": "j3", "kind": "bash", "label": "sleep 120", "status": "failed", "origin": "background" },
-        { "id": "j4", "kind": "bash", "label": format!("echo {} 尾锚", "归纳".repeat(30)), "status": "completed", "origin": "background", "detail": "long command detail witness" }
+        { "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "tool", "owner": "parent", "scope": "current", "detail": "job detail sixty" },
+        { "id": "j2", "kind": "bash", "label": "sleep 90", "status": "completed", "origin": "tool", "owner": "parent", "scope": "record" },
+        { "id": "j3", "kind": "bash", "label": "sleep 120", "status": "failed", "origin": "tool", "owner": "parent", "scope": "record" },
+        { "id": "j4", "kind": "bash", "label": format!("echo {} 尾锚", "归纳".repeat(30)), "status": "completed", "origin": "tool", "owner": "parent", "scope": "record", "detail": "long command detail witness" }
     ]);
     let mut model = TimelineModel::new();
     model.apply(&snapshot(1, json!([]), jobs, tasks, json!(null)));
@@ -1027,11 +1051,11 @@ fn task_command_columns_align_status_and_keep_full_detail() {
     let c3 = marker_cell_x(&frame.cell_row(j3), "sleep 120");
     assert_eq!(c1, c2);
     assert_eq!(c1, c3, "command body left start fixed");
-    let st1 = marker_cell_x(&frame.cell_row(j1), "运行中");
-    let st2 = marker_cell_x(&frame.cell_row(j2), "已完成");
-    let st3 = marker_cell_x(&frame.cell_row(j3), "失败");
+    let st1 = marker_cell_end(&frame.cell_row(j1), "运行中");
+    let st2 = marker_cell_end(&frame.cell_row(j2), "已完成");
+    let st3 = marker_cell_end(&frame.cell_row(j3), "失败");
     assert_eq!(st1, st2);
-    assert_eq!(st1, st3, "command status left start fixed");
+    assert_eq!(st1, st3, "command status right edge fixed");
     // Job detail includes the full original command label and host detail.
     press(&mut model, &mut editor, key(KeyCode::Enter));
     let detail = copy_text(&rendered(&mut model, 120, 40).rows());
@@ -1046,9 +1070,9 @@ fn task_command_columns_align_status_and_keep_full_detail() {
     let e1 = rows.iter().position(|r| r.contains("Running")).unwrap() as u16;
     let e2 = rows.iter().position(|r| r.contains("Completed")).unwrap() as u16;
     let e3 = rows.iter().position(|r| r.contains("Failed")).unwrap() as u16;
-    let x1 = marker_cell_x(&frame.cell_row(e1), "Running");
-    let x2 = marker_cell_x(&frame.cell_row(e2), "Completed");
-    let x3 = marker_cell_x(&frame.cell_row(e3), "Failed");
+    let x1 = marker_cell_end(&frame.cell_row(e1), "Running");
+    let x2 = marker_cell_end(&frame.cell_row(e2), "Completed");
+    let x3 = marker_cell_end(&frame.cell_row(e3), "Failed");
     assert_eq!(x1, x2);
     assert_eq!(x1, x3, "English status column aligns by display width");
     // Long command detail wraps and remains fully readable at a narrow width.
@@ -1271,10 +1295,10 @@ fn observer_reader_selection_survives_locale_switch() {
 }
 
 #[test]
-fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
+fn team_interrupt_requires_live_authority_and_job_stop_is_distinct() {
     i18n::set_locale(Locale::Zh);
     let members = json!([
-        { "id": "run", "kind": "child", "label": "Runner", "mode": "continuable",
+        { "id": "run", "kind": "child", "label": "Runner", "mode": "continuable", "canSend": true, "canStop": true,
           "residency": "resident", "activity": "running", "turn": "output" },
         { "id": "idle", "kind": "child", "label": "Idle", "mode": "continuable",
           "residency": "resident", "activity": "inactive", "turn": "idle" },
@@ -1286,7 +1310,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
           "residency": "resident", "activity": "running", "turn": "output" }
     ]);
     let jobs = json!([
-        { "id": "job-1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "background" }
+        { "id": "job-1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" }
     ]);
     let mut model = TimelineModel::new();
     model.apply(&snapshot(
@@ -1300,6 +1324,10 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
     open_team(&mut model);
     let screen = copy_text(&rendered(&mut model, 120, 40).rows());
     assert!(screen.contains("3成员运行中"), "{screen}");
+    for width in [44, 80] {
+        let running = copy_text(&rendered(&mut model, width, 24).rows());
+        assert!(running.contains("Ctrl+X打断"), "{running}");
+    }
     // Help names member interrupt without calling it a job stop.
     press(&mut model, &mut editor, key(KeyCode::Char('?')));
     let help = copy_text(&rendered(&mut model, 120, 40).rows());
@@ -1308,7 +1336,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         "{help}"
     );
     press(&mut model, &mut editor, key(KeyCode::Esc));
-    // Runner: raw activity running + turn output -> interruptible.
+    // Only Runner has a verified live ancestor and an interruptible turn.
     assert_eq!(
         press(
             &mut model,
@@ -1319,6 +1347,10 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
     );
     // Idle resident: raw activity inactive + turn idle -> no interrupt.
     press(&mut model, &mut editor, key(KeyCode::Down));
+    for width in [44, 80] {
+        let idle = copy_text(&rendered(&mut model, width, 24).rows());
+        assert!(!idle.contains("Ctrl+X"), "{idle}");
+    }
     assert!(
         press(
             &mut model,
@@ -1347,7 +1379,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         .is_empty(),
         "display from turn=output must not grant Ctrl+X"
     );
-    // Non-display raw admission remains: activity running still interrupts.
+    // A loaded session alone never grants interrupt access.
     press(&mut model, &mut editor, key(KeyCode::Down));
     let raw_only_row = rendered(&mut model, 120, 40)
         .rows()
@@ -1363,9 +1395,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
         &mut editor,
         KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
     );
-    assert_eq!(raw_actions.len(), 1, "{raw_actions:?}");
-    assert_eq!(raw_actions[0].r#type, "subagent-interrupt");
-    assert_eq!(raw_actions[0].child_session_id.as_deref(), Some("raw-only"));
+    assert!(raw_actions.is_empty(), "{raw_actions:?}");
     // One-shot rows stay excluded.
     press(&mut model, &mut editor, key(KeyCode::Down));
     assert!(
@@ -1381,7 +1411,7 @@ fn team_interrupt_keeps_baseline_activity_admission_and_job_stop_is_distinct() {
     press(&mut model, &mut editor, key(KeyCode::Tab));
     let job_text = copy_text(&rendered(&mut model, 120, 40).rows());
     assert!(
-        job_text.contains("终止作业") && !job_text.contains("打断回合"),
+        job_text.contains("按ID中断") && !job_text.contains("打断回合"),
         "{job_text}"
     );
     let job_actions = press_raw(
@@ -1466,17 +1496,21 @@ fn compact_capacity_unknown_full_and_over_and_empty_pages() {
                     "{locale:?} {width} {expected}: {text}"
                 );
                 if width == 44 {
+                    let (left, right) = if tab == 2 {
+                        ('┌', '┐')
+                    } else {
+                        ('╭', '╮')
+                    };
                     let top = frame
                         .iter()
-                        .find(|row| row.contains('╭'))
+                        .find(|row| row.contains(left))
                         .expect("compact empty top border");
                     assert!(
-                        top.starts_with('╭') && top.ends_with('╮'),
+                        top.starts_with(left) && top.ends_with(right),
                         "compact empty page stays framed: {frame:?}"
                     );
                 }
                 press(&mut model, &mut editor, key(KeyCode::Tab));
-                let _ = tab;
             }
         }
     }
@@ -1503,7 +1537,7 @@ fn rendered_markers_stay_stable_for_color_capability() {
             { "id": "a", "kind": "child", "label": "M1", "mode": "continuable", "residency": "resident", "turn": "idle" },
             { "id": "b", "kind": "child", "label": "M2", "mode": "continuable", "residency": "exited" }
         ]),
-        json!([{ "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "background" }]),
+        json!([{ "id": "j1", "kind": "bash", "label": "sleep 60", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" }]),
         json!([{ "id": "task-1", "subject": "任务", "description": "d", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": [] }]),
         json!({"running": 0, "limit": 4}),
     ));
@@ -1530,7 +1564,7 @@ fn rendered_markers_stay_stable_for_color_capability() {
 fn job(id: &str, label: &str, status: &str, detail: &str) -> serde_json::Value {
     json!({
         "id": id, "kind": "bash", "label": label, "status": status,
-        "origin": "background", "detail": detail
+        "origin": "tool", "owner": "parent", "scope": if matches!(status, "running" | "stopping") { "current" } else { "record" }, "detail": detail
     })
 }
 
@@ -1588,7 +1622,7 @@ fn detail_invalidation_direct_and_through_empty_blocks_until_explicit_reselect()
             press(model, editor, key(KeyCode::Enter));
         };
         let detail_visible = |screen: &str, tag: &str| {
-            screen.contains(&format!("DETAIL_{tag}")) && screen.contains("Esc返回上一层")
+            screen.contains(&format!("DETAIL_{tag}")) && screen.contains(back_hint(is_task))
         };
 
         // Direct A -> B while A's detail is open.
@@ -1956,7 +1990,7 @@ fn normal_empty_first_data_and_same_id_reorder_keep_selection() {
             detail.contains("DETAIL_B") && !detail.contains("DETAIL_A"),
             "open detail follows id after reorder: {detail}"
         );
-        assert!(detail.contains("Esc返回上一层"), "{detail}");
+        assert!(detail.contains(back_hint(is_task)), "{detail}");
         press(&mut model, &mut editor, key(KeyCode::Esc));
         let b_row = rendered(&mut model, 110, 26)
             .rows()
@@ -2092,21 +2126,12 @@ fn task_and_command_headers_align_and_preserve_compact_actions() {
             let job_frame = rendered(&mut model, width, height);
             let job_rows = job_frame.rows();
             let job_text = copy_text(&job_rows);
-            let cmd_h = if locale == Locale::Zh {
-                "命令"
+            let command_header = if locale == Locale::Zh {
+                "Team·后台命令(1)"
             } else {
-                "Command"
+                "Team·Commands(1)"
             };
-            let job_header_row = job_rows
-                .iter()
-                .find(|line| {
-                    let cells = line
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect::<String>();
-                    cells.contains(cmd_h) && cells.contains(status_h)
-                })
-                .unwrap_or_else(|| panic!("{locale:?} {width}x{height} job header: {job_rows:?}"));
+            assert!(job_text.contains(command_header), "{job_text}");
             assert!(
                 job_text.contains("sleep60") && job_text.contains("sleep90"),
                 "{job_text}"
@@ -2133,33 +2158,37 @@ fn task_and_command_headers_align_and_preserve_compact_actions() {
                 );
             }
             if !(width == 44 && height == 7) {
-                let header_y = job_rows
+                // V5 places identifiers alongside the command. The status
+                // column remains aligned beneath the counted background tab.
+                let tab_y = job_rows
                     .iter()
-                    .position(|line| std::ptr::eq(line, job_header_row))
-                    .unwrap() as u16;
+                    .position(|line| line.contains('[') && line.contains("(1)"))
+                    .unwrap();
                 let data_y = job_rows
                     .iter()
                     .position(|line| line.contains("sleep 60"))
-                    .unwrap() as u16;
-                assert!(header_y < data_y, "{job_rows:?}");
-                let cmd_x = marker_cell_x(&job_frame.cell_row(data_y), "sleep 60");
-                let cmd_hx = marker_cell_x(&job_frame.cell_row(header_y), cmd_h);
+                    .unwrap();
+                let done_y = job_rows
+                    .iter()
+                    .position(|line| line.contains("sleep 90"))
+                    .unwrap();
+                assert!(tab_y < data_y && data_y < done_y, "{job_rows:?}");
+                let first = job_frame.cell_row(data_y as u16);
+                let second = job_frame.cell_row(done_y as u16);
                 assert_eq!(
-                    cmd_hx, cmd_x,
-                    "{locale:?} {width}: command header starts over command body"
+                    marker_cell_x(&first, "sleep 60"),
+                    marker_cell_x(&second, "sleep 90")
                 );
-                let status_x = marker_cell_x(
-                    &job_frame.cell_row(data_y),
-                    if locale == Locale::Zh {
-                        "运行中"
-                    } else {
-                        "Running"
-                    },
-                );
-                let status_hx = marker_cell_x(&job_frame.cell_row(header_y), status_h);
                 assert_eq!(
-                    status_hx, status_x,
-                    "{locale:?} {width}: command status header aligns"
+                    marker_cell_end(
+                        &first,
+                        if locale == Locale::Zh {
+                            "运行中"
+                        } else {
+                            "Running"
+                        }
+                    ),
+                    marker_cell_end(&second, completed_word)
                 );
             }
         }
@@ -2238,47 +2267,37 @@ fn member_footer_spacing_and_wide_narrow_action_degradation() {
     let rows = frame.rows();
     let footer = rows
         .iter()
-        .find(|line| line.contains("Enter Details"))
+        .find(|line| line.contains("Enter View"))
         .unwrap_or_else(|| panic!("commands footer: {rows:?}"));
     assert!(
-        !footer.contains("Ctrl+…"),
-        "footer must not truncate an action: {footer:?}"
-    );
-    assert!(!footer.contains("…"), "{footer:?}");
-    assert!(footer.contains("Enter Details"), "{footer:?}");
-    assert!(
-        footer.contains("Ctrl+X Stop job"),
-        "selected stop action remains whole: {footer:?}"
+        footer.contains("Esc Back") && !footer.contains('…'),
+        "{footer:?}"
     );
     assert!(
-        footer.contains("? More"),
-        "omitted action must be discoverable: {footer:?}"
-    );
-    assert!(
-        !footer.contains("Ctrl+T Hide"),
-        "omitted action is not half-printed: {footer:?}"
+        !footer.contains("Ctrl+"),
+        "narrow footer must not clip an action: {footer:?}"
     );
     // `?` opens help containing the omitted complete action.
     press(&mut model, &mut editor, key(KeyCode::Char('?')));
     let help = copy_text(&rendered(&mut model, 44, 12).rows());
     assert!(
         help.contains("Ctrl+THide")
-            && help.contains("Ctrl+XStopjob")
+            && help.contains("Ctrl+XStopbyID")
             && help.contains("EnterDetails"),
         "help exposes all complete actions: {help}"
     );
     press(&mut model, &mut editor, key(KeyCode::Esc));
 
-    // Chinese 44x12 Commands fits all complete actions (single-space fallback).
+    // V5 narrow pages keep the primary action and a complete return hint.
     i18n::set_locale(Locale::Zh);
     let frame = rendered(&mut model, 44, 12);
     let footer = (0..frame.buf.area.height)
         .map(|y| visible_row(&frame.cell_row(y)))
-        .find(|line| line.contains("Enter 详情"))
+        .find(|line| line.contains("Enter 详"))
         .unwrap_or_else(|| panic!("zh commands footer: {:?}", frame.rows()));
     assert!(
-        footer.contains("Ctrl+X 终止作业") && footer.contains("Ctrl+T 收起"),
-        "all complete zh actions fit: {footer:?}"
+        footer.contains("Esc 返") && !footer.contains("Ctrl+"),
+        "narrow zh actions fit: {footer:?}"
     );
     assert!(!footer.contains('…'), "{footer:?}");
     i18n::set_locale(Locale::Zh);
@@ -2342,7 +2361,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
         open_tab(&mut model, &mut editor, tab);
         press(&mut model, &mut editor, key(KeyCode::Enter));
         let top = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(top.contains("Esc返回上一层"), "{top}");
+        assert!(top.contains(back_hint(is_task)), "{top}");
         assert!(
             top.contains(top_marker) || (is_task && top.contains("任务ID")),
             "{top}"
@@ -2393,16 +2412,16 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
         // and detail object stay unchanged while scrolling.
         press(&mut model, &mut editor, key(KeyCode::PageDown));
         let paged = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(paged.contains("Esc返回上一层"), "{paged}");
+        assert!(paged.contains(back_hint(is_task)), "{paged}");
         press(&mut model, &mut editor, key(KeyCode::Down));
         let down = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(down.contains("Esc返回上一层"), "{down}");
+        assert!(down.contains(back_hint(is_task)), "{down}");
         press(&mut model, &mut editor, key(KeyCode::PageUp));
         press(&mut model, &mut editor, key(KeyCode::Home));
         // Extra Up at top stays clamped and still shows detail, not list.
         press(&mut model, &mut editor, key(KeyCode::Up));
         let clamped_top = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(clamped_top.contains("Esc返回上一层"), "{clamped_top}");
+        assert!(clamped_top.contains(back_hint(is_task)), "{clamped_top}");
         assert!(
             clamped_top.contains(top_marker) || (is_task && clamped_top.contains("任务ID")),
             "{clamped_top}"
@@ -2416,7 +2435,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
             list.contains(if is_task { "task-long" } else { "sleep120" }),
             "{list}"
         );
-        assert!(!list.contains("Esc返回上一层"), "{list}");
+        assert!(!list.contains(back_hint(is_task)), "{list}");
         press(&mut model, &mut editor, key(KeyCode::PageDown)); // list page changes selection? two rows clamps
         // Reselect long row for detail reopen.
         press(&mut model, &mut editor, key(KeyCode::Home));
@@ -2453,7 +2472,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
         press(&mut model, &mut editor, key(KeyCode::End));
         press(&mut model, &mut editor, key(KeyCode::Enter));
         let list2 = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(!list2.contains("Esc返回上一层"), "{list2}");
+        assert!(!list2.contains(back_hint(is_task)), "{list2}");
         assert!(list2.contains("▎"), "{list2}");
         press(&mut model, &mut editor, key(KeyCode::Enter));
         let reopened2 = copy_text(&rendered(&mut model, 44, 7).rows());
@@ -2468,7 +2487,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
         press(&mut model, &mut editor, key(KeyCode::End));
         press(&mut model, &mut editor, key(KeyCode::Tab));
         let other_tab = copy_text(&rendered(&mut model, 44, 7).rows());
-        assert!(!other_tab.contains("Esc返回上一层"), "{other_tab}");
+        assert!(!other_tab.contains(back_hint(is_task)), "{other_tab}");
         press(&mut model, &mut editor, key(KeyCode::Tab));
         press(&mut model, &mut editor, key(KeyCode::Tab));
         press(&mut model, &mut editor, key(KeyCode::Home));
@@ -2492,7 +2511,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
             KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
         );
         let after_panel = copy_text(&rendered(&mut model, 44, 7).rows());
-        if after_panel.contains("Esc返回上一层") {
+        if after_panel.contains(back_hint(is_task)) {
             assert!(
                 !after_panel.contains(long_marker),
                 "panel reopen starts top: {after_panel}"
@@ -2519,7 +2538,7 @@ fn task_command_detail_scrolling_is_isolated_clamped_and_resets_on_reopen() {
             press(&mut short_model, &mut short_editor, key(code));
             let after = copy_text(&rendered(&mut short_model, 44, 7).rows());
             assert!(
-                after.contains("SHORT_DETAIL") && after.contains("Esc返回上一层"),
+                after.contains("SHORT_DETAIL") && after.contains(back_hint(is_task)),
                 "{code:?}: {after}"
             );
         }
@@ -2564,7 +2583,7 @@ fn empty_navigation_does_not_clear_stale_until_unique_object_is_reselected() {
             }
         };
         let detail_visible = |screen: &str, tag: &str| {
-            screen.contains(&format!("DETAIL_{tag}")) && screen.contains("Esc返回上一层")
+            screen.contains(&format!("DETAIL_{tag}")) && screen.contains(back_hint(is_task))
         };
         let b_status = if is_task { "pending" } else { "running" };
         let a_status = if is_task { "in_progress" } else { "running" };
@@ -2795,13 +2814,16 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
             control_list.contains(target_empty),
             "{target_label}: {control_list}"
         );
-        assert!(!control_list.contains("Esc返回上一层"), "{target_label}");
+        assert!(
+            !control_list.contains(back_hint(source_tab == 1)),
+            "{target_label}"
+        );
         press(&mut control, &mut control_editor, key(KeyCode::Char('?')));
         let control_help = copy_text(&rendered(&mut control, 110, 26).rows());
         assert!(
             control_help.contains("Esc关闭面板")
                 && !control_help.contains("滚动正文")
-                && !control_help.contains("Esc返回上一层"),
+                && !control_help.contains(&format!("│{}", back_hint(source_tab == 1))),
             "{target_label} list help control: {control_help}"
         );
         press(&mut control, &mut control_editor, key(KeyCode::Esc));
@@ -2826,13 +2848,13 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
         let _ = rendered(&mut model, 110, 26);
         let detail = copy_text(&rendered(&mut model, 110, 26).rows());
         assert!(
-            detail.contains("Esc返回上一层"),
+            detail.contains(back_hint(source_tab == 1)),
             "{target_label}: detail open"
         );
         press(&mut model, &mut editor, key(KeyCode::End));
         let bottom = copy_text(&rendered(&mut model, 110, 26).rows());
         assert!(
-            bottom.contains("DETAIL_TAIL") && bottom.contains("Esc返回上一层"),
+            bottom.contains("DETAIL_TAIL") && bottom.contains(back_hint(source_tab == 1)),
             "{target_label}: detail scrolled to bottom: {bottom}"
         );
         press(&mut model, &mut editor, switch_event.clone());
@@ -2842,7 +2864,7 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
             "{target_label}: {switched}"
         );
         assert!(
-            !switched.contains("Esc返回上一层") && !switched.contains("DETAIL_TAIL"),
+            !switched.contains(back_hint(source_tab == 1)) && !switched.contains("DETAIL_TAIL"),
             "{target_label}: switch must be direct list state: {switched}"
         );
         assert_eq!(
@@ -2855,7 +2877,7 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
         press(&mut model, &mut editor, key(KeyCode::Enter));
         let reopened = copy_text(&rendered(&mut model, 110, 26).rows());
         assert!(
-            reopened.contains("Esc返回上一层")
+            reopened.contains(back_hint(source_tab == 1))
                 && reopened.contains("DETAIL_LINE_00")
                 && !reopened.contains("DETAIL_TAIL"),
             "scroll reset after returning from {target_label}: {reopened}"
@@ -2878,7 +2900,7 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
         press(&mut model, &mut editor, key(KeyCode::Esc));
         let after_help = copy_text(&rendered(&mut model, 110, 26).rows());
         assert!(
-            after_help.contains(target_empty) && !after_help.contains("Esc返回上一层"),
+            after_help.contains(target_empty) && !after_help.contains(back_hint(source_tab == 1)),
             "{target_label}: help Esc returns to list: {after_help}"
         );
         press(&mut model, &mut editor, key(KeyCode::Esc));
@@ -2894,7 +2916,7 @@ fn tab_switch_from_detail_exits_even_when_target_has_no_rows_and_resets_scroll()
 }
 
 #[test]
-fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
+fn tab_switch_from_detail_to_disabled_empty_members_previews_before_enable() {
     i18n::set_locale(Locale::Zh);
     let make = |enabled: bool| {
         control(
@@ -2905,6 +2927,7 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
                 "subagents": [],
                 "team": {
                     "available": true, "enabled": enabled, "saving": false,
+                    "mode": {"revision": 1, "profile": "demo", "access": "available", "stage": "idle"},
                     "tasks": [], "capacity": {"running": 1, "limit": 8}
                 }
             }),
@@ -2921,9 +2944,10 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
         "{control_screen}"
     );
     assert!(
-        !control_screen.contains("Esc返回上一层"),
+        !control_screen.contains(back_hint(false)),
         "{control_screen}"
     );
+    assert!(press_raw(&mut control, &mut control_editor, key(KeyCode::Enter)).is_empty());
     let actions = press_raw(&mut control, &mut control_editor, key(KeyCode::Enter));
     assert_eq!(actions.len(), 1, "{actions:?}");
     assert_eq!(actions[0].r#type, "team-mode");
@@ -2936,19 +2960,24 @@ fn tab_switch_from_detail_to_disabled_empty_members_enables_in_one_enter() {
     open_tab(&mut model, &mut editor, 2);
     press(&mut model, &mut editor, key(KeyCode::Enter));
     assert!(
-        copy_text(&rendered(&mut model, 110, 26).rows()).contains("Esc返回上一层"),
+        copy_text(&rendered(&mut model, 110, 26).rows()).contains(back_hint(false)),
         "job detail open"
     );
     press(&mut model, &mut editor, key(KeyCode::Tab));
     let empty = copy_text(&rendered(&mut model, 110, 26).rows());
     assert!(
         empty.contains("Team未开启·Enter或m开启")
-            && !empty.contains("Esc返回上一层")
+            && !empty.contains(back_hint(false))
             && !empty.contains("DETAIL_A"),
         "disabled members target is a direct list state: {empty}"
     );
+    assert!(press_raw(&mut model, &mut editor, key(KeyCode::Enter)).is_empty());
     let actions = press_raw(&mut model, &mut editor, key(KeyCode::Enter));
-    assert_eq!(actions.len(), 1, "one Enter emits one enable: {actions:?}");
+    assert_eq!(
+        actions.len(),
+        1,
+        "confirmation emits one enable: {actions:?}"
+    );
     assert_eq!(actions[0].r#type, "team-mode");
     assert_eq!(actions[0].scope.as_deref(), Some("enable"));
     i18n::set_locale(Locale::Zh);
@@ -2979,13 +3008,13 @@ fn tab_switch_from_detail_to_group_only_members_exits_detail() {
     press(&mut model, &mut editor, key(KeyCode::Tab));
     press(&mut model, &mut editor, key(KeyCode::Enter));
     assert!(
-        copy_text(&rendered(&mut model, 110, 26).rows()).contains("Esc返回上一层"),
+        copy_text(&rendered(&mut model, 110, 26).rows()).contains(back_hint(false)),
         "job detail open"
     );
     press(&mut model, &mut editor, key(KeyCode::Tab));
     let group_only = copy_text(&rendered(&mut model, 110, 26).rows());
     assert!(
-        group_only.contains("已退出(1)") && !group_only.contains("Esc返回上一层"),
+        group_only.contains("已退出(1)") && !group_only.contains(back_hint(false)),
         "group-only target is a direct list state: {group_only}"
     );
     press(&mut model, &mut editor, key(KeyCode::Esc));
@@ -3158,9 +3187,11 @@ fn detail_help_describes_scrolling_and_preserves_scroll_after_help_exit() {
                 );
                 assert!(
                     copy_text(&restored_frame.rows()).contains(if zh {
-                        "Esc返回上一层"
-                    } else {
+                        back_hint(is_task)
+                    } else if is_task {
                         "EscBacktopanel"
+                    } else {
+                        "EscBack"
                     }),
                     "{locale:?}/{is_task:?}/{width}x{height}: detail stayed open"
                 );
@@ -3199,9 +3230,11 @@ fn detail_help_describes_scrolling_and_preserves_scroll_after_help_exit() {
                     list_text.contains(expected_id)
                         && list_text.contains('▎')
                         && !list_text.contains(if zh {
-                            "Esc返回上一层"
-                        } else {
+                            back_hint(is_task)
+                        } else if is_task {
                             "EscBacktopanel"
+                        } else {
+                            "EscBack"
                         }),
                     "{locale:?}/{is_task:?}/{width}x{height} Enter returns to selected ID: {list_text}"
                 );
@@ -3500,4 +3533,198 @@ fn shell_and_todo_and_copy_wording_are_consistent() {
         dsh_build_tui::permission_picker::preset_zh_label("danger-full-access", "Danger"),
         "完全访问"
     );
+}
+
+fn team_mode_snapshot(
+    revision: u32,
+    stage: &str,
+    access: &str,
+    enabled: bool,
+) -> PresentationEvent {
+    control(
+        kind::WORK_SURFACE_SNAPSHOT,
+        json!({
+            "sessionId":"parent", "generation":1, "revision":revision, "jobs":[], "subagents":[],
+            "team":{"available":true, "enabled":enabled, "saving":matches!(stage, "changing"|"saving"), "tasks":[],
+                "mode":{"revision":revision, "profile":"test-profile", "stage":stage, "access":access,
+                    "defaultEnabled":stage == "saved", "target":true,
+                    "reason":(access != "available").then_some("readonly-field")}}
+        }),
+    )
+}
+
+#[test]
+fn root_mode_preview_receipts_and_default_retry_are_separate_on_both_widths() {
+    i18n::set_locale(Locale::Zh);
+    for width in [80, 44] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        model.apply(&team_mode_snapshot(1, "idle", "available", false));
+        open_team(&mut model);
+        let m = key(KeyCode::Char('m'));
+        let r = key(KeyCode::Char('r'));
+        let enter = key(KeyCode::Enter);
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        let preview = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "test-profile",
+            "当前树关闭→开启",
+            "新根默认关闭→开启",
+            "恢复旧会话",
+            "Enter确认",
+        ] {
+            assert!(preview.contains(text), "{text} at {width}: {preview}");
+        }
+        for kind in [
+            crossterm::event::KeyEventKind::Repeat,
+            crossterm::event::KeyEventKind::Release,
+        ] {
+            assert!(press(&mut model, &mut editor, KeyEvent { kind, ..enter }).is_empty());
+        }
+        let sent = press_raw(&mut model, &mut editor, enter);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].scope.as_deref(), Some("enable"));
+        assert_eq!(sent[0].revision, Some(1));
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        assert!(press(&mut model, &mut editor, enter).is_empty());
+        model.apply(&team_mode_snapshot(2, "saving", "available", true));
+        for k in [r, m, enter] {
+            assert!(press(&mut model, &mut editor, k).is_empty());
+        }
+        model.apply(&team_mode_snapshot(3, "failed", "available", true));
+        let partial = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "当前会话已生效，新会话默认值未保存",
+            "r仅重试新根默认值",
+            "当前树保持不变",
+        ] {
+            assert!(partial.contains(text), "{text} at {width}: {partial}");
+        }
+        let retry = press_raw(&mut model, &mut editor, r);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].scope.as_deref(), Some("retry-default"));
+        assert_eq!(retry[0].revision, Some(3));
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        model.apply(&team_mode_snapshot(4, "conflict", "available", true));
+        let review = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in ["设置已变化", "已保留选择", "保持不变", "新根默认关闭→开启"]
+        {
+            assert!(review.contains(text), "{text} at {width}: {review}");
+        }
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        let confirmed = press_raw(&mut model, &mut editor, enter);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].scope.as_deref(), Some("confirm-default"));
+        assert_eq!(confirmed[0].revision, Some(4));
+        model.apply(&team_mode_snapshot(5, "saved", "available", true));
+        let done = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(done.contains("新根默认值已保存"), "{done}");
+        assert!(press(&mut model, &mut editor, r).is_empty());
+        assert!(press(&mut model, &mut editor, m).is_empty());
+        let off = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(
+            off.contains("当前树开启→关闭") && off.contains("保留已有成员和任务"),
+            "{off}"
+        );
+        assert!(press(&mut model, &mut editor, key(KeyCode::Esc)).is_empty());
+    }
+}
+
+#[test]
+fn read_only_unknown_and_unflushed_results_never_offer_retry_or_repeat_on_enter() {
+    i18n::set_locale(Locale::Zh);
+    for (stage, access, enabled, notice) in [
+        ("current-only", "denied", true, "readonly-field"),
+        ("current-only", "missing", true, "readonly-field"),
+        ("unconfirmed", "available", true, "持久化未确认"),
+        ("root-failed", "available", false, "当前树修改失败"),
+        ("unknown", "available", true, "写入未确认"),
+        ("overridden", "available", true, "其他设置覆盖"),
+        ("stale", "available", false, "无法核实当前树"),
+    ] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        model.apply(&team_mode_snapshot(1, "idle", access, false));
+        open_team(&mut model);
+        assert!(press(&mut model, &mut editor, key(KeyCode::Char('m'))).is_empty());
+        let preview = plain_screen(&rendered(&mut model, 44, 24).rows());
+        assert_eq!(
+            preview.contains("仅修改当前树"),
+            access != "available",
+            "{preview}"
+        );
+        assert_eq!(
+            press(&mut model, &mut editor, key(KeyCode::Enter)),
+            ["team-mode"]
+        );
+        model.apply(&team_mode_snapshot(2, stage, access, enabled));
+        let receipt = plain_screen(&rendered(&mut model, 44, 24).rows());
+        assert!(
+            receipt.contains(notice) && !receipt.contains("重试默认"),
+            "{stage}: {receipt}"
+        );
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('r'),
+            KeyCode::Esc,
+            KeyCode::Char('r'),
+        ] {
+            assert!(press(&mut model, &mut editor, key(code)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn member_rows_separate_source_outcome_and_authority_from_residency() {
+    i18n::set_locale(Locale::Zh);
+    for width in [44, 80] {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let mut board = snapshot(
+            1,
+            json!([
+                {"id":"a","kind":"child","label":"Alpha","mode":"continuable","provider":"fork","canSend":true,
+                    "residency":"resident","turn":"idle","activity":"running"},
+                {"id":"b","kind":"child","label":"Beta","mode":"continuable","provider":"spawn","canSend":true,
+                    "residency":"exited","result":{"stopReason":"completed","hasOutput":true,"text":"实际输出"}},
+                {"id":"c","kind":"child","label":"Log","mode":"one-shot","residency":"exited",
+                    "result":{"stopReason":"aborted","hasOutput":false}}
+            ]),
+            json!([]),
+            json!([]),
+            json!({"running":0, "limit":4}),
+        );
+        board.payload["counts"] = json!({"members":3,"oneShot":1,"external":0});
+        model.apply(&board);
+        open_team(&mut model);
+        let list = plain_screen(&rendered(&mut model, width, 24).rows());
+        for text in [
+            "根1·成员3·任务0·含一次性1",
+            "Alpha",
+            "fork·可续聊",
+            "spawn·可续聊",
+            "一次性·只读",
+            "父待发",
+        ] {
+            assert!(list.contains(text), "{text} at {width}: {list}");
+        }
+        assert!(
+            press(
+                &mut model,
+                &mut editor,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            )
+            .is_empty()
+        );
+        for text in ["结果·completed·实际输出", "结果·aborted·无输出"] {
+            press(&mut model, &mut editor, key(KeyCode::Down));
+            let row = plain_screen(&rendered(&mut model, width, 24).rows());
+            assert!(row.contains(text), "{text} at {width}: {row}");
+        }
+        i18n::set_locale(Locale::En);
+        let counts = plain_screen(&rendered(&mut model, width, 24).rows());
+        assert!(counts.contains("Members3·Tasks0·One-shot1"), "{counts}");
+        i18n::set_locale(Locale::Zh);
+    }
 }

@@ -113,7 +113,7 @@ fn push_labeled(rows: &mut Vec<ToolDetailRow>, label: &str, value: String, tone:
     }
     rows.push(ToolDetailRow {
         label: Some(label.to_string()),
-        value,
+        value: crate::work_surfaces::output::plain(&value),
         delimiter: None,
         tone,
     });
@@ -132,7 +132,7 @@ fn push_notice(rows: &mut Vec<ToolDetailRow>, value: String, tone: ToolDetailTon
 }
 
 fn push_raw(rows: &mut Vec<ToolDetailRow>, text: &str) {
-    for (line, delimiter) in split_source_lines(text) {
+    for (line, delimiter) in split_source_lines(&crate::work_surfaces::output::plain(text)) {
         rows.push(ToolDetailRow {
             label: None,
             value: line,
@@ -337,7 +337,12 @@ pub(crate) fn detail_sections(
             });
         }
     }
-    if let Some(raw) = facts.raw_result {
+    // A history tool's single text block is already the exact primary
+    // document. Do not append the same event as escaped JSON a second time.
+    if let Some(raw) = facts.raw_result
+        && !(super::session_history(view).is_some()
+            && view.and_then(|v| v.get("content")) == Some(raw))
+    {
         let mut rows = Vec::new();
         push_raw(&mut rows, &pretty(raw));
         if !rows.is_empty() {

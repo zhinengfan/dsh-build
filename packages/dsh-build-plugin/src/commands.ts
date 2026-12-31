@@ -514,13 +514,14 @@ export class CommandBridge {
    *   (submit it as an ordinary user message).
    */
   async execute(
-    ctx: { commands: Pick<CommandRuntimeLike, 'list' | 'execute'> },
+    ctx: { commands: Pick<CommandRuntimeLike, 'list' | 'execute'>; submitSteer?: (text: string) => void },
     agent: Agent,
     line: string,
     prepareAttachments?: (signal: AbortSignal) => Promise<readonly CommandSubmitAttachment[]>,
     signal: AbortSignal = new AbortController().signal,
   ): Promise<
     | { kind: 'executed'; text?: string; outcome?: CommandOutcome }
+    | { kind: 'submitted' }
     | { kind: 'skill'; name: string }
     | { kind: 'skill-unavailable'; reason: string }
     | { kind: 'unknown' }
@@ -750,13 +751,13 @@ export class CommandBridge {
       }
       return { kind: 'executed', text: t('login.unsupported') };
     }
-    if (parsed.name === 'steer' && this.options?.steerText !== undefined) {
+    if (parsed.name === 'steer' && this.options?.canSteer && ctx.submitSteer) {
       const text = parsed.rawInput.trim();
       if (text.length === 0) {
         return { kind: 'executed', text: t('cmd.steer.usage'), outcome: 'error' };
       }
-      this.options.steerText(text);
-      return { kind: 'executed', text: t('cmd.steer.done'), outcome: 'success' };
+      ctx.submitSteer(text);
+      return { kind: 'submitted' };
     }
     // rework: `/timeline` forwards one mode-guarded control request. The
     // Rust model checks the ACTUAL current screen mode (Minimal: hint, zero

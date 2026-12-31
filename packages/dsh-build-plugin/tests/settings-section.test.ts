@@ -1,12 +1,12 @@
 /**
  * Host 设置缝契约钉子（`dsh-build` namespace 的注册面与 分层载体；
- * 判据按当前宿主 pin（`0.3.0-rc.5`，唯一权威见 docs/Reference/01-source-ledger.md）
+ * 判据按当前宿主 pin（`0.4.0-rc.2`，唯一权威见 docs/Reference/01-source-ledger.md）
  * 的 `SettingsForms` 缝；契约 owner 见
  * `docs/Reference/settings.md`）。
  *
  * 纯测试切片：零产品代码改动。本套件把「Host 半侧既有契约」钉成回归防线——
  * 两侧都是真实实现，只有装配胶水是假体：
- * - 宿主侧：真实装机 `@deepseek-ai/dsh-settings`（`0.3.0-rc.5`）的
+ * - 宿主侧：真实装机 `@deepseek-ai/dsh-settings`（`0.4.0-rc.2`）的
  *   `SettingsForms`（volatile 投影 volatileForm、value/base/user 三层、
  *   revision 台账、SETTINGS_CONFLICT 守卫、settings/document-updated 事件
  *   全部是真代码）；
@@ -42,6 +42,8 @@ import type { SettingsDescriptor, SettingsPathOp } from '@deepseek-ai/dsh-settin
 import z from '@deepseek-ai/schemastery';
 
 import { Config } from '../src/index.js';
+import { describeProfile, type ProfileForm } from '../src/config/profile-settings.js';
+import { saveProfileSettings } from '../src/actions/config.js';
 import { ThinkingSetting } from '../src/config/thinking-setting.js';
 import {
   SETTINGS_NS,
@@ -275,6 +277,25 @@ function dshDescriptor(harness: Harness): SettingsDescriptor {
   assert.equal(own.length, 1, 'exactly one dsh-build settings descriptor');
   return own[0]!;
 }
+
+test('public profile fields use the host form revision, reject stale edits and unset just the named field', async () => {
+  const { forms, patch } = makeHarness({ withForeignEntry: true });
+  const ctx = { get: (name: string) => name === 'settings' ? forms : { name: 'other-test' } } as unknown as Context;
+  const form: ProfileForm<{ flag: boolean }> = { ns: 'other-plugin', fields: { flag: v => typeof v === 'boolean' } };
+  const initial = describeProfile(ctx).entry(form);
+  assert.equal(initial.revision, 0);
+  const saved = await saveProfileSettings(ctx, form, initial, { flag: true });
+  assert.equal(saved.status, 'saved');
+  assert.equal(saved.effective, true);
+  assert.deepEqual(patch(form.ns), { flag: true });
+  const stale = await saveProfileSettings(ctx, form, initial, { flag: false });
+  assert.equal(stale.status, 'conflict');
+  assert.deepEqual(stale.current.user, { flag: true });
+  const reset = await saveProfileSettings(ctx, form, saved.current, { flag: null });
+  assert.equal(reset.status, 'saved');
+  assert.deepEqual(patch(form.ns), {});
+  assert.deepEqual(patch(), {});
+});
 
 function formKeys(descriptor: SettingsDescriptor): string[] {
   // 描述符 schema 是 schemastery 的 interred-refs JSON（{uid, refs}）：

@@ -144,11 +144,14 @@ fn shift_tab_without_ring_data_is_inert_and_park_keeps_backtab() {
     // parked 阻塞卡：BackTab 的既有语义（返回卡片）优先于循环。
     // approval_request 是 durable 事件（fold 产出卡片 mutation）——不能按
     // 控制事件注入（control 事件绕过 fold），与 ux_a2_keys 同款用普通 ev。
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-9" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-9" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked(), "Esc park 阻塞卡");
     model.apply(&control("permission_presets", ring_payload()));

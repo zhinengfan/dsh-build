@@ -2,19 +2,18 @@
 //!
 //! The rows come from the host's merge of the official DSH Inbox and the
 //! process-local admission lane. This module owns presentation/navigation
-//! only; it never persists or executes queue work. Full text and capability
-//! bits arrive in the same snapshot, so the pane never becomes a second
-//! message authority.
+//! only. The host owns the originals, their revisions and the capabilities
+//! for each row. Long messages are fetched only when opened.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use serde_json::Value;
+use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::dto::TuiAction;
-use crate::i18n::{k, tr, tr_count, tw};
+use crate::i18n::{k, tr, tw};
 use crate::list_input::step_selection;
 use crate::tui::ui_runtime::{UiDeclaration, UiIntent, UiLeaf};
 
@@ -40,7 +39,7 @@ struct QueueActionMenu {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QueueHover {
     Row(String),
-    Action(String, QueueAction),
+    Action(String, Option<u32>, QueueAction),
     Menu(usize),
 }
 
@@ -58,13 +57,10 @@ pub struct PaintedRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubmissionQueueItem {
     pub id: String,
+    pub revision: Option<u32>,
     pub kind: String,
     pub state: String,
-    /// Authority phase from the snapshot (stage 4 ): `staged`,
-    /// `host-queued`, `host-stepped` (Inbox `next-step`: attached to the
-    /// current step) or `host-claimed` (a real `agent/inbox/claimed` receipt
-    /// for an identity the host already took out of the Inbox). Absent on older
-    /// snapshots (derived from the row shape instead).
+    /// Local admission, one of the two Inbox targets, a claim, or an uncertain promotion.
     pub phase: String,
     pub summary: String,
     pub cancellable: bool,
@@ -75,48 +71,89 @@ pub struct SubmissionQueueItem {
 }
 
 impl SubmissionQueueItem {
-    /// Already attached to the current step (`next-step`): a bulk resume/clear
-    /// must never touch it, and the row says so.
+    /// Pending for the next step. A wake may consume it, but bulk clear must preserve it.
     pub fn host_stepped(&self) -> bool {
         self.phase == "host-stepped"
     }
 
-    /// The host's public claim notification just arrived for this identity: a
-    /// short, non-actionable receipt of a real delivery.
+    /// A claim can return before the host opens the step.
     pub fn host_claimed(&self) -> bool {
         self.phase == "host-claimed"
     }
 
-    /// A durable Inbox `next-turn` row the host has not claimed yet: the only
-    /// host-side rows a paused-queue resume may re-dispatch.
+    /// A durable Inbox `next-turn` row eligible for bulk clear.
     pub fn host_unclaimed(&self) -> bool {
-        self.phase == "host-queued"
+        self.phase == "host-queued" && !self.producer()
     }
+
+    fn producer(&self) -> bool {
+        matches!(self.kind.as_str(), "context" | "reply")
+    }
+
+    fn pending(&self) -> bool {
+        !self.producer() && !self.host_claimed() && self.phase != "dispatch-unknown"
+    }
+
+    fn clearable(&self) -> bool {
+        self.pending()
+            && self.cancellable
+            && matches!(self.phase.as_str(), "staged" | "host-queued")
+    }
+
+    fn stamp(&self, mut action: TuiAction) -> TuiAction {
+        action.snapshot_id = self.revision;
+        action
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Activity {
+    #[default]
+    Unspecified,
+    Idle,
+    Running,
+    Stopping,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Wake {
+    #[default]
+    None,
+    Pending,
+    Requested,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum QueuePanel {
+    #[default]
+    Closed,
+    /// Auto-opened or blurred. Close when the last active row leaves.
+    Auto,
+    /// An explicitly opened panel can keep receipts without keeping focus.
+    Visible,
+    Focused,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubmissionQueue {
     items: Vec<SubmissionQueueItem>,
-    open: bool,
+    panel: QueuePanel,
     selected: usize,
-    /// the pane was auto-opened by the 0→N edge and never touched
-    /// by the user — the auto-close rule may reclaim it. Any key routed to the
-    /// pane clears the flag (Tasks auto-open pattern, work_surfaces).
-    auto_opened: bool,
     hover: Option<QueueHover>,
     menu: Option<QueueActionMenu>,
-    /// the queue stopped because the turn ended with a model/network
-    /// failure and unclaimed rows remain. The host does not wake an idle Inbox
-    /// by itself, so the panel names the pause and offers the two safe actions.
-    /// Cleared by a new turn, an empty queue, the resume/clear actions, or a
-    /// session reset — never by presentation alone.
+    /// A slow submission can reach the Inbox after turn/end. Keep this reason
+    /// until the next turn, even when there is nothing to show yet.
     pause: Option<QueuePause>,
+    activity: Activity,
+    wake: Wake,
+    clear_scope: Option<Vec<(String, Option<u32>)>>,
     painted: Vec<PaintedRow>,
     view_request: Option<(String, String)>,
 }
 
-/// Why the queue is paused after a failed turn. Presentation only: the
-/// action containers read the same reason the row strip shows.
+/// Localized stop or failure reason, without provider diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuePause {
     pub reason: String,
@@ -137,6 +174,35 @@ pub struct QueueMouse {
 
 impl SubmissionQueue {
     pub fn apply_payload(&mut self, payload: &Value, open: bool) {
+        let selected_id = self
+            .items
+            .get(self.selected)
+            .filter(|item| !item.host_claimed())
+            .map(|item| item.id.clone());
+        let old_menu = self.menu.as_ref().and_then(|menu| {
+            self.items
+                .iter()
+                .find(|row| row.id == menu.id)
+                .map(|row| (row.revision, Self::action_in_order(row)))
+        });
+        if let Some(activity) = payload.get("activity").and_then(Value::as_str) {
+            self.activity = match activity {
+                "idle" => Activity::Idle,
+                "running" => Activity::Running,
+                "stopping" => Activity::Stopping,
+                "stopped" => Activity::Stopped,
+                _ => Activity::Unspecified,
+            };
+            if self.activity == Activity::Running {
+                self.pause = None;
+            }
+            self.wake = match payload.get("wake").and_then(Value::as_str) {
+                Some("pending") => Wake::Pending,
+                Some("requested") => Wake::Requested,
+                Some("unknown") => Wake::Unknown,
+                _ => Wake::None,
+            };
+        }
         self.items = payload
             .get("items")
             .and_then(Value::as_array)
@@ -144,13 +210,32 @@ impl SubmissionQueue {
             .flatten()
             .filter_map(parse_item)
             .collect();
-        self.selected = self.selected.min(self.items.len().saturating_sub(1));
-        self.open |= open;
-        // 显式打开（`/queue`）是用户动作：清掉 0→N 自动弹出留下的 visible-only
-        // 标记，让 `has_keyboard` 成立（修复：自动弹出后 `/queue`
-        // 曾只打印「已打开」而无键盘所有权）。普通快照（open=false）不清。
-        if open && !self.items.is_empty() {
-            self.auto_opened = false;
+        self.selected = selected_id
+            .and_then(|id| self.items.iter().position(|item| item.id == id))
+            .unwrap_or_else(|| self.selected.min(self.items.len().saturating_sub(1)));
+        if self
+            .clear_scope
+            .as_ref()
+            .is_some_and(|old| *old != self.withdrawals())
+        {
+            self.clear_scope = None;
+        }
+        if self.items.is_empty() {
+            self.wake = Wake::None;
+            self.close();
+            return;
+        }
+        if open {
+            self.open();
+        } else if self.active_len() == 0 {
+            match self.panel {
+                QueuePanel::Auto => self.close(),
+                QueuePanel::Focused => {
+                    self.panel = QueuePanel::Visible;
+                    self.menu = None;
+                }
+                QueuePanel::Closed | QueuePanel::Visible => {}
+            }
         }
         // A vanished row invalidates its hover/menu target immediately; acting
         // on the painted rect afterwards must not fall through to another row.
@@ -159,29 +244,15 @@ impl SubmissionQueue {
         {
             self.hover = None;
         }
-        if let Some(menu) = &self.menu
-            && !self.items.iter().any(|item| item.id == menu.id)
-        {
-            self.menu = None;
-        }
-        // An empty queue cannot be paused: the pause strip has no
-        // subject and the two actions have no rows to act on.
-        if self.items.is_empty() {
-            self.pause = None;
-        }
-        // A pane the 0→N edge opened only ever accompanied real work. Once the
-        // last real row is gone (delivered/handed off) it closes again, so a
-        // claim receipt never leaves an auto-opened overlay on screen. A pane
-        // the user opened explicitly keeps showing the receipt.
-        if self.auto_opened && self.active_len() == 0 {
-            self.close();
-        }
-        // 队列清空 → 面板一律收起（R-fix， #4a-4：排空后
-        // 空壳面板与「↑↓ 选择 · e 编辑」提示条残留——面板的选中/编辑/直发
-        // 键位全部失去作用对象，空队列即无键盘可言；旧逻辑只收 auto-opened
-        // 面板，用户开过/触碰过的面板排空后留下死壳 + 过期提示）。
-        if self.items.is_empty() && self.open {
-            self.close();
+        if let Some(menu) = &self.menu {
+            let current = self
+                .items
+                .iter()
+                .find(|row| row.id == menu.id)
+                .map(|row| (row.revision, Self::action_in_order(row)));
+            if current != old_menu {
+                self.close_menu();
+            }
         }
     }
 
@@ -196,54 +267,47 @@ impl SubmissionQueue {
     pub fn active_len(&self) -> usize {
         self.items
             .iter()
-            .filter(|item| !item.host_claimed())
+            .filter(|item| !item.host_claimed() && !item.producer())
             .count()
     }
 
     pub fn auto_open_edge(&mut self, before_active: usize) {
-        if before_active == 0 && self.active_len() > 0 && !self.open {
-            self.open = true;
-            self.auto_opened = true;
+        if before_active == 0 && !self.is_open() && self.active_len() > 0 {
+            self.panel = QueuePanel::Auto;
         }
     }
 
     pub fn is_open(&self) -> bool {
-        self.open
+        self.panel != QueuePanel::Closed
     }
 
-    /// 纠偏①（golden 发现①）: keyboard ship follows the
-    /// Tasks auto-open pattern (work_surfaces) — a pane that was opened
-    /// by the 0→N edge and never touched by the user is VISIBLE-ONLY: it must
-    /// not route keys away from the composer (`queue_has_keyboard` dispatch
-    /// arm reads this). Ownership arrives via an explicit user open (`/queue`,
-    /// which clears `auto_opened`) or any key already routed here. Stage 4
-    /// retired the Ctrl+; / Ctrl+4 / Ctrl+' entry chords.
-    /// R-fix (#4a-4)：空队列永不持有键盘 —— 选中/编辑/
-    /// 直发键位失去作用对象，提示条不得再广告（排空残留的另一道保险）。
     pub fn has_keyboard(&self) -> bool {
-        self.open && !self.auto_opened && !self.items.is_empty()
+        self.panel == QueuePanel::Focused
     }
 
     pub fn open(&mut self) {
-        self.open = true;
-        self.auto_opened = false;
+        self.clear_scope = None;
+        self.panel = if self.active_len() > 0 {
+            QueuePanel::Focused
+        } else {
+            QueuePanel::Visible
+        };
         self.menu = None;
         self.selected = self.selected.min(self.items.len().saturating_sub(1));
     }
 
-    /// 队列编辑回装期间把已开面板降为 visible-only
-    /// （键盘归还 composer；Grok enter_queue_edit 的 set_active_pane(Prompt)
-    /// 同义）。auto_opened=true 同时恢复「未触碰即可自动收起」资格。
+    /// Return the keyboard to the composer and restore auto-close on drain.
     pub fn make_visible_only(&mut self) {
-        if self.open {
-            self.auto_opened = true;
+        self.clear_scope = None;
+        if self.is_open() {
+            self.panel = QueuePanel::Auto;
         }
         self.menu = None;
     }
 
     pub fn close(&mut self) {
-        self.open = false;
-        self.auto_opened = false;
+        self.clear_scope = None;
+        self.panel = QueuePanel::Closed;
         self.menu = None;
         self.hover = None;
     }
@@ -261,26 +325,70 @@ impl SubmissionQueue {
         &self.items
     }
 
-    /// mark the queue as paused after a failed turn. The reason is a short
-    /// localized status, never a raw provider string.
     pub fn set_pause(&mut self, reason: String) {
-        if self.items.is_empty() {
-            self.pause = None;
-            return;
-        }
         self.pause = Some(QueuePause { reason });
     }
 
     pub fn clear_pause(&mut self) {
         self.pause = None;
+        // Durable turn/start may arrive after the driver has already
+        // published the current running projection and its wake receipt.
+        if self.activity != Activity::Running {
+            self.wake = Wake::None;
+        }
+        self.activity = Activity::Running;
     }
 
     pub fn pause(&self) -> Option<&QueuePause> {
-        self.pause.as_ref()
+        self.pause
+            .as_ref()
+            .filter(|_| self.items.iter().any(SubmissionQueueItem::pending))
     }
 
-    /// Rows still unclaimed on the host: the only rows a paused-queue resume
-    /// may re-dispatch (the notice counts exactly these).
+    pub fn can_clear(&self) -> bool {
+        self.items.iter().any(SubmissionQueueItem::clearable)
+    }
+
+    fn withdrawals(&self) -> Vec<(String, Option<u32>)> {
+        self.items
+            .iter()
+            .filter(|row| row.clearable())
+            .map(|row| (row.id.clone(), row.revision))
+            .collect()
+    }
+
+    pub fn can_resume(&self) -> bool {
+        // An ordinary first attachment is still preparing its own followup.
+        // Before it reaches the Inbox, only a stop or failure needs a wake.
+        self.wake == Wake::None
+            && self.items.iter().any(|item| {
+                item.pending()
+                    && (self.pause.is_some()
+                        || matches!(self.activity, Activity::Stopping | Activity::Stopped)
+                        || (self.activity == Activity::Idle && item.phase != "staged"))
+            })
+    }
+
+    fn confirm_clear(&mut self) -> Option<TuiAction> {
+        let rows = self.withdrawals();
+        if rows.is_empty() {
+            self.clear_scope = None;
+            return None;
+        }
+        if self.clear_scope.as_ref() != Some(&rows) {
+            self.clear_scope = Some(rows);
+            return None;
+        }
+        self.clear_scope = None;
+        let mut action = TuiAction::queue_clear_unclaimed();
+        let values: Vec<_> = rows
+            .into_iter()
+            .map(|(id, revision)| json!({"id": id, "revision": revision}))
+            .collect();
+        action.values = Some([("rows".to_string(), json!(values))].into());
+        Some(action)
+    }
+
     pub fn unclaimed_host_count(&self) -> usize {
         self.items
             .iter()
@@ -296,32 +404,128 @@ impl SubmissionQueue {
             .count()
     }
 
-    /// pause strip: reason + the two keyboard-reachable actions. Rendered
-    /// above the rows in dock/overlay/render_lines so both screen modes show
-    /// the same honest state.
-    fn pause_line(&self, width: usize) -> Line<'static> {
-        let Some(pause) = self.pause.as_ref() else {
-            return Line::default();
-        };
-        let unclaimed = self.unclaimed_host_count();
-        let keys = if self.has_keyboard() {
-            tr(k::QUEUE_PAUSE_KEYS).to_string()
+    /// Show one current headline. A claim describes only that message. New
+    /// user input, the draft and the remaining queue never inherit its fate.
+    fn headline(&self) -> Option<&'static str> {
+        match self.wake {
+            Wake::Requested => return Some(tr(k::QUEUE_REQUESTED)),
+            Wake::Pending => return Some(tr(k::QUEUE_WAITING_TO_WAKE)),
+            Wake::Unknown => return Some(tr(k::QUEUE_WAKE_UNKNOWN)),
+            Wake::None => {}
+        }
+        if self.activity == Activity::Stopping {
+            return Some(tr(k::QUEUE_STOPPING));
+        }
+        if self.can_resume() {
+            if self.items.iter().any(|item| item.kind == "context") {
+                return Some(tr(k::QUEUE_CONTEXT_ORDER));
+            }
+            return Some(tr(k::QUEUE_WAITING));
+        }
+        if self
+            .items
+            .iter()
+            .any(|item| item.phase == "dispatch-unknown")
+        {
+            return Some(tr(k::QUEUE_UNKNOWN));
+        }
+        if self.active_len() == 0 && self.items.iter().any(|item| item.host_claimed()) {
+            return Some(tr(k::QUEUE_STATE_CLAIMED));
+        }
+        None
+    }
+
+    fn title_line(&self, width: usize) -> Line<'static> {
+        let mut labels = Vec::new();
+        if let Some(scope) = &self.clear_scope {
+            labels.push(tw!(k::QUEUE_CLEAR_CONFIRM, "n" => scope.len()));
         } else {
-            tr(k::QUEUE_PAUSE_KEYS_PASSIVE).to_string()
+            let headline = self.headline();
+            let context = self.items.iter().any(|item| item.kind == "context");
+            if self.activity == Activity::Stopped && self.wake == Wake::None {
+                labels.push(tr(k::TOOL_STATUS_STOPPED).to_owned());
+            }
+            if let Some(label) = headline {
+                // Keep both keyboard actions on a narrow, stopped queue. The row
+                // itself still identifies the host context.
+                let compact = label == tr(k::QUEUE_CONTEXT_ORDER)
+                    && self.activity == Activity::Stopped
+                    && self.has_keyboard()
+                    && Self::compact_at(width);
+                labels.push(
+                    if compact {
+                        tr(k::QUEUE_IN_ORDER)
+                    } else {
+                        label
+                    }
+                    .to_owned(),
+                );
+            }
+            if context && headline != Some(tr(k::QUEUE_CONTEXT_ORDER)) {
+                labels.push(tr(k::QUEUE_IN_ORDER).to_owned());
+            }
+            if self.can_resume() {
+                labels.push(
+                    tr(if self.has_keyboard() {
+                        k::QUEUE_RESUME
+                    } else {
+                        k::QUEUE_FOCUS
+                    })
+                    .to_owned(),
+                );
+            }
+            if self.has_keyboard() && self.can_clear() && !self.menu_open() {
+                let clear = tr(k::QUEUE_CLEAR);
+                if labels.join(" ").width() + clear.width() + 1 <= width || labels.is_empty() {
+                    labels.push(clear.to_owned());
+                }
+            }
+        }
+
+        // Narrow panels keep complete actions and the delivery state before
+        // spending space on the redundant heading, reason and count.
+        let mut text = tr(k::QUEUE_TITLE).to_owned();
+        if !labels.is_empty() {
+            let actions = labels.join(" · ");
+            let long = format!("{text} · {actions}");
+            let compact = labels.join(" ");
+            text = if long.width() <= width || width < 24 {
+                long
+            } else if text.width() + 1 + compact.width() <= width {
+                format!("{text} {compact}")
+            } else if actions.width() <= width {
+                actions
+            } else {
+                compact
+            };
+        }
+        let mut extra = |label: &str| {
+            if text.width() + 3 + label.width() <= width {
+                text.push_str(" · ");
+                text.push_str(label);
+            }
         };
-        let text = format!(
-            "{} {}",
-            crate::status_symbols::glyph(crate::status_symbols::WARNING),
-            tw!(k::QUEUE_PAUSED, "reason" => pause.reason.clone(), "n" => unclaimed, "keys" => keys)
-        );
-        let text = if width == usize::MAX {
-            text
+        if self.clear_scope.is_none() {
+            if let Some(pause) = self.pause()
+                && !matches!(self.activity, Activity::Stopping | Activity::Stopped)
+                && self.wake == Wake::None
+            {
+                extra(&pause.reason);
+            }
+            let count = self.held_count();
+            if count > 0 {
+                extra(&tw!(k::QUEUE_UNSENT, "n" => count));
+            }
+        }
+        let color = if self.clear_scope.is_some() || self.can_resume() || self.wake == Wake::Unknown
+        {
+            crate::theme::palette().warning
         } else {
-            truncate_by_width(&text, width)
+            crate::theme::palette().accent_info
         };
         Line::from(Span::styled(
-            text,
-            Style::default().fg(crate::theme::palette().warning),
+            truncate_by_width(&text, width),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))
     }
 
@@ -344,20 +548,6 @@ impl SubmissionQueue {
 
     fn selected_viewable(&self) -> Option<&SubmissionQueueItem> {
         self.items.get(self.selected).filter(|item| item.viewable)
-    }
-
-    /// Capability bits for the focused hint bar: only keys that really work
-    /// for the selected row are advertised.
-    pub fn selected_capabilities(&self) -> (bool, bool, bool, bool) {
-        let Some(item) = self.items.get(self.selected) else {
-            return (false, false, false, false);
-        };
-        (
-            item.editable,
-            item.steerable,
-            item.cancellable,
-            item.viewable,
-        )
     }
 
     /// Selected row id (tests and mouse revalidation).
@@ -407,38 +597,25 @@ impl SubmissionQueue {
     /// send-now 回显后计数）。`preparing`（已交付非 shell 消息）仍是用户
     /// 视角的在途提交，计入。
     pub fn held_count(&self) -> usize {
-        self.items.iter().filter(|i| i.state != "running").count()
+        self.items
+            .iter()
+            .filter(|i| i.pending() && i.state != "running")
+            .count()
     }
 
     pub fn summary(&self) -> Option<String> {
-        (self.active_len() > 0).then(|| {
-            let preparing = self
-                .items
-                .iter()
-                .filter(|item| item.state == "preparing")
-                .count();
-            let queued = self
-                .items
-                .iter()
-                .filter(|item| item.state == "queued")
-                .count();
-            let running = self
-                .items
-                .iter()
-                .filter(|item| item.state == "running")
-                .count();
-            let mut parts = Vec::new();
-            if preparing > 0 {
-                parts.push(tw!(k::QUEUE_PREPARING, "n" => preparing));
-            }
-            if queued > 0 {
-                parts.push(tw!(k::QUEUE_QUEUED, "n" => queued));
-            }
-            if running > 0 {
-                parts.push(tw!(k::QUEUE_RUNNING, "n" => running));
-            }
-            tw!(k::QUEUE_SUMMARY, "parts" => parts.join(" / "))
-        })
+        let parts: Vec<_> = ["staged", "host-stepped", "host-queued", "dispatch-unknown"]
+            .into_iter()
+            .filter_map(|phase| {
+                let count = self
+                    .items
+                    .iter()
+                    .filter(|item| !item.producer() && item.phase == phase)
+                    .count();
+                (count > 0).then(|| format!("{} {count}", Self::row_state_label(phase)))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| tw!(k::QUEUE_SUMMARY, "parts" => parts.join(" / ")))
     }
 
     /// Consume a pending full-text view request. The TimelineModel opens the
@@ -462,20 +639,32 @@ impl SubmissionQueue {
                 self.request_view(text);
                 None
             }
-            None => Some(TuiAction::queue_view(item.id.clone())),
+            None => Some(item.stamp(TuiAction::queue_view(item.id.clone()))),
         }
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> Option<TuiAction> {
-        // Any key reaching the pane is a user action: it is no longer a
-        // system-opened-and-never-touched pane (auto-close no longer applies).
-        self.auto_opened = false;
+        if self.items.is_empty() {
+            self.close();
+            return None;
+        }
+        if !self.has_keyboard() {
+            return None;
+        }
+        if key.kind != crossterm::event::KeyEventKind::Press
+            && !matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            return None;
+        }
+        if key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL {
+            self.close_menu();
+            return self.confirm_clear();
+        }
+        if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            self.clear_scope = None;
+        }
         if self.menu.is_some() {
             match (key.code, key.modifiers) {
-                // Esc/Tab both return the keyboard in one press; the queue
-                // stays visible as a visible-only dock/overlay. This matches
-                // the approved "Esc/Tab 返回输入框" contract instead of the
-                // old menu-only close that needed a second Esc.
                 (KeyCode::Esc | KeyCode::Tab, KeyModifiers::NONE) => {
                     self.close_menu();
                     self.make_visible_only();
@@ -502,24 +691,10 @@ impl SubmissionQueue {
             }
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE) => {
-                if self.items.is_empty() {
-                    self.close();
-                } else {
-                    self.make_visible_only();
-                }
-            }
-            // Esc/Tab both hand the keyboard back to the composer. Tab keeps
-            // the pane visible (Grok dock affordance); Esc hides it.
-            (KeyCode::Tab, KeyModifiers::NONE) => self.make_visible_only(),
-            // the two paused-queue actions. `r` re-dispatches only rows the
-            // host has not claimed; Ctrl+X clears only unclaimed rows. Both are
-            // advertised on the pause strip above the rows.
-            (KeyCode::Char('r'), KeyModifiers::NONE) if self.pause.is_some() => {
+            (KeyCode::Esc | KeyCode::Tab, KeyModifiers::NONE) => self.make_visible_only(),
+            (KeyCode::Char('r'), KeyModifiers::NONE) if self.can_resume() => {
+                self.wake = Wake::Pending;
                 return Some(TuiAction::queue_resume_unclaimed());
-            }
-            (KeyCode::Char('x'), KeyModifiers::CONTROL) if self.pause.is_some() => {
-                return Some(TuiAction::queue_clear_unclaimed());
             }
             (KeyCode::Up, KeyModifiers::NONE) => {
                 self.selected = step_selection(self.selected, -1, self.items.len(), |_| true);
@@ -533,13 +708,13 @@ impl SubmissionQueue {
             ) => {
                 let item = self.items.get(self.selected)?;
                 if item.cancellable {
-                    return Some(TuiAction::queue_cancel(item.id.clone()));
+                    return Some(item.stamp(TuiAction::queue_cancel(item.id.clone())));
                 }
             }
             (KeyCode::Char('s'), KeyModifiers::NONE) => {
                 let item = self.items.get(self.selected)?;
                 if item.steerable {
-                    return Some(TuiAction::queue_steer(item.id.clone()));
+                    return Some(item.stamp(TuiAction::queue_steer(item.id.clone())));
                 }
             }
             // 队列焦点普通 Enter = `[Send now]`（仅对
@@ -547,11 +722,11 @@ impl SubmissionQueue {
             // Send now 的显式 chord；不可 steer 的行普通 Enter 是 no-op。
             (KeyCode::Char('e'), KeyModifiers::NONE) => {
                 let item = self.selected_editable()?;
-                return Some(TuiAction::queue_edit(item.id.clone()));
+                return Some(item.stamp(TuiAction::queue_edit(item.id.clone())));
             }
             (KeyCode::Enter, KeyModifiers::NONE | KeyModifiers::CONTROL) => {
                 let item = self.selected_steerable()?;
-                return Some(TuiAction::queue_send_now(item.id.clone()));
+                return Some(item.stamp(TuiAction::queue_send_now(item.id.clone())));
             }
             // `v` opens the read-only full text. It does not enter edit and is
             // advertised only when the selected row really has a full text.
@@ -595,21 +770,21 @@ impl SubmissionQueue {
         }
         match action {
             QueueAction::View => self.view_action(item),
-            QueueAction::Edit => Some(TuiAction::queue_edit(item.id.clone())),
-            QueueAction::SendNow => Some(TuiAction::queue_send_now(item.id.clone())),
-            QueueAction::Cancel => Some(TuiAction::queue_cancel(item.id.clone())),
+            QueueAction::Edit => Some(item.stamp(TuiAction::queue_edit(item.id.clone()))),
+            QueueAction::SendNow => Some(item.stamp(TuiAction::queue_send_now(item.id.clone()))),
+            QueueAction::Cancel => Some(item.stamp(TuiAction::queue_cancel(item.id.clone()))),
         }
     }
 
     fn hovered_id(&self) -> Option<&str> {
         match self.hover.as_ref()? {
-            QueueHover::Row(id) | QueueHover::Action(id, _) => Some(id.as_str()),
+            QueueHover::Row(id) | QueueHover::Action(id, _, _) => Some(id.as_str()),
             QueueHover::Menu(_) => None,
         }
     }
 
     fn hovered_action(&self, item_id: &str, action: QueueAction) -> bool {
-        matches!(self.hover, Some(QueueHover::Action(ref id, ref a)) if id == item_id && *a == action)
+        matches!(self.hover, Some(QueueHover::Action(ref id, _, ref a)) if id == item_id && *a == action)
     }
 
     fn row_is_hovered(&self, item_id: &str) -> bool {
@@ -620,54 +795,33 @@ impl SubmissionQueue {
         self.render_lines_with(usize::MAX)
     }
 
-    /// （Grok queue_pane.rs:624-629 dock 行同构）：docked 行渲染 —— 仅条
-    /// 目行（无标题/无键位提示行，Grok dock 面板无独立头行），窗口跟随选中行
-    /// 滚动；宽度感知（右对齐按钮链沿用 `render_lines_with` 同一路径）。
+    /// The dock reserves one line for queue actions when space allows.
     pub fn dock_lines(&mut self, height: usize, width: usize) -> Vec<Line<'static>> {
         self.painted.clear();
-        if !self.open || self.items.is_empty() {
+        if !self.is_open() || self.items.is_empty() {
             return Vec::new();
         }
-        // the pause strip owns one row of the budget; the row window
-        // follows the selection in what is left (never a hidden pause).
-        let strip = self.pause.as_ref().map(|_| self.pause_line(width));
-        let height = height
-            .max(1)
-            .saturating_sub(usize::from(strip.is_some()))
-            .max(usize::from(strip.is_some()));
         let height = height.max(1);
         if let Some(menu) = self.menu.clone() {
             let mut lines = Vec::new();
-            if let Some(index) = self.items.iter().position(|item| item.id == menu.id) {
-                let (line, spans) = self.row_line(index, width, false);
-                self.painted.push(PaintedRow {
-                    line_index: 0,
-                    item_id: Some(menu.id.clone()),
-                    menu_index: None,
-                    action_spans: spans,
-                    rect: None,
-                });
-                lines.push(line);
-            }
-            for line in self.menu_lines(menu, self.painted.len(), width) {
-                lines.push(line);
-            }
-            lines.truncate(height);
+            self.paint_menu(&mut lines, menu, height, width);
             return lines;
         }
-        let len = self.items.len();
-        self.selected = self.selected.min(len - 1);
-        let budget = height.saturating_sub(usize::from(strip.is_some())).max(1);
-        let start = if len <= budget {
-            0
-        } else {
-            (self.selected + 1).saturating_sub(budget)
-        };
-        let end = (start + budget).min(len);
-        let mut lines = Vec::new();
-        if let Some(strip) = strip {
-            lines.push(strip);
-        }
+        let strip = (self.clear_scope.is_some()
+            || (height > 1
+                && (self.headline().is_some()
+                    || (self.has_keyboard() && self.can_clear())
+                    || self.items.iter().any(|item| item.kind == "context"))))
+        .then(|| self.title_line(width));
+        let mut lines: Vec<_> = strip.into_iter().collect();
+        self.paint_rows(&mut lines, height, width);
+        lines
+    }
+
+    fn paint_rows(&mut self, lines: &mut Vec<Line<'static>>, height: usize, width: usize) {
+        let budget = height.saturating_sub(lines.len());
+        let start = (self.selected + 1).saturating_sub(budget);
+        let end = start.saturating_add(budget).min(self.items.len());
         for index in start..end {
             let (line, spans) = self.row_line(index, width, true);
             self.painted.push(PaintedRow {
@@ -679,93 +833,80 @@ impl SubmissionQueue {
             });
             lines.push(line);
         }
-        lines
     }
 
-    /// Minimal overlay body (title + rows + footer) with recorded hit boxes.
     pub fn overlay_lines(&mut self, width: usize) -> Vec<Line<'static>> {
+        self.overlay_window(width, usize::MAX)
+    }
+
+    /// The Minimal sheet must scroll with the selection just like the dock.
+    pub(crate) fn overlay_window(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         self.painted.clear();
-        let mut lines = vec![Line::from(vec![
-            Span::styled(
-                tr(k::QUEUE_TITLE),
-                Style::default()
-                    .fg(crate::theme::palette().accent_info)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                crate::i18n::format_tr(
-                    tr_count(k::QUEUE_COUNT_ONE, k::QUEUE_COUNT_OTHER, self.items.len()),
-                    &[("n", self.items.len().to_string())],
-                ),
-                crate::theme::muted(),
-            ),
-        ])];
-        // the Minimal overlay carries the same pause strip as the dock.
-        if self.pause.is_some() {
-            lines.push(self.pause_line(width));
+        if height == 0 {
+            return Vec::new();
         }
+        let mut lines = Vec::new();
+        if height > 1 || self.clear_scope.is_some() {
+            lines.push(self.title_line(width));
+        }
+        let content_height = height - usize::from(height > 2);
         if self.items.is_empty() {
             lines.push(Line::from(Span::styled(
                 tr(k::QUEUE_EMPTY),
                 crate::theme::muted(),
             )));
         } else if let Some(menu) = self.menu.clone() {
-            if let Some(index) = self.items.iter().position(|item| item.id == menu.id) {
-                let (line, spans) = self.row_line(index, width, false);
-                self.painted.push(PaintedRow {
-                    line_index: lines.len(),
-                    item_id: Some(menu.id.clone()),
-                    menu_index: None,
-                    action_spans: spans,
-                    rect: None,
-                });
-                lines.push(line);
-            }
-            for line in self.menu_lines(menu, lines.len(), width) {
-                lines.push(line);
-            }
+            self.paint_menu(&mut lines, menu, content_height, width);
         } else {
-            for index in 0..self.items.len() {
-                let (line, spans) = self.row_line(index, width, true);
-                self.painted.push(PaintedRow {
-                    line_index: lines.len(),
-                    item_id: Some(self.items[index].id.clone()),
-                    menu_index: None,
-                    action_spans: spans,
-                    rect: None,
-                });
-                lines.push(line);
-            }
+            self.paint_rows(&mut lines, content_height, width);
         }
-        lines.push(self.footer_line());
+        if lines.len() < height {
+            lines.push(self.footer_line());
+        }
         lines
     }
 
-    /// Minimal has no bottom bar: the overlay footer is its only key
-    /// disclosure, so it must name exactly the selected row's capabilities
-    /// (same contract as the Fullscreen dynamic hint). The menu has its own
-    /// stable footer because its rows already enumerate the actions.
-    fn footer_line(&self) -> Line<'static> {
-        let text = if self.menu_open() {
-            tr(k::QUEUE_FOOTER_MENU).to_string()
-        } else if !self.has_keyboard() {
-            tr(k::QUEUE_FOOTER_PASSIVE).to_string()
+    /// Both modes get their hint from the same selected row, including
+    /// read-only entries. Confirmation explains the scope instead.
+    pub(crate) fn focused_hint(&self, minimal: bool, compact: bool) -> String {
+        if self.menu_open() {
+            return tr(k::QUEUE_FOOTER_MENU).to_owned();
+        }
+        if self.clear_scope.is_some() {
+            return tr(k::QUEUE_CLEAR_EXCLUDES).to_owned();
+        }
+        let mut parts = Vec::new();
+        if let Some(item) = self.items.get(self.selected) {
+            for action in Self::action_in_order(item) {
+                parts.push(tr(match action {
+                    QueueAction::View if item.phase == "dispatch-unknown" => k::KEYS_QUEUE_CHECK,
+                    QueueAction::View => k::KEYS_QUEUE_VIEW,
+                    QueueAction::Edit => k::KEYS_QUEUE_EDIT,
+                    QueueAction::SendNow => k::KEYS_QUEUE_STEER,
+                    QueueAction::Cancel => k::KEYS_QUEUE_CANCEL,
+                }));
+            }
+        }
+        if compact && !parts.is_empty() {
+            parts.push(tr(k::KEYS_QUEUE_MENU));
+        }
+        parts.push(tr(if minimal {
+            k::QUEUE_FOOTER
         } else {
-            let (editable, steerable, cancellable, viewable) = self.selected_capabilities();
-            let mut parts = vec![tr(k::QUEUE_FOOTER).to_string()];
-            if viewable {
-                parts.push(tr(k::KEYS_QUEUE_VIEW).to_string());
-            }
-            if editable {
-                parts.push(tr(k::KEYS_QUEUE_EDIT).to_string());
-            }
-            if steerable {
-                parts.push(tr(k::KEYS_QUEUE_STEER).to_string());
-            }
-            if cancellable {
-                parts.push(tr(k::KEYS_QUEUE_CANCEL).to_string());
-            }
-            parts.join(" · ")
+            k::KEYS_QUEUE_FOCUSED
+        }));
+        parts.join(" · ")
+    }
+
+    fn footer_line(&self) -> Line<'static> {
+        let text = if self.has_keyboard() {
+            self.focused_hint(true, false)
+        } else if self.items.is_empty() {
+            return Line::default();
+        } else if self.active_len() == 0 {
+            tr(k::QUEUE_FOOTER_RECEIPT).to_owned()
+        } else {
+            tr(k::QUEUE_FOOTER_PASSIVE).to_owned()
         };
         Line::from(Span::styled(text, crate::theme::muted()))
     }
@@ -813,20 +954,34 @@ impl SubmissionQueue {
         line
     }
 
-    fn menu_lines(
+    /// Dock and overlay share the same scroll window and mouse targets.
+    fn paint_menu(
         &mut self,
+        lines: &mut Vec<Line<'static>>,
         menu: QueueActionMenu,
-        first_line: usize,
+        height: usize,
         width: usize,
-    ) -> Vec<Line<'static>> {
-        let Some(item) = self.items.iter().find(|item| item.id == menu.id).cloned() else {
-            return Vec::new();
+    ) {
+        let Some(row) = self.items.iter().position(|item| item.id == menu.id) else {
+            return;
         };
-        let actions = Self::action_in_order(&item);
-        let mut lines = Vec::new();
-        for (index, action) in actions.iter().enumerate() {
+        if height.saturating_sub(lines.len()) > 1 {
+            let (line, spans) = self.row_line(row, width, false);
             self.painted.push(PaintedRow {
-                line_index: first_line + lines.len(),
+                line_index: lines.len(),
+                item_id: Some(menu.id),
+                menu_index: None,
+                action_spans: spans,
+                rect: None,
+            });
+            lines.push(line);
+        }
+        let actions = Self::action_in_order(&self.items[row]);
+        let budget = height.saturating_sub(lines.len());
+        let start = (menu.selected + 1).saturating_sub(budget);
+        for (index, action) in actions.iter().enumerate().skip(start).take(budget) {
+            self.painted.push(PaintedRow {
+                line_index: lines.len(),
                 item_id: None,
                 menu_index: Some(index),
                 action_spans: vec![(*action, 0, width)],
@@ -840,27 +995,18 @@ impl SubmissionQueue {
                 width,
             ));
         }
-        lines
     }
 
-    fn row_state_label(item: &SubmissionQueueItem) -> &'static str {
-        match (item.phase.as_str(), item.state.as_str()) {
-            ("staged", "queued") => tr(k::QUEUE_STATE_STAGED),
-            ("staged", "preparing") => tr(k::QUEUE_STATE_PREPARING),
-            ("staged", _) => tr(k::QUEUE_STATE_STAGED_RUNNING),
-            ("host-stepped" | "host-claimed", _) if item.kind == "steer" => {
-                tr(k::QUEUE_STATE_STEERED)
-            }
-            ("host-claimed", _) => tr(k::QUEUE_STATE_CLAIMED),
-            ("host-stepped", _) => tr(k::QUEUE_STATE_STAGED_RUNNING),
-            (_, "preparing") => tr(k::QUEUE_STATE_PREPARING),
-            (_, "running") => tr(k::QUEUE_STATE_RUNNING),
+    fn row_state_label(phase: &str) -> &'static str {
+        match phase {
+            "dispatch-unknown" => tr(k::QUEUE_UNKNOWN),
+            "host-claimed" => tr(k::QUEUE_STATE_CLAIMED),
+            "host-stepped" => tr(k::QUEUE_STATE_STEERED),
+            "staged" => tr(k::QUEUE_STATE_STAGED),
             _ => tr(k::QUEUE_STATE_QUEUED),
         }
     }
 
-    /// 单条目行（`render_lines_with` 与 dock 共用；宽度感知右对齐按钮链）。
-    /// Returns the row's action display spans (start column, width).
     fn row_line(
         &self,
         index: usize,
@@ -872,7 +1018,9 @@ impl SubmissionQueue {
         let selected = focused && index == self.selected;
         let hovered = self.row_is_hovered(&item.id);
         let menu_here = self.menu.as_ref().is_some_and(|menu| menu.id == item.id);
-        let marker = if selected {
+        let marker = if self.clear_scope.is_some() && item.clearable() {
+            "×"
+        } else if selected {
             crate::theme::glyph(|g| &g.selection_bar)
         } else {
             " "
@@ -880,16 +1028,19 @@ impl SubmissionQueue {
         // the row names its real authority/claim state, not just a
         // generic "queued": local staged (not yet handed off), host-queued
         // (unclaimed), host-stepped (attached to the step: a steer).
-        let state = Self::row_state_label(item);
+        let state = Self::row_state_label(&item.phase);
         // Queue vs steer must be readable on the row itself, not only inferred
         // from which hint bar is showing.
         let kind = match item.kind.as_str() {
+            "context" => tr(k::QUEUE_KIND_CONTEXT),
+            "reply" => tr(k::QUEUE_KIND_REPLY),
             "steer" => tr(k::QUEUE_KIND_STEER),
             "image" => tr(k::QUEUE_KIND_IMAGE),
             "shell" => tr(k::QUEUE_KIND_SHELL),
             _ => tr(k::QUEUE_KIND_QUEUE),
         };
-        let show_actions = show_buttons && !menu_here && (selected || hovered);
+        let show_actions =
+            show_buttons && self.clear_scope.is_none() && !menu_here && (selected || hovered);
         let mut button_chain: Vec<(QueueAction, &'static str)> = Vec::new();
         if show_actions {
             if item.steerable {
@@ -904,7 +1055,11 @@ impl SubmissionQueue {
         }
         // Pad by DISPLAY columns, not chars: CJK labels are two columns wide.
         let kind_pad = " ".repeat(6usize.saturating_sub(UnicodeWidthStr::width(kind)));
-        let mut prefix = format!("{marker} {kind}{kind_pad}  {state} ");
+        let mut prefix = match (Self::compact_at(width), item.kind.as_str()) {
+            (true, "prompt") => format!("{marker} {state} "),
+            (true, _) => format!("{marker} {kind} {state} "),
+            _ => format!("{marker} {kind}{kind_pad}  {state} "),
+        };
         let mut prefix_width = UnicodeWidthStr::width(prefix.as_str());
         let unbounded = width == usize::MAX;
         if !unbounded && prefix_width > width {
@@ -947,7 +1102,15 @@ impl SubmissionQueue {
             let protect_send_now = button_chain
                 .iter()
                 .any(|(action, _)| *action == QueueAction::SendNow);
-            while !button_chain.is_empty() && prefix_width + button_width(&button_chain) > width {
+            // Never spend the last columns of the message on a button.
+            // An image needs room for its attachment marker and the start of its caption.
+            let preview = item
+                .summary
+                .width()
+                .min(if item.kind == "image" { 12 } else { 3 });
+            while !button_chain.is_empty()
+                && prefix_width + preview + button_width(&button_chain) > width
+            {
                 if protect_send_now {
                     button_chain.pop();
                 } else {
@@ -1048,34 +1211,9 @@ impl SubmissionQueue {
         (line, action_spans)
     }
 
-    /// 宽度感知渲染 —— `width` 为可用内容列数（浮层渲染
-    /// 传面板内宽；测试用 `render_lines()` 不截断）。选中行右对齐渲染 Grok 行
-    /// 级动作按钮（queue_pane.rs:959-1053 锚点）：`[cancel]` 最右（可取消
-    /// 行）、`[edit]` 紧贴其左（可编辑行）、`[Send now]` 最左（steerable =
-    /// TS 投影「agent 运行中且在 next-turn」——Grok `is_turn_running` 同义），
-    /// 三键 flush 无缝（Grok 防泄漏同款）；放不下的按钮从 send now 侧起整键
-    /// 落选（Grok fits() 同语义）。
+    /// All rows for natural sheet sizing, before clipping to the viewport.
     pub fn render_lines_with(&self, width: usize) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(vec![
-            Span::styled(
-                tr(k::QUEUE_TITLE),
-                Style::default()
-                    .fg(crate::theme::palette().accent_info)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                crate::i18n::format_tr(
-                    tr_count(k::QUEUE_COUNT_ONE, k::QUEUE_COUNT_OTHER, self.items.len()),
-                    &[("n", self.items.len().to_string())],
-                ),
-                crate::theme::muted(),
-            ),
-        ])];
-        // the pause strip sits under the title in every renderer, so
-        // dock, overlay and full-line surfaces tell the same story.
-        if self.pause.is_some() {
-            lines.push(self.pause_line(width));
-        }
+        let mut lines = vec![self.title_line(width)];
         if self.items.is_empty() {
             lines.push(Line::from(Span::styled(
                 tr(k::QUEUE_EMPTY),
@@ -1137,16 +1275,25 @@ impl SubmissionQueue {
                 UiLeaf::click(UiIntent::Queue(QueueHover::Row(id.clone())))
                     .with_motion()
                     .declare(ctx, format!("queue-row:{offset}"), area);
+                let revision = self
+                    .items
+                    .iter()
+                    .find(|item| &item.id == id)
+                    .and_then(|item| item.revision);
                 for &(action, start, width) in &row.action_spans {
                     let action_area = Rect::new(area.x + start as u16, area.y, width as u16, 1)
                         .intersection(area);
-                    UiLeaf::click(UiIntent::Queue(QueueHover::Action(id.clone(), action)))
-                        .with_motion()
-                        .declare(
-                            ctx,
-                            format!("queue-action:{offset}:{action:?}"),
-                            action_area,
-                        );
+                    UiLeaf::click(UiIntent::Queue(QueueHover::Action(
+                        id.clone(),
+                        revision,
+                        action,
+                    )))
+                    .with_motion()
+                    .declare(
+                        ctx,
+                        format!("queue-action:{offset}:{action:?}"),
+                        action_area,
+                    );
                 }
             }
         }
@@ -1158,8 +1305,7 @@ impl SubmissionQueue {
 
     fn focus_row(&mut self, id: &str) {
         if let Some(index) = self.items.iter().position(|item| item.id == id) {
-            self.open = true;
-            self.auto_opened = false;
+            self.open();
             self.selected = index;
         }
     }
@@ -1171,7 +1317,11 @@ impl SubmissionQueue {
     }
 
     fn open_menu(&mut self, id: &str) {
-        if self.items.iter().any(|item| item.id == id) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.id == id && !Self::action_in_order(item).is_empty())
+        {
             self.menu = Some(QueueActionMenu {
                 id: id.to_string(),
                 selected: 0,
@@ -1187,7 +1337,7 @@ impl SubmissionQueue {
         kind: MouseEventKind,
         target: Option<QueueHover>,
     ) -> QueueMouse {
-        if !self.open || self.items.is_empty() {
+        if !self.is_open() || self.items.is_empty() {
             return QueueMouse::default();
         }
         match kind {
@@ -1205,6 +1355,7 @@ impl SubmissionQueue {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                self.clear_scope = None;
                 let Some(hit) = target else {
                     self.hover = None;
                     return QueueMouse::default();
@@ -1241,8 +1392,12 @@ impl SubmissionQueue {
                             action: emitted,
                         }
                     }
-                    QueueHover::Action(id, action) => {
-                        let Some(item) = self.items.iter().find(|item| item.id == id).cloned()
+                    QueueHover::Action(id, revision, action) => {
+                        let Some(item) = self
+                            .items
+                            .iter()
+                            .find(|item| item.id == id && item.revision == revision)
+                            .cloned()
                         else {
                             self.hover = None;
                             return QueueMouse {
@@ -1260,7 +1415,7 @@ impl SubmissionQueue {
                             };
                         }
                         self.focus_row(&id);
-                        self.hover = Some(QueueHover::Action(id.clone(), action));
+                        self.hover = Some(QueueHover::Action(id.clone(), revision, action));
                         let emitted = self.action_for(&item, action);
                         QueueMouse {
                             consumed: true,
@@ -1292,7 +1447,7 @@ impl SubmissionQueue {
                             .find(|row| row.item_id.as_deref() == Some(id.as_str()))
                             .and_then(|row| row.rect.map(|rect| rect.width as usize))
                             .is_some_and(Self::compact_at);
-                        if compact || was_selected {
+                        if self.has_keyboard() && (compact || was_selected) {
                             self.open_menu(&id);
                         }
                         QueueMouse {
@@ -1387,55 +1542,44 @@ fn parse_item(value: &Value) -> Option<SubmissionQueueItem> {
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_string);
+    let phase = object
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or(if kind == "steer" {
+            "host-stepped"
+        } else {
+            "host-queued"
+        });
+    let ordinary = !matches!(kind.as_str(), "context" | "reply")
+        && matches!(phase, "staged" | "host-queued" | "host-stepped");
+    let flag = |name: &str| object.get(name).and_then(Value::as_bool);
     Some(SubmissionQueueItem {
         id: object.get("id")?.as_str()?.to_string(),
-        kind: kind.clone(),
+        revision: object
+            .get("revision")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
         state: object
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("queued")
             .to_string(),
-        phase: object
-            .get("phase")
-            .and_then(Value::as_str)
-            .filter(|phase| {
-                matches!(
-                    *phase,
-                    "staged" | "host-queued" | "host-stepped" | "host-claimed"
-                )
-            })
-            .map(str::to_string)
-            // Older snapshots carry no phase: a steer row is a next-step row,
-            // everything else is an unclaimed host row.
-            .unwrap_or_else(|| {
-                if kind == "steer" {
-                    "host-stepped".to_string()
-                } else {
-                    "host-queued".to_string()
-                }
-            }),
+        phase: phase.to_string(),
         summary: object
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or_else(|| tr(k::QUEUE_PENDING_FALLBACK))
             .to_string(),
-        cancellable: object
-            .get("cancellable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        steerable: object
-            .get("steerable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        editable: object
-            .get("editable")
-            .and_then(Value::as_bool)
-            .unwrap_or(kind == "prompt"),
-        viewable: object
-            .get("viewable")
-            .and_then(Value::as_bool)
-            .unwrap_or(text.is_some()),
-        text,
+        cancellable: ordinary && flag("cancellable").unwrap_or(false),
+        steerable: ordinary && phase == "host-queued" && flag("steerable").unwrap_or(false),
+        editable: ordinary
+            && kind == "prompt"
+            && phase != "host-stepped"
+            && flag("editable").unwrap_or(true),
+        viewable: (ordinary || phase == "dispatch-unknown")
+            && flag("viewable").unwrap_or(text.is_some()),
+        text: if ordinary { text } else { None },
+        kind,
     })
 }
 
@@ -1545,6 +1689,34 @@ mod tests {
                 .render_lines()
                 .iter()
                 .any(|line| line.to_string().contains("pnpm test"))
+        );
+    }
+
+    #[test]
+    fn summary_counts_positions_not_the_admission_workers_state() {
+        let mut queue = SubmissionQueue::default();
+        apply(
+            &mut queue,
+            json!([
+                {"id":"image","kind":"image","state":"preparing","phase":"staged"},
+                {"id":"text","state":"queued","phase":"staged"},
+                {"id":"steer","phase":"host-stepped"},
+                {"id":"turn","phase":"host-queued"},
+                {"id":"context","kind":"context","phase":"host-queued"},
+                {"id":"answer","kind":"reply","phase":"host-stepped"},
+                {"id":"taken","phase":"host-claimed"},
+            ]),
+            false,
+        );
+        let parts = format!(
+            "{} 2 / {} 1 / {} 1",
+            tr(k::QUEUE_STATE_STAGED),
+            tr(k::QUEUE_STATE_STEERED),
+            tr(k::QUEUE_STATE_QUEUED)
+        );
+        assert_eq!(
+            queue.summary(),
+            Some(tw!(k::QUEUE_SUMMARY, "parts" => parts))
         );
     }
 
@@ -1788,10 +1960,10 @@ mod tests {
     #[test]
     fn queue_hover_never_moves_the_selection_or_takes_the_keyboard() {
         let mut queue = three_rows();
-        let rect = dock(&mut queue, 80);
+        dock(&mut queue, 80);
         queue.make_visible_only();
         assert!(!queue.has_keyboard(), "the pane starts visible-only");
-        let moved = mouse(MouseEventKind::Moved, 2, rect.y + 1);
+        let moved = mouse(MouseEventKind::Moved, 2, queue.row_rect("b").unwrap().y);
         let result = queue.handle_mouse(&moved);
         assert!(result.consumed, "hover inside the dock is consumed");
         assert_eq!(
@@ -2131,6 +2303,74 @@ mod tests {
     }
 
     #[test]
+    fn read_only_rows_offer_no_empty_menu_or_unavailable_focus_key() {
+        let mut queue = SubmissionQueue::default();
+        apply(
+            &mut queue,
+            json!([
+                {"id":"context","kind":"context","phase":"host-queued"},
+                {"id":"reply","kind":"reply","phase":"host-queued"},
+                {"id":"taken","phase":"host-claimed"},
+                {"id":"live","text":"B","viewable":true}
+            ]),
+            true,
+        );
+        dock(&mut queue, 40);
+        for id in ["context", "reply", "taken"] {
+            let row = queue.row_rect(id).unwrap();
+            queue.handle_mouse(&mouse(MouseEventKind::Down(MouseButton::Left), 2, row.y));
+            assert!(!queue.menu_open(), "{id}");
+        }
+        apply(
+            &mut queue,
+            json!([{"id":"taken","phase":"host-claimed"}]),
+            false,
+        );
+        let hint = queue.overlay_lines(40).last().unwrap().to_string();
+        assert!(!hint.contains("Tab") && hint.contains("Ctrl+G"), "{hint}");
+    }
+
+    #[test]
+    fn last_menu_action_stays_visible_and_clickable_when_height_is_limited() {
+        for overlay in [false, true] {
+            let mut queue = SubmissionQueue::default();
+            apply(
+                &mut queue,
+                json!([
+                    {"id":"b","revision":9,"summary":"B","text":"B","cancellable":true,"steerable":true,"editable":true,"viewable":true}
+                ]),
+                true,
+            );
+            queue.open_menu("b");
+            for _ in 0..3 {
+                queue.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            let lines = if overlay {
+                queue.overlay_window(40, 4)
+            } else {
+                queue.dock_lines(2, 40)
+            };
+            let y = lines
+                .iter()
+                .position(|line| line.to_string().contains(tr(k::QUEUE_MENU_CANCEL)))
+                .unwrap();
+            assert!(!queue.focused_hint(overlay, true).contains("Esc/Tab"));
+            let rect = Rect::new(0, 0, 40, lines.len() as u16);
+            if overlay {
+                queue.bind_overlay(rect);
+            } else {
+                queue.bind_dock(rect);
+            }
+            let action = queue
+                .handle_mouse(&mouse(MouseEventKind::Down(MouseButton::Left), 2, y as u16))
+                .action
+                .unwrap();
+            assert_eq!(action.r#type, "queue-cancel");
+            assert_eq!(action.snapshot_id, Some(9));
+        }
+    }
+
+    #[test]
     fn menu_escape_returns_the_keyboard_in_one_press() {
         let mut queue = SubmissionQueue::default();
         apply(
@@ -2188,7 +2428,7 @@ mod tests {
             true,
         );
         let footer = queue.overlay_lines(80).last().expect("footer").to_string();
-        for expected in ["v 全文", "x 撤回", "Esc 关闭"] {
+        for expected in ["v 全文", "x 撤回", "Esc 返回"] {
             assert!(footer.contains(expected), "{footer:?}");
         }
         for unexpected in ["e 编辑", "Ctrl+Enter"] {

@@ -1,7 +1,8 @@
 import { bootstrap, copyTextAndReport, enterChat } from './lifecycle.js';
+import { startupDiagnostic } from './runtime/model-diagnostics.js';
 import { NativeLoadError } from './native.js';
-import { inWindowLocale } from './i18n.js';
-import { disposeChatWindowForSwitch } from './runtime/live-entry.js';
+import { inWindowLocale, t } from './i18n.js';
+import { disposeChatWindowForSwitch, unbindChatWindow } from './runtime/live-entry.js';
 import { installCommandFileReceipts } from './runtime/command-attachments.js';
 import { name } from './identity.js';
 import { clipboard } from './runtime/clipboard.js';
@@ -9,6 +10,7 @@ import { handleSelectionQuote } from './actions/composer.js';
 import { dispatchAction } from './actions/dispatch.js';
 import { runModelDirectSwitch, runEffortCommand, runThinkingCommand } from './actions/model.js';
 import { bindHostShutdown } from './runtime/teardown.js';
+import { bindSessionRelease } from './runtime/session-release.js';
 
 /**
  * dsh-build — Cordis bundle entry (composition root).
@@ -36,11 +38,9 @@ import { ThemeSettingSchema } from "./config/theme.js";
 import z from '@deepseek-ai/schemastery';
 import { SideChats } from './runtime/side-chat.js';
 import { UserTerminalBridge } from './runtime/user-terminal.js';
-import { installUserTerminalTools } from './runtime/user-terminal-tools.js';
+import { bindPresentSetting } from './runtime/deliverables.js';
 import { pushControlNew } from './runtime/session-startup.js';
-import { SubmitLane } from './runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from './runtime/agent-transition.js';
-import { SubmissionQueueProjection } from './runtime/submission-queue.js';
 import type { PluginConfig, TuiAction } from './types.js';
 import { DisplaySectionSchema, StatusSectionSchema, LanguageSettingSchema, StartupModeSettingSchema, JobOutputThrottleSettingSchema } from './config/schema.js';
 import { ThinkingSetting } from './config/thinking-setting.js';
@@ -68,6 +68,7 @@ const LoginAttributionSchema: Schemastery<
 import type {} from '@deepseek-ai/dsh-settings';
 import { suppressHostAutoSettingsPage, UserSettingsLayer } from './config/user-settings.js';
 import type { SessionListState } from './config/user-settings.js';
+import { acceptsNativeAction } from './runtime/window-control.js';
 import { currentLiveEntryOf, installWindowReadViews } from './runtime/state.js';
 import type { RuntimeState, RuntimeCallbacks, SessionPersistenceLike } from './runtime/state.js';
 export { copyTextForUser, type CopyHostOptions } from './runtime/clipboard.js';
@@ -91,15 +92,12 @@ export {
     syncQueueItemEdit,
     sendNowQueueItem,
     viewQueueItem,
-    settleCancelQueueContinuation,
     currentQueueItems,
-    resumeUnclaimedQueue,
     clearUnclaimedQueue,
 } from './runtime/queue-actions.js';
 export type {
     QueueDispatchResult,
     QueueEditSyncResult,
-    ResumeUnclaimedResult,
     ClearUnclaimedResult,
 } from './runtime/queue-actions.js';
 export {
@@ -128,13 +126,6 @@ export type { RuntimeState } from './runtime/state.js';
 /** Stable Cordis plugin name (also the logger name). */
 export { name } from './identity.js';
 
-/**
- * `/resume` 全文搜索的单页上限（官方 maxLimit=100；一屏会话列表够用）。
- *
- * `authorization`（login）：宿主 `dsh-base` 自 0.1.7-rc.2 起自带该行，
- * 本组合不需要 patch 行；这里只声明 inject 让插件在 seam 就绪后拿到
- * `ctx.authorization`（在 0.2.0-rc.2 上实测 `list` = 42 条）。
- */
 export const inject = ['agents', 'sessions', 'sessionData', 'agentDefaultModel', 'settings', 'tools', 'userQuestions', 'authorization', 'terminalController'];
 
 /**
@@ -160,6 +151,7 @@ export const Config = z.object({
     missingSince: z.number().min(0).max(Number.MAX_SAFE_INTEGER).step(1),
   })).default({}) as Schemastery<SessionListState>).volatile(),
   resumeSessionId: z.string(),
+  workspaceId: z.string().min(1),
   provider: z.string(),
   model: z.string(),
   // Keep transport batching below one visible TUI frame: a fast model still
@@ -209,7 +201,11 @@ export function composeRuntimeCallbacks(
   logger: Logger,
 ): RuntimeCallbacks {
   return {
-    onAction: (action) => handleAction(ctx, config, state, logger, action),
+    onAction: (action) => {
+      if (!acceptsNativeAction(state, action)) return false;
+      handleAction(ctx, config, state, logger, action);
+      return true;
+    },
     modelDirectSwitch: (name, effort) => runModelDirectSwitch(ctx, state, logger, name, effort),
     effortCommand: (arg) => runEffortCommand(ctx, state, logger, arg),
     thinkingCommand: (mode) => runThinkingCommand(state, logger, mode),
@@ -281,8 +277,6 @@ function makeWindowState(thinkingSetting: RuntimeState['thinkingSetting']): Runt
     tuiReady: false,
     modelCatalogRevision: 0,
     permissionCatalogRevision: 0,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     session: null,
@@ -338,8 +332,14 @@ export function apply(ctx: Context, config: PluginConfig): void {
     agent => !state.disposed && !state.inputStopped && state.tuiReady
       && currentLiveEntryOf(state)?.handle.agent === agent,
   );
-  state.sideChats = new SideChats(ctx, config, state, logger, async (handle, publish) => {
-    const pane = makeWindowState(thinkingSetting);
+  state.sideChats = new SideChats(ctx, config, state, logger, async (handle, publish, existing) => {
+    const pane = existing ?? makeWindowState(thinkingSetting);
+    const current = currentLiveEntryOf(pane);
+    if (current) {
+      const failures = unbindChatWindow(pane, current);
+      if (failures.length) logger.warn('[dsh-build-tui] side observer cleanup failed');
+      pane.deliveredWindow = null;
+    }
     pane.sideParent = state;
     pane.accountBalance = state.accountBalance;
     pane.tuiReady = true;
@@ -350,17 +350,23 @@ export function apply(ctx: Context, config: PluginConfig): void {
     };
     pane.callbacks = composeRuntimeCallbacks(ctx, config, pane, logger);
     try {
-      await inWindowLocale(pane, () => enterChat(ctx, config, pane, logger, handle, true));
+      if (!await inWindowLocale(pane, () => enterChat(ctx, config, pane, logger, handle, true))) {
+        throw new Error(t('side.unavailable'));
+      }
       return pane;
     } catch (error) {
-      disposeChatWindowForSwitch(pane);
+      if (current) {
+        pane.tuiReady = false;
+        pane.activeSessionId = current.sessionId;
+      } else disposeChatWindowForSwitch(pane);
       throw error;
     }
   });
-  installUserTerminalTools(ctx, state.userTerminal);
+  bindPresentSetting(ctx, config);
   thinkingSetting.setOnChange(() => currentLiveEntryOf(state)?.recomputeConfigs?.());
 
   state.callbacks = composeRuntimeCallbacks(ctx, config, state, logger);
+  bindSessionRelease(ctx, state, logger);
   state.persistenceLookup = () => {
     try {
       return (ctx.get('sessionPersistence') as SessionPersistenceLike | undefined) ?? null;
@@ -379,11 +385,13 @@ export function apply(ctx: Context, config: PluginConfig): void {
     const boot = (): Promise<void> =>
       (loader !== undefined ? loader.await() : Promise.resolve()).then(() => bootstrap(ctx, config, state, logger));
     state.bootstrapRun = boot().catch((error) => {
+      const profile = (ctx.get('profileContext') as { name?: string } | undefined)?.name;
+      const diagnostic = startupDiagnostic(error, profile);
       if (!(error instanceof NativeLoadError)) {
-        logger.error(`[dsh-build-tui] bootstrap failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+        logger.error(`[dsh-build-tui] bootstrap failed: ${diagnostic}`);
       }
       if (state.disposed) return;
-      process.stderr.write(`[dsh-build-tui] ${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`[dsh-build-tui] ${diagnostic}\n`);
       if (exit === undefined) process.exitCode = 1;
       else exit(1);
     });

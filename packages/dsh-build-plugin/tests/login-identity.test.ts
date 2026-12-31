@@ -31,8 +31,6 @@ import {
   orderLoginRows,
 } from '../src/login.js';
 import type { LoginRow, LoginSurfaceContext } from '../src/login.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
@@ -530,8 +528,6 @@ function makeHarness(surface: FakeSurface, begin?: (rowId: string) => 'started' 
     native,
     commandBridge: bridge,
     tuiReady: true,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     modelSelectionRef: { current: undefined, assembled: undefined },
     workSurfaces: null,

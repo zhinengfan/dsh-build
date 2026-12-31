@@ -27,6 +27,8 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { composeRuntimeCallbacks, switchIntoSession } from '../src/index.js';
+import { PresentationProjector } from '../src/projection.js';
+import { prefixDigest } from '../src/history-prefix.js';
 import { enterChat } from '../src/lifecycle.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { ResumePrewarm } from '../src/runtime/resume-prewarm.js';
@@ -38,8 +40,6 @@ import {
   resetViewportStoreForTests,
 } from '../src/runtime/resume-viewport-runtime.js';
 import { ResumeCorpusCache, fileRevision } from '../src/runtime/resume-log-index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { RuntimeState } from '../src/index.js';
 import type { NativeBinding, PluginConfig, PresentationEvent } from '../src/types.js';
 import { adoptLegacyWindow, testAgentModel } from './helpers/window.js';
@@ -197,6 +197,30 @@ function frame(seq: number, body = 'x'): PresentationEvent {
 }
 
 const storeName = (id: string): string => `${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
+
+test('history cards from an older presenter miss both caches, current cards match cold replay', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-viewport-card-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await ViewportCheckpointStore.open(dir);
+  const events = [
+    { seq: 1, time: 1, type: 'tool/call', data: { name: 'session_trace', callId: 'q', arguments: '{}' } },
+    { seq: 2, time: 2, type: 'tool/result', data: {
+      message: { toolCallId: 'q', isError: false, content: [{ type: 'text', text: 'private' }] },
+      error: { code: 'SESSION_QUERY_SESSION_NOT_FOUND' },
+    } },
+  ] as unknown as Parameters<PresentationProjector['fold']>[0];
+  const cold = () => new PresentationProjector('a').fold(events);
+  const frames = cold();
+  assert.doesNotMatch(JSON.stringify(frames), /private/);
+  assert.notEqual(prefixDigest(frames, 2, 6), prefixDigest(frames, 2));
+  const previous = createHash('sha256').update('contract:2\u0000session_trace\u0000').digest('hex').slice(0, 16);
+  const current = presenterFingerprint(['session_trace']);
+  await store.write('a', 'key', previous, [{ ...frames[1]!, payload: { rawContent: 'private' } }]);
+  assert.ok(await store.read('a', 'key', previous));
+  assert.equal(await store.read('a', 'key', current), undefined);
+  await store.write('a', 'key', current, frames);
+  assert.deepEqual((await store.read('a', 'key', current))?.frames, cold());
+});
 
 test('5B: a checkpoint round-trips only under its exact identity and presenter', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-build-viewport-store-'));
@@ -426,6 +450,24 @@ test('5B: the writer binds the live stat revision under the durability proof', a
   assert.ok(persistenceFlushes > 0, 'the persistence layer was flushed before the write');
 });
 
+test('closing a window during an identity read cannot repopulate its dropped preview', async () => {
+  resetViewportStoreForTests();
+  let current = true;
+  const ctx = {
+    get: (name: string) => name === 'sessions' ? { flush: async () => true } : name === 'sessionPersistence' ? {
+      stat: async () => {
+        current = false;
+        return { revision: 'late', location: { kind: 'jsonl', path: '/late/path' } };
+      },
+    } : undefined,
+  } as unknown as Context;
+  const key = JSON.stringify(['late', '/late/path', 'late']);
+  await refreshViewportCheckpoint(ctx, 'late', [frame(1)], key, { id: 'late' } as never, () => current);
+  assert.equal(current, false);
+  const store = await ViewportCheckpointStore.open();
+  assert.equal(await store.read('late', key, presenterFingerprintFor(ctx)!), undefined);
+});
+
 test('without a durability proof, buffered-only frames are never written', async () => {
   resetViewportStoreForTests();
   ResumeCorpusCache.reset();
@@ -620,8 +662,6 @@ function makeHarness(overrides: { resumeThrows?: boolean; flushThrows?: boolean 
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,

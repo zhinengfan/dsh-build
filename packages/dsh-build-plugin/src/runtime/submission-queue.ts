@@ -1,37 +1,35 @@
 /** live queue projection. DSH Inbox remains authoritative after handoff. */
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { RuntimeState } from './state.js';
+import type { UserMessage } from '@deepseek-ai/dsh-session';
+import { currentLiveEntryOf, type RuntimeState } from './state.js';
 import type { SubmitLane } from './submit-lane.js';
 
 export function projectionFor(state: RuntimeState): SubmissionQueueProjection {
-  // Several controlled test harnesses construct the historical RuntimeState
-  // shape through a cast. Lazily initialize there; production initializes it
-  // eagerly in apply().
-  return state.queueProjection ??= new SubmissionQueueProjection();
+  const entry = currentLiveEntryOf(state);
+  if (!entry) throw new Error('No active submission queue');
+  return entry.queueProjection;
 }
 
-export type QueueItemKind = 'prompt' | 'image' | 'steer';
+export type QueueItemKind = 'prompt' | 'image' | 'steer' | 'context' | 'reply';
 export type QueueItemState = 'preparing' | 'queued' | 'running';
-/**
- * Queue authority phase (stage 4 ). The pinned host's `ReactLoopInbox.claim`
- * REMOVES an identity from both `next-turn` and `next-step` before it emits
- * `agent/inbox/claimed`, so the four user-visible states are projected as:
- * - `staged`: local admission lane only, the host has not accepted it yet;
- * - `host-queued`: durable Inbox `next-turn` row, not claimed by a turn;
- * - `host-stepped`: Inbox `next-step` row already attached to the current step
- *   (in production a steer; a non-steer here is presented defensively, never
- *   as proof that production creates one);
- * - `host-claimed`: the host's PUBLIC `agent/inbox/claimed` notification for
- *   this identity just arrived. The row is a short-lived receipt of a real
- *   delivery (the identity already left the Inbox), never actionable.
- * Bulk resume/clear act on `staged` + `host-queued` only; stepped/claimed rows
- * are never re-dispatched from a presentation snapshot.
- */
-export type QueueItemPhase = 'staged' | 'host-queued' | 'host-stepped' | 'host-claimed';
+export type QueueItemPhase = 'staged' | 'host-queued' | 'host-stepped' | 'host-claimed' | 'dispatch-unknown';
+
+function activeRow(row: QueueProjectionItem): boolean {
+  return row.kind !== 'context' && row.kind !== 'reply' && row.phase !== 'host-claimed';
+}
+
+export function isOrdinaryRow(row: QueueProjectionItem): boolean {
+  return activeRow(row) && row.phase !== 'dispatch-unknown';
+}
+
+export function clearableRows(items: QueueProjectionItem[]): QueueProjectionItem[] {
+  return items.filter(row => isOrdinaryRow(row) && row.cancellable
+    && (row.phase === 'staged' || row.phase === 'host-queued'));
+}
 
 /**
  * How long a claimed identity stays visible as a receipt. Short on purpose: the
- * user must see that the row really went to the model, and no ghost action row
+ * claim can still return to the queue before the step opens. No ghost action row
  * may linger. 0 disables the receipt entirely (tests that pin snapshots).
  */
 export const CLAIM_RECEIPT_MS = 1200;
@@ -47,9 +45,10 @@ export const QUEUE_SNAPSHOT_TEXT_MAX = 16 * 1024;
 
 export interface QueueProjectionItem {
   id: string;
+  revision: number;
   kind: QueueItemKind;
   state: QueueItemState;
-  /** Owning authority plus claim state; absent on older snapshots. */
+  /** Actual ownership and position. */
   phase: QueueItemPhase;
   summary: string;
   cancellable: boolean;
@@ -80,8 +79,62 @@ interface QueueMetadata {
 
 export class SubmissionQueueProjection {
   private readonly metadata = new Map<string, QueueMetadata>();
+  private readonly versions = new WeakMap<object, number>();
+  private revision = 0;
+  private readonly mutations = new WeakSet<Agent>();
+  private readonly uncertain = new WeakMap<Agent, Map<string, { message: UserMessage; from?: number; beforeSteer: boolean }>>();
+
+  /** Host messages are immutable. The boundary bit also invalidates a
+   * selection when the same message moves between the two queues. */
+  private version(record: object, boundary = 0): number {
+    let revision = this.versions.get(record);
+    if (revision === undefined) {
+      revision = ++this.revision * 2;
+      this.versions.set(record, revision);
+    }
+    return revision + boundary;
+  }
+
+  matches(row: QueueProjectionItem, message: object): boolean {
+    return this.version(message, row.phase === 'host-stepped' ? 1 : 0) === row.revision;
+  }
+
+  changing(agent: Agent): boolean {
+    return this.mutations.has(agent);
+  }
+
+  /** Fold the synchronous discard/insert pair before publishing a snapshot. */
+  mutate<T>(agent: Agent, work: () => T): T {
+    this.mutations.add(agent);
+    try { return work(); }
+    finally { this.mutations.delete(agent); }
+  }
+
+  retainDispatch(agent: Agent, message: UserMessage, from?: number, beforeSteer = false): void {
+    const rows = this.uncertain.get(agent) ?? new Map();
+    rows.set(message.id, { message, from, beforeSteer });
+    this.uncertain.set(agent, rows);
+  }
+
+  uncertainDispatch(agent: Agent, id: string) {
+    return this.uncertain.get(agent)?.get(id);
+  }
+
+  uncertainIds(agent: Agent): string[] {
+    return [...(this.uncertain.get(agent)?.keys() ?? [])];
+  }
+
+  settledDispatch(agent: Agent, id: string): void {
+    this.uncertain.get(agent)?.delete(id);
+  }
+
+  inserted(agent: Agent, id: string): void {
+    this.settledDispatch(agent, id);
+    if (this.claimed.delete(id)) this.claimsChanged?.();
+  }
+
   /**
-   * Real claim receipts: identity → what the host proved it delivered. Kept
+   * Real claim receipts: identity → what the host has taken, possibly temporarily. Kept
    * separately from `metadata` because the host removes the identity before
    * announcing the claim; the receipt is dropped on the next snapshot after
    * `CLAIM_RECEIPT_MS` (and immediately on discard).
@@ -159,7 +212,9 @@ export class SubmissionQueueProjection {
     this.metadata.delete(id);
   }
 
-  discard(id: string): void {
+  discard(id: string, message?: UserMessage): void {
+    // Even a same-object reinsertion is a new queue entry.
+    if (message) this.versions.delete(message);
     this.forget(id);
     if (this.claimed.delete(id)) this.claimsChanged?.();
   }
@@ -168,15 +223,16 @@ export class SubmissionQueueProjection {
    * Record a REAL `agent/inbox/claimed` notification for one identity. Called
    * from the lifecycle listener (and from our own dispatch when the claim
    * arrives while `followup`/`steer` throws). The row becomes a read-only
-   * 认领中 / 已插话 receipt for `CLAIM_RECEIPT_MS`.
+   * 已取走 receipt for `CLAIM_RECEIPT_MS`.
    */
   noteClaim(id: string, message: unknown, at: number = Date.now()): void {
     if (id.length === 0) return;
-    // An injected identity is not a user delivery: no receipt row.
+    // Producer messages have their own receipts.
     if (!isUserQueueRow(message)) return;
+    this.versions.delete(message as object);
     const meta = this.metadata.get(id);
     const kind = meta?.kind ?? inferKind(message);
-    const summary = meta?.summary ?? messageSummary(message);
+    const summary = kind === 'image' && meta ? meta.summary : messageSummary(message);
     this.claimed.set(id, { kind, summary, at });
     this.metadata.delete(id);
     this.claimsChanged?.();
@@ -199,23 +255,50 @@ export class SubmissionQueueProjection {
     }));
   }
 
+  pendingCount(agent: Agent | null, lane: SubmitLane): number {
+    const ids = new Set(lane.snapshot().map(item => item.id));
+    if (agent) {
+      for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+        if (isUserQueueRow(message)) ids.add(message.id);
+      }
+      for (const id of this.uncertainIds(agent)) ids.add(id);
+    }
+    return ids.size;
+  }
+
+  /** Hidden drivers have no UI listener for claim/discard notifications.
+   * The actual Inbox and staging lane replace all stale display metadata. */
+  reconcile(agent: Agent, lane: SubmitLane): void {
+    const retained = new Set(lane.snapshot().map(item => item.id));
+    for (const message of [...agent.inbox?.nextStep ?? [], ...agent.inbox?.nextTurn ?? []]) {
+      retained.add(message.id);
+    }
+    for (const id of this.metadata.keys()) {
+      if (!retained.has(id)) this.metadata.delete(id);
+    }
+  }
+
   snapshot(agent: Agent | null, lane?: SubmitLane): QueueProjectionItem[] {
     const items: QueueProjectionItem[] = [];
     const seen = new Set<string>();
-    const running = agent?.status === 'running';
+    const running = agent?.status === 'running' && (!lane || lane.canSteer(agent));
     const appendInbox = (messages: readonly unknown[], target: 'next-step' | 'next-turn'): void => {
       for (const message of messages) {
         const id = messageId(message);
         if (id === undefined || seen.has(id)) continue;
-        // 纠偏③（golden 发现②/③）: producer-injected
-        // messages (source.kind ≠ 'user' — the manual-shell carrier and host
-        // context injections) are model-facing context parked in the Inbox,
-        // NOT user submissions. Counting them kept a phantom「· 队列 N」segment
-        // (and a queue-panel row) alive forever after a cancelled foreground
-        // shell. The snapshot stays the single recalc source: Rust counts and
-        // optimistic bubbles follow it verbatim, so exclusion here removes both.
-        if (isContextInjection(message)) continue;
         seen.add(id);
+        this.inserted(agent!, id);
+        const phase = target === 'next-step' ? 'host-stepped' : 'host-queued';
+        const revision = this.version(message as object, target === 'next-step' ? 1 : 0);
+        if (!isUserQueueRow(message)) {
+          const source = (message as { source?: { kind?: string } }).source?.kind;
+          items.push({
+            id, revision, phase, kind: source === 'user-question-reply' ? 'reply' : 'context',
+            state: 'queued', summary: '',
+            cancellable: false, editable: false, steerable: false, viewable: false,
+          });
+          continue;
+        }
         const meta = this.metadata.get(id);
         const parts = messageTextParts(message);
         const text = parts.texts.join('\n');
@@ -229,11 +312,9 @@ export class SubmissionQueueProjection {
             : meta?.kind ?? inferKind(message);
         const textInSnapshot = text.length > 0 && text.length <= QUEUE_SNAPSHOT_TEXT_MAX;
         items.push({
-          id,
-          kind,
+          id, revision, phase, kind,
           state: 'queued',
-          phase: target === 'next-step' ? 'host-stepped' : 'host-queued',
-          summary: meta?.summary ?? messageSummary(message),
+          summary: kind === 'image' && meta ? meta.summary : messageSummary(message),
           cancellable: true,
           steerable: target === 'next-turn' && running,
           ...(textInSnapshot ? { text } : {}),
@@ -252,11 +333,7 @@ export class SubmissionQueueProjection {
         });
       }
     };
-    // Server (host-authoritative Inbox) rows first, local staging rows last.
-    // Grok's merged queue is always server-first/local-second
-    // (`sync_from_merged`), and a staged row is appended to the Inbox tail when
-    // it hands off, so this is also the real execution order. Local rows must
-    // never be presented above server rows.
+    // A staged prompt joins the Inbox at the tail when admission completes.
     // Controlled harnesses may provide only the Agent methods exercised by a
     // test. Production DSH Agents always carry Inbox; missing means there is
     // simply no authoritative queue to project.
@@ -266,14 +343,14 @@ export class SubmissionQueueProjection {
       appendInbox(inbox.nextStep, 'next-step');
       appendInbox(inbox.nextTurn, 'next-turn');
     }
-    // Real claim receipts last: the host already took these identities out of
-    // the Inbox, so this is the only projection that can say 认领中/已插话.
+    // A claim is a read-only receipt and may return to the head of next-turn.
     this.pruneClaims();
     for (const [id, receipt] of this.claimed) {
       if (seen.has(id)) continue;
       seen.add(id);
       items.push({
         id,
+        revision: this.version(receipt),
         kind: receipt.kind,
         state: 'running',
         phase: 'host-claimed',
@@ -290,7 +367,7 @@ export class SubmissionQueueProjection {
       const meta = this.metadata.get(staged.id);
       if (meta === undefined) continue;
       seen.add(staged.id);
-      // The lane owns the staged draft: a live edit mutates it in place and
+      // The lane owns the staged draft. A saved edit updates it in place and
       // the row must show that real content, not a snapshot-time copy.
       const stagedText = staged.text ?? meta.text;
       const stagedTextInSnapshot = stagedText !== undefined
@@ -298,11 +375,12 @@ export class SubmissionQueueProjection {
         && stagedText.length <= QUEUE_SNAPSHOT_TEXT_MAX;
       items.push({
         id: staged.id,
+        revision: this.version(meta, staged.state === 'running' ? 1 : 0),
         kind: meta.kind,
         state: staged.state === 'queued' ? 'queued' : 'preparing',
         phase: 'staged',
         summary: meta.summary,
-        cancellable: staged.state === 'queued',
+        cancellable: staged.state === 'queued' || staged.cancellable === true,
         steerable: false,
         ...(stagedTextInSnapshot ? { text: stagedText } : {}),
         editable: staged.state === 'queued'
@@ -312,7 +390,18 @@ export class SubmissionQueueProjection {
         viewable: stagedText !== undefined && stagedText.length > 0,
       });
     }
-    return items;
+    if (agent) {
+      for (const [id, original] of this.uncertain.get(agent) ?? []) {
+        if (seen.has(id)) continue;
+        items.push({
+          id, revision: this.version(original), kind: inferKind(original.message),
+          state: 'running', phase: 'dispatch-unknown', summary: messageSummary(original.message),
+          cancellable: false, editable: false, steerable: false, viewable: true,
+        });
+      }
+    }
+    // A producer-only Inbox must not open a queue or block a side pane.
+    return items.some(row => row.kind !== 'context' && row.kind !== 'reply') ? items : [];
   }
 }
 
@@ -364,28 +453,15 @@ export function isPlainTextMessage(message: unknown): boolean {
   });
 }
 
-/** Producer-injected message (the manual-shell carrier, host context
- * injections): queued model-facing context, never a user submission for queue
- * presentation. 0.1.7-rc.2 replaced the shared `kind: 'plugin'` catch-all with
- * per-producer kinds in the merge-extensible `MessageSourceMap`, so the
- * predicate is the same one the presentation fold uses for human text: only
- * `kind: 'user'` is a user submission. */
-/**
- * A real user submission: present non-user `source.kind` values are host
- * context injections (the manual-shell carrier, host context), and older human
- * messages without a `source` field are still user rows.
- */
+/** Explicit producer sources, including continued question replies, are
+ * read-only. Only historical messages can omit the source entirely. */
 export function isUserQueueRow(message: unknown): boolean {
-  if (typeof message !== 'object' || message === null) return true;
-  if (!Object.hasOwn(message as object, 'source')) return true;
-  return !isContextInjection(message);
+  if (typeof message !== 'object' || message === null) return false;
+  return !Object.hasOwn(message, 'source') || (message as { source?: { kind?: string } }).source?.kind === 'user';
 }
 
 export function isContextInjection(message: unknown): boolean {
-  if (typeof message !== 'object' || message === null) return false;
-  const source = (message as { source?: unknown }).source;
-  if (typeof source !== 'object' || source === null) return false;
-  return (source as { kind?: unknown }).kind !== 'user';
+  return !isUserQueueRow(message);
 }
 
 export function messageSummary(message: unknown): string {

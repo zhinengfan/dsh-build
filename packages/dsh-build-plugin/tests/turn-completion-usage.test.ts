@@ -505,3 +505,26 @@ test('contradictory turn numbers omit decode stats in both live and replay', () 
   assert.deepEqual(turnDecode(replayForeign), { ms: undefined, tokens: undefined });
   assert.deepEqual(turnDecode(liveForeign), { ms: undefined, tokens: undefined });
 });
+
+test('truncation retries without a retry event contribute equal samples once each, on live and replay', () => {
+  const sample = usage(12, 3, { totalTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 });
+  const events = completedTurn(1, 0, sample);
+  const retry: FixtureEvent = {
+    type: 'assistant/attempt', time: 1, seq: 2, data: {
+      turn: 1, step: 1, stream: [
+        { type: 'chunk', time: 1, chunk: { type: 'usage', usage: sample as unknown as JsonValue } },
+        { type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind: 'max-tokens' } } },
+      ],
+    },
+  };
+  events.splice(2, 0, retry, retry);
+  const log = numbered(events, 0, 100);
+  const live = new PresentationProjector();
+  const projected = log.map(e => live.project(e as never));
+  assert.deepEqual(projected, new PresentationProjector().fold(log as never));
+  assert.deepEqual(turnUsage(turnEnd(projected)), {
+    uncachedInputTokens: 36, outputTokens: 9, totalTokens: 45, cacheReadTokens: 0, cacheWriteTokens: 0,
+  });
+  const later = completedTurn(2, log.length, usage(500, 20));
+  assert.equal(turnUsage(turnEnd(later.map(e => live.project(e as never)))), undefined);
+});

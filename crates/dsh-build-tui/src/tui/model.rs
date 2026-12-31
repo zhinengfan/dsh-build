@@ -3,6 +3,43 @@
 use super::submission_recovery::SubmissionRecovery;
 use super::*;
 
+#[derive(Default)]
+pub(crate) enum ResumeWait {
+    #[default]
+    Idle,
+    AwaitingAck {
+        op_id: String,
+        source_instance: Option<String>,
+        generation: Option<u64>,
+        target_id: String,
+        since: Instant,
+    },
+    InstallingDraft {
+        op_id: String,
+        target: crate::bridge::BoundWindow,
+        since: Instant,
+    },
+}
+
+impl ResumeWait {
+    pub(crate) fn active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub(crate) fn installing(&self) -> bool {
+        matches!(self, Self::InstallingDraft { .. })
+    }
+
+    pub(crate) fn overdue(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::AwaitingAck { since, .. } | Self::InstallingDraft { since, .. } => {
+                since.elapsed() >= Duration::from_secs(5)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResultHelpSource {
     Sheet(super::modal_sheet::ModalLayer),
@@ -54,6 +91,10 @@ pub(crate) enum ResultDetail {
 pub struct PendingPasteProbe {
     pub receiver: std::sync::mpsc::Receiver<PasteProbeOutcome>,
     pub(crate) target: PasteProbeTarget,
+    instance: Option<String>,
+    draft_instance: u64,
+    draft_revision: Option<u64>,
+    picker: Option<super::modal_sheet::ModalLayer>,
     pub(crate) session_id: Option<String>,
     pub(crate) generation: Option<u64>,
 }
@@ -61,6 +102,7 @@ pub struct PendingPasteProbe {
 #[derive(Debug)]
 pub(crate) enum PasteProbeTarget {
     ComposerOrPicker,
+    ReplaceImage(Arc<()>),
     ViewerSearch,
     FreeformQuestion(Arc<()>),
 }
@@ -141,11 +183,13 @@ pub struct HistoryTracking {
     pub projection_version: u32,
 }
 
-/// Delivers a drained `TuiAction` to the JS side. Returns `true` when the
-/// callback accepted it; `false` means "retry later" (TSFN queue-full) and the
-/// caller re-queues the action preserving order.
+/// Only `false` proves the action never entered the callback queue. A local
+/// enqueue is not a business receipt. A disconnection stops the drain.
 pub trait ActionForwarder: Send + Sync {
     fn forward(&self, action: TuiAction) -> bool;
+    fn disconnected(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -487,9 +531,9 @@ pub struct TimelineModel {
     pub(crate) running_tool_ids: HashSet<String>,
     pub(crate) anonymous_running_tools: usize,
     pub(crate) approvals: std::collections::VecDeque<PendingApproval>,
+    pub(crate) approval_focus: usize,
     pub(crate) questions: Vec<PendingQuestion>,
-    pub(crate) parked_plan_reviews:
-        std::collections::VecDeque<(String, super::plan_review::PlanReview)>,
+    pub(crate) parked_plan_reviews: std::collections::VecDeque<super::plan_review::SavedFeedback>,
     pub(super) retry: RetryState,
     pub(super) turn_clock: TurnClock,
     /// 取消中提示。busy 取消手势置位，随 turn/end（或
@@ -634,7 +678,7 @@ pub struct TimelineModel {
     /// grok blocking-card Esc ladder: the keyboard is parked back in the
     /// Timeline/scrollback while the card stays pending on screen; Tab hands
     /// the keyboard back to the card.
-    pub(crate) blocking_parked: bool,
+    pub(crate) approval_parked: bool,
     /// grok Ctrl+M multiline input mode: off (default) = Enter sends /
     /// Shift+Enter newline; on = Enter newline / Shift+Enter sends.
     pub(crate) multiline: bool,
@@ -685,7 +729,7 @@ pub struct TimelineModel {
     pub(crate) caret_revision: u64,
     pub(crate) reference_chips: Vec<super::composer_references::ComposerReference>,
     /// runtime image admission limits (`chat_start` `imageLimits`
-    /// DTO; defaults when absent).
+    /// DTO; no preflight when absent).
     pub(crate) image_limits: ImageLimits,
     /// monotonic `[Image #N]` counter (never recycled within one
     /// prompt lifetime; reset when the composer empties on submit/clear).
@@ -722,6 +766,7 @@ pub struct TimelineModel {
     /// 当前 exact-route 图片能力（`model_detail` 控制事件；composer gate
     /// 数据源）。缺失/未知 → 'unknown'（fail-closed）。
     pub(crate) model_capability: String,
+    pub(crate) model_catalog_revision: u32,
     /// `/model` picker overlay（打开时键盘优先路由到它）。
     pub(crate) model_picker: Option<ModelPicker>,
     pub(crate) pending_model_apply: Option<TuiAction>,
@@ -744,16 +789,8 @@ pub struct TimelineModel {
     pub(crate) brand_cwd: Option<String>,
     /// non-durable DSH Inbox/local-admission projection and panel.
     pub(crate) submission_queue: SubmissionQueue,
-    /// （Grok PromptMode:EditingQueued 同构）：队列行级编辑
-    /// 态 —— composer 正在编辑某条队列条目（id + 原文）。Enter 保存为
-    /// `queue-edit-sync` 逐键写回；Enter/Esc 结束并保留修改；会话重置/
-    /// 条目消失即退出。
+    /// A queue edit owns the composer until saved, parked or taken by the host.
     pub(crate) queue_editing: Option<QueueEditState>,
-    /// Identity + sequence of the last finished live edit. The host's write
-    /// receipt may arrive after Esc/Enter already restored the composer;
-    /// keeping the final sequence lets Rust accept that one result and ignore
-    /// late `gone` controls from older keystrokes.
-    pub(crate) queue_edit_receipt: Option<QueueEditReceipt>,
     /// Process-wide monotonic write sequence for queue edits. Starting each
     /// edit above the previous one prevents a late result from an earlier edit
     /// of the same row from colliding with a fresh edit's sequence.
@@ -764,7 +801,7 @@ pub struct TimelineModel {
     /// TS `queue_edit_load` 控制事件落地的待回装编辑（帧循环顶部
     /// 消费，textarea 只在 run loop 可达）。Bounded newest-last: if the latest
     /// target is no longer editable, the last still-valid user intent wins.
-    pub(crate) pending_queue_edit_load: Vec<(String, String)>,
+    pub(crate) pending_queue_edit_load: Vec<QueueEditState>,
     /// 编辑中条目已从队列消失（快照不含该 id）→ 帧循环顶部退出
     /// 编辑并还原 stash（Grok cancel_editing_queued_for_lost_row 同语义）。
     pub(crate) pending_queue_edit_exit: bool,
@@ -791,8 +828,7 @@ pub struct TimelineModel {
     /// 其私有子模块修改；`TimelineModel` 只声明这一个状态字段，其它模块通过
     /// 模块的小准入/回执/消费方法协作。
     pub(crate) recovery: SubmissionRecovery,
-    pub(crate) resume_pending: bool,
-    pub(crate) resume_target: Option<crate::bridge::DisplayWindow>,
+    pub(crate) resume_wait: ResumeWait,
     /// Unit 5B: the window whose optimistic viewport is on screen, while the
     /// real resume + full hydration run behind it. `Some` means "the visible
     /// timeline is a checkpoint preview": the durable watermark is NOT
@@ -808,6 +844,7 @@ pub struct TimelineModel {
     /// history belong to the real hydration, which runs right behind the
     /// preview. A preview must never leave a state the replay then duplicates.
     pub(crate) preview_fold: bool,
+    pub(crate) reading_positions: crate::tui::history_cache::ReadingPositions,
     pub(crate) brand_replay_through: Option<u32>,
     /// input-ship lock, the Rust half of the
     /// freeze contract (`docs/architecture.md#会话交接与恢复`
@@ -821,15 +858,8 @@ pub struct TimelineModel {
     /// (`request_id: Some`) is released only by the matching `input_unlock`
     /// control — never by a foreign id. A LOCAL latch (`request_id: None`,
     /// armed at a fork/rewind action emit to close the action round-trip
-    /// window) self-heals at its short deadline. Additionally every natural
-    /// "the surface state this lock was protecting has been replaced wholesale"
-    /// control — `session_reset`, `chat_start`, `resume_complete` — clears ANY
-    /// lock unconditionally: those only ever arrive from the transition's own
-    /// rebind batch (settle: the lock's purpose is fulfilled) or a fresh
-    /// process/boot (an in-process napi host crash kills the whole process, so
-    /// a live lock can never survive into a rebooted TUI). Together with
-    /// `unlock` + deadline there is no path where a lock outlives every
-    /// possible release control.
+    /// window) self-heals at its short deadline. Rebinding with session_reset
+    /// or chat_start retires the old lock. Picker replies have separate ids.
     pub(crate) input_lock: Option<InputLockState>,
     /// pending input ship after
     /// Enter on a registry command whose DTO declares `takesOverInput`
@@ -907,6 +937,7 @@ pub struct TimelineModel {
     pub(crate) transcript: Option<ChildTranscript>,
     pub(crate) transcript_open: bool,
     pub(crate) session_id: Option<String>,
+    pub(crate) instance: Option<String>,
     pub(crate) generation: Option<u64>,
     pub dirty: bool,
 }
@@ -988,43 +1019,17 @@ pub struct ImageChip {
     pub token_ordinal: Option<usize>,
     pub media_type: String,
     /// Canonical base64 of the encoded image bytes (TuiAction `data`).
-    pub data_b64: String,
+    pub data_b64: Arc<str>,
+    pub(crate) preview: Option<Arc<super::submission_recovery::PreviewFile>>,
     pub name: Option<String>,
 }
 
-/// 队列行级编辑态（Grok `PromptMode:EditingQueued`
-/// 同构的最小投影：行 id + 原文快照；保存/取消的落点判定只依赖这两项）。
+/// Host version at entry, independent of the local write sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEditState {
-    /// The queue row being edited (TS `submissionId` namespace).
     pub id: String,
-    /// Row text when editing started. The final write is marked
-    /// `final-changed` only when the user's net text differs from it, so an
-    /// untouched edit gets a host receipt but no false "updated" toast.
     pub original: String,
-    /// Last text already written back to the real queue row. The frame loop
-    /// emits one `queue-edit-sync` per change; this prevents a duplicate
-    /// durable splice for an unchanged composer.
-    pub last_synced: String,
-    /// Monotonic sequence of this edit's writes. The host echoes it in
-    /// `queue_edit_sync_result`; a late result from an older keystroke must not
-    /// overwrite a newer success or error.
-    pub last_seq: u32,
-    /// Consecutive frame-top checks that the row was present but not editable.
-    /// A staged handoff briefly publishes `preparing` before the same row is
-    /// re-inserted as an editable Inbox `next-turn`; one frame of grace avoids
-    /// cancelling that edit while still exiting on a persistent claim.
-    pub unavailable_frames: u8,
-}
-
-/// Identity + sequence of the last finished live edit, retained until its final
-/// host receipt arrives (the composer is already restored by then). Only a real
-/// write error is worth a notice; a consumed row (`taken`/`gone`) is the normal
-/// send the user already saw, so the receipt only fences late results.
-#[derive(Debug, Clone)]
-pub struct QueueEditReceipt {
-    pub id: String,
-    pub seq: u32,
+    pub revision: Option<u32>,
 }
 
 /// What a live-tail entry is (the renderer styles per kind).
@@ -1089,6 +1094,10 @@ impl SharedState {
         *self.paste_probe_rx.lock().unwrap() = Some(PendingPasteProbe {
             receiver,
             target,
+            instance: model.instance.clone(),
+            draft_instance: model.draft_instance,
+            draft_revision: model.recovery.edit_revision(),
+            picker: model.keyboard_sheet(),
             session_id: model.session_id.clone(),
             generation: model.generation,
         });
@@ -1102,7 +1111,11 @@ impl PendingPasteProbe {
         model: &mut TimelineModel,
         outcome: PasteProbeOutcome,
     ) {
-        if self.session_id != model.session_id || self.generation != model.generation {
+        if self.session_id != model.session_id
+            || self.generation != model.generation
+            || self.instance != model.instance
+            || self.draft_instance != model.draft_instance
+        {
             return;
         }
         match &self.target {
@@ -1130,7 +1143,26 @@ impl PendingPasteProbe {
                     model.dirty = true;
                 }
             }
+            PasteProbeTarget::ReplaceImage(request) => {
+                if self.draft_revision == model.recovery.edit_revision()
+                    && model.keyboard_sheet().is_none()
+                    && !model.card_keyboard()
+                    && composer_owns_text_input(model)
+                {
+                    model.replace_input_probe(request, outcome);
+                }
+            }
             PasteProbeTarget::ComposerOrPicker => {
+                if model.input_actions_open() {
+                    return;
+                }
+                if self.picker != model.keyboard_sheet() {
+                    return;
+                }
+                if self.picker.is_none() && self.draft_revision != model.recovery.edit_revision() {
+                    model.set_paste_notice(tr(k::PASTE_DRAFT_CHANGED));
+                    return;
+                }
                 if !model.card_keyboard() || model.selection_modal_open() {
                     apply_paste_probe(textarea, model, outcome);
                 }
@@ -1152,16 +1184,15 @@ pub enum CopyRequest {
     Turn(u64),
 }
 
-/// （Grok `StashedPrompt` 同构）：composer 草稿 stash ——
-/// Esc×2 清空与队列编辑回装前自动暂存；Ctrl+S 恢复最近一次（含图片 chip：
-/// 编码字节随 metadata 副本走，恢复时按 `consume_draft_restore` 同款重建
-/// element）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A complete editable draft. The manual stash, queue edit and submission
+/// each own their snapshot independently.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct DraftStash {
     pub text: String,
     pub(crate) references: super::composer_references::SavedReferences,
     pub chips: Vec<(std::ops::Range<usize>, ImageChip)>,
     pub(crate) paste_ranges: Vec<std::ops::Range<usize>>,
+    pub(crate) selection: Option<std::ops::Range<usize>>,
     pub cursor: usize,
 }
 
@@ -1205,7 +1236,6 @@ pub(crate) const PASTE_CHIP_BYTES: usize = 10_000;
 /// 上限化单块缓冲；Grok `insert_committed` 的 per-block 形态对齐）。
 pub(crate) const TRANSCRIPT_CHUNK_LINES: usize = 1024;
 
-pub(crate) const DEFAULT_IMAGE_MAX_COUNT: usize = 20; // store default maxImagesPerMessage.
 /// A paste/composer notice (quota, rejection, probe failure) lives for this
 /// long on the hint row, then disappears lazily.
 pub(crate) const PASTE_NOTICE_TTL: Duration = Duration::from_secs(4);

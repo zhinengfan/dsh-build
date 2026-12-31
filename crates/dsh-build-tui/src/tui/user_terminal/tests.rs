@@ -286,7 +286,7 @@ fn receipt_settles_only_its_submission_across_session_switches() {
     settled.session_id = Some("a".into());
     model.apply(&settled);
     assert_eq!(model.pending_shell_submits().len(), 1);
-    assert_eq!(model.pending_shell_submits()[0].raw_text, "!second");
+    assert_eq!(model.pending_shell_submits()[0].draft.text, "!second");
     model.apply(&control(
         kind::SHELL_SUBMIT_REJECTED,
         json!({"submissionId": second.submission_id, "reason": "refused"}),

@@ -36,6 +36,7 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
     use ratatui::style::Modifier;
     use unicode_width::UnicodeWidthStr;
 
+    let has_fork = matches!(context, QuoteHints::Timeline { fork: true, .. });
     let (actions, nav) = match context {
         QuoteHints::Timeline {
             quote,
@@ -47,13 +48,13 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
             [
                 quote.then_some(("Alt+R", k::HINT_QUOTE)),
                 copy.then_some(("y", k::HINT_COPY)),
+                fork.then_some(("f", k::HINT_FORK)),
                 details.then_some(("Enter", k::HINT_DETAILS)),
                 collapsed.map(|closed| ("e", if closed { k::HINT_EXPAND } else { k::HINT_FOLD })),
             ],
             [
                 Some(k::HINT_INPUT),
                 Some(k::HINT_SCROLL),
-                fork.then_some(k::HINT_FORK),
                 Some(k::HINT_BACK),
             ],
         ),
@@ -68,11 +69,11 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
                 copy.then_some(("y", k::HINT_COPY_BLOCK)),
                 copy_all.then_some(("Y", k::HINT_COPY_ALL)),
                 None,
+                None,
             ],
             [
                 multiple.then_some(k::HINT_BLOCK),
                 Some(k::HINT_SEARCH),
-                None,
                 Some(k::HINT_BACK),
             ],
         ),
@@ -83,6 +84,7 @@ pub(crate) fn quote_hint_line(width: usize, context: QuoteHints) -> Line<'static
         line.spans.clear();
         for (key, label) in actions.into_iter().flatten() {
             let label = match label {
+                k::HINT_FOLD | k::HINT_EXPAND | k::HINT_DETAILS if compact && has_fork => continue,
                 k::HINT_QUOTE_BLOCK if compact => k::HINT_QUOTE,
                 k::HINT_COPY_BLOCK if compact => k::HINT_COPY,
                 _ => label,
@@ -203,6 +205,7 @@ const FIXED_SHORTCUTS: [(&str, &[(&str, &str)]); 8] = [
             ("/team", k::SC_WORK_TASKS),
             ("/queue", k::SC_WORK_QUEUE),
             ("Ctrl+S", k::SC_WORK_STASH),
+            ("Ctrl+L", k::SC_INPUT_ACTIONS),
         ],
     ),
     (
@@ -211,6 +214,9 @@ const FIXED_SHORTCUTS: [(&str, &[(&str, &str)]); 8] = [
             ("Tab / Shift+Tab", k::SC_CARDS_WALK),
             ("1-9 · ↑ ↓", k::SC_CARDS_DIRECT),
             ("← →", k::SC_CARDS_SWITCH),
+            ("Ctrl+N / Ctrl+P", k::SC_CARDS_BATCH),
+            ("1 / 2", k::SC_CARDS_APPROVAL),
+            ("Enter", k::SC_CARDS_PREVIEW),
             ("Esc", k::SC_CARDS_ESC),
             ("Ctrl+C", k::SC_CARDS_CTRL_C),
         ],
@@ -240,6 +246,62 @@ const FIXED_SHORTCUTS: [(&str, &[(&str, &str)]); 8] = [
         ],
     ),
 ];
+
+/// A page lists only commands available for the current selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageCommand {
+    Details,
+    Scope,
+    ClearFilter,
+    Add,
+    Stage,
+    MakePrimary,
+    Remove,
+    Preview,
+    TrySave,
+    NextWorkspace,
+    RefreshWorkspace,
+    CreateInWorkspace,
+    Discard,
+    Back,
+}
+
+impl PageCommand {
+    pub(crate) fn matches(self, key: &crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        match (self, key.code, key.modifiers) {
+            (Self::Details, KeyCode::Char('o'), KeyModifiers::CONTROL)
+            | (
+                Self::Scope | Self::NextWorkspace,
+                KeyCode::Tab | KeyCode::BackTab,
+                KeyModifiers::NONE | KeyModifiers::SHIFT,
+            ) => true,
+            (_, KeyCode::Char(ch), KeyModifiers::NONE) => self.binding().0.chars().eq([ch]),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn binding(self) -> (&'static str, &'static str) {
+        use PageCommand::*;
+        let (keys, label) = match self {
+            Details => ("Ctrl+O", k::PAGE_DETAILS),
+            Scope => ("Tab", k::MODEL_HELP_SCOPE),
+            ClearFilter => ("Enter", k::MODEL_CLEAR),
+            Add => ("a", k::WS_ADD),
+            Stage => ("Enter", k::WS_STAGE),
+            TrySave => ("Enter", k::WS_TRY_SAVE),
+            NextWorkspace => ("Tab", k::WS_SWITCH),
+            RefreshWorkspace => ("r", k::WS_REFRESH),
+            CreateInWorkspace => ("n", k::WS_CREATE),
+            MakePrimary => ("p", k::WS_PRIMARY),
+            Remove => ("d", k::WS_REMOVE),
+            Preview => ("v", k::WS_PREVIEW),
+            Discard => ("", k::WS_DISCARD),
+            Back => ("Esc", k::PAGE_BACK),
+        };
+        (keys, tr(label))
+    }
+}
 
 /// Shared input facts consumed by both the key router and help registry.
 pub fn enter_sends(multiline: bool, modifiers: crossterm::event::KeyModifiers) -> bool {
@@ -283,6 +345,7 @@ pub struct ShortcutContext {
     pub multiline: bool,
     pub focus: HelpFocus,
     pub timeline_enter: TimelineEnter,
+    pub timeline_fork: bool,
     pub has_stash: bool,
     pub question_scroll: bool,
     /// the open Viewer's attached source is still live, so `F` is
@@ -300,6 +363,7 @@ impl Default for ShortcutContext {
             multiline: false,
             focus: HelpFocus::Composer,
             timeline_enter: TimelineEnter::View,
+            timeline_fork: false,
             has_stash: false,
             question_scroll: false,
             viewer_search_active: false,
@@ -314,6 +378,44 @@ pub struct ShortcutRegistry {
 }
 
 impl ShortcutRegistry {
+    pub(crate) fn page(
+        model: &crate::TimelineModel,
+        layer: crate::tui::modal_sheet::ModalLayer,
+    ) -> Vec<PageCommand> {
+        use crate::tui::modal_sheet::ModalLayer;
+        use PageCommand::*;
+        match layer {
+            ModalLayer::Model => {
+                let Some(picker) = model.model_picker() else {
+                    return vec![];
+                };
+                if picker.details.is_some() || picker.pending_pick.is_some() {
+                    return vec![Back];
+                }
+                let mut commands = Vec::new();
+                if picker.can_open_details() {
+                    commands.push(Details);
+                }
+                if picker.scope.is_some() {
+                    commands.push(Scope);
+                }
+                if !picker.filter.is_empty() {
+                    commands.push(ClearFilter);
+                }
+                if commands.is_empty() {
+                    commands.push(Back);
+                }
+                commands
+            }
+            ModalLayer::Workspace => model
+                .sheet
+                .workspace
+                .as_ref()
+                .map_or_else(Vec::new, |w| w.commands()),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn new(context: ShortcutContext) -> Self {
         Self { context }
     }
@@ -364,6 +466,9 @@ impl ShortcutRegistry {
                                     Blocking | Selection | Viewer | ReadOnlyWork | Completion
                                 );
                             }
+                        }
+                        if action == k::SC_TL_FORK {
+                            active &= c.timeline_fork;
                         }
                         if action == k::SC_MINIMAL_QUOTE {
                             active = c.mode == ScreenMode::Minimal

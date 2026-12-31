@@ -1075,12 +1075,13 @@ fn error_block_tone_follows_the_official_turn_outcome() {
             .find(|line| line.to_string().contains(title))
             .unwrap_or_else(|| panic!("title row「{title}」missing in {:?}", rows));
         let title_text = title_row.to_string();
-        let prefix =
-            if dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono {
-                format!("[ERROR] {icon}")
-            } else {
-                icon.to_string()
-            };
+        let mono =
+            dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono;
+        let prefix = if mono && icon == '✗' {
+            format!("[ERROR] {icon}")
+        } else {
+            icon.to_string()
+        };
         assert!(
             title_text.trim_start().starts_with(&prefix),
             "expected outcome prefix {prefix}: {title_text:?}"
@@ -1180,7 +1181,7 @@ fn turn_usage_summary_never_counts_across_turns() {
         .expect("aborted turn 2 error block");
     assert_eq!(
         error.usage_meta.as_deref(),
-        Some("↑ 7 · ↓ 3"),
+        Some("↑ 7 · ↓ 3 · 缓存读 暂无数据 · 缓存写 暂无数据"),
         "turn 2 aggregate never inherits turn 1 usage"
     );
     assert!(
@@ -2232,8 +2233,8 @@ fn mutation_failure_approval_and_question_break_an_otherwise_aggregatable_tool_r
                 model.apply(&ev(
                     *seq,
                     "approval_request",
-                    json!({ "toolName": "bash", "callId": "c-approval" }),
-                ));
+                    json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-approval" }),
+                ).with_control(true));
             }),
         ),
         (
@@ -2241,7 +2242,7 @@ fn mutation_failure_approval_and_question_break_an_otherwise_aggregatable_tool_r
             Box::new(|model, _seq| {
                 model.apply(&control(
                     "question",
-                    json!({ "requestId": "q", "questions": [{ "id": "x", "question": "continue" }] }),
+                    json!({ "revision":1,"phase":"blocking","requestId": "q", "questions": [{ "id": "x", "question": "continue" }] }),
                 ));
             }),
         ),
@@ -4852,7 +4853,7 @@ fn sticky_prompt_narrows_to_one_original_line_and_restores_the_inline_block() {
     let intermediate = model.fullscreen_mut().viewport(60, 20);
     assert_eq!(intermediate.row_node_ids[0], Some(first_id));
     assert!(
-        intermediate.rows[0].to_string().contains('▎')
+        intermediate.rows[0].to_string().contains('┃')
             && intermediate.rows[0].to_string().contains("AAAA")
             && !intermediate.rows[0].to_string().trim_end().ends_with('…'),
         "first narrowing strip row carries the user block bar and body: {}",
@@ -4875,7 +4876,7 @@ fn sticky_prompt_narrows_to_one_original_line_and_restores_the_inline_block() {
     let pinned = model.fullscreen_mut().viewport(60, 20);
     assert_eq!(pinned.row_node_ids[0], Some(first_id));
     assert!(
-        pinned.rows[0].to_string().contains('▎') && pinned.rows[0].to_string().contains("AAAA"),
+        pinned.rows[0].to_string().contains('┃') && pinned.rows[0].to_string().contains("AAAA"),
         "the pinned line is the prompt's first displayable line"
     );
     assert!(
@@ -5056,7 +5057,7 @@ fn single_click_on_the_sticky_line_jumps_to_the_stable_message_identity() {
     let sticky = model.fullscreen_mut().viewport(60, 20);
     assert_eq!(sticky.row_node_ids[0], Some(first_id));
     assert!(sticky.rows[0].to_string().contains("SAME PROMPT TEXT"));
-    assert!(sticky.rows[0].to_string().contains('▎'));
+    assert!(sticky.rows[0].to_string().contains('┃'));
 
     let clicked = Gesture::default().click(
         model.fullscreen_mut(),
@@ -5109,12 +5110,12 @@ fn sticky_line_tracks_resize_without_adding_blank_rows() {
     model.fullscreen_mut().scroll_to_row(3);
     let wide = model.fullscreen_mut().viewport(100, 20);
     assert_eq!(wide.row_node_ids[0], Some(first_id));
-    assert!(wide.rows[0].to_string().contains('▎') && wide.rows[0].to_string().contains("AAAA"));
+    assert!(wide.rows[0].to_string().contains('┃') && wide.rows[0].to_string().contains("AAAA"));
 
     let narrow = model.fullscreen_mut().viewport(40, 20);
     assert_eq!(narrow.row_node_ids[0], Some(first_id));
     assert!(
-        narrow.rows[0].to_string().contains('▎') && narrow.rows[0].to_string().contains("AAAA"),
+        narrow.rows[0].to_string().contains('┃') && narrow.rows[0].to_string().contains("AAAA"),
         "the strip is re-truncated at the new width: {}",
         narrow.rows[0]
     );

@@ -1,27 +1,19 @@
-/**
- * dsh-build — serialized submit lane.
- *
- * The Rust TUI emits `submit` actions; image submits must first run official
- * DSH admission (`admitEncodedImages`), which is asynchronous. DSH queues
- * followups in CALL order, so a detached image admission lets a later text
- * submit call `agent.followup` first — the later prompt precedes the image
- * prompt, and multiple image submits can likewise reorder by admission
- * completion. This lane funnels EVERY user-message submit through one FIFO:
- * each task starts only after the previous one fully settled (for image
- * submits: admission completed AND the message content handed to
- * `agent.followup`), so followup call order is exactly action order.
- */
-
-/** The agent face a queued task submits through (duck-typed for tests). */
-export interface SubmitAgentLike {
-  followup(message: unknown): void;
-}
+import type { Agent } from '@deepseek-ai/dsh-agent';
 
 export type SubmitLaneState = 'queued' | 'running';
 
+interface AdmissionState {
+  stopEpoch: number;
+  turn: number;
+  stop?: 'stopping' | 'stopped';
+  wake?: { phase: 'pending' | 'requested' | 'unknown'; started?: boolean };
+}
+
 export interface SubmitLaneTrackedItem {
   id: string;
+  hasImages?: boolean;
   state: SubmitLaneState;
+  cancellable?: boolean;
   /** Mutable text of a not-yet-delivered prompt submission. */
   text?: string;
 }
@@ -29,20 +21,21 @@ export interface SubmitLaneTrackedItem {
 export interface SubmitLaneTracking {
   /** Stable UI identity. Empty ids are intentionally treated as untracked. */
   id: string;
+  hasImages?: boolean;
+  /** A running attachment preparation is cancellable until the synchronous handoff. */
+  cancelPreparation?: () => boolean;
   /** Synchronous projection hook after every state change. */
   onChange?: () => void;
   /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
   onSettled?: () => void;
   /**
-   * Mutable text of a staged prompt. Queue-row live editing updates this value
+   * The staged prompt occupies a fixed slot. Saving a queue edit updates it
    * in place: the staged task reads it when its lane turn arrives, so the row
    * and the delivered message cannot diverge and the FIFO position is kept.
    */
   text?: string;
   /**
-   * Receives every in-place text update. The owner uses it to update the task
-   * closure AND refresh the queue snapshot, so a text edit produces exactly one
-   * presentation refresh (no separate `onChange` churn per keystroke).
+   * Keep the pending payload and its presentation in sync.
    */
   onTextEdit?: (text: string) => void;
 }
@@ -54,11 +47,58 @@ export interface SubmitLaneTracking {
  */
 export class SubmitLane {
   private tail: Promise<void> = Promise.resolve();
+  private readonly admissions = new WeakMap<Agent, AdmissionState>();
+
+  /** Stop and wake intent belong to one live driver, never to a session ID. */
+  admission(agent: Agent): AdmissionState {
+    let state = this.admissions.get(agent);
+    if (!state) {
+      state = { stopEpoch: 0, turn: 0 };
+      this.admissions.set(agent, state);
+    }
+    if (agent.status === 'idle' && state.stop === 'stopping') state.stop = 'stopped';
+    // Maintenance is publicly idle. Only unlock an invoked wake on idle
+    // if we observed its turn start, or a newer turn replaces it below.
+    if (agent.status === 'idle' && state.wake?.started) delete state.wake;
+    if (agent.status === 'running' && state.stop === 'stopped') delete state.stop;
+    return state;
+  }
+
+  stamp(agent: Agent) {
+    const { stopEpoch, turn } = this.admission(agent);
+    return { stopEpoch, turn };
+  }
+
+  stopEpoch(agent: Agent): number {
+    return this.admission(agent).stopEpoch;
+  }
+
+  markStopped(agent: Agent): void {
+    const state = this.admission(agent);
+    state.stopEpoch++;
+    state.stop = agent.status === 'running' ? 'stopping' : 'stopped';
+    delete state.wake;
+  }
+
+  /** A subsequent turn may start without an intermediate idle notification. */
+  turnStarted(agent: Agent): void {
+    const state = this.admission(agent);
+    state.turn++;
+    delete state.stop;
+    delete state.wake;
+  }
+
+  canSteer(agent: Agent): boolean {
+    return agent.status === 'running' && this.admission(agent).stop === undefined;
+  }
+
   private readonly tracked = new Map<
     string,
     {
       state: SubmitLaneState;
       cancelled: boolean;
+      hasImages?: boolean;
+      cancelPreparation?: () => boolean;
       onChange?: () => void;
       text?: string;
       onTextEdit?: (text: string) => void;
@@ -72,7 +112,7 @@ export class SubmitLane {
    *   session that is now disposed / stopped / replaced is DROPPED instead of
    *   firing against a stale agent (teardown or a session switch in flight).
    * - `task` may be async; the lane waits for it (an image submit must not
-   *   release the slot before `followup` was called).
+   *   release the slot before admission and delivery finish).
    * - `onError` receives task failures (logged by the caller; never surfaces
    *   to the TUI or the terminal streams).
    * `onDrop` (optional): called exactly once when the task is dropped
@@ -91,6 +131,8 @@ export class SubmitLane {
       this.tracked.set(trackedId, {
         state: 'queued',
         cancelled: false,
+        hasImages: tracking?.hasImages,
+        cancelPreparation: tracking?.cancelPreparation,
         onChange: tracking?.onChange,
         text: tracking?.text,
         onTextEdit: tracking?.onTextEdit,
@@ -137,10 +179,15 @@ export class SubmitLane {
     return this.tail;
   }
 
-  /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+  /** Disarm local cancellation immediately before giving a message to the host. */
+  handingOff(id: string): void {
+    const item = this.tracked.get(id);
+    if (item) delete item.cancelPreparation;
+  }
+
   cancel(id: string): boolean {
     const item = this.tracked.get(id);
-    if (item === undefined || item.state !== 'queued') return false;
+    if (!item || item.cancelled || (item.state === 'running' && !item.cancelPreparation?.())) return false;
     item.cancelled = true;
     item.onChange?.();
     return true;
@@ -176,6 +223,8 @@ export class SubmitLane {
       .map(([id, item]) => ({
         id,
         state: item.state,
+        ...(item.hasImages ? { hasImages: true } : {}),
+        ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
         ...(item.text === undefined ? {} : { text: item.text }),
       }));
   }

@@ -2,12 +2,13 @@ import { ResumePrewarm } from './resume-prewarm.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { type JsonValue, type PresentationEvent, type PickerSession, type TuiAction } from '../types.js';
 import { type PersistedSessionRecord, type SessionListOrder } from '../session-picker.js';
-import { type ShellSearchFacts, type ResumeSearchItem, type ShellSearchFact } from './resume-search.js';
+import type { ExitDrafts } from '../types.js';
 import { type RuntimeState } from './state.js';
 /** Caller-supplied feedback shown inside the Resume picker. */
 export type ResumeNotice = string | undefined;
 /** One open picker. Mutations and light refreshes use its last published rows. */
 export interface ResumePickerSnapshot {
+    ownsView(): boolean;
     /** The first frame's revision of this open; re-pushes keep it. */
     snapshotId: number;
     /** Action/search token within this life: open + user action re-pushes advance
@@ -61,16 +62,15 @@ export interface ResumePickerSnapshot {
     activitySeq: Map<string, number>;
     /** Signature of the row fields a light refresh may change (skip no-op frames). */
     lightSignature: string | undefined;
-    /** Shell search facts already available for this open. Snapshot hits with
-     * shell history load the corresponding events on the first search. */
-    shellSearchFacts: Map<string, readonly ShellSearchFact[]>;
-    pendingShellReads: Set<string>;
+    searchIncomplete: boolean;
     /**
      * Unit 5A: the read-only hover pre-warm for this open, plus the record each
      * frame enumerated so a hover knows the exact physical generation.
      */
     prewarm: ResumePrewarm;
     records: ReadonlyMap<string, PersistedSessionRecord>;
+    /** Only an unfiltered, complete read proves a session was absent. */
+    inventory?: ReadonlySet<string>;
     remaining?: AbortController;
     /**
      * On-demand lazy load: the deferred full-corpus read of this open.
@@ -83,20 +83,13 @@ export interface ResumePickerSnapshot {
     /** Set by close/apply/reset; a destroyed life accepts nothing further. */
     destroyed: boolean;
 }
+export declare function removeResumeSessions(state: RuntimeState, ids: readonly string[]): void;
 /** The live (non-destroyed) snapshot for this state, if one is registered. */
 export declare function liveResumeSnapshot(state: RuntimeState): ResumePickerSnapshot | undefined;
 /**
- * Whether this state ever registered a `/resume` life, including one already
- * closed/applied (destroyed). Callers that only have a revision token (e.g.
- * `resume-search`) use it to reject requests after close while keeping the
- * legacy "no registered life" path for old generators/tests.
- */
-export declare function resumePickerLifeRegistered(state: RuntimeState): boolean;
-/**
  * End one open life (close / apply / reset all destroy it): the
  * presentation snapshot is released, the in-flight search is aborted and its
- * receipt slot cleared (late `resume_search_results` then fail the
- * `(query, revision)` currency check), and every later re-push/late mutation
+ * receipt slot cleared, and every later re-push/late mutation
  * is refused by {@link pushResumePicker} / {@link mutateSessionFromPicker}.
  * Idempotent; no session, preference or host-entity state is touched.
  */
@@ -161,30 +154,9 @@ export declare function noteResumePickerHover(state: RuntimeState, sessionId: st
  * Exported for tests.
  */
 export declare function buildResumePickerLightEvent(ctx: Context, state: RuntimeState): Promise<PresentationEvent | undefined>;
-/**
- * 回推一帧 `resume_search_results`（控制事件；只在 TUI 就绪且未销毁时发）。
- * `items` 只注解 Rust 已持有的行（未知 id 由 Rust 丢弃），`building`/`error`
- * 是两段状态位：前者渲染 loading，后者给一句中性说明并让本地标题过滤兜底。
- */
-export declare function pushResumeSearchResults(state: RuntimeState, payload: {
-    query: string;
-    revision: number;
-    sourceFrameRevision?: number;
-    items: ResumeSearchItem[];
-    building?: boolean;
-    error?: string;
-}): void;
-/**
- * 官方全文搜索一趟。语义与降级：
- *
- * - `ctx.sessionQuery.searchSessions({ query, limit }, { signal })` 是官方
- *   opt-in 面（我们的 bundle patch 把它从 `openAt: never` 打开成
- *   `first-search` + durable path）；命中压成 `{ sessionId, snippet }`；
- * - 结果必须与当前 (query, revision) 同源，否则丢弃（面板已重推/查询已换）；
- * - 任何失败（服务缺失、搜索被禁用、后端报错、abort）→ 回一帧带 `error` 的
- *   空结果：Rust 继续用本地标题过滤，绝不因为搜索坏了让列表消失。
- */
-export declare function runResumeSearch(ctx: Context, state: RuntimeState, logger: Logger, query: string, revision: number, signal: AbortSignal, shellFacts?: ShellSearchFacts | undefined): Promise<void>;
+export declare function runResumeSearch(ctx: Context, state: RuntimeState, action: Extract<TuiAction, {
+    type: 'resume-search';
+}>): Promise<void>;
 declare const mutationKinds: {
     readonly 'resume-archive': "archive";
     readonly 'resume-unarchive': "unarchive";
@@ -197,19 +169,5 @@ type ResumeMutation = Extract<TuiAction, {
 }>;
 /** Check the published frame, then the current host verdict. */
 export declare function mutateSessionFromPicker(ctx: Context, state: RuntimeState, logger: Logger, action: ResumeMutation): Promise<void>;
-/**
- * resume 守卫的 live 接线。把 RuntimeState/ctx 折成纯数据
- * 交给 `evaluateResumeGuard`（合同见 src/runtime/resume-guard.ts）；返回
- * null = 可恢复，否则为第一条未满足守卫的中性提示文案。jobs 读取失败按
- * fail-open 处理（与 status_snapshot 的 runningTasks 降级一致，不因读面
- * 缺失永久锁死 /resume）。
- *
- * 忙态臂（running/durable/jobs/approval/question）已退役 —— 下面
- * 的忙态输入仍照算（接口字段完整 + 冷恢复判据 `durableTurnBlocksSwitch`
- * 仍被切换/队列读面复用），但守卫不再据它们拒绝；拒绝臂只剩
- * transition/shell/queue。`/new`（`newSessionFromCommand` →
- * `switchIntoSession(undefined)`）走同一条守卫，同批放开（规格 §9 推定
- * 读法，只列不选）。
- */
-export declare function resumeGuardHint(ctx: Context, state: RuntimeState): string | null;
+export declare function resumeGuardHint(ctx: Context, state: RuntimeState, local?: ExitDrafts): string | null;
 export {};

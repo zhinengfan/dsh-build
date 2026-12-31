@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { t } from '../i18n.js';
 import { pushControlNew } from './window-control.js';
+import { currentLiveEntryOf } from './state.js';
 import { RESYNC_CONTROL_SEQ, SHELL_EVENT_VERSION, } from '../types.js';
 function shellEvent(sessionId, record) {
     return {
@@ -15,7 +16,7 @@ function shellEvent(sessionId, record) {
 export function repushInlineShells(state, sessionId) {
     for (const run of state.inlineShells?.values() ?? []) {
         if (run.sessionId === sessionId)
-            pushControlNew(state, shellEvent(sessionId, run.running));
+            run.receipt(shellEvent(sessionId, run.running), 'progress');
     }
 }
 export function abortInlineShellForSession(state, sessionId) {
@@ -35,8 +36,8 @@ export async function stopInlineShells(state, sessionId) {
     if (failures.length > 0)
         throw new Error(failures.join('; '));
 }
-function reject(state, sessionId, submissionId, reason) {
-    pushControlNew(state, {
+function reject(receipt, sessionId, submissionId, reason) {
+    receipt({
         seq: RESYNC_CONTROL_SEQ,
         kind: 'shell-submit-rejected',
         payload: { submissionId, reason },
@@ -103,10 +104,10 @@ function settledStateOf(result) {
         return 'error';
     return 'success';
 }
-export async function runInlineShell(ctx, state, logger, agent, action) {
+export async function runInlineShell(ctx, state, logger, agent, action, receipt = event => pushControlNew(state, event)) {
     const sessionId = String(agent.id);
     if (state.disposed || state.inputStopped || action.sessionId !== sessionId) {
-        reject(state, action.sessionId ?? sessionId, action.submissionId, t('terminal.session_changed'));
+        reject(receipt, action.sessionId ?? sessionId, action.submissionId, t('terminal.session_changed'));
         return;
     }
     let shell;
@@ -117,7 +118,7 @@ export async function runInlineShell(ctx, state, logger, agent, action) {
         logger.warn(`[dsh-build-tui] inline shell service lookup failed: ${errorText(error)}`);
     }
     if (shell == null) {
-        reject(state, sessionId, action.submissionId, t('shell.unavailable'));
+        reject(receipt, sessionId, action.submissionId, t('shell.unavailable'));
         return;
     }
     const executionId = `shell-${randomUUID()}`;
@@ -133,9 +134,11 @@ export async function runInlineShell(ctx, state, logger, agent, action) {
     };
     const runs = state.inlineShells ??= new Map();
     const executor = shell;
-    const done = Promise.resolve().then(() => execute(ctx, state, logger, agent, executor, run))
+    const owner = currentLiveEntryOf(state);
+    const canStart = () => !state.disposed && !state.inputStopped && currentLiveEntryOf(state) === owner;
+    const done = Promise.resolve().then(() => execute(ctx, state, logger, agent, executor, run, canStart))
         .finally(() => runs.delete(executionId));
-    const run = { sessionId, controller, running, done };
+    const run = { sessionId, controller, running, done, receipt };
     runs.set(executionId, run);
     try {
         await done;
@@ -144,10 +147,10 @@ export async function runInlineShell(ctx, state, logger, agent, action) {
         logger.warn(`[dsh-build-tui] inline shell lifecycle failed: ${errorText(error)}`);
     }
 }
-async function execute(ctx, state, logger, agent, shell, run) {
+async function execute(ctx, state, logger, agent, shell, run, canStart) {
     const { sessionId, controller: { signal } } = run;
     const { submissionId, command } = run.running;
-    pushControlNew(state, shellEvent(sessionId, run.running));
+    run.receipt(shellEvent(sessionId, run.running), 'progress');
     let spec;
     try {
         if (state.disposed)
@@ -156,6 +159,8 @@ async function execute(ctx, state, logger, agent, shell, run) {
         if (state.disposed)
             run.controller.abort();
         signal.throwIfAborted();
+        if (!canStart())
+            throw new Error(t('terminal.session_changed'));
     }
     catch (error) {
         const cancelled = signal.aborted;
@@ -164,23 +169,23 @@ async function execute(ctx, state, logger, agent, shell, run) {
             ? { ...run.running, state: 'cancelled', seq: 1, aborted: true }
             : { ...run.running, state: 'dropped', seq: 1, errorMessage: reason };
         if (cancelled) {
-            publishResult(state, logger, agent, sessionId, record);
+            publishResult(run.receipt, logger, agent, sessionId, record);
         }
         else {
-            pushControlNew(state, shellEvent(sessionId, record));
-            reject(state, sessionId, submissionId, reason);
+            run.receipt(shellEvent(sessionId, record), 'progress');
+            reject(run.receipt, sessionId, submissionId, reason);
         }
         return;
     }
     run.running = { ...run.running, cwd: spec.workdir };
-    pushControlNew(state, {
+    run.receipt({
         seq: RESYNC_CONTROL_SEQ,
         kind: 'shell-submit-accepted',
         payload: { submissionId, sessionId },
         control: true,
         sessionId,
-    });
-    pushControlNew(state, shellEvent(sessionId, run.running));
+    }, 'progress');
+    run.receipt(shellEvent(sessionId, run.running), 'progress');
     const settled = { ...run.running, seq: 1 };
     let record;
     try {
@@ -214,12 +219,12 @@ async function execute(ctx, state, logger, agent, shell, run) {
             ? { ...settled, state: 'cancelled', aborted: true }
             : { ...settled, state: 'error', errorMessage: errorText(error) };
     }
-    publishResult(state, logger, agent, sessionId, record);
+    publishResult(run.receipt, logger, agent, sessionId, record);
     if (record.state === 'denied') {
-        reject(state, sessionId, submissionId, t('shell.denied'));
+        reject(run.receipt, sessionId, submissionId, t('shell.denied'));
     }
 }
-function publishResult(state, logger, agent, sessionId, record) {
+function publishResult(receipt, logger, agent, sessionId, record) {
     let visible = record;
     try {
         const baseNotice = createUserMessage({
@@ -237,6 +242,6 @@ function publishResult(state, logger, agent, sessionId, record) {
         const failure = t('shell.result_unsaved');
         visible = { ...record, errorMessage: record.errorMessage ? `${record.errorMessage}\n${failure}` : failure };
     }
-    pushControlNew(state, shellEvent(sessionId, visible));
+    receipt(shellEvent(sessionId, visible), record.state === 'denied' ? 'progress' : undefined);
 }
 //# sourceMappingURL=inline-shell.js.map

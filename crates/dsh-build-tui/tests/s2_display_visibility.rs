@@ -304,8 +304,8 @@ fn s2_errors_and_approvals_stay_reachable_with_every_item_off() {
     model.apply(&ev(
         3,
         "approval_request",
-        json!({ "callId": "c1", "toolName": "bash", "reason": "needs approval" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "callId": "c1", "toolName": "bash", "reason": "needs approval" }),
+    ).with_control(true));
     let text = rows_text(&mut model);
     assert!(!text.contains("路由"), "route remains gated off: {text}");
     assert!(text.contains("✗"), "error stays visible: {text}");
@@ -472,8 +472,10 @@ fn s2_ts_projected_wire_json_is_consumed_and_gated_by_preset() {
         "notice summary reachable: {text}"
     );
     assert!(
-        text.contains("child finished"),
-        "subagent closing account reachable: {text}"
+        text.contains("aborted")
+            && text.contains("child was stopped")
+            && !text.contains("CHILD-OUTPUT"),
+        "interrupted delegations show their outcome and keep partial output in the detail: {text}"
     );
     assert!(
         !text.contains("JOB-NOTICE-BODY"),

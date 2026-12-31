@@ -212,11 +212,8 @@ pub fn command_menu_tab(textarea: &mut TextArea, model: &mut TimelineModel) {
     }
 }
 
-/// pending-approval key handling — grok permission-prompt contract.
-/// Tab/Shift+Tab/↑/↓ walk the options (loop / clamped), 1/2 pick directly,
-/// Enter/Space confirm the cursor option, Esc parks the keyboard at the
-/// composer (never answers), `approval-cancel` (Ctrl+C from handle_key) is a
-/// separate action. The Phase 1 y/n fast path is replaced.:
+/// Arrows switch cards in a group. Tab walks the two choices on one card.
+/// A decision is single-use, even before the host receipt arrives.
 /// Ctrl+F toggles the paired complete-arguments expansion when the host
 /// supplied them; it is card-local display state and never answers, parks or
 /// moves the option cursor (Tab/Esc/Ctrl+C keep their ownership). When the
@@ -224,17 +221,20 @@ pub fn command_menu_tab(textarea: &mut TextArea, model: &mut TimelineModel) {
 /// Shift+↑/↓ move one physical row and Home/End jump to the head/tail; these
 /// are the existing Viewer scroll semantics and likewise never answer.
 pub fn handle_approval_key(key: &KeyEvent, model: &mut TimelineModel) -> Option<TuiAction> {
-    if model.blocking_parked || !model.questions.is_empty() {
+    if model.blocking_parked() || model.question_focused() {
         return None;
     }
-    let key_of = model.approvals.front()?.key.clone();
-    // The answerer indexes by callId or tool name, not the request id.
-    let unique = !model
-        .approvals
-        .iter()
-        .skip(1)
-        .any(|card| card.key == key_of);
-    let approval = model.approvals.front_mut()?;
+    let count = model.approvals.len();
+    if count > 1 && key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+        let step = if key.code == KeyCode::Down {
+            1
+        } else {
+            count - 1
+        };
+        model.approval_focus = (model.approval_focus + step) % count;
+        return None;
+    }
+    let approval = model.approvals.get_mut(model.approval_focus)?;
     if matches!(
         *key,
         KeyEvent {
@@ -252,7 +252,7 @@ pub fn handle_approval_key(key: &KeyEvent, model: &mut TimelineModel) -> Option<
         }
         return None;
     }
-    if approval.expanded || approval.tool_name == "apply_patch" {
+    if approval.scroll_max > 0 || approval.expanded {
         // Page uses the body window measured by the last frame; before the
         // first layout `view_rows` is 0, so the `.max(1)` keeps one-row steps
         // useful instead of silently swallowing the key.
@@ -343,21 +343,18 @@ pub fn handle_approval_key(key: &KeyEvent, model: &mut TimelineModel) -> Option<
             None
         }
         KeyEvent {
-            code: KeyCode::Char('1'),
+            code: KeyCode::Char('1' | '2' | ' ') | KeyCode::Enter,
             modifiers,
+            kind: KeyEventKind::Press,
             ..
-        } if modifiers.is_empty() => unique.then(|| TuiAction::approval(true, key_of)),
-        KeyEvent {
-            code: KeyCode::Char('2'),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => unique.then(|| TuiAction::approval(false, key_of)),
-        KeyEvent {
-            code: KeyCode::Enter | KeyCode::Char(' '),
-            modifiers,
-            ..
-        } if modifiers.is_empty() => {
-            unique.then(|| TuiAction::approval(approval.cursor == 0, key_of))
+        } if modifiers.is_empty() && !approval.sent => {
+            let allow = match key.code {
+                KeyCode::Char('1') => true,
+                KeyCode::Char('2') => false,
+                _ => approval.cursor == 0,
+            };
+            approval.sent = true;
+            Some(TuiAction::approval(allow, &approval.binding))
         }
         KeyEvent {
             code: KeyCode::Esc,

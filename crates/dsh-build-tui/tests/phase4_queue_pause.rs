@@ -98,24 +98,30 @@ fn failed_turn_with_unclaimed_rows_names_the_pause_and_keeps_the_keyboard() {
     );
 
     let lines = model.queue_mut().render_lines();
-    let strip = lines[1].to_string();
-    assert!(strip.contains("队列已暂停"), "{strip}");
-    assert!(strip.contains("1 项未发送"), "{strip}");
-    assert!(strip.contains("/queue"), "passive affordance: {strip}");
+    let strip = lines[0].to_string();
+    assert!(strip.contains("等待继续"), "{strip}");
+    assert!(strip.contains("2 项未发送"), "{strip}");
+    assert!(strip.contains("Tab 聚焦"), "passive affordance: {strip}");
 
     // Opening the queue hands over the keyboard and advertises the real keys.
     let mut textarea = TextArea::new();
     model.queue_mut().open();
     let lines = model.queue_mut().render_lines();
-    let strip = lines[1].to_string();
-    assert!(strip.contains("r 继续发送"), "{strip}");
-    assert!(strip.contains("Ctrl+X 清空未发项"), "{strip}");
+    let strip = lines[0].to_string();
+    assert!(strip.contains("r 继续"), "{strip}");
+    assert!(strip.contains("Ctrl+X 清空"), "{strip}");
     assert!(model.queue_has_keyboard());
 
     // `r` and Ctrl+X emit the unclaimed-only actions.
     assert_eq!(
         press(&mut model, &mut textarea, key(KeyCode::Char('r'))),
         vec!["queue-resume-unclaimed"]
+    );
+    assert!(press(&mut model, &mut textarea, ctrl(KeyCode::Char('x'))).is_empty());
+    assert!(
+        model.queue().render_lines()[0]
+            .to_string()
+            .contains("再按 Ctrl+X")
     );
     assert_eq!(
         press(&mut model, &mut textarea, ctrl(KeyCode::Char('x'))),
@@ -124,10 +130,11 @@ fn failed_turn_with_unclaimed_rows_names_the_pause_and_keeps_the_keyboard() {
 }
 
 #[test]
-fn a_successful_or_cancelled_turn_never_pauses_the_queue() {
+fn completion_and_repaired_interruption_do_not_signal_a_user_stop() {
     for reason in [
         json!({ "kind": "completed" }),
-        json!({ "reason": { "kind": "aborted" } }),
+        json!({ "kind": "interrupted" }),
+        json!({ "kind": "aborted", "reason": { "kind": "disposed" } }),
     ] {
         let mut model = TimelineModel::new();
         model.apply(&ev(1, "turn", json!({ "turn": 1 })));
@@ -138,28 +145,76 @@ fn a_successful_or_cancelled_turn_never_pauses_the_queue() {
             "prompt",
             false
         )])));
-        let payload = if reason.get("reason").is_some() {
-            reason
-        } else {
-            json!({ "turn": 1, "reason": reason })
-        };
-        model.apply(&ev(2, "turn", payload));
+        model.apply(&ev(2, "turn", json!({ "turn": 1, "reason": reason })));
         assert!(model.queue().pause().is_none());
     }
 }
 
 #[test]
-fn a_failed_turn_with_only_claimed_or_staged_rows_does_not_pause() {
-    let model = with_turn(
-        true,
-        json!([
-            row("s1", "queued", "host-stepped", "steer", false),
-            row("p1", "queued", "staged", "prompt", false),
-        ]),
+fn user_stop_before_a_late_row_preserves_the_draft_and_issues_one_wake_request() {
+    let mut model = TimelineModel::new();
+    model.apply(&ev(1, "turn", json!({ "turn": 1 })));
+    model.apply(&ev(
+        2,
+        "turn",
+        json!({
+            "turn": 1, "reason": { "kind": "aborted", "reason": { "kind": "user" } }
+        }),
+    ));
+    assert!(model.queue().pause().is_none());
+    model.apply(&queue(json!([row(
+        "late",
+        "queued",
+        "host-queued",
+        "prompt",
+        false
+    )])));
+    assert_eq!(model.queue().pause().unwrap().reason, "已停止");
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    let mut textarea = TextArea::new();
+    textarea.insert_str("draft");
+    model.queue_mut().open();
+    let mut r = key(KeyCode::Char('r'));
+    assert_eq!(
+        press(&mut model, &mut textarea, r),
+        ["queue-resume-unclaimed"]
     );
+    r.kind = crossterm::event::KeyEventKind::Repeat;
+    assert!(press(&mut model, &mut textarea, r).is_empty());
+    assert_eq!(textarea.text(), "draft");
+}
+
+#[test]
+fn next_step_can_wake_without_authorizing_clear_and_claims_offer_neither() {
+    let mut model = with_turn(
+        true,
+        json!([row("s1", "queued", "host-stepped", "steer", false)]),
+    );
+    model.queue_mut().open();
+    let strip = model.queue_mut().render_lines()[0].to_string();
+    assert!(strip.contains("r 继续") && !strip.contains("Ctrl+X"));
+    let mut textarea = TextArea::new();
+    assert!(press(&mut model, &mut textarea, ctrl(KeyCode::Char('x'))).is_empty());
+    assert_eq!(
+        press(&mut model, &mut textarea, key(KeyCode::Char('r'))),
+        ["queue-resume-unclaimed"]
+    );
+    model.apply(&queue(json!([row(
+        "s1",
+        "running",
+        "host-claimed",
+        "steer",
+        false
+    )])));
+    assert!(model.queue().pause().is_none());
+    assert!(!model.queue_has_keyboard());
+    press(&mut model, &mut textarea, key(KeyCode::Char('/')));
+    assert_eq!(textarea.text(), "/");
     assert!(
-        model.queue().pause().is_none(),
-        "nothing unclaimed is waiting, so nothing is paused"
+        model
+            .queue_mut()
+            .handle_key(&key(KeyCode::Char('r')))
+            .is_none()
     );
 }
 
@@ -188,7 +243,7 @@ fn a_new_turn_clears_the_pause_and_an_emptied_queue_clears_it_too() {
 }
 
 #[test]
-fn queue_rows_show_waiting_sending_queued_delivered_and_steered() {
+fn queue_rows_show_admission_boundary_and_claim_without_promising_delivery() {
     let mut model = TimelineModel::new();
     model.apply(&queue(json!([
         row("p1", "queued", "staged", "prompt", false),
@@ -220,7 +275,7 @@ fn queue_rows_show_waiting_sending_queued_delivered_and_steered() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    for expected in ["待发送", "准备中", "已排队", "已送达", "已插话"] {
+    for expected in ["待准入", "下一回合", "已取走", "下一步"] {
         assert!(body.contains(expected), "{expected} missing in {body}");
     }
 }
@@ -342,7 +397,7 @@ fn minimal_and_fullscreen_show_the_same_pause_strip() {
         let strip = lines
             .iter()
             .map(|line| line.to_string())
-            .find(|line| line.contains("队列已暂停"))
+            .find(|line| line.contains("等待继续"))
             .unwrap_or_else(|| panic!("no pause strip in {mode:?}"));
         assert!(strip.contains("模型错误结束回合"), "{strip}");
     }
@@ -364,10 +419,10 @@ fn the_pause_strip_truncates_to_the_narrow_panel_width() {
         );
         // The warning glyph and the pause word survive every tier; the actions
         // degrade honestly (the footer/key hints are the discoverable path).
-        assert!(strip.starts_with('!'), "{strip}");
+        assert!(strip.starts_with("提交队列"), "{strip}");
         assert!(strip.contains("队列"), "{strip}");
         if width >= 24 {
-            assert!(strip.contains("队列已暂停"), "{strip}");
+            assert!(strip.contains("等待继续"), "{strip}");
         }
     }
 }
@@ -408,9 +463,9 @@ fn a_next_step_row_is_presented_as_steered_and_never_counted_as_unclaimed() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("已插话"), "{text}");
+    assert!(text.contains("下一步"), "{text}");
     assert!(
-        !text.contains("已送达"),
+        !text.contains("已取走"),
         "no fabricated claimed row: {text}"
     );
     assert!(model.queue().pause().is_some(), "the unclaimed row pauses");
@@ -427,14 +482,14 @@ fn a_host_stepped_non_steer_row_is_never_labelled_as_queued() {
         false
     )])));
     let text = model.queue_mut().render_lines()[1].to_string();
-    assert!(text.contains("发送中"), "defensive label: {text}");
+    assert!(text.contains("下一步"), "defensive label: {text}");
     assert_eq!(model.queue().unclaimed_host_count(), 0);
 }
 
 #[test]
 fn a_real_claim_receipt_is_presented_and_never_actionable() {
     // What lifecycle.ts sends after a real `agent/inbox/claimed`: the identity
-    // left the Inbox, so only this receipt can say 认领中 / 已插话.
+    // left the Inbox. A claim is a temporary, read-only receipt.
     let mut model = with_turn(
         true,
         json!([
@@ -463,8 +518,11 @@ fn a_real_claim_receipt_is_presented_and_never_actionable() {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("已送达"), "{text}");
-    assert!(text.contains("已插话"), "{text}");
+    assert_eq!(text.matches("已取走").count(), 2, "{text}");
+    assert!(
+        !text.contains("已送达") && !text.contains("已插话"),
+        "{text}"
+    );
 
     // Receipts are not actionable: Enter/cancel do nothing on them.
     let mut textarea = TextArea::new();
@@ -581,12 +639,14 @@ fn paused_queue_actions_carry_the_producing_session_and_generation() {
         &mut textarea,
         &mut model,
     );
-    handle_key(
-        &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-        &shared,
-        &mut textarea,
-        &mut model,
-    );
+    for _ in 0..2 {
+        handle_key(
+            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &shared,
+            &mut textarea,
+            &mut model,
+        );
+    }
     let actions = shared.sink.lock().unwrap().drain();
     let stamped: Vec<(String, Option<String>, Option<i64>)> = actions
         .into_iter()
@@ -636,4 +696,194 @@ fn a_missing_window_stamp_stays_missing_instead_of_being_invented() {
     assert_eq!(actions[0].r#type, "queue-resume-unclaimed");
     assert_eq!(actions[0].session_id, None);
     assert_eq!(actions[0].generation, None);
+}
+
+#[test]
+fn wake_latches_until_the_host_reports_a_transition_and_keeps_the_draft() {
+    let mut model = TimelineModel::new();
+    let mut textarea = TextArea::new();
+    textarea.set_text("D");
+    let snapshot = |activity, wake| {
+        control(
+            "submission_queue",
+            json!({
+                "items":[row("B", "preparing", "staged", "image", false)],
+                "activity":activity, "wake":wake
+            }),
+        )
+    };
+    model.apply(&snapshot("idle", ""));
+    assert!(
+        !model.queue().can_resume(),
+        "normal preparation proceeds on its own"
+    );
+    model.apply(&snapshot("stopping", ""));
+    model.open_queue();
+    let title = |model: &mut TimelineModel| model.queue_mut().dock_lines(3, 42)[0].to_string();
+    let stop = title(&mut model);
+    assert!(
+        stop.contains("停止收尾中") && stop.contains("r 继续"),
+        "{stop}"
+    );
+    assert!(!stop.contains("已停止"));
+    let resume = key(KeyCode::Char('r'));
+    assert_eq!(
+        press(&mut model, &mut textarea, resume),
+        ["queue-resume-unclaimed"]
+    );
+    assert!(press(&mut model, &mut textarea, resume).is_empty());
+    assert!(title(&mut model).contains("继续待处理"));
+    // The host may publish running synchronously before the driver starts.
+    for (activity, wake, expected) in [
+        ("stopped", "pending", "继续待处理"),
+        ("running", "requested", "已请求继续"),
+        ("idle", "requested", "已请求继续"),
+        ("idle", "unknown", "继续结果未知"),
+    ] {
+        model.apply(&snapshot(activity, wake));
+        let label = title(&mut model);
+        assert!(
+            label.contains(expected) && !label.contains("r 继续"),
+            "{label}"
+        );
+        assert!(press(&mut model, &mut textarea, resume).is_empty());
+    }
+    model.apply(&snapshot("running", "requested"));
+    model.apply(&ev(1, "turn", json!({"turn":1})));
+    assert!(title(&mut model).contains("已请求继续"));
+    model.apply(&snapshot("stopped", ""));
+    let stopped = title(&mut model);
+    assert!(
+        stopped.contains("已停止") && stopped.contains("等待继续"),
+        "{stopped}"
+    );
+    let mut repeat = resume;
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    assert!(press(&mut model, &mut textarea, repeat).is_empty());
+    model.apply(&snapshot("running", ""));
+    assert!(!model.queue().can_resume());
+    assert!(!title(&mut model).contains("已停止"));
+    assert_eq!(textarea.text(), "D");
+}
+
+#[test]
+fn narrow_context_order_and_resume_remain_legible_without_false_actions() {
+    let mut model = TimelineModel::new();
+    let mut textarea = TextArea::new();
+    let items = json!([
+        row("environment", "queued", "host-queued", "context", true),
+        row("B", "queued", "host-queued", "image", false),
+        row("answer", "queued", "host-queued", "reply", true)
+    ]);
+    for (wake, status) in [("", "含宿主上下文"), ("requested", "已请求继续")] {
+        model.apply(&control(
+            "submission_queue_open",
+            json!({"activity":"idle","wake":wake,"items":items}),
+        ));
+        for label in [
+            model.queue_mut().dock_lines(5, 42)[0].to_string(),
+            model.queue_mut().overlay_lines(40)[0].to_string(),
+        ] {
+            assert!(
+                label.contains(status) && label.contains("按原序"),
+                "{label}"
+            );
+            assert_eq!(label.contains("r 继续"), wake.is_empty(), "{label}");
+            assert!(
+                label.contains("Ctrl+X 清空") && !label.contains('…'),
+                "{label}"
+            );
+            assert!(!label.contains("等待继续"));
+        }
+        assert_eq!(model.queue().held_count(), 1);
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char('e'),
+            KeyCode::Char('v'),
+            KeyCode::Char('x'),
+        ] {
+            assert!(press(&mut model, &mut textarea, key(code)).is_empty());
+        }
+        assert!(model.presentation().viewer().is_none());
+    }
+    model.apply(&control(
+        "submission_queue_open",
+        json!({"activity":"stopped","items":items}),
+    ));
+    let label = model.queue_mut().overlay_lines(40)[0].to_string();
+    for part in ["已停止", "按原序", "r 继续", "Ctrl+X 清空"] {
+        assert!(label.contains(part), "{label}");
+    }
+}
+
+#[test]
+fn clear_preview_rechecks_membership_order_revision_and_eligibility_before_emitting_once() {
+    let mut model = TimelineModel::new();
+    let mut input = TextArea::new();
+    input.set_text("D");
+    let shared = SharedState::new();
+    let mut b = row("B", "queued", "host-queued", "prompt", false);
+    b["revision"] = json!(1);
+    let mut c = row("C", "queued", "staged", "prompt", false);
+    c["revision"] = json!(2);
+    let mixed = |ordinary: Vec<serde_json::Value>| {
+        let mut rows = vec![
+            row("env", "queued", "host-queued", "context", true),
+            row("reply", "queued", "host-queued", "reply", true),
+            row("old", "queued", "host-claimed", "prompt", true),
+            row("step", "queued", "host-stepped", "steer", true),
+            row("unknown", "queued", "dispatch-unknown", "prompt", true),
+        ];
+        rows.extend(ordinary);
+        control("submission_queue", json!({"activity":"idle","items":rows}))
+    };
+    model.apply(&mixed(vec![b.clone()]));
+    model.open_queue();
+    let clear = ctrl(KeyCode::Char('x'));
+    let preview = |model: &mut TimelineModel, input: &mut TextArea, n| {
+        handle_key(&clear, &shared, input, model);
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+        let lines = model.queue_mut().overlay_lines(40);
+        assert!(lines[0].to_string().contains(&format!("{n} 项")));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.to_string().starts_with('×'))
+                .count(),
+            n
+        );
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("保留上下文、补答和已取走项")
+        );
+    };
+    preview(&mut model, &mut input, 1);
+    let mut repeat = clear;
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    handle_key(&repeat, &shared, &mut input, &mut model);
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+    model.apply(&mixed(vec![b.clone(), c.clone()]));
+    preview(&mut model, &mut input, 2);
+    b["revision"] = json!(3);
+    model.apply(&mixed(vec![b.clone(), c.clone()]));
+    preview(&mut model, &mut input, 2);
+    model.apply(&mixed(vec![c.clone(), b.clone()]));
+    preview(&mut model, &mut input, 2);
+    b["cancellable"] = json!(false);
+    model.apply(&mixed(vec![c.clone(), b.clone()]));
+    preview(&mut model, &mut input, 1);
+    // A notification with identical candidates must not reset the confirmation.
+    model.apply(&mixed(vec![c, b]));
+    handle_key(&clear, &shared, &mut input, &mut model);
+    let actions = shared.sink.lock().unwrap().drain();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].r#type, "queue-clear-unclaimed");
+    assert_eq!(
+        actions[0].values.as_ref().unwrap()["rows"],
+        json!([{"id":"C","revision":2}])
+    );
+    assert_eq!(input.text(), "D");
 }

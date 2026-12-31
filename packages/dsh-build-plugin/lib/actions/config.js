@@ -1,13 +1,75 @@
 import { normalizeThemeSetting } from "../config/theme.js";
+import { isDeepStrictEqual } from 'node:util';
 import { normalizeLanguageSection, normalizeStartupModeSection, normalizeSessionStartupSection, normalizeJobOutputThrottleSection, normalizeDisplaySection, normalizeStatusSection } from '../config/schema.js';
 import { LOCKED_DISPLAY_ITEM_IDS } from '../config/display-catalog.js';
+import { describeProfile, profileOps, settingsFailure, verifyProfileEdit } from '../config/profile-settings.js';
 import { SCOPE_LABELS } from '../config/scopes.js';
 import { advanceBaseline, bindSettingsDestination, commitSettings, isSettingsConflict, settingsSurfaceToken } from '../config/settings-commit.js';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { pushConfigSettlement, refreshConfigSurface } from '../pickers.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { bindDefaultPresetSave } from '../runtime/agent-preset.js';
 const SAVE_ORDER = ['user', 'project', 'session'];
+// Cordis returns fresh service proxies. The same profile row can outlive both
+// the proxy and the panel that submitted its write.
+const pendingProfileWrites = new Set();
+/** One confirmed edit, one guarded mutation. The caller keeps the draft until readback settles. */
+export async function saveProfileSettings(ctx, form, reviewed, changes, options = {}) {
+    const read = () => describeProfile(ctx).entry(form);
+    const edit = structuredClone(changes);
+    let fields = Object.keys(form.fields).filter(key => Object.hasOwn(edit, key));
+    const result = (current, status, reason) => ({ status, current, fields, reason, ...(current.profile === reviewed.profile
+            ? verifyProfileEdit(current, edit) : { saved: false, effective: false }) });
+    const before = read();
+    if (before.access !== 'available')
+        return result(before, before.access, before.reason);
+    if (reviewed.access !== 'available')
+        return result(before, reviewed.access, reviewed.reason);
+    if (reviewed.revision === undefined || !isDeepStrictEqual(reviewed, before))
+        return result(before, 'conflict');
+    let timer;
+    let admitted;
+    try {
+        const ops = profileOps(form, before, edit);
+        if (!ops.length)
+            return result(before, 'unknown', t('profile.unchanged'));
+        fields = ops.map(op => op.path[0]);
+        const settings = ctx.get('settings');
+        if (!settings?.mutate)
+            return result(before, 'missing');
+        if (options.allowed && !options.allowed())
+            return result(before, 'conflict');
+        const profile = ctx.get('profileContext');
+        const key = JSON.stringify([profile?.patchPath ?? before.profile, form.ns]);
+        if (pendingProfileWrites.has(key))
+            return result(before, 'unknown', t('profile.pending'));
+        pendingProfileWrites.add(key);
+        admitted = key;
+        if (options.onPending) {
+            timer = setTimeout(() => options.onPending?.(result(read(), 'unknown', t('profile.pending'))), 5000);
+            timer.unref();
+        }
+        await settings.mutate(form.ns, ops, reviewed.revision);
+    }
+    catch (error) {
+        const current = read();
+        if (isSettingsConflict(error))
+            return result(current, 'conflict', 'SettingsConflictError');
+        const failure = settingsFailure(error);
+        return { ...result(current, failure.access, failure.reason), ...(failure.code && { code: failure.code }) };
+    }
+    finally {
+        clearTimeout(timer);
+        if (admitted !== undefined)
+            pendingProfileWrites.delete(admitted);
+    }
+    const current = read();
+    const confirmed = result(current, 'unknown', current.reason);
+    if (confirmed.saved)
+        return { ...confirmed, status: 'saved' };
+    return confirmed;
+}
 function scalarSetting(id, field, scope) {
     const value = field.desired;
     switch (id) {
@@ -103,7 +165,7 @@ export function handleConfigSave(ctx, state, action) {
     const origin = { sessionId: action.sessionId, generation: action.generation };
     if (token === null) {
         const visible = deliveryToken(state);
-        if (visible.generation !== action.generation || visible.identity.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
+        if (visible.generation !== action.generation || visible.identity?.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
             pushConfigSettlement(state, origin, { requestId: action.requestId, saved: {}, pending: false,
                 text: t('settings.source_closed'), outcome: 'error' });
         }
@@ -116,10 +178,10 @@ export function handleConfigSave(ctx, state, action) {
         const results = extra ? [...failures, extra] : failures;
         const scopes = Object.keys(saved).filter((scope) => SAVE_ORDER.some(id => id === scope));
         const success = scopes.map(scope => SCOPE_LABELS[scope]).join(' · ');
-        const describe = (error) => error instanceof Error ? error.message : String(error);
+        const describe = (error) => diagnosticText(error instanceof Error ? error.message : String(error));
         const shortReason = (error) => {
             if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
-                return error.code;
+                return diagnosticText(error.code);
             }
             return describe(error);
         };

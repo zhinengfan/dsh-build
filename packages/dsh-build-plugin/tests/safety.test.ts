@@ -209,9 +209,12 @@ for (const fn of ['startTui', 'pushEvents', 'dispose']) {
 
 test('native loader reads one Linux report and loads only the shipped file by absolute path', async t => {
   const { file, load, report } = await nativePackage(t);
-  const binding = { startTui() {}, pushEvents() {}, dispose() {} };
+  const binding = { bridgeProtocolVersion: () => 1, startTui: t.mock.fn(), pushEvents() {}, dispose() {} };
   const dlopen = t.mock.method(process, 'dlopen', (mod: NodeModule) => { mod.exports = binding; });
-  assert.equal(load(), binding);
+  const native = load();
+  native.startTui({ initialEvents: [], onAction() {} });
+  assert.equal(binding.startTui.mock.callCount(), 1);
+  assert.equal(Reflect.get(binding.startTui.mock.calls[0]!.arguments[0], 'protocolVersion'), 1);
   assert.equal(report.mock.callCount(), 1);
   assert.equal(dlopen.mock.callCount(), 1);
   assert.equal(dlopen.mock.calls[0]?.arguments[1], realpathSync(file));

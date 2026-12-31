@@ -61,14 +61,14 @@ function controls(sessionId: string, generation: number): PresentationEvent[] {
       kind: 'session_reset',
       control: true,
       sessionId,
-      payload: { sessionId, generation },
+      payload: { sessionId, instance: `instance-${sessionId}`, generation },
     } as PresentationEvent,
     {
       seq: 4_294_967_295,
       kind: 'chat_start',
       control: true,
       sessionId,
-      payload: { sessionId, generation, cwd: '/tmp/history-prefix-napi' },
+      payload: { sessionId, instance: `instance-${sessionId}`, generation, cwd: '/tmp/history-prefix-napi' },
     } as PresentationEvent,
   ];
 }
@@ -207,8 +207,8 @@ test('a real-napi switch-back A gen 1 -> B gen 2 -> A gen 3 hits and sends only 
 
     // 3. The warm fold equals a full replay of the same log: re-bind A with a
     //    NEW generation through the direct path (drops the entry, folds whole).
-    bindDirect(native, 'session-a', 103, extended);
-    await waitFor(() => native.debugStats!().tuiGeneration === 103, 'cold A reference applied');
+    bindDirect(native, 'session-a', 4, extended);
+    await waitFor(() => native.debugStats!().tuiGeneration === 4, 'cold A reference applied');
     assert.equal(
       native.debugStats!().tuiNodes,
       warmNodes,

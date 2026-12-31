@@ -5,7 +5,7 @@ import type { GoalStatus, PlanStatus } from './plan-goal.js';
 /** （切片份额）：其他活会话的实时状态（呈现 DTO —— 会话 id +
  * 状态布尔，零服务对象）。取数走唯一计算（session-startup
  * `liveSessionsStatusOf`：running = 宿主 `workspace/session-activity` 瀑布
- * 非空、waiting = 按会话待确认表非空），与 resume picker 载荷的
+ * 非空、waiting = 会话或侧聊有待处理项），与 resume picker 载荷的
  * `running`/`waiting` 字段同源（N 单一合同约束：一个计算、两个消费者，
  * 不建第二状态通道）。必须用 type alias（同 values 形状的
  * JsonValue 隐式索引签名约束）。 */
@@ -20,6 +20,7 @@ export type OtherSessionStatusSnapshot = {
 export type StatusSnapshotValues = NotificationStatus & Partial<import('./account-balance.js').BalanceDisplay> & {
     /** 界面 locale（language 设置的解析结果；TS 单一事实源，Rust 只消费）。 */
     locale?: 'zh' | 'en';
+    forkAllowed?: boolean;
     workdir?: string;
     gitBranch?: string;
     worktree?: string;
@@ -89,10 +90,6 @@ export interface SessionLike {
             reasoningEffort?: string;
         };
     } | undefined;
-    /** 宿主缓存的最新 route metadata 折（生产 refresh 的 O(1) 窗口来源）。 */
-    requestContext?(): {
-        contextWindow?: number;
-    } | undefined;
 }
 /**
  * SessionEvent 的 duck-typed 读面（消费 type / seq / time / data）。
@@ -136,6 +133,7 @@ export interface GitInfoCacheLike {
 export interface RuntimeSnapshotDeps {
     /** 当前会话（enterChat 后非空）。 */
     session: () => SessionLike | null;
+    forkAllowed?: () => boolean;
     /** 当前（live）模型选择。 */
     currentSelection: () => ModelSelection | null;
     /** live 生效权限（preset 名 + 解析后的 sandbox； 起 sandbox/name
@@ -179,13 +177,6 @@ export declare function latestRequestHeaderConfig(events: readonly SessionEventL
     model?: string;
     reasoningEffort?: string;
 } | undefined;
-/**
- * 从会话日志的 LATEST `request/context` 事件解析 contextWindow（旧/测试面）。
- * `request/context` 数据直接是 `{ provider, model, contextWindow? }`（非
- * `data.header` 嵌套）；malformed 事件安全忽略。contextWindow 必须为正数
- * 才作为分母（非正数视为缺失）。
- */
-export declare function latestRequestContextWindow(events: readonly SessionEventLike[] | undefined): number | undefined;
 /** 非终态 job 状态（运行中 / 停止中），其余一律不计。 */
 export declare const RUNNING_JOB_STATUSES: Set<string>;
 /**

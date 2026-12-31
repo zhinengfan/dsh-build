@@ -39,6 +39,9 @@ import { buildLogoutListingEvent, buildLogoutTargets, runLogout } from '../src/l
 import type { LogoutExecutorDeps, LogoutSurfaceContext } from '../src/login-logout.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.js';
+import { bindTestWindow } from './helpers/window.js';
+import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
+import type { RuntimeState } from '../src/runtime/state.js';
 import { buildModelPickerFlatEvent } from '../src/pickers.js';
 import { RESYNC_CONTROL_SEQ } from '../src/types.js';
 import type { JsonValue, PresentationEvent } from '../src/types.js';
@@ -805,8 +808,10 @@ test('/model 的 provider 目录能列出 deepseek-account（扁平列表含该�
           }
         : undefined,
   };
-  const state = { modelCatalogRevision: 0, modelSelectionRef: { current: null } } as never;
+  const state = { modelCatalogRevision: 0, transitionCoordinator: new AgentTransitionCoordinator() } as RuntimeState;
+  bindTestWindow(state);
   const event = await buildModelPickerFlatEvent(ctx as never, state);
+  assert.ok(event);
   assert.equal(event.kind, 'model_picker');
   const models = (event.payload as { models: Array<{ provider: string; id: string }> }).models;
   assert.ok(

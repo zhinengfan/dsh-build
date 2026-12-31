@@ -1,7 +1,6 @@
 /**
  * acceptance（model-direct-switch-flat-list）：
- * - `/model <name> [effort]` 直切：目录命中取目录 provider；目录外 id 不被
- *   拒绝（沿用当前 provider，Core routing 接受未列 id）；effort 按精确
+ * - `/model <name> [effort]` 直切只接受目录内的 id。effort 按精确
  *   provider/model 枚举校验，非法整条拒绝并提示可用档位；>2 词给用法提示。
  * - `/effort [档位]`：无参进 effort 子阶段（当前模型非 reasoning 给中性
  *   提示）；带参原地改（校验同直切）。
@@ -16,12 +15,11 @@
  *   沿用动作 revision。
  * 直切/`/effort`/链入三入口 await 前捕获所有权（agent + ref）：
  *   deferred promise 期间 rebind → 旧命令零副作用。
- * saveSelection reject → 非阻塞失败卡（含原因），会话内应用不回滚。
+ * saveSelection 拒绝时提示检查写入权限，当前会话不回滚。
  *
- * X（X）：
  * 目录扫描完整性：任一 provider listModels 抛错 → 扫描不完整记账，
  *   「恰一个其它可见命中」不再直接路由，改为可重试拒绝（新键
- *   `model.catalog_incomplete`）；① 优先与全无命中回退不依赖完整性。
+ *   `model.catalog_incomplete`）。当前提供方有匹配时仍可选择。
  * `model.capability_unavailable` fail-closed 分支补测：
  *   `/model <name> <effort>`、`model-pick-model`（revision 相符）、
  *   `/effort` 三入口在 resolveModelInfo 缺失/抛错时均可见拒绝、零副作用。
@@ -40,11 +38,10 @@ import { buildModelPickerFlatEvent } from '../src/pickers.js';
 import { handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t, uiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { PresentationEvent } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf, activeModelSelectionOf, ModelFixture } from './helpers/window.js';
+import { modelRequest } from './helpers/model-picker.js';
 
 function loggerStub(): Logger {
   return { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
@@ -107,8 +104,6 @@ function makeState(opts: { ref: ModelFixture; revision?: number }): {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     workSurfaces: null,
@@ -118,9 +113,19 @@ function makeState(opts: { ref: ModelFixture; revision?: number }): {
   return { state, pushed };
 }
 
+const listing = {
+  listProviders: () => [{ id: 'p' }, { id: 'deepseek-official' }],
+  listModels: async (provider: string) =>
+    (provider === 'p' ? ['reasoner', 'text-model'] : ['deepseek-reasoner', 'deepseek-chat']).map(id => ({ provider, id })),
+};
+
 function llmCtx(overrides: Record<string, unknown>): Context {
+  if (overrides.llm) overrides = { ...overrides, llm: { ...listing, ...overrides.llm } };
   return { get: (key: string): unknown => overrides[key] } as unknown as Context;
 }
+
+// Open against a healthy directory before delaying or breaking the subsequent Enter lookup.
+const readyCatalog = () => llmCtx({ llm: { resolveModelInfo: async () => ({}) } });
 
 const tick = () => new Promise((r) => setTimeout(r, 10));
 
@@ -156,14 +161,14 @@ test('/model <name>：目录命中 → 目录 provider 直切应用', async () =
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
 });
 
-test('/model <name>：目录外 id 不被拒绝 → 沿用当前 provider', async () => {
+test('/model <name>：目录外 id 拒绝且保留当前选择', async () => {
   const { state } = makeState({ ref: { current: { provider: 'a-demo', model: 'a-demo-3.0-flash' }, assembled: undefined }, revision: 4 });
   const result = await runModelDirectSwitch(catalogCtx(), state, loggerStub(), 'not-in-catalog', undefined);
   await tick();
 
-  assert.equal(result.status, 'applied', '目录缺席不拒绝（Core routing 接受未列 id）');
-  assert.equal(activeModelSelectionOf(state)?.provider, 'a-demo', '沿用当前 provider');
-  assert.equal(activeModelSelectionOf(state)?.model, 'not-in-catalog');
+  assert.equal(result.status, 'rejected');
+  assert.equal(result.text, t('model.removed', { model: 'not-in-catalog' }));
+  assert.equal(activeModelSelectionOf(state)?.model, 'a-demo-3.0-flash');
 });
 
 test('/model <name> <effort>：合法档位同时设 effort；非法整条拒绝并提示可用档位', async () => {
@@ -216,7 +221,7 @@ test('/effort 无参：reasoning 当前模型 → effort 子阶段载荷；非 r
   const neutral = await runEffortCommand(catalogCtx(), textState.state, loggerStub(), undefined);
   assert.equal(neutral.status, 'rejected');
   assert.equal(neutral.status === 'rejected' ? neutral.outcome : 'present', undefined, '非 reasoning 给中性提示（无 outcome 前缀）');
-  assert.equal(neutral.status === 'rejected' ? neutral.text : '', 'This model has no adjustable thinking depth');
+  assert.equal(neutral.status === 'rejected' ? neutral.text : '', 'This model has no adjustable reasoning effort');
 });
 
 test('/effort <档位>：合法原地改；非法拒绝并提示档位', async () => {
@@ -261,6 +266,7 @@ test('model list checks provider-native credentials while preserving explicit-re
     },
   });
   const event = await buildModelPickerFlatEvent(ctx, state);
+  assert.ok(event);
   assert.equal(event.kind, 'model_picker');
   assert.deepEqual((event.payload as { models: { provider: string }[] }).models.map(row => row.provider),
     ['ambient', 'oauth', 'named']);
@@ -271,6 +277,7 @@ test('/model 无参：buildModelPickerFlatEvent 推全目录扁平载荷（provi
   const { state } = makeState({ ref: { current: { provider: 'a-demo', model: 'a-demo-3.0-flash' }, assembled: undefined }, revision: 0 });
   const ev = await buildModelPickerFlatEvent(catalogCtx(), state);
 
+  assert.ok(ev);
   assert.equal(ev.kind, 'model_picker');
   const payload = ev.payload as { stage: string; revision: number; models: { provider: string; id: string }[]; current: { model: string } };
   assert.equal(payload.stage, 'flat');
@@ -290,8 +297,9 @@ test('/model 无参：listModels 失败 → command_result，不开浮层', asyn
     llmCtx({ llm: { listProviders: () => [{ id: 'p', name: 'P' }], listModels: async () => { throw new Error('boom'); } } }),
     state,
   );
+  assert.ok(ev);
   assert.equal(ev.kind, 'command_result', '失败反馈不开浮层');
-  assert.match((ev.payload as { text: string }).text, /boom/);
+  assert.equal((ev.payload as { text: string }).text, t('model.capability_unavailable'));
   assert.equal(state.modelCatalogRevision, 1, 'revision 仍自增（旧 apply 作废）');
 });
 
@@ -301,11 +309,13 @@ test('/model 无参：空目录 → 中性提示不开浮层；llm 服务缺失 
     llmCtx({ llm: { listProviders: () => [{ id: 'p', name: 'P' }], listModels: async () => [] } }),
     empty.state,
   );
+  assert.ok(emptyEv);
   assert.equal(emptyEv.kind, 'command_result');
   assert.equal((emptyEv.payload as { text: string }).text, t('model.catalog_empty'));
 
   const missing = makeState({ ref: { current: undefined, assembled: undefined } as never, revision: 0 });
   const missingEv = await buildModelPickerFlatEvent(llmCtx({}), missing.state);
+  assert.ok(missingEv);
   assert.equal(missingEv.kind, 'command_result');
   assert.equal((missingEv.payload as { text: string }).text, t('model.unavailable'));
 });
@@ -437,6 +447,7 @@ test('Auto stays unset when call validation materializes a default effort', asyn
   };
   const ctx = llmCtx({
     llm: {
+      ...catalogCtx().get('llm'),
       resolveCallConfig: async (route: { provider: string; model: string }) => ({ ...route, reasoningEffort: 'medium' }),
     },
     agentDefaultModel,
@@ -447,9 +458,9 @@ test('Auto stays unset when call validation materializes a default effort', asyn
     }] },
   });
   handleAction(ctx, {} as never, state, loggerStub(), {
-    type: 'model-apply', scope: 'profile', provider: 'deepseek-official', model: 'deepseek-reasoner', revision: 3,
+    type: 'model-apply', scope: 'profile', provider: 'deepseek-official', model: 'deepseek-reasoner', ...await modelRequest(ctx, state),
   });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
 
   const auto = { provider: 'deepseek-official', model: 'deepseek-reasoner' };
@@ -469,9 +480,7 @@ test('model-apply 回归：effort 子阶段确认仍写 ref + saveSelection（�
   const saved: unknown[] = [];
   const { state, pushed } = makeState({ ref: { current: { provider: 'deepseek-official', model: 'deepseek-chat' }, assembled: undefined }, revision: 9 });
   const ctx = llmCtx({
-    llm: {
-      resolveCallConfig: async (c: { provider: string; model: string; reasoningEffort?: string }) => c,
-    },
+    llm: catalogCtx().get('llm'),
     agentDefaultModel: { saveSelection: (s: unknown) => saved.push(s) },
   });
   handleAction(ctx, {} as never, state, loggerStub(), {
@@ -479,7 +488,7 @@ test('model-apply 回归：effort 子阶段确认仍写 ref + saveSelection（�
     provider: 'deepseek-official',
     model: 'deepseek-reasoner',
     reasoningEffort: 'medium',
-    revision: 9,
+    ...await modelRequest(ctx, state),
   });
   await tick();
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-reasoner');
@@ -500,6 +509,7 @@ test('M1：同名 id 跨 provider——当前 provider 命中优先，不被枚�
     llm: {
       listProviders: () => [{ id: 'aaa' }, { id: 'bbb' }],
       listModels: async (p: string) => [{ provider: p, id: 'shared-id', name: 'Shared' }],
+      resolveModelInfo: async () => ({}),
       resolveCallConfig: async (c: { provider: string; model: string }) => c,
     },
   });
@@ -576,7 +586,10 @@ test('M2：model-pick-model 旧 revision → 不链入不应用，给过期错�
   });
 
   // reasoning 模型 + 旧面板 revision：收到即拒绝（capability 不查），不链入。
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'reasoner', revision: 5 });
+  const first = await modelRequest(readyCatalog(), state);
+  handleAction(ctx, {} as never, state, loggerStub(), {
+    type: 'model-pick-model', provider: 'p', model: 'reasoner', ...first, revision: first.revision - 1,
+  });
   await tick();
   assert.equal(capabilityReads, 0, '代际不符不发起 capability 查询');
   const expired = pushed.find((e) => e.kind === 'model_picker' && (e.payload as { stage: string }).stage === 'failed');
@@ -596,8 +609,10 @@ test('M2：model-pick-model 旧 revision → 不链入不应用，给过期错�
       resolveCallConfig: async (c: { provider: string; model: string }) => c,
     },
   });
-  handleAction(gatedCtx, {} as never, st2.state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'text-model', revision: 6 });
-  st2.state.modelCatalogRevision = 8;
+  handleAction(gatedCtx, {} as never, st2.state, loggerStub(), {
+    type: 'model-pick-model', provider: 'p', model: 'text-model', ...await modelRequest(readyCatalog(), st2.state),
+  });
+  st2.state.modelCatalogRevision++;
   release();
   await tick();
   assert.equal(activeModelSelectionOf(st2.state)?.model, 'a-demo-3.0-flash', '查询窗口内目录已变化 → 不应用');
@@ -612,11 +627,12 @@ test('M2：链入载荷沿用动作 revision（不自赋最新）', async () => 
   const ctx = llmCtx({
     llm: { resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } }) },
   });
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'reasoner', revision: 7 });
+  const request = await modelRequest(ctx, state);
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', provider: 'p', model: 'reasoner', ...request });
   await tick();
   const ev = pushed.find((e) => e.kind === 'model_picker');
   assert.equal(ev ? (ev.payload as { stage: string }).stage : undefined, 'reasoning', '代际相符 → 链入');
-  assert.equal(ev ? (ev.payload as { revision: number }).revision : undefined, 7, '载荷 revision = 动作带来的面板 revision');
+  assert.equal(ev ? (ev.payload as { revision: number }).revision : undefined, request.revision, '载荷 revision = 动作带来的面板 revision');
 });
 
 
@@ -639,7 +655,9 @@ test('M3：链入查询 deferred 期间 rebind → 不向新会话推浮层/错�
       },
     },
   });
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'reasoner', revision: 2 });
+  handleAction(ctx, {} as never, state, loggerStub(), {
+    type: 'model-pick-model', provider: 'p', model: 'reasoner', ...await modelRequest(readyCatalog(), state),
+  });
   rebindToNewSession(state);
   release();
   await tick();
@@ -697,7 +715,7 @@ test('M4：saveSelection reject → 非阻塞失败卡（含原因），会话�
   setUiLocale('zh');
   const { state, pushed } = makeState({ ref: { current: { provider: 'deepseek-official', model: 'deepseek-chat' }, assembled: undefined }, revision: 9 });
   const ctx = llmCtx({
-    llm: { resolveCallConfig: async (c: { provider: string; model: string; reasoningEffort?: string }) => c },
+    llm: catalogCtx().get('llm'),
     agentDefaultModel: {
       saveSelection: async () => {
         throw new Error('profile store locked');
@@ -709,7 +727,7 @@ test('M4：saveSelection reject → 非阻塞失败卡（含原因），会话�
     provider: 'deepseek-official',
     model: 'deepseek-reasoner',
     reasoningEffort: 'high',
-    revision: 9,
+    ...await modelRequest(ctx, state),
   });
   await tick();
 
@@ -719,7 +737,8 @@ test('M4：saveSelection reject → 非阻塞失败卡（含原因），会话�
     (e) => e.kind === 'command_result' && (e.payload as { text: string }).text.includes('未能保存默认设置'),
   );
   assert.ok(failure, '失败有非阻塞错误卡');
-  assert.match(failure ? (failure.payload as { text: string }).text : '', /profile store locked/, '含原因摘要');
+  assert.match((failure.payload as { text: string }).text, /写入权限/);
+  assert.doesNotMatch(JSON.stringify(failure), /profile store locked/);
   assert.equal(failure ? (failure.payload as { outcome: string }).outcome : undefined, 'warning');
 });
 
@@ -727,7 +746,7 @@ test('M4：saveSelection 同步抛错同 reject 分流', async () => {
   setUiLocale('zh');
   const { state, pushed } = makeState({ ref: { current: { provider: 'deepseek-official', model: 'deepseek-chat' }, assembled: undefined }, revision: 9 });
   const ctx = llmCtx({
-    llm: { resolveCallConfig: async (c: { provider: string; model: string; reasoningEffort?: string }) => c },
+    llm: catalogCtx().get('llm'),
     agentDefaultModel: {
       saveSelection: () => {
         throw new Error('editor missing');
@@ -739,14 +758,14 @@ test('M4：saveSelection 同步抛错同 reject 分流', async () => {
     provider: 'deepseek-official',
     model: 'deepseek-reasoner',
     reasoningEffort: 'low',
-    revision: 9,
+    ...await modelRequest(ctx, state),
   });
   await tick();
 
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-reasoner');
   assert.ok(
     pushed.some(
-      (e) => e.kind === 'command_result' && (e.payload as { text: string }).text.includes('editor missing'),
+      (e) => e.kind === 'command_result' && (e.payload as { text: string }).text.includes('未能保存默认设置'),
     ),
     '同步抛错也推失败卡',
   );
@@ -783,7 +802,7 @@ test('XF-B F3 Scenario A：当前 provider 目录读抛错 + 恰一个其它 pro
   assert.equal(saved.length, 0, '不保存');
 });
 
-test('XF-B F3：合法跳过保活——抛错 provider 无关时路由不受影响（① 优先与全无命中回退不依赖完整性）', async () => {
+test('XF-B F3：部分目录失败时可选当前提供方命中项，禁止回退到未列出的模型', async () => {
   // (a) 前段抛错、当前 provider 枚举且命中同 id → ① 仍应用（状态①不需要
   // 枚举完整性）——抛错跳过的遍历鲁棒性合同保活。
   const saved: unknown[] = [];
@@ -795,6 +814,7 @@ test('XF-B F3：合法跳过保活——抛错 provider 无关时路由不受影
         if (p === 'throws') throw new Error('catalog boom');
         return [{ provider: p, id: 'shared-id', name: 'Shared' }];
       },
+      resolveModelInfo: async () => ({}),
       resolveCallConfig: async (c: { provider: string; model: string }) => c,
     },
     agentDefaultModel: { saveSelection: (s: unknown) => saved.push(s) },
@@ -806,8 +826,7 @@ test('XF-B F3：合法跳过保活——抛错 provider 无关时路由不受影
   assert.equal(activeModelSelectionOf(a.state)?.model, 'shared-id');
   assert.equal(saved.length, 0, '直切只修改当前会话');
 
-  // (b) 不完整扫描全无可见命中 → 沿用当前 provider（目录外 id 合同不变，
-  // catalog_incomplete 只约束「恰一个可见命中」的独占主张）。
+  // (b) 不完整扫描全无可见命中，不能假设当前提供方支持该路由。
   const b = makeState({ ref: { current: { provider: 'bbb', model: 'x' }, assembled: undefined }, revision: 4 });
   const ctxB = llmCtx({
     llm: {
@@ -821,9 +840,9 @@ test('XF-B F3：合法跳过保活——抛错 provider 无关时路由不受影
   });
   const resultB = await runModelDirectSwitch(ctxB, b.state, loggerStub(), 'not-listed', undefined);
   await tick();
-  assert.equal(resultB.status, 'applied', '不完整扫描全无命中仍走当前 provider 回退');
-  assert.equal(activeModelSelectionOf(b.state)?.provider, 'bbb');
-  assert.equal(activeModelSelectionOf(b.state)?.model, 'not-listed');
+  assert.equal(resultB.status, 'rejected');
+  assert.equal(resultB.text, t('model.catalog_incomplete', { name: 'not-listed' }));
+  assert.equal(activeModelSelectionOf(b.state)?.model, 'x');
 });
 
 test('XF-B F7：/model <name> <effort>——resolveModelInfo 缺失或抛错 → capability_unavailable 拒绝，ref 与 save 不动', async () => {
@@ -877,7 +896,7 @@ test('XF-B F7：model-pick-model——revision 相符但 resolveModelInfo 缺失
       agentDefaultModel: { saveSelection: (s: unknown) => saved.push(s) },
     }),
     {} as never, absent.state, loggerStub(),
-    { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'reasoner', revision: 6 },
+    { type: 'model-pick-model', provider: 'p', model: 'reasoner', ...await modelRequest(readyCatalog(), absent.state) },
   );
   await tick();
   const absentCard = absent.pushed.find((e) => e.kind === 'model_picker' && (e.payload as { stage: string }).stage === 'failed');
@@ -900,7 +919,7 @@ test('XF-B F7：model-pick-model——revision 相符但 resolveModelInfo 缺失
       agentDefaultModel: { saveSelection: (s: unknown) => saved.push(s) },
     }),
     {} as never, throwing.state, loggerStub(),
-    { type: 'model-pick-model', requestId: 'pick-1', provider: 'p', model: 'reasoner', revision: 6 },
+    { type: 'model-pick-model', provider: 'p', model: 'reasoner', ...await modelRequest(readyCatalog(), throwing.state) },
   );
   await tick();
   const throwCard = throwing.pushed.find((e) => e.kind === 'model_picker' && (e.payload as { stage: string }).stage === 'failed');
@@ -1132,7 +1151,7 @@ function modelSaveCtx(
         { provider, id: 'deepseek-chat' },
       ],
       resolveCallConfig: async (route: { provider: string; model: string }) => route,
-      ...(resolveModelInfo === undefined ? {} : { resolveModelInfo }),
+      resolveModelInfo: resolveModelInfo ?? catalogCtx().get('llm')!.resolveModelInfo,
     },
     agentDefaultModel: { saveSelection },
   });
@@ -1159,7 +1178,7 @@ test('same-intent saveSelection rejection keeps the visible non-blocking failure
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   const before = pushed.length;
@@ -1170,7 +1189,7 @@ test('same-intent saveSelection rejection keeps the visible non-blocking failure
   const failures = pushed.slice(before).filter((event) => event.kind === 'command_result'
     && /未能保存默认设置|Could not save Defaults/.test((event.payload as { text?: string }).text ?? ''));
   assert.equal(failures.length, 1, 'same-intent failure is still shown once');
-  assert.match((failures[0]!.payload as { text: string }).text, /profile write failed for current intent/);
+  assert.doesNotMatch(JSON.stringify(failures), /profile write failed for current intent/);
   assert.equal(warnings.some((line) => line.includes('superseded selection')), false);
 });
 
@@ -1189,13 +1208,13 @@ test('late saveSelection rejection from an older intent is logged, never painted
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-reasoner', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-reasoner');
   const before = pushed.length;
@@ -1211,7 +1230,7 @@ test('late saveSelection rejection from an older intent is logged, never painted
   );
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-reasoner', 'newer model survives');
   assert.ok(
-    warnings.some((line) => line.includes('superseded selection') && line.includes('profile write failed for old route')),
+    warnings.some((line) => line.includes('superseded selection') && !line.includes('profile write failed')),
     'old failure remains diagnosable in the log',
   );
 });
@@ -1227,7 +1246,7 @@ test('rejecting newer command does not hide the still-current selection save fai
   const ctx = modelSaveCtx(() => firstSave.promise);
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
 
@@ -1244,7 +1263,7 @@ test('rejecting newer command does not hide the still-current selection save fai
   const failures = pushed.slice(before).filter((event) => event.kind === 'command_result'
     && /未能保存默认设置|Could not save Defaults/.test((event.payload as { text?: string }).text ?? ''));
   assert.equal(failures.length, 1, 'current selection save failure remains visible after a rejected newer intent');
-  assert.match((failures[0]!.payload as { text: string }).text, /profile write failed for still-current route/);
+  assert.doesNotMatch(JSON.stringify(failures), /profile write failed for still-current route/);
   assert.equal(warnings.some((line) => line.includes('superseded selection')), false);
 });
 
@@ -1259,13 +1278,14 @@ test('pending newer command does not hide the still-current selection save failu
   let releaseMetadata!: () => void;
   let metadataStarted = false;
   const metadataGate = new Promise<unknown>((resolve) => { releaseMetadata = () => resolve(null); });
-  const ctx = modelSaveCtx(() => firstSave.promise, async () => {
+  const ctx = modelSaveCtx(() => firstSave.promise, async (_provider, model) => {
+    if (model !== 'deepseek-reasoner') return {};
     metadataStarted = true;
     return metadataGate;
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   const newer = runModelDirectSwitch(ctx, state, logger, 'deepseek-reasoner', 'high');
   await waitFor(() => metadataStarted);
@@ -1301,11 +1321,11 @@ test('same-route re-application owns its save result; the older instance failure
   });
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 1);
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
   assert.equal(saveCalls, 2);
   const before = pushed.length;
@@ -1321,7 +1341,7 @@ test('same-route re-application owns its save result; the older instance failure
   );
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-chat');
   assert.ok(
-    warnings.some((line) => line.includes('superseded selection') && line.includes('profile write failed for the previous selection instance')),
+    warnings.some((line) => line.includes('superseded selection') && !line.includes('profile write failed')),
     'old same-route failure remains diagnosable',
   );
 });
@@ -1337,7 +1357,7 @@ test('save failure from a backgrounded entry never paints the other session (fix
   const ctx = modelSaveCtx(() => firstSave.promise);
 
   applyModelSelection(ctx, state, logger, 'deepseek-official', 'deepseek-chat', undefined, state.modelCatalogRevision, 'profile');
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   await tick();
 
   const otherSession = { id: 'session-b', header: { id: 'session-b', cwd: '/tmp' }, seq: 0, snapshotEvents: () => [] };
@@ -1357,7 +1377,7 @@ test('save failure from a backgrounded entry never paints the other session (fix
     'background failure is not painted into the new window',
   );
   assert.ok(
-    warnings.some((line) => line.includes('background session') && line.includes('profile write failed for background selection')),
+    warnings.some((line) => line.includes('background session') && !line.includes('profile write failed')),
     'background failure remains diagnosable',
   );
 });

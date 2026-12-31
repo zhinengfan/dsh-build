@@ -1,13 +1,14 @@
 import { isBuiltInPreset, presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/display';
 import { t } from '../i18n.js';
 import { pushCommandResult } from '../lifecycle.js';
+import { diagnosticText } from './model-diagnostics.js';
 import { liveBlank } from './resume-summary.js';
+import { inspectLeave } from './leave.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
 import { pushControlNew } from './session-startup.js';
 import { deliveryAllowed, deliveryToken } from './session-transition.js';
 import { currentLiveEntryOf } from './state.js';
 const SETTINGS_ENTRY = 'agent-preset-registry';
-const LEGACY_PRESET = 'standard';
 export function composePreset(ctx, mode) {
     const presets = ctx.get('agentPresets');
     const id = mode === 'new' ? presets?.defaultId : undefined;
@@ -16,7 +17,7 @@ export function composePreset(ctx, mode) {
         setup: async (agentCtx, agent) => {
             if (presets === undefined)
                 return;
-            const target = id ?? presets.presetForSession(agent.session) ?? LEGACY_PRESET;
+            const target = id ?? presets.presetForSession(agent.session) ?? presets.defaultId;
             await presets.mount(agentCtx, target);
         },
     };
@@ -88,17 +89,17 @@ export async function pushAgentPreset(ctx, state, agent, surface = 'badge') {
                 name: presetDisplayText(row, t).name,
                 description: presetDisplayText(row, t).description ?? '',
                 ...(isBuiltInPreset(row) ? { summary: t(`preset.summary.${row.id}`) } : {}),
-                ...(row.broken === undefined ? {} : { error: row.broken }),
+                ...(row.broken === undefined ? {} : { error: diagnosticText(row.broken) }),
             })),
         });
     }
     catch (error) {
         if (live())
-            unavailable(t('preset.list_failed', { error: String(error) }));
+            unavailable(t('preset.list_failed', { error: diagnosticText(String(error)) }));
     }
 }
 async function persistDefaultPreset(settings, presets, id, baseline) {
-    const descriptor = settings.describe().find(view => String(view.ns) === SETTINGS_ENTRY);
+    const descriptor = settings.describe({ redactSecrets: true }).find(view => String(view.ns) === SETTINGS_ENTRY);
     if (descriptor === undefined)
         throw new Error(t('preset.settings_missing'));
     if (baseline && (presets.config.selectedDefault.get() ?? null) !== baseline.explicit) {
@@ -130,7 +131,7 @@ export function bindDefaultPresetSave(ctx, state) {
         if (!row)
             throw new Error(t('preset.missing', { id }));
         if (row.broken !== undefined)
-            throw new Error(row.broken);
+            throw new Error(diagnosticText(row.broken));
         await persistDefaultPreset(settings, presets, id, baseline);
         if (live()) {
             publish(state, 'agent_preset_default', { id, explicit: id, name: presetDisplayText(row, t).name, canOpen: true });
@@ -145,7 +146,7 @@ export function applyAgentPreset(ctx, state, action) {
     const live = () => state.deliveredWindow === window && deliveryAllowed(state, token);
     if (action.scope !== 'session' && action.scope !== 'session-and-default' && action.scope !== 'default')
         return;
-    if (agent === undefined || !live()
+    if (!token.entry || agent === undefined || !live()
         || window?.sessionId !== agent.id || action.sessionId !== window.sessionId
         || action.generation !== window.generation)
         return;
@@ -166,7 +167,7 @@ export function applyAgentPreset(ctx, state, action) {
     // accepts text and image prompts. Keep the guard inside the lane as the
     // first prompt may already have been handed to the host while we waited.
     let feedback = '';
-    state.submitLane.enqueue(live, async () => {
+    token.entry.submitLane.enqueue(live, async () => {
         const rows = await presets.list();
         if (!live())
             return;
@@ -174,11 +175,14 @@ export function applyAgentPreset(ctx, state, action) {
         if (row === undefined)
             throw new Error(t('preset.missing', { id: action.preset }));
         if (row.broken !== undefined)
-            throw new Error(row.broken);
+            throw new Error(diagnosticText(row.broken));
         const name = presetDisplayText(row, t).name;
         if (action.scope !== 'default') {
             if (started(ctx, agent))
                 throw new Error(t('preset.started'));
+            const decision = inspectLeave(ctx, state, 'preset', agent.id, action.values);
+            if (decision.kind === 'block')
+                throw new Error(decision.hint);
             await presets.select(agent, row.id);
             feedback = t('preset.switched', { name });
             void pushAgentPreset(ctx, state, agent);
@@ -196,7 +200,7 @@ export function applyAgentPreset(ctx, state, action) {
     }, error => {
         if (!live())
             return;
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = diagnosticText(error instanceof Error ? error.message : String(error));
         defaultResult(feedback.length > 0
             ? t('preset.save_failed_after_switch', { feedback, reason })
             : t(action.scope === 'default' ? 'preset.save_failed' : 'preset.switch_failed', { reason }), false);

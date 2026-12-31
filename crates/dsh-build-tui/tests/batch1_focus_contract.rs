@@ -51,6 +51,16 @@ fn drain_types(shared: &SharedState) -> Vec<String> {
 /// inclusive boundary seq）。
 fn completed_turn_model() -> TimelineModel {
     let mut model = TimelineModel::new();
+    model.apply(
+        &ev(
+            u32::MAX,
+            "chat_start",
+            json!({
+                "sessionId": "main", "instance": "source", "generation": 1, "forkAllowed": true
+            }),
+        )
+        .with_control(true),
+    );
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
     model.apply(&ev(2, "user_message", json!({ "content": "帮我写个测试" })));
     model.apply(&ev(
@@ -61,7 +71,7 @@ fn completed_turn_model() -> TimelineModel {
     model.apply(&ev(
         4,
         "turn",
-        json!({ "turn": 1, "reason": { "kind": "completed" } }),
+        json!({ "turn": 1, "reason": { "kind": "completed" }, "hasFinalAssistantText": true }),
     ));
     model
 }
@@ -189,7 +199,7 @@ fn timeline_unarmed_f_reflows_and_armed_f_emits_fork_apply() {
         "unarmed f reflows as an ordinary letter"
     );
 
-    // 武装 f（选中属于已完成回合的任意节点）：emit pply，
+    // 按 f 在可用回合发出 fork-apply，
     // boundary = 回合 end 头的 inclusive seq。
     let (mut model, shared, mut textarea) = timeline_focus_on_body_node();
     assert_eq!(
@@ -201,6 +211,8 @@ fn timeline_unarmed_f_reflows_and_armed_f_emits_fork_apply() {
     let actions = shared.sink.lock().unwrap().drain();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].r#type, "fork-apply");
+    assert_eq!(actions[0].scope.as_deref(), Some("timeline"));
+    assert_eq!(actions[0].projection_revision, model.applied_seq());
     assert_eq!(actions[0].boundary, Some(4));
     assert_eq!(textarea.text(), "", "armed f never leaks into the draft");
 }

@@ -240,7 +240,7 @@ impl Harness {
         } else {
             "one-shot"
         };
-        team.apply(&control(kind::WORK_SURFACE_SNAPSHOT,json!({"sessionId":parent,"generation":generation,"revision":1,"initial":false,"jobs":[],"subagents":[{"kind":"child","id":"member","parentId":parent,"depth":1,"mode":mode,"activity":"idle"}],"team":{"enabled":true,"available":true,"saving":false,"tasks":[]}})),m);
+        team.apply(&control(kind::WORK_SURFACE_SNAPSHOT,json!({"sessionId":parent,"generation":generation,"revision":1,"initial":false,"jobs":[],"subagents":[{"kind":"child","id":"member","parentId":parent,"depth":1,"mode":mode,"canSend":interactive,"activity":"idle"}],"team":{"enabled":true,"available":true,"saving":false,"tasks":[]}})),m);
         team.note_opening(&mut TuiAction::subagent_transcript_open("member"), m);
         let ev = control(
             kind::SUBAGENT_TRANSCRIPT,
@@ -338,7 +338,14 @@ fn reader_preserves_multiline_user_text_with_and_without_attachments() {
                 assert_eq!(end.y, start.y + 4);
                 h.result(&copy, CopyStatus::Clipboard);
                 assert!(h.key(KeyCode::Char('r'), KeyModifiers::ALT));
-                assert!(h.drain().is_empty());
+                if raw[0]["type"] == "text" {
+                    let request = h.action("message-quote");
+                    assert_eq!(request.text.as_deref(), Some(expected.as_str()));
+                    assert_eq!(request.from_seq, Some(8));
+                    h.accept(&request);
+                } else {
+                    assert!(h.drain().is_empty());
+                }
                 h.assert_quote("AB", &expected, "CD");
                 assert!(h.root.presentation.viewer().is_none());
             }
@@ -1148,7 +1155,7 @@ fn cross_tool_heading_click_double_click_drag_and_return() {
 
 #[test]
 fn markdown_code_drag_keeps_indent_in_copy_highlight_and_quote() {
-    let body = "prefix START e\u{301}\n\nrepeat HERE\n\nrepeat HERE\n\n```txt\n  indented 中e\u{301}  1234567890123456789012345678901234567890\n\n    LASTLINE\n```";
+    let body = "prefix START e\u{301}\n\nrepeat HERE\n\nrepeat HERE\n\n```txt\n  indented 中e\u{301}  1234567890123456789012345678901234567890\n\n    LASTLINE\n```\n\n\nAFTER end";
     for reader in [false, true] {
         for reverse in [false, true] {
             let mut h = Harness::new();
@@ -1167,11 +1174,12 @@ fn markdown_code_drag_keeps_indent_in_copy_highlight_and_quote() {
             }
             h.draw();
             let mut a = h.find("START");
-            let mut b = h.find("LASTLINE");
-            let indent = Position::new(h.find("prefix START").x, b.y);
-            assert_eq!(b.x, indent.x + 4);
+            let last = h.find("LASTLINE");
+            let mut b = h.find("AFTER");
+            let indent = Position::new(h.find("prefix START").x, last.y);
+            assert_eq!(last.x, indent.x + 4);
             assert_eq!(h.find("indented").x, indent.x + 2);
-            b.x += 7;
+            b.x += 4;
             if reverse {
                 std::mem::swap(&mut a, &mut b);
             }
@@ -1188,15 +1196,27 @@ fn markdown_code_drag_keeps_indent_in_copy_highlight_and_quote() {
             }
             h.mouse(MouseEventKind::Up(MouseButton::Left), b);
             let copy = h.action("selection-copy");
+            let raw = &body["prefix ".len()..body.len() - " end".len()];
             assert_eq!(
                 copy.text.as_deref(),
-                Some(
-                    "START e\u{301}\n\nrepeat HERE\n\nrepeat HERE\n\n  indented 中e\u{301}  1234567890123456789012345678901234567890\n\n    LASTLINE"
-                ),
-                "reader={reader}"
+                Some(raw),
+                "reader={reader}, reverse={reverse}"
             );
             h.draw();
             assert!(h.key(KeyCode::Char('r'), KeyModifiers::ALT));
+            if !reader {
+                let request = h.action("message-quote");
+                assert_eq!(request.text.as_deref(), Some(raw));
+                assert_eq!(
+                    request.values.as_ref().unwrap()["startByte"],
+                    "prefix ".len()
+                );
+                assert_eq!(
+                    request.values.as_ref().unwrap()["endByte"],
+                    body.len() - " end".len()
+                );
+                h.accept(&request);
+            }
             h.assert_quote("", &copy.text.unwrap(), "");
         }
     }
@@ -1339,6 +1359,61 @@ fn reader_quote_button_returns_to_typing_without_replacing_draft() {
     assert!(h.drain().is_empty());
     let action = crate::tui::composer_submit_action(&mut h.editor, &mut h.root).unwrap();
     assert_eq!(action.text.as_deref(), Some("L\n\n> done\n\nxR"));
+}
+
+#[test]
+fn fenced_quotes_use_the_original_message_and_survive_draft_recovery() {
+    let fenced = "```ts\n  let 雪 = 1;  \n\n    next()\n```\n";
+    let body = format!("  first\n\n{fenced}\n\nlast\n");
+    for reader in [false, true] {
+        let mut h = Harness::new();
+        h.term.backend_mut().inner.resize(36, 30);
+        h.editor.set_text("LR");
+        h.editor.set_cursor(1);
+        h.root.apply(&PresentationEvent::new(
+            8,
+            kind::ASSISTANT_MESSAGE,
+            json!({"content":body}),
+        ));
+        h.root.presentation.jump_end();
+        h.root.presentation.set_focus(FullscreenFocus::Timeline);
+        h.draw();
+        assert_eq!(
+            h.root.presentation.copy_text().as_deref(),
+            Some(body.as_str())
+        );
+        let expected = if reader {
+            h.root.presentation.open_viewer();
+            h.draw();
+            h.live_key(KeyCode::Down, KeyModifiers::NONE);
+            h.draw();
+            // y copies runnable code, Alt+R quotes its original Markdown.
+            assert_eq!(
+                h.root.presentation.selected_reader_block_text().as_deref(),
+                Some("  let 雪 = 1;  \n\n    next()\n")
+            );
+            fenced
+        } else {
+            &body
+        };
+        h.live_key(KeyCode::Char('r'), KeyModifiers::ALT);
+        h.assert_quote("L", expected, "R");
+        h.draw();
+        h.find(if reader { "```ts" } else { "first" });
+        let outgoing = format!(
+            "L\n\n> {}\n\nR",
+            expected.strip_suffix('\n').unwrap().replace('\n', "\n> ")
+        );
+        for _ in 0..2 {
+            let action = crate::tui::composer_submit_action(&mut h.editor, &mut h.root).unwrap();
+            assert_eq!(action.text.as_deref(), Some(outgoing.as_str()));
+            h.root.resolve_text_submission(
+                &json!({"submissionId":action.submission_id, "acceptance":"not-accepted"}),
+            );
+            assert!(h.root.consume_text_submit_restore(&mut h.editor));
+            h.assert_quote("L", expected, "R");
+        }
+    }
 }
 
 #[test]
@@ -1539,5 +1614,38 @@ fn parent_copy_setting_protects_side_and_member_selections() {
         h.mouse(MouseEventKind::Up(MouseButton::Left), b);
         assert!(h.runtime.controller.span().is_some());
         assert!(h.drain().is_empty());
+    }
+}
+
+#[test]
+fn original_newlines_joined_by_markdown_are_distinct_from_display_wraps() {
+    let text =
+        "start 同一段的第一行\nnext line has a very long word abcdefghijklmnopqrstuvwxyz\nlast end";
+    let expected = &text["start ".len()..text.len() - " end".len()];
+    for width in [36, 120] {
+        for reader in [false, true] {
+            let mut h = Harness::new();
+            h.term.backend_mut().inner.resize(width, 28);
+            h.root.apply(&PresentationEvent::new(
+                8,
+                kind::ASSISTANT_MESSAGE,
+                json!({"content":text}),
+            ));
+            h.root.presentation.jump_end();
+            if reader {
+                h.root.presentation.open_viewer();
+            }
+            h.draw();
+            let area = h.runtime.frames.last().unwrap().area;
+            let start = h.find_in("同一", area);
+            let mut end = h.find_in("last", area);
+            end.x += 3;
+            h.drag_between(start, end, false, expected);
+            assert!(h.key(KeyCode::Char('r'), KeyModifiers::ALT));
+            let request = h.action("message-quote");
+            assert_eq!(request.text.as_deref(), Some(expected));
+            h.accept(&request);
+            h.assert_quote("", expected, "");
+        }
     }
 }

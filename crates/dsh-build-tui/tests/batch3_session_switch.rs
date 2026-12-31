@@ -5,7 +5,7 @@
 //! 切换的会话侧机制在 TS（switchIntoSession + coordinator resume-existing）；
 //! 本文件只钉 Rust 呈现面合同：
 //! - `session_reset(sessionSwitch)` → composer 草稿按 per-session stash 换装
-//!   （切回源会话还原；fork/rewind 的 reset 不带标记，草稿照旧存活）；
+//!   （分支和回退换到独立输入框，切回源会话还原）；
 //! - `chat_start` 携带的 fork 来源链（parentSession/parentTitle）只作呈现，
 //!   session_reset 清场；
 //! - `copy_request {scope:'turn', turn:N}` → 第 N 回合全文复制（带范围标签）。
@@ -84,15 +84,13 @@ fn session_switch_swaps_draft_and_restores_on_switch_back() {
 }
 
 #[test]
-fn fork_reset_without_switch_flag_never_schedules_a_draft_swap() {
+fn reset_without_switch_flag_never_schedules_a_draft_swap() {
     let mut model = TimelineModel::new();
     model.apply(&chat_start("s1"));
     let mut textarea = TextArea::new();
-    textarea.set_text("fork 前草稿");
+    textarea.set_text("重置前草稿");
     model.capture_session_draft(&textarea);
 
-    // fork/rewind 的 session_reset 不带 sessionSwitch —— 草稿随 fork 存活
-    // 是既有合同（注记），换装不得误触发。
     model.apply(&reset_event("child", false));
     assert!(
         !model.consume_switch_draft_restore(&mut textarea),
@@ -100,8 +98,8 @@ fn fork_reset_without_switch_flag_never_schedules_a_draft_swap() {
     );
     assert_eq!(
         textarea.text(),
-        "fork 前草稿",
-        "the composer draft survives a fork/rewind rebind"
+        "重置前草稿",
+        "a plain reset leaves the composer untouched"
     );
 }
 
@@ -536,7 +534,7 @@ fn session_identity_change_clears_prompt_history_and_browse() {
 }
 
 #[test]
-fn stashed_drafts_stay_with_their_session_and_settle_only_the_matching_stash() {
+fn unrelated_success_never_clears_either_sessions_manual_stash() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
     let mut editor = TextArea::new();
@@ -569,9 +567,12 @@ fn stashed_drafts_stay_with_their_session_and_settle_only_the_matching_stash() {
     assert!(model.consume_switch_draft_restore(&mut editor));
     assert_eq!(editor.text(), "");
     assert!(
-        !model.has_draft_stash(),
-        "successful submission clears its own stash"
+        model.has_draft_stash(),
+        "the successful submission did not own this stash"
     );
+    handle_key(&ctrl_s, &shared, &mut editor, &mut model);
+    assert_eq!(editor.text(), "first stash");
+    assert!(!model.has_draft_stash());
 }
 
 #[test]

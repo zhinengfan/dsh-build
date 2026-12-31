@@ -17,33 +17,48 @@ pub(crate) fn action(kind: &str, parent: &str, generation: u64) -> TuiAction {
 }
 
 pub(crate) struct SideView {
+    opening: Option<String>,
     model: TimelineModel,
     editor: TextArea,
     editor_state: TextAreaState,
-    last_receipt: Option<String>,
     input: SharedState,
     team: team::TeamWorkspace,
 }
 impl SideView {
+    fn collect_leave_drafts(&self, parent: &str, drafts: &mut submission_recovery::LeaveDrafts) {
+        drafts.related(Some(parent), |drafts| {
+            let owner = self.model.session_id().unwrap_or(parent);
+            drafts.collect(&self.model, &self.editor, Some(owner), None);
+            self.team.collect_leave_drafts(drafts);
+            if self.input.paste_probe_rx.lock().unwrap().is_some() {
+                drafts.form(owner, "paste");
+            }
+        });
+    }
+
     fn new() -> Self {
         let mut model = TimelineModel::new();
         model.is_side_pane = true;
         Self {
+            opening: None,
             model,
             editor: TextArea::new(),
             editor_state: Default::default(),
-            last_receipt: None,
             input: SharedState::new(),
             team: Default::default(),
         }
     }
     fn forward(&mut self, parent: &str, generation: u64, shared: &SharedState) {
+        self.team.sync_job_reader(&mut self.model, &self.input);
         for mut event in self.input.sink.lock().unwrap().drain() {
+            self.model.attach_model_drafts(&mut event);
+            self.model.note_submission_attempt(&event);
             self.team.note_opening(&mut event, &self.model);
             event.side_window = Some(crate::dto::SideWindow {
                 parent: parent.into(),
                 generation: generation as i64,
                 child: self.model.session_id.clone(),
+                opening: self.opening.clone(),
             });
             shared.sink.lock().unwrap().push(event);
         }
@@ -92,10 +107,17 @@ impl SideView {
         let Some(id) = receipt["submissionId"].as_str() else {
             return;
         };
-        if self.last_receipt.as_deref() == Some(id) {
+        if (self.opening.is_some() && receipt.get("attempt").is_none())
+            || !self.model.matches_side_receipt(id, receipt)
+        {
             return;
         }
-        self.last_receipt = Some(id.into());
+        if let Some(status @ ("unknown" | "pending")) = receipt["status"].as_str() {
+            let mut payload = receipt.clone();
+            payload["acceptance"] = status.into();
+            self.model.check_submission_status(&payload);
+            return;
+        }
         if let Some(kind) = receipt["receiptKind"].as_str() {
             let reason = receipt["reason"].as_str();
             let acceptance = if receipt["accepted"] == true {
@@ -103,8 +125,14 @@ impl SideView {
             } else {
                 "not-accepted"
             };
-            let payload =
+            let mut payload =
                 serde_json::json!({"submissionId": id, "acceptance": acceptance, "reason": reason});
+            if self.model.instance.is_some() {
+                payload["instance"] = receipt["instance"].clone();
+            }
+            if let Some(attempt) = receipt.get("attempt") {
+                payload["attempt"] = attempt.clone();
+            }
             self.model
                 .apply(&PresentationEvent::new(u32::MAX, kind, payload).with_control(true));
             self.model.resolve_pending_to_composer();
@@ -169,8 +197,48 @@ pub(crate) struct SideDrawer {
 }
 
 impl SideDrawer {
+    pub(super) fn take_local_copies(
+        &mut self,
+        parent: &str,
+        opening: Option<&str>,
+    ) -> Vec<(String, DraftStash)> {
+        if opening.is_some()
+            && self
+                .views
+                .get(parent)
+                .and_then(|view| view.opening.as_deref())
+                != opening
+        {
+            return Vec::new();
+        }
+        let Some(mut view) = self.views.remove(parent) else {
+            return Vec::new();
+        };
+        if self.parent.as_deref() == Some(parent) {
+            self.hide();
+        }
+        let owner = view.model.session_id().unwrap_or(parent).to_owned();
+        let instance = view.model.instance.clone();
+        let members = view.team.retire(|_| true);
+        view.model
+            .take_local_copies(&owner, instance.as_deref(), Some(&view.editor))
+            .into_iter()
+            .map(|draft| (owner.clone(), draft))
+            .chain(members)
+            .collect()
+    }
+
+    pub(super) fn collect_leave_drafts(&self, drafts: &mut submission_recovery::LeaveDrafts) {
+        for (parent, view) in &self.views {
+            view.collect_leave_drafts(parent, drafts);
+        }
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.parent.is_some()
+    }
+    pub(crate) fn opening(&self) -> Option<String> {
+        self.views.get(self.parent.as_ref()?)?.opening.clone()
     }
     pub(crate) fn can_resume(&self, parent: Option<&str>) -> bool {
         parent.is_some_and(|id| self.views.contains_key(id)) && !self.is_open()
@@ -254,8 +322,22 @@ impl SideDrawer {
         let Some(id) = ev.payload["parent"].as_str() else {
             return true;
         };
+        let addressed_receipt = ev.kind == "side_receipt"
+            && ev.payload["opening"]
+                .as_str()
+                .is_some_and(|opening| !opening.is_empty());
         if ev.kind != "side_update"
+            && !addressed_receipt
             && (Some(id) != parent || ev.payload["generation"].as_u64() != generation)
+        {
+            return true;
+        }
+        let opening = ev.payload["opening"].as_str();
+        if ev.kind != "side_open"
+            && self
+                .views
+                .get(id)
+                .is_some_and(|view| view.opening.as_deref() != opening)
         {
             return true;
         }
@@ -279,10 +361,12 @@ impl SideDrawer {
                     return true;
                 };
                 let view = self.views.entry(id.into()).or_insert_with(SideView::new);
+                view.opening = opening.map(str::to_owned);
+                let mut drafts = submission_recovery::LeaveDrafts::default();
+                view.collect_leave_drafts(id, &mut drafts);
                 let protect = ev.payload["busy"] == true
                     || view.model.agent_busy()
-                    || view.model.has_draft_stash()
-                    || !view.editor.text().is_empty()
+                    || !drafts.is_empty()
                     || !view.model.queue().items().is_empty();
                 let mut action = action("side-decide", id, generation.unwrap_or(0));
                 action.request_id = Some(request.into());
@@ -306,12 +390,17 @@ impl SideDrawer {
             _ => {}
         }
         if ev.kind == "side_open" {
-            if ev.payload["fresh"] == true {
+            if ev.payload["fresh"] == true
+                || self
+                    .views
+                    .get(id)
+                    .is_some_and(|view| view.opening.as_deref() != opening)
+            {
                 self.views.remove(id);
             }
             self.parent = Some(id.into());
             let view = self.views.entry(id.into()).or_insert_with(SideView::new);
-            view.model.draft_instance = super::composer_references::next_instance();
+            view.opening = opening.map(str::to_owned);
             if view.model.session_id.is_none() {
                 view.model.apply(
                     &PresentationEvent::new(u32::MAX, "commands", ev.payload.clone())
@@ -347,6 +436,14 @@ impl SideDrawer {
                     serde_json::from_value::<Vec<PresentationEvent>>(ev.payload["events"].clone())
                 {
                     for event in events {
+                        if event.kind == kind::SESSION_RESET
+                            && view.model.instance.is_none()
+                            && let (Some(child), Some(instance)) =
+                                (child, event.payload["instance"].as_str())
+                            && event.payload["sessionId"].as_str() == Some(child)
+                        {
+                            view.model.bind_side_submissions(child, instance);
+                        }
                         if !view.team.apply(&event, &mut view.model) {
                             view.model.apply(&event);
                         }
@@ -358,6 +455,14 @@ impl SideDrawer {
         true
     }
 
+    pub(super) fn check_pending_submissions(&self, parent: &str) {
+        if let Some(view) = self.views.get(parent) {
+            view.model.check_pending_submissions(&view.input);
+            view.team
+                .check_pending_submissions(&view.model, &view.input);
+        }
+    }
+
     pub(crate) fn tick(&mut self, parent: &str, generation: u64, shared: &SharedState) {
         if let Some(action) = self.decision_action.take() {
             shared.sink.lock().unwrap().push(action);
@@ -366,7 +471,7 @@ impl SideDrawer {
             return;
         };
         view.model.expire_toast(Instant::now());
-        super::runtime::reconcile_editor(&mut view.model, &mut view.editor, &view.input);
+        super::runtime::reconcile_editor(&mut view.model, &mut view.editor);
         super::runtime::flush_control_actions(&mut view.model, &mut view.editor, &view.input);
         super::runtime::flush_picker_actions(&mut view.model, &view.input);
         {
@@ -424,11 +529,33 @@ impl SideDrawer {
         }
     }
 
+    fn observe_inputs(&mut self, mut visit: impl FnMut(&mut TimelineModel)) {
+        if let Some(view) = self.parent.as_ref().and_then(|id| self.views.get_mut(id)) {
+            visit(&mut view.model);
+            if let Some((member, _, _)) = view.team.render_parts() {
+                visit(member);
+            }
+        }
+    }
+
+    pub(super) fn focus_lost(&mut self) {
+        self.observe_inputs(|model| model.sheet.runtime.transition_key = None);
+    }
+
     pub(crate) fn key(&mut self, key: &KeyEvent, generation: u64, shared: &SharedState) {
-        if self.ending || key.kind == crossterm::event::KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release {
+            self.observe_inputs(|model| {
+                model.sheet.runtime.key(*key);
+            });
+            return;
+        }
+        if self.ending {
             return;
         }
         if let Some(d) = self.decision.as_mut() {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
             match key.code {
                 KeyCode::Esc => self.settle_decision(false, shared),
                 KeyCode::Enter => {
@@ -460,6 +587,7 @@ impl SideDrawer {
         let workspace = surface == ui_runtime::UiSurface::Workspace
             && super::runtime::composer_owns_text_input(&view.model)
             && !view.model.pending_ownership_alive()
+            && !view.model.input_actions_open()
             && !view.model.queue_has_keyboard()
             && view.model.queue_editing().is_none();
         let menu = view.model.menu_open() || view.model.shell_menu_open();
@@ -576,6 +704,287 @@ impl SideDrawer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quit_values(root: &TimelineModel) -> serde_json::Value {
+        let mut action = TuiAction::quit();
+        root.attach_leave_drafts(
+            &TextArea::new(),
+            &team::TeamWorkspace::default(),
+            &mut action,
+            None,
+        );
+        serde_json::json!(action.values)
+    }
+
+    #[test]
+    fn hidden_side_draft_edits_change_quit_confirmation_without_exposing_text() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.model.session_id = Some("child".into());
+        view.editor.set_text("private draft");
+        root.side_chat.views.insert("parent".into(), view);
+        assert!(!root.side_chat.is_open());
+        let before = quit_values(&root);
+        assert_eq!(before["draftSessions"], serde_json::json!(["child"]));
+        let open = PresentationEvent::new(
+            u32::MAX,
+            "side_open",
+            serde_json::json!({"parent":"parent","generation":1}),
+        );
+        root.side_chat.apply(&open, Some("parent"), Some(1), &[]);
+        root.side_chat.hide();
+        assert_eq!(before, quit_values(&root));
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.editor.set_text("private draft edited");
+        view.model.sync_composer_after_edit(&view.editor);
+        let after = quit_values(&root);
+        assert_ne!(after, before);
+        assert_eq!(after["draftSessions"], before["draftSessions"]);
+        assert!(!after.to_string().contains("private"));
+    }
+
+    #[test]
+    fn decision_observes_releases_but_never_repeats_a_choice() {
+        let shared = SharedState::new();
+        for confirm in [true, false] {
+            let mut drawer = SideDrawer::default();
+            let show = PresentationEvent::new(u32::MAX, "side_decision", serde_json::json!({
+                "id":"stop","mode":"close","parent":"p","generation":3,"opening":"opening","busy":true
+            })).with_control(true);
+            drawer.apply(&show, Some("p"), Some(3), &[]);
+            let key = |code, kind| KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            let view = drawer.views.get_mut("p").unwrap();
+            let board = PresentationEvent::new(u32::MAX, kind::WORK_SURFACE_SNAPSHOT, serde_json::json!({
+                "sessionId":"side","generation":3,"revision":1,"initial":false,"jobs":[],
+                "subagents":[{"kind":"child","id":"member","parentId":"side","depth":1,
+                    "label":"member","mode":"continuable","activity":"idle","canSend":true,"canStop":false}],
+                "team":{"enabled":true,"available":true,"saving":false,"tasks":[]}
+            })).with_control(true);
+            view.team.apply(&board, &mut view.model);
+            let mut open = action("subagent-transcript-open", "side", 3);
+            open.child_session_id = Some("member".into());
+            view.team.note_opening(&mut open, &view.model);
+            let transcript = PresentationEvent::new(u32::MAX, kind::SUBAGENT_TRANSCRIPT, serde_json::json!({
+                "parentSessionId":"side","childSessionId":"member","generation":3,"revision":1,
+                "mode":"continuable","label":"member","activity":"idle","interactive":true,"events":[]
+            })).with_control(true);
+            view.team.apply(&transcript, &mut view.model);
+            for release in [true, false] {
+                drawer.observe_inputs(|model| model.sheet.runtime.guard_transition(KeyCode::Enter));
+                if release {
+                    drawer.key(&key(KeyCode::Enter, KeyEventKind::Release), 3, &shared);
+                } else {
+                    drawer.focus_lost();
+                }
+                let mut observed = 0;
+                drawer.observe_inputs(|model| {
+                    observed += 1;
+                    assert!(model.sheet.runtime.transition_key.is_none());
+                });
+                assert_eq!(observed, 2);
+            }
+            for code in [KeyCode::Tab, KeyCode::Enter, KeyCode::Esc] {
+                drawer.key(&key(code, KeyEventKind::Repeat), 3, &shared);
+            }
+            assert!(!drawer.decision.as_ref().unwrap().confirm);
+            assert!(shared.sink.lock().unwrap().drain().is_empty());
+            drawer.key(&key(KeyCode::Tab, KeyEventKind::Press), 3, &shared);
+            drawer.key(&key(KeyCode::Tab, KeyEventKind::Repeat), 3, &shared);
+            let code = if confirm {
+                KeyCode::Enter
+            } else {
+                KeyCode::Esc
+            };
+            drawer.key(&key(code, KeyEventKind::Press), 3, &shared);
+            let actions = shared.sink.lock().unwrap().drain();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(
+                actions[0].scope.as_deref(),
+                Some(if confirm { "confirmed" } else { "cancel" })
+            );
+        }
+    }
+
+    #[test]
+    fn unbound_hidden_side_submission_belongs_to_its_opening_and_blocks_silent_close() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.opening = Some("drawer".into());
+        view.model
+            .note_text_submit("early".into(), "private".into());
+        root.side_chat.views.insert("parent".into(), view);
+        let protected = quit_values(&root);
+        assert_eq!(protected["draftSessions"], serde_json::json!(["parent"]));
+        assert_eq!(protected["draftRoots"], serde_json::json!(["parent"]));
+        assert!(!protected.to_string().contains("private"));
+        let close = PresentationEvent::new(u32::MAX, "side_decision", serde_json::json!({
+            "id":"ask","mode":"close","parent":"parent","generation":1,"opening":"drawer","busy":false
+        })).with_control(true);
+        root.side_chat.apply(&close, Some("parent"), Some(1), &[]);
+        assert!(root.side_chat.decision.is_some());
+        assert!(root.side_chat.decision_action.is_none());
+        assert!(
+            root.side_chat
+                .take_local_copies("parent", Some("older"))
+                .is_empty()
+        );
+        let kept = root.side_chat.take_local_copies("parent", Some("drawer"));
+        assert!(
+            kept.iter()
+                .any(|(owner, draft)| owner == "parent" && draft.text == "private")
+        );
+        assert!(!root.side_chat.is_open());
+    }
+
+    #[test]
+    fn reopening_the_same_drawer_keeps_the_composer_instance() {
+        let mut root = TimelineModel::new();
+        let mut open = PresentationEvent::new(
+            u32::MAX,
+            "side_open",
+            serde_json::json!({"parent":"parent","generation":1,"opening":"same","fresh":false}),
+        )
+        .with_control(true);
+        let mut show = |event: &PresentationEvent| {
+            root.side_chat.apply(event, Some("parent"), Some(1), &[]);
+            root.side_chat.views["parent"].model.draft_instance
+        };
+        let first = show(&open);
+        assert_eq!(show(&open), first);
+        open.payload["fresh"] = true.into();
+        assert_ne!(show(&open), first);
+    }
+
+    #[test]
+    fn only_the_current_opening_can_bind_and_settle_the_first_side_write() {
+        let mut root = TimelineModel::new();
+        let event = |kind, opening: &str, extra: serde_json::Value| {
+            let mut payload =
+                serde_json::json!({"parent":"parent","generation":1,"opening":opening});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            PresentationEvent::new(u32::MAX, kind, payload).with_control(true)
+        };
+        let open = event("side_open", "current", serde_json::json!({}));
+        root.side_chat.apply(&open, Some("parent"), Some(1), &[]);
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.model.note_text_submit("op".into(), "draft".into());
+        let snapshot = |opening| {
+            event(
+                "side_snapshot",
+                opening,
+                serde_json::json!({
+                    "child":"child","events":[{"seq":0,"kind":"session_reset","control":true,
+                    "payload":{"sessionId":"child","instance":"bound","generation":1}}]
+                }),
+            )
+        };
+        root.side_chat
+            .apply(&snapshot("old"), Some("parent"), Some(1), &[]);
+        assert!(root.side_chat.views["parent"].model.instance.is_none());
+        root.side_chat
+            .apply(&snapshot("current"), Some("parent"), Some(1), &[]);
+        assert_eq!(
+            root.side_chat.views["parent"].model.instance.as_deref(),
+            Some("bound")
+        );
+        let receipt = |opening, instance, attempt| {
+            event(
+                "side_receipt",
+                opening,
+                serde_json::json!({
+                    "submissionId":"op","receiptKind":"submission-receipt","accepted":true,
+                    "instance":instance,"attempt":attempt
+                }),
+            )
+        };
+        for delayed in [
+            receipt("old", "bound", 1),
+            receipt("current", "other", 1),
+            receipt("current", "bound", 2),
+        ] {
+            root.side_chat.apply(&delayed, Some("parent"), Some(1), &[]);
+            assert!(!quit_values(&root).is_null());
+        }
+        root.side_chat.hide();
+        root.side_chat.apply(
+            &receipt("current", "bound", 1),
+            Some("elsewhere"),
+            Some(2),
+            &[],
+        );
+        assert!(!root.side_chat.is_open());
+        assert!(quit_values(&root).is_null());
+    }
+
+    #[test]
+    fn the_same_side_id_can_settle_a_later_attempt_only_once() {
+        let mut root = TimelineModel::new();
+        let mut side = SideView::new();
+        side.opening = Some("opening".into());
+        let out = SharedState::new();
+        out.sink
+            .lock()
+            .unwrap()
+            .bind(Some("parent"), Some("owner"), Some(1));
+        root.side_chat.views.insert("parent".into(), side);
+        for attempt in [1, 2] {
+            let view = root.side_chat.views.get_mut("parent").unwrap();
+            view.model.note_text_submit("op".into(), "draft".into());
+            let mut action = TuiAction::submit("draft");
+            action.submission_id = Some("op".into());
+            action.attempt = Some(attempt);
+            view.input.sink.lock().unwrap().push(action);
+            view.forward("parent", 1, &out);
+            assert_eq!(out.sink.lock().unwrap().drain()[0].attempt, Some(attempt));
+            let mut receipt = serde_json::json!({
+                "submissionId":"op", "receiptKind":"submission-receipt", "accepted":true
+            });
+            view.receipt(&receipt);
+            receipt["attempt"] = serde_json::json!(attempt - 1);
+            view.receipt(&receipt);
+            assert!(!quit_values(&root).is_null());
+            let view = root.side_chat.views.get_mut("parent").unwrap();
+            receipt["attempt"] = serde_json::json!(attempt);
+            view.receipt(&receipt);
+            receipt["reason"] = serde_json::json!("duplicate");
+            view.receipt(&receipt);
+            assert!(view.model.command_hint.is_none());
+            assert!(quit_values(&root).is_null());
+        }
+    }
+
+    #[test]
+    fn unbound_side_submissions_stay_with_the_parent_until_their_receipt() {
+        let mut root = TimelineModel::new();
+        let mut view = SideView::new();
+        view.model
+            .note_text_submit("p1".into(), "private draft".into());
+        root.side_chat.views.insert("parent".into(), view);
+        let text = quit_values(&root);
+        assert_eq!(text["draftSessions"], serde_json::json!(["parent"]));
+        assert_eq!(text, quit_values(&root));
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.receipt(&serde_json::json!({
+            "submissionId":"p1", "receiptKind":"submission-receipt", "accepted":true
+        }));
+        assert!(quit_values(&root).is_null());
+        let view = root.side_chat.views.get_mut("parent").unwrap();
+        view.model.note_shell_submit(
+            "p2".into(),
+            "!private".into(),
+            "private".into(),
+            Vec::new(),
+            false,
+        );
+        let shell = quit_values(&root);
+        assert_eq!(shell["draftSessions"], text["draftSessions"]);
+        assert_ne!(shell, text);
+        assert_eq!(shell, quit_values(&root));
+        assert!(!shell.to_string().contains("private"));
+    }
 
     #[test]
     fn queue_refresh_updates_side_commands_with_the_receipt() {

@@ -414,7 +414,7 @@ fn busy_switch_notice_stays_visible_with_statusline_off() {
     let line = model
         .composer_context_line()
         .expect("background session notice");
-    assert_eq!(line.to_string(), "后台 1 会话在跑 · 后台 1 会话待确认");
+    assert_eq!(line.to_string(), "后台 1 会话在跑 · 后台 1 会话待处理");
 
     // 同侧多会话计数聚合（2 在跑 · 1 待确认）。
     let mut model = TimelineModel::new();
@@ -431,7 +431,7 @@ fn busy_switch_notice_stays_visible_with_statusline_off() {
     ));
     assert_eq!(
         model.composer_context_line().unwrap().to_string(),
-        "后台 2 会话在跑 · 后台 1 会话待确认"
+        "后台 2 会话在跑 · 后台 1 会话待处理"
     );
 
     // 全空布尔 / 字段缺席 → 不产段（同 runningTasks 仅 >0 出现的口径）。

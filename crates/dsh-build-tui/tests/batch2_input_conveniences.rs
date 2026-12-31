@@ -318,11 +318,14 @@ fn approval_card_pairs_call_args_preview_by_call_id() {
             },
         }),
     ));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "callId": "call-1", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "call-1", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let card = model
         .blocking_lines()
         .iter()
@@ -338,11 +341,14 @@ fn approval_card_pairs_call_args_preview_by_call_id() {
 
     // 未配对（key 是工具名回退/无该 callId）→ 诚实降级为无预览。
     let mut bare = TimelineModel::new();
-    bare.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "callId": "ghost", "toolName": "bash" }),
-    ));
+    bare.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "ghost", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let card = bare
         .blocking_lines()
         .iter()
@@ -437,12 +443,10 @@ fn fullscreen_turn_usage_folds_into_marker_and_e_expands_it() {
     assert!(model.toggle_completion_usage(), "相邻标记可展开");
     let rows = model.viewport(80, 20).rows;
     let texts: Vec<String> = rows.iter().map(|l| l.to_string()).collect();
-    assert!(
-        texts
-            .iter()
-            .any(|t| t.contains("总用量 3.3K tok") && t.contains("输出 609 tok")),
-        "展开出完整明细行: {texts:?}"
-    );
+    let detail = texts.join("\n");
+    for field in ["总用量 3.3K tok", "输出 609 tok", "缓存读 暂无数据", "缓存写 暂无数据"] {
+        assert!(detail.contains(field), "展开后明细允许换行: {texts:?}");
+    }
     assert!(model.toggle_completion_usage(), "再按收起");
     let rows = model.viewport(80, 10).rows;
     assert!(
@@ -602,17 +606,23 @@ fn approval_resolution_restores_running_title_without_another_alert() {
     use dsh_build_tui::notify::{NotifyEvent, sequence};
     let mut model = TimelineModel::new();
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "id": "r9", "callId": "call-9", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"revision":1, "requestId": "r9", "callId": "call-9", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     model.take_pending_notifications();
-    model.apply(&ev(
-        3,
-        "approval_decided",
-        json!({ "id": "r9", "outcome": "allowed-once" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_decided",
+            json!({"revision":1,"callId":"call-9", "requestId": "r9", "outcome": "allowed-once" }),
+        )
+        .with_control(true),
+    );
     let events = model.take_pending_notifications();
     assert_eq!(events, vec![NotifyEvent::ApprovalResumed]);
     assert_eq!(sequence(&events[0]), "\x1b]2;◐ dsh-build\x07".as_bytes());
@@ -625,11 +635,14 @@ fn approval_arrival_queues_notification_and_display_item_gates_it() {
         model.notifications_enabled(),
         "`notifications` display 项默认开（Grok [ui.notifications] 对齐）"
     );
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "callId": "call-9", "toolName": "bash" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "callId": "call-9", "toolName": "bash" }),
+        )
+        .with_control(true),
+    );
     let events = model.take_pending_notifications();
     assert_eq!(
         events,

@@ -32,8 +32,8 @@ fn pending_approval_blocks_frontier_until_decided() {
     model.apply(&ev(
         3,
         "approval_request",
-        json!({ "id": "a1", "toolName": "bash", "reason": "runs a shell command" }),
-    ));
+        json!({"revision":1, "requestId": "a1", "toolName": "bash", "reason": "runs a shell command" }),
+    ).with_control(true));
     let commits = model.peek_commits(80);
     assert_eq!(
         commits.len(),
@@ -55,11 +55,14 @@ fn pending_approval_blocks_frontier_until_decided() {
     // wait commits in event order (user message → blocked answer →
     // line); the blocked answer was settle-queued behind the barrier, never
     // held live.
-    model.apply(&ev(
-        4,
-        "approval_decided",
-        json!({ "id": "a1", "outcome": "allowed-once" }),
-    ));
+    model.apply(
+        &ev(
+            4,
+            "approval_decided",
+            json!({"revision":1, "requestId": "a1", "outcome": "allowed-once" }),
+        )
+        .with_control(true),
+    );
     let commits = model.take_commits(80);
     assert_eq!(
         commits.len(),

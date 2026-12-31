@@ -59,7 +59,11 @@ pub(super) fn toast_around_panel(area: Rect, panel: Rect, title: Rect) -> Rect {
             area.bottom() - panel.bottom(),
         )
     } else {
-        let start = title.right().max(area.x + area.width / 2).min(area.right());
+        let start = if title.is_empty() {
+            area.x + area.width / 2
+        } else {
+            title.right().saturating_add(1).clamp(area.x, area.right())
+        };
         Rect::new(start, area.y, area.right() - start, 1)
     }
 }
@@ -456,10 +460,46 @@ pub(crate) fn brand_hero_lines(width: usize, cwd: Option<&str>) -> Vec<Line<'sta
         .collect()
 }
 
+pub(super) fn fitted_hint(width: u16, full: &'static str, short: &'static str) -> &'static str {
+    let text = tr(full);
+    if UnicodeWidthStr::width(text) <= usize::from(width) {
+        text
+    } else {
+        tr(short)
+    }
+}
+
+pub(super) fn enter_hint(width: u16) -> Line<'static> {
+    Line::styled(
+        fitted_hint(width, k::ENTER_IGNORED, k::ENTER_IGNORED_SHORT),
+        crate::theme::info(),
+    )
+}
+
 pub(super) fn composer_hint_line(model: &TimelineModel) -> Option<Line<'static>> {
+    if model.sheet.runtime.enter_quiet_hint()
+        && !model.modal_overlay_open()
+        && !model.quit_arm_fresh()
+    {
+        return Some(enter_hint(model.terminal_area.unwrap_or_default().width));
+    }
+    if (model.input_actions_open() || model.paste_notice_text() == Some(tr(k::PASTE_IMAGE_GATE)))
+        && !model.quit_arm_fresh()
+        && let Some(hint) = model.input_action_hint()
+    {
+        return Some(hint);
+    }
     model
-        .command_hint_line()
+        .notice_line()
+        .filter(|_| model.quit_arm_fresh() || model.transient_notice_text().is_some())
+        .or_else(|| {
+            model
+                .input_action_hint()
+                .filter(|_| model.has_input_operations())
+        })
+        .or_else(|| model.command_hint_line())
         .or_else(|| model.notice_line())
+        .or_else(|| model.input_action_hint())
         .or_else(|| model.composer_context_line())
         .or_else(|| {
             (model.side_chat.can_resume(model.session_id())

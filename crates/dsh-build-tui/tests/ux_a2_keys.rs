@@ -183,7 +183,7 @@ fn ctrl_q_double_press_confirms_quit_within_window() {
     handle_key(&q, &shared, &mut textarea, &mut model);
     assert_eq!(drain_types(&shared), vec!["quit"]);
     assert!(
-        shared
+        !shared
             .quit_requested
             .load(std::sync::atomic::Ordering::SeqCst)
     );
@@ -241,8 +241,8 @@ fn approval_card_ctrl_c_clears_draft_and_keeps_request() {
     model.apply(&ev(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
     textarea.set_text("approval draft");
     handle_key(
@@ -277,8 +277,8 @@ fn approval_card_ctrl_f_expands_without_submitting_then_ctrl_c_clears_without_ca
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-8", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-8", "reason": "rm -rf" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
 
     // Ctrl+F goes through the real dispatch order (blocking card before the
@@ -306,7 +306,7 @@ fn approval_card_ctrl_f_expands_without_submitting_then_ctrl_c_clears_without_ca
     assert!(model.has_pending_approval());
     assert_eq!(textarea.text(), "", "Ctrl+F never types into the draft");
 
-    // Ctrl+C keeps the card contract: approval-cancel, not turn cancel.
+    // Ctrl+C stashes the chat draft and leaves every approval pending.
     textarea.set_text("approval draft");
     handle_key(
         &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -337,8 +337,8 @@ fn approval_card_scroll_keys_are_display_only_and_keep_ctrl_c() {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-9", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-9", "reason": "runs a command" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
 
     handle_key(
@@ -389,7 +389,7 @@ fn question_card_ctrl_c_with_empty_draft_keeps_the_turn() {
         &ev(
             u32::MAX,
             "question",
-            json!({ "requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
+            json!({ "revision":1,"phase":"blocking","requestId": "q", "questions": [{ "id": "x", "question": "Continue?" }] }),
         )
         .with_control(true),
     );
@@ -401,7 +401,7 @@ fn question_card_ctrl_c_with_empty_draft_keeps_the_turn() {
         &mut model,
     );
     assert!(drain_types(&shared).is_empty());
-    assert!(model.card_keyboard());
+    assert!(model.blocking_parked());
 }
 
 #[test]
@@ -416,11 +416,14 @@ fn parked_card_keyboard_types_at_composer_and_tab_returns() {
         "assistant_message",
         json!({ "content": "answer", "thinking": "reason" }),
     ));
-    model.apply(&ev(
-        3,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-9" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-9" }),
+        )
+        .with_control(true),
+    );
     // Esc parks the keyboard.
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
@@ -455,11 +458,14 @@ fn park_from_timeline_focus_lands_composer_owner_repro() {
     model.apply(&ev(1, "user_message", json!({ "content": "browse me" })));
     handle_key(&key(KeyCode::Tab), &shared, &mut textarea, &mut model);
     assert_eq!(model.fullscreen_focus(), FullscreenFocus::Timeline);
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-x" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-x" }),
+        )
+        .with_control(true),
+    );
     assert!(
         model.card_keyboard(),
         "arrival keeps ownership from any focus"
@@ -484,11 +490,14 @@ fn parked_card_enter_submits_draft_grok_parity() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-q" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-q" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
     textarea.set_text("queued follow-up");
@@ -511,11 +520,14 @@ fn parked_card_composer_keys_behave_like_idle() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-r" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-r" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
     textarea.set_text("line1");
@@ -565,11 +577,14 @@ fn esc_closes_the_viewer_before_parking_the_card() {
         model.fullscreen().viewer().is_some(),
         "precondition: viewer open"
     );
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-v" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-v" }),
+        )
+        .with_control(true),
+    );
     assert!(
         model.card_keyboard(),
         "card takes ownership over the viewer"
@@ -604,11 +619,14 @@ fn parked_esc_cancels_a_pending_turn() {
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
-    model.apply(&ev(
-        2,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-w" }),
-    ));
+    model.apply(
+        &ev(
+            2,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-w" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
     assert!(model.fullscreen().viewer().is_none(), "no modal on screen");
@@ -619,7 +637,7 @@ fn parked_esc_cancels_a_pending_turn() {
 }
 
 #[test]
-fn stale_park_flag_drops_at_turn_end_and_on_fresh_cards() {
+fn parked_controls_survive_log_boundaries_but_not_their_own_receipts() {
     // parking on turn A must not leak into turn B —
     // a stale `blocking_parked` downgraded the next approval card (typing +
     // Enter queued a follow-up instead of answering) and the bottom bar kept
@@ -628,23 +646,44 @@ fn stale_park_flag_drops_at_turn_end_and_on_fresh_cards() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-3" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-3" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
-    // turn/end (cancel or DSH settle) clears the card — the park flag must
-    // go with it.
     model.apply(&ev(2, "turn", json!({ "turn": 1, "reason": "cancelled" })));
-    assert!(!model.blocking_parked(), "turn/end drops the stale park");
+    assert!(
+        model.blocking_parked(),
+        "turn/end is not a callback receipt"
+    );
+    model.apply(
+        &ev(
+            u32::MAX,
+            "approval_decided",
+            json!({
+                "requestId":"ap-test","revision":1,"callId":"c-3","outcome":"cancelled"
+            }),
+        )
+        .with_control(true),
+    );
+    assert!(
+        !model.blocking_parked(),
+        "the matching withdrawal ends the park"
+    );
     // Turn B: a fresh approval card owns the keyboard again.
-    model.apply(&ev(
-        3,
-        "approval_request",
-        json!({ "id": "r4", "toolName": "bash", "callId": "c-4" }),
-    ));
+    model.apply(
+        &ev(
+            3,
+            "approval_request",
+            json!({"revision":1, "requestId": "r4", "toolName": "bash", "callId": "c-4" }),
+        )
+        .with_control(true),
+    );
     assert!(model.card_keyboard(), "fresh card is answerable");
     assert!(model.has_pending_approval());
     assert!(
@@ -678,20 +717,26 @@ fn stale_park_flag_drops_at_turn_end_and_on_fresh_cards() {
     // Esc parking instead of cancelling.
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked(), "park the fresh card");
-    model.apply(&ev(
-        4,
-        "approval_decided",
-        json!({ "id": "r4", "outcome": "allowed-once" }),
-    ));
+    model.apply(
+        &ev(
+            4,
+            "approval_decided",
+            json!({"revision":1,"callId":"c-4", "requestId": "r4", "outcome": "allowed-once" }),
+        )
+        .with_control(true),
+    );
     assert!(
         !model.blocking_parked(),
         "settle drops the park with the card"
     );
-    model.apply(&ev(
-        5,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-6" }),
-    ));
+    model.apply(
+        &ev(
+            5,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-6" }),
+        )
+        .with_control(true),
+    );
     assert!(
         model.card_keyboard(),
         "second approval mid-turn regrabs the keyboard"
@@ -718,11 +763,14 @@ fn parked_tab_completes_before_returning_to_the_card() {
         )
         .with_control(true),
     );
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-m" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-m" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
     // Typing `/` while parked opens the completion menu (the composer owns
@@ -842,11 +890,14 @@ fn backtab_returns_to_the_card_while_parked() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "approval_request",
-        json!({ "toolName": "bash", "callId": "c-5" }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "approval_request",
+            json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-5" }),
+        )
+        .with_control(true),
+    );
     handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
     assert!(model.blocking_parked());
     // Legacy shape: bare BackTab.

@@ -11,6 +11,9 @@
  */
 import { projectionRead } from './helpers/projections.js';
 import { test } from 'node:test';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 import { RuntimeSnapshotBuilder } from '../src/runtime/snapshot.js';
@@ -489,7 +492,7 @@ test('malformed / 无关事件：provenance 安全忽略，不把坏样本当作
   assert.deepEqual(usageCacheCoverageOf(state), EMPTY_USAGE_CACHE_COVERAGE, '坏 turn 不计入');
 });
 
-test('header/contextWindow fallback 使用宿主缓存折，生产 refresh 不读 snapshotEvents', async () => {
+test('header 使用宿主缓存，窗口不向路由或日志借分母', async () => {
   let reads = 0;
   const session: SessionLike = {
     seq: 3,
@@ -501,7 +504,6 @@ test('header/contextWindow fallback 使用宿主缓存折，生产 refresh 不�
     requestHeader: () => ({
       config: { provider: 'cached-provider', model: 'cached-model', reasoningEffort: 'high' },
     }),
-    requestContext: () => ({ contextWindow: 500_000 }),
   };
   const pushed: PresentationEvent[] = [];
   const builder = new RuntimeSnapshotBuilder(
@@ -527,12 +529,12 @@ test('header/contextWindow fallback 使用宿主缓存折，生产 refresh 不�
   assert.equal(values.model, 'cached-model');
   assert.equal(values.reasoningEffort, 'high');
   assert.equal(values.contextUsed, 100_000);
-  assert.equal(values.contextMax, 500_000);
-  assert.equal(values.contextPct, 20);
+  assert.equal(values.contextMax, undefined);
+  assert.equal(values.contextPct, undefined);
   assert.equal(reads, 0, '生产缓存折可用时 1s refresh 不得回退全量日志');
 });
 
-test('缓存折存在但无窗口：隐藏 context，不再回退扫描旧日志', async () => {
+test('contextPressure 无窗口时不回退扫描旧日志', async () => {
   let reads = 0;
   const session: SessionLike = {
     seq: 2,
@@ -546,7 +548,6 @@ test('缓存折存在但无窗口：隐藏 context，不再回退扫描旧日志
         data: { provider: 'p', model: 'm', contextWindow: 1_000_000 },
       }];
     },
-    requestContext: () => ({}),
   };
   const pushed: PresentationEvent[] = [];
   const builder = new RuntimeSnapshotBuilder(
@@ -568,8 +569,8 @@ test('缓存折存在但无窗口：隐藏 context，不再回退扫描旧日志
   builder.seedUsageCacheProvenance(session, []);
   await builder.refresh();
   const values = valuesOf(pushed);
-  assert.equal('contextPct' in values, false, '缓存折是权威：它说没有窗口就没有窗口');
-  assert.equal(reads, 0, '不得用旧日志补一个缓存折没有的值');
+  assert.equal('contextPct' in values, false, 'contextPressure 未提供窗口');
+  assert.equal(reads, 0, '不得用旧日志补一个投影没有的值');
 });
 
 test('refresh 不再读取 session.snapshotEvents：provenance 由 seed/live 维护', async () => {
@@ -625,4 +626,130 @@ test('contextBreakdown：显式零组成照常上报，缺失键不伪造', asyn
   assert.equal('contextSystemTokens' in absent, false);
   assert.equal('contextToolsTokens' in absent, false);
   assert.equal('contextMessageTokens' in absent, false);
+});
+
+test('首步结束前只报 0 轮 0 步，速度只取有效解码样本', async () => {
+  const cut = (steps: number, decodeMs: number, decodeTokens: number) => snapshotViews({
+    sessionStats: { turns: steps ? 1 : 0, steps, decodeTokens, decodeMs },
+    tokenUsage: { uncachedInputTokens: 22, outputTokens: 100_000 },
+  }, makeSession([]));
+  const early = await cut(0, 10, 5);
+  assert.deepEqual([early.turns, early.steps, early.tokPerSec], [0, 0, undefined]);
+  assert.equal(early.outputTokens, 100_000);
+  for (const [ms, tokens] of [[0, 12], [-3, 5], [5, -3], [NaN, 42], [10, 2.5]] as const) {
+    assert.equal((await cut(1, ms, tokens)).tokPerSec, undefined);
+  }
+  const read = await cut(2, 2500, 107);
+  assert.equal(read.tokPerSec, 42.8);
+  assert.equal(read.outputTokens, 100_000);
+  assert.equal(read.inputTokens, 22);
+  assert.equal(read.cacheHitPct, undefined);
+});
+
+test('同数值 finish 关闭替换槽，下一次尝试和截断前的样本都计入', async () => {
+  const missing = { inputTokens: 100, outputTokens: 4, cacheWriteTokens: 0 };
+  const exact = { ...missing, cacheReadTokens: 0 };
+  for (const kind of ['max-tokens', 'error', 'aborted']) {
+    const events = [
+      assistantAttempt(1, 1, missing, 0),
+      event('assistant/attempt', {
+        turn: 1, step: 1, stream: [
+          { type: 'chunk', time: 1, chunk: { type: 'usage', usage: missing } },
+          { type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind } } },
+        ],
+      }, 1),
+      event('compaction/start', { compactionId: 'c' }, 2),
+      event('compaction/end', { compactionId: 'c' }, 3),
+      assistantMessage(1, 1, exact, 4),
+    ];
+    const counted = events.reduce(foldUsageCacheProvenance, EMPTY_USAGE_CACHE_PROVENANCE);
+    assert.equal(counted.samples, 2);
+    assert.equal(counted.missingCacheRead, 1);
+    const session = makeSession(events);
+    const { builder, pushed } = makeUsageBuilder({
+      tokenUsage: { uncachedInputTokens: 200, outputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    }, session, events.slice(0, 1));
+    for (const item of events.slice(1)) await builder.onEvent(item);
+    const live = valuesOf(pushed);
+    assert.equal(live.inputTokens, 200);
+    assert.equal(live.cacheReadTokens, undefined);
+    assert.equal(live.cacheWriteTokens, 0);
+    assert.equal(live.cacheHitPct, undefined);
+    builder.seedUsageCacheProvenance(session, events);
+    await builder.refresh();
+    assert.deepEqual(valuesOf(pushed), live);
+  }
+});
+
+test('带 finish 但无 usage 按宿主保留现有样本，残页和缺口不能证明完整缓存', () => {
+  const known = { inputTokens: 42, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 2 };
+  const open = foldUsageCacheProvenance(EMPTY_USAGE_CACHE_PROVENANCE, assistantAttempt(2, 3, known));
+  assert.equal(foldUsageCacheProvenance(open, event('assistant/attempt', {
+    turn: 2, step: 3, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error' } } }],
+  })), open);
+  const tracker = new UsageCacheProvenanceTracker();
+  const first = assistantMessage(1, 1, known, 0);
+  const last = assistantMessage(2, 1, known, 2);
+  const session = makeSession([]);
+  for (const slice of [[last], [first, last]]) {
+    tracker.seed(session, slice);
+    assert.deepEqual(tracker.coverage(), EMPTY_USAGE_CACHE_COVERAGE);
+  }
+  tracker.seed(session, [first, event('compaction/end', {}, 1), last]);
+  assert.deepEqual(tracker.coverage(), { sampled: true, cacheRead: true, cacheWrite: true });
+});
+
+test('占用量与容量各自可缺，缓存的非法值不会变成真实零', async () => {
+  const usage = { inputTokens: 2, outputTokens: 1, cacheReadTokens: 0.5, cacheWriteTokens: 0 };
+  const values = await snapshotViews({
+    contextPressure: { contextWindow: 8192, pressureTokens: 1024 },
+    tokenUsage: { uncachedInputTokens: 2, outputTokens: -1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  }, makeSession([assistantMessage(1, 1, usage, 0)]));
+  assert.deepEqual([values.contextUsed, values.contextMax, values.contextPct], [undefined, 8192, undefined]);
+  assert.deepEqual([values.inputTokens, values.outputTokens, values.cacheReadTokens, values.cacheWriteTokens],
+    [2, undefined, undefined, 0]);
+});
+
+test('固定宿主 sessionStats 只在结束步骤计数，失败、取消和截断均不漏记', async () => {
+  const host = createRequire(resolve('../../scripts/host/package.json'));
+  const { apply } = await import(pathToFileURL(host.resolve('@deepseek-ai/dsh-session-stats')).href);
+  type Unit = {
+    init(): unknown;
+    apply(state: unknown, event: SessionEventLike): unknown;
+    wire: { view(state: unknown): Record<string, number> };
+  };
+  let unit: Unit | undefined;
+  await apply({ sessionProjections: { register(definition: Unit) { unit = definition; } } });
+  assert.ok(unit);
+  const stats: Unit = unit;
+  let state = stats.init();
+  const events: SessionEventLike[] = [];
+  const emit = (type: string, data: unknown, time: number) => {
+    const item = event(type, data, events.length, time);
+    events.push(item);
+    state = stats.apply(state, item);
+  };
+  const view = () => snapshotViews({ sessionStats: stats.wire.view(state) }, makeSession(events));
+  for (const [index, kind] of ['max-tokens', 'error', 'aborted'].entries()) {
+    const position = { turn: index + 1, step: 1 };
+    const time = 1000 + index * 5000;
+    emit('turn/start', { turn: position.turn }, time);
+    emit('step/start', position, time);
+    if (index === 0) {
+      emit('assistant/message', {
+        ...position, usage: { inputTokens: 100, outputTokens: 107 },
+        stream: [{ type: 'text-chunks', index: 0, time0: time + 300, dt: [], texts: ['first'] }],
+      }, time + 2800);
+      const early = await view();
+      assert.deepEqual([early.turns, early.steps, early.tokPerSec], [0, 0, undefined]);
+    } else {
+      emit('assistant/attempt', { ...position, stream: [] }, time + 2800);
+    }
+    emit('step/end', position, time + 2801);
+    emit('turn/end', { turn: position.turn, reason: { kind } }, time + 2802);
+    const values = await view();
+    assert.deepEqual([values.turns, values.steps, values.tokPerSec, values.avgTTFT, values.llmTimeMs],
+      [index + 1, index + 1, 42.8, 300, 2800]);
+    assert.equal(values.outputTokens, undefined);
+  }
 });

@@ -1,441 +1,391 @@
-/**
- * acceptance（搜索数据面）:
- * `/resume` 全文搜索的合并/过滤纯函数与 handler 语义。
- *
- * 覆盖：
- * - 本地过滤：大小写不敏感子串，title / id / snippet 任一命中；空 query 原样；
- * - 远端命中**只注解已有行**（未知 id 丢弃 —— 行表是唯一权威清单），并集去重；
- * - `visibleResumeRows`：合并和过滤保留原行顺序；
- * - `toResumeSearchItems`：官方命中 → `{ sessionId, snippet }`，畸形条目跳过；
- * - handler：立刻回 `building` 帧；成功回 items；失败/不可用回 error 且本地
- *   过滤兜底；revision 过期或 query 已换 → 旧结果丢弃；空 query 不发搜索。
- */
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Context, Logger } from '@deepseek-ai/cordis';
-
-import {
-  compileShellLiteralQuery,
-  filterResumeRows,
-  isCurrentResumeSearch,
-  mergeResumeHits,
-  mergeShellSearchHits,
-  shellSearchFactsOf,
-  toResumeSearchItems,
-  visibleResumeRows,
-} from '../src/runtime/resume-search.js';
-import { handleAction } from '../src/index.js';
-import type { RuntimeState } from '../src/index.js';
-import { runResumeSearch } from '../src/runtime/session-startup.js';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { Context } from '@deepseek-ai/cordis';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { buildSessionHeader, SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionSearchOptions, SessionSearchQuery, SessionSearchStreamFrame } from '@deepseek-ai/dsh-session-search';
+import { hasShellRecord } from '../src/runtime/shell-exit.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
-import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
-import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+import { resolveResumeScopes, searchSessionIds } from '../src/runtime/resume-scope.js';
+import { ResumeSearch, type SearchSnapshot } from '../src/runtime/resume-search.js';
 
 setUiLocale('zh');
-
-const rows = [
-  { sessionId: 'draft-1', title: '修复 flaky 测试', draft: true },
-  { sessionId: 'real-1', title: 'Session Query 设计' },
-  { sessionId: 'real-2' },
-];
-
-test('filterResumeRows：大小写不敏感子串，title/id/snippet 任一命中', () => {
-  assert.deepEqual(filterResumeRows(rows, 'FLAKY').map((r) => r.sessionId), ['draft-1']);
-  assert.deepEqual(filterResumeRows(rows, 'session query').map((r) => r.sessionId), ['real-1']);
-  assert.deepEqual(filterResumeRows(rows, 'REAL-2').map((r) => r.sessionId), ['real-2']);
-  assert.deepEqual(
-    filterResumeRows([{ sessionId: 'x', snippet: '压缩后的摘要' }], '摘要').map((r) => r.sessionId),
-    ['x'],
-  );
-  assert.deepEqual(filterResumeRows(rows, '   ').map((r) => r.sessionId), rows.map((r) => r.sessionId));
-  assert.deepEqual(filterResumeRows(rows, 'nothing-here'), []);
-  assert.notEqual(filterResumeRows(rows, ''), rows, '返回新数组，不泄漏内部引用');
+type SearchStream = (request: SessionSearchQuery, options: SessionSearchOptions) => AsyncIterable<SessionSearchStreamFrame>;
+const ids = ['one', 'two', 'three'].map(id => SessionId(id));
+const done = { type: 'done', complete: true, hasMore: false } as const;
+const batch = (...names: string[]): SessionSearchStreamFrame => ({
+  type: 'matches',
+  items: names.map(name => ({
+    sessionId: SessionId(name), createdAt: 1,
+    match: { field: 'prompt', seq: null, time: 2, snippet: 'snippet-' + name, highlights: [] },
+  })),
 });
 
-test('mergeResumeHits：只注解已有行，未知 id 丢弃，入参不被修改', () => {
-  const merged = mergeResumeHits(rows, [
-    { sessionId: 'real-1', snippet: '…命中片段…' },
-    { sessionId: 'ghost', snippet: '索引里的孤儿' },
-  ]);
-  assert.equal(merged.length, rows.length, '未知 id 不新增行');
-  assert.equal((merged.find((r) => r.sessionId === 'real-1') as { snippet?: string }).snippet, '…命中片段…');
-  assert.equal('snippet' in merged[0]!, false, '未命中的行保持原样');
-  assert.equal('snippet' in rows[1]!, false, '原对象不被修改');
-  assert.notEqual(merged[1], rows[1], '被注解的行是新对象');
-});
-
-test('visibleResumeRows：合并 + 过滤，且顺序不被搜索改写（草稿仍最前）', () => {
-  const hits = [{ sessionId: 'real-2', snippet: '内容里命中的一段' }];
-  assert.deepEqual(
-    visibleResumeRows(rows, '命中的一段', hits).map((r) => r.sessionId),
-    ['real-2'],
-    '内容命中但标题不命中的行由远端结果带入可见集',
-  );
-  assert.deepEqual(
-    visibleResumeRows(rows, '', hits).map((r) => r.sessionId),
-    ['draft-1', 'real-1', 'real-2'],
-    '空 query = 全量（顺序不变）',
-  );
-  assert.deepEqual(
-    visibleResumeRows(rows, 'session', []).map((r) => r.sessionId),
-    ['real-1'],
-    '远端无结果时本地标题过滤仍然生效',
-  );
-});
-
-test('isCurrentResumeSearch：query 与 revision 双条件', () => {
-  const pending = { query: 'flaky', revision: 3 };
-  assert.equal(isCurrentResumeSearch(pending, { query: 'flaky', revision: 3 }), true);
-  assert.equal(isCurrentResumeSearch(pending, { query: 'flaky', revision: 2 }), false);
-  assert.equal(isCurrentResumeSearch(pending, { query: 'other', revision: 3 }), false);
-  assert.equal(isCurrentResumeSearch(null, { query: 'flaky', revision: 3 }), false);
-});
-
-test('toResumeSearchItems：官方命中 → {sessionId, snippet}，畸形条目跳过', () => {
-  const hits = [
-    { header: { id: 'private-side', origin: 'side' }, bestMatch: { snippet: 'side only' } },
-    { header: { id: 'a' }, bestMatch: { snippet: '片段 A' } },
-    { header: { id: 'b' }, bestMatch: {} },
-    { header: {}, bestMatch: { snippet: 'x' } },
-    { header: { id: 'c' } },
-    null,
-    'junk',
-  ];
-  assert.deepEqual(toResumeSearchItems(hits), [
-    { sessionId: 'a', snippet: '片段 A' },
-    { sessionId: 'b', snippet: '' },
-    { sessionId: 'c', snippet: '' },
-  ]);
-});
-
-test('shell facts: only settled inbox carriers, deduped by executionId/messageId, kept per execution', () => {
-  const carrier = (executionId: string, text: string) => ({
-    id: `msg-${executionId}`,
-    role: 'user',
-    content: [{ type: 'text', text }],
-    source: { kind: 'dsh-build' },
-    meta: {
-      'dsh-build/shell': {
-        version: 1,
-        executionId,
-        submissionId: `sub-${executionId}`,
-        command: `echo ${text}`,
-        cwd: '/tmp/workspace',
-        state: 'success',
-      },
-    },
-  });
-  const events = [
-    { type: 'agent/inbox/spliced', data: { inserted: [carrier('exec-a', 'alpha')] } },
-    { type: 'agent/inbox/spliced', data: { inserted: [carrier('exec-a', 'alpha')] } },
-    { type: 'agent/inbox/spliced', data: { inserted: [carrier('exec-b', 'beta')] } },
-    { type: 'agent/inbox/spliced', data: { inserted: [{ ...carrier('exec-running', 'live'), meta: { 'dsh-build/shell': { ...carrier('exec-running', 'live').meta['dsh-build/shell'], state: 'running' } } }] } },
-  ];
-  const facts = shellSearchFactsOf(events as never);
-  assert.deepEqual(facts.map((fact) => fact.executionId), ['exec-a', 'exec-b']);
-  assert.equal(facts[0]?.text, 'alpha', 'each fact keeps only its own carrier text');
-});
-
-test('shell literal query mirrors the official filter: trim/whitespace/case/escape', () => {
-  assert.equal(compileShellLiteralQuery('  ALPHA   beta ')?.test('alpha\nbeta'), true);
-  assert.equal(compileShellLiteralQuery('a.b')?.test('a.b'), true);
-  assert.equal(compileShellLiteralQuery('a.b')?.test('axb'), false, 'regex metacharacters are literal');
-  assert.equal(compileShellLiteralQuery('   '), null);
-});
-
-test('mergeShellSearchHits: official wins, dedupes delivered sessions, no cross-execution phrase', () => {
-  const official = [{ sessionId: 'delivered', snippet: 'official hit' }];
-  const facts = new Map([
-    ['delivered', [{ executionId: 'e1', messageId: 'm1', text: 'same delivered token' }]],
-    ['shell-only', [
-      { executionId: 'e2', messageId: 'm2', text: 'alpha' },
-      { executionId: 'e3', messageId: 'm3', text: 'beta' },
-    ]],
-  ]);
-  const merged = mergeShellSearchHits(official, facts, 'alpha');
-  assert.deepEqual(merged[0], official[0], 'official item unchanged');
-  assert.deepEqual(merged.map((item) => item.sessionId), ['delivered', 'shell-only']);
-  assert.match(merged[1]?.snippet ?? '', /alpha/);
-  assert.deepEqual(
-    mergeShellSearchHits(official, facts, 'alpha beta').map((item) => item.sessionId),
-    ['delivered'],
-    'phrase must not be assembled across two executions',
-  );
-  assert.deepEqual(
-    mergeShellSearchHits(official, facts, 'same delivered token').map((item) => item.sessionId),
-    ['delivered'],
-    'a delivered session is not added a second time',
-  );
-  assert.deepEqual(mergeShellSearchHits(official, undefined, 'alpha'), official);
-});
-
-
-function loggerStub(): Logger {
-  return { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
-}
-
-interface SearchHarness {
-  ctx: Context;
-  state: RuntimeState;
-  pushed: PresentationEvent[];
-  searches: string[];
-}
-
-function makeHarness(
-  search:
-    | ((
-        query: string,
-        signal?: AbortSignal,
-        cursor?: string,
-      ) => Promise<{ items: readonly unknown[]; nextCursor?: string }>)
-    | undefined,
-): SearchHarness {
-  const pushed: PresentationEvent[] = [];
-  const searches: string[] = [];
-  const native: NativeBinding = {
-    startTui: () => {},
-    pushEvents: (batch) => pushed.push(...batch),
-    dispose: () => {},
-  };
+function search(stream: SearchStream, opts: {
+  enabled?: boolean;
+  fields?: string[];
+  limit?: number;
+  scope?: SessionId[];
+  exclude?: SessionId[];
+  incomplete?: boolean;
+  controller?: AbortController;
+} = {}) {
   const ctx = {
-    get: (name: string): unknown => {
-      if (name !== 'sessionQuery') return undefined;
-      if (search === undefined) return {};
+    get(name: string) {
+      assert.equal(name, 'sessionSearch');
       return {
-        searchSessions: async (
-          request: { query: string; cursor?: string },
-          exec?: { signal?: AbortSignal },
-        ) => {
-          searches.push(request.query);
-          return search(request.query, exec?.signal, request.cursor);
-        },
+        capabilities: () => ({
+          enabled: opts.enabled ?? true, indexedFields: opts.fields ?? ['prompt'], maxLimit: opts.limit ?? 2,
+        }),
+        stream,
       };
     },
-    on: () => () => false,
   } as unknown as Context;
-  const state = {
-    disposed: false,
-    inputStopped: false,
-    resyncRequested: false,
-    sessions: null,
-    session: null,
-    handle: null,
-    native,
-    batcher: null,
-    disposeListener: null,
-    disposeVisibilityWatch: null,
-    toolPresenter: null,
-    approvalAnswerer: null,
-    disposeApproval: null,
-    questionBridge: null,
-    disposeQuestions: null,
-    commandBridge: null,
-    disposeCommands: null,
-    disposeQueueWatch: null,
-    configStore: null,
-    displayEffective: null,
-    statusEffective: null,
-    languageEffective: null,
-    startupModeEffective: null,
-    sessionStartupEffective: null,
-    jobOutputThrottleEffective: null,
-    settingsScope: 'user',
-    settingsRevision: 0,
-    resumePickerRevision: 5,
-    resumePickerFrameRevision: 0,
-    resumePickerWatch: null,
-    resumeSearch: null,
-    lastScreenMode: null,
-    thinkingCollapsed: true,
-    recomputeConfigs: null,
-    restartBusy: false,
-    inputLockRequestId: null,
-    tuiReady: true,
-    modelSelectionRef: { current: undefined, assembled: undefined },
-    modelCatalogRevision: 0,
-    permissionCatalogRevision: 0,
-    disposePermissionCatalogWatch: null,
-    disposeAdaptersWatch: null,
-    lastSeq: 0,
-    snapshotBuilder: null,
-    disposeSnapshotTimer: null,
-    workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
-    fileReferenceQuery: null,
-    transitionCoordinator: new AgentTransitionCoordinator(),
-  } as unknown as RuntimeState;
-  adoptLegacyWindow(state);
-  return { ctx, state, pushed, searches };
+  const frames: SearchSnapshot[] = [];
+  const read = new ResumeSearch(ctx, {
+    query: 'private needle', includeSessionIds: opts.scope ?? ids, excludeSessionIds: opts.exclude ?? [],
+  }, !!opts.incomplete, (opts.controller ?? new AbortController()).signal, frame => frames.push(frame));
+  return { read, frames, last: () => frames.at(-1)! };
 }
 
-const config = { batchDelayMs: 1 } as unknown as PluginConfig;
-const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
-test('resume-search：立刻回 building 帧，成功后回 items 并清 building', async () => {
-  const harness = makeHarness(async () => ({
-    items: [{ header: { id: 'real-1' }, bestMatch: { snippet: '片段' } }],
-  }));
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: 5,
-  } as TuiAction);
-  const first = harness.pushed[0]!.payload as { building?: boolean; query: string; items?: unknown[] };
-  assert.equal(first.building, true, '先给 loading（首次搜索要建索引）');
-  assert.equal(first.query, 'flaky');
-  assert.deepEqual(first.items ?? [], []);
-  await tick();
-  const last = harness.pushed.at(-1)!.payload as { items: unknown[]; building?: boolean };
-  assert.deepEqual(last.items, [{ sessionId: 'real-1', snippet: '片段' }]);
-  assert.notEqual(last.building, true, '结果帧不再是 building');
-  assert.deepEqual(harness.searches, ['flaky']);
-});
-
-test('resume-search：revision 过期 → 零搜索、零回推（面板已换）', async () => {
-  const harness = makeHarness(async () => ({ items: [] }));
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: 4,
-  } as TuiAction);
-  await tick();
-  assert.deepEqual(harness.searches, []);
-  assert.equal(harness.pushed.length, 0);
-});
-
-test('resume-search：空 query 不发搜索，回一帧清空结果', async () => {
-  const harness = makeHarness(async () => ({ items: [] }));
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: '   ',
-    revision: 5,
-  } as TuiAction);
-  await tick();
-  assert.deepEqual(harness.searches, []);
-  const payload = harness.pushed.at(-1)!.payload as { items: unknown[]; building?: boolean };
-  assert.deepEqual(payload.items, []);
-  assert.notEqual(payload.building, true);
-});
-
-test('resume-search：搜索失败 → error 帧（本地标题过滤兜底，列表不消失）', async () => {
-  const harness = makeHarness(async () => {
-    throw new Error('SESSION_QUERY_SEARCH_DISABLED');
-  });
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: 5,
-  } as TuiAction);
-  await tick();
-  const payload = harness.pushed.at(-1)!.payload as { error?: string; items: unknown[] };
-  assert.deepEqual(payload.items, []);
-  assert.match(payload.error ?? '', /只按标题匹配/);
-});
-
-test('resume-search：自动翻页把 nextCursor 翻完（结果始终是一帧）', async () => {
-  const pages: Array<string | undefined> = [];
-  const harness = makeHarness(async (_query, _signal, cursor) => {
-    pages.push(cursor);
-    if (cursor === undefined) {
-      return { items: [{ header: { id: 'a' }, bestMatch: { snippet: 'p1' } }], nextCursor: 'c1' };
+test('先限定候选，等待用户续查，排除原集合和已见会话，整表按首次到达顺序去重', async () => {
+  const scope = searchSessionIds(ids.map(sessionId => ({ sessionId })), ['one', 'two', 'three', 'foreign', 'two']);
+  const calls: SessionSearchQuery[] = [];
+  const continuations: (boolean | undefined)[] = [];
+  const { read, frames, last } = search(async function* (request, options) {
+    calls.push(request);
+    continuations.push(options.continuation);
+    if (!options.continuation) {
+      yield batch('two', 'foreign');
+      yield batch('two', 'one');
+      yield { ...done, hasMore: true };
+    } else {
+      yield batch('one', 'three');
+      yield done;
     }
-    return { items: [{ header: { id: 'b' }, bestMatch: { snippet: 'p2' } }] };
-  });
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: 5,
-  } as TuiAction);
-  await tick();
-  await tick();
-  const frames = harness.pushed
-    .map((event) => event.payload as { items?: Array<{ sessionId: string }> })
-    .filter((payload) => (payload.items?.length ?? 0) > 0);
-  assert.equal(frames.length, 1, '翻页结果合并成一帧（不再有中间帧）');
-  assert.deepEqual(frames[0]!.items?.map((item) => item.sessionId), ['a', 'b']);
-  assert.deepEqual(pages, [undefined, 'c1'], '第二页带上游标');
-  assert.equal(harness.searches.length, 2);
-});
-
-test('resume-search：官方成功后合流 Shell 事实；官方失败不被本地命中掩盖', async () => {
-  const facts = new Map([
-    ['shell-only', [{ executionId: 'e1', messageId: 'm1', text: 'shell body token' }]],
+  }, { scope, exclude: [SessionId('muted')] });
+  await read.read();
+  assert.equal(calls.length, 1);
+  assert.equal(last().hasMore, true);
+  assert.equal(last().complete, true);
+  await Promise.all([read.read('more'), read.read('more')]);
+  await read.read('more');
+  assert.deepEqual(calls, [['muted'], ['muted', 'two', 'one']].map(excludeSessionIds => ({
+    query: 'private needle', limit: 2, includeSessionIds: ids, excludeSessionIds,
+  })));
+  assert.deepEqual(continuations, [undefined, true]);
+  assert.deepEqual(frames.map(frame => frame.items.map(item => item.sessionId)), [
+    [], ['two'], ['two', 'one'], ['two', 'one'], ['two', 'one', 'three'], ['two', 'one', 'three'],
   ]);
-  const ok = makeHarness(async () => ({ items: [] }));
-  ok.state.resumeSearch = { query: 'token', revision: 5, controller: new AbortController() } as never;
-  await runResumeSearch(ok.ctx, ok.state, loggerStub(), 'token', 5, new AbortController().signal, facts);
-  const okPayload = ok.pushed.at(-1)!.payload as { items: Array<{ sessionId: string; snippet: string }>; error?: string };
-  assert.equal(okPayload.error, undefined);
-  assert.deepEqual(okPayload.items.map((item) => item.sessionId), ['shell-only']);
-
-  const failed = makeHarness(async () => {
-    throw new Error('SESSION_QUERY_SEARCH_DISABLED');
-  });
-  failed.state.resumeSearch = { query: 'token', revision: 5, controller: new AbortController() } as never;
-  await runResumeSearch(failed.ctx, failed.state, loggerStub(), 'token', 5, new AbortController().signal, facts);
-  const failedPayload = failed.pushed.at(-1)!.payload as { items: unknown[]; error?: string };
-  assert.deepEqual(failedPayload.items, [], 'local Shell hits must not mask an official failure');
-  assert.match(failedPayload.error ?? '', /只按标题匹配/);
+  assert.equal(last().building, undefined);
+  assert.equal(last().items[2]?.snippet, 'snippet-three');
 });
 
-test('resume-search：组合里没有搜索服务 → 明确降级而非静默', async () => {
-  const harness = makeHarness(undefined);
-  handleAction(harness.ctx, config, harness.state, loggerStub(), {
-    type: 'resume-search',
-    query: 'flaky',
-    revision: 5,
-  } as TuiAction);
-  await tick();
-  const payload = harness.pushed.at(-1)!.payload as { error?: string };
-  assert.match(payload.error ?? '', /不可用/);
-});
-
-test('resume-search：新查询 abort 旧查询，旧结果被丢弃（stale drop）', async () => {
-  let resolveFirst: ((value: { items: readonly unknown[] }) => void) | undefined;
-  const harness = makeHarness((query, signal) => {
-    if (query === 'first') {
-      return new Promise((resolve) => {
-        resolveFirst = resolve;
-        signal?.addEventListener('abort', () => resolve({ items: [{ header: { id: 'stale' } }] }));
-      });
-    }
-    return Promise.resolve({ items: [{ header: { id: 'second' }, bestMatch: { snippet: 'v2' } }] });
-  });
-  const action = (query: string): TuiAction =>
-    ({ type: 'resume-search', query, revision: 5 }) as TuiAction;
-  handleAction(harness.ctx, config, harness.state, loggerStub(), action('first'));
-  handleAction(harness.ctx, config, harness.state, loggerStub(), action('second'));
-  resolveFirst?.({ items: [{ header: { id: 'stale' } }] });
-  await tick();
-  await tick();
-  const results = harness.pushed
-    .map((event) => event.payload as { query: string; items: Array<{ sessionId: string }> })
-    .filter((payload) => payload.items.length > 0);
-  assert.deepEqual(results.map((payload) => payload.query), ['second'], '旧查询的结果永远不回推');
-  assert.deepEqual(results[0]!.items, [{ sessionId: 'second', snippet: 'v2' }]);
-});
-
-test('a superseded search cannot publish a final for the same query and revision', async () => {
-  let finishFirst!: () => void;
-  const gate = new Promise<void>(resolve => { finishFirst = resolve; });
+test('空范围不扩大查询，未齐范围不冒充完整，关闭、空字段、非法上限不发全文请求', async () => {
   let calls = 0;
-  const harness = makeHarness(async () => {
-    if (++calls === 1) {
-      await gate;
-      return { items: [{ header: { id: 'superseded' } }] };
-    }
-    return { items: [{ header: { id: 'latest' } }] };
+  async function* empty() { calls++; yield done; }
+  for (const incomplete of [false, true]) {
+    const { read, last } = search(empty, { scope: [], incomplete });
+    await read.read();
+    assert.deepEqual(last(), { items: [], complete: true, hasMore: false, ...(incomplete ? { scopeIncomplete: true } : {}) });
+  }
+  for (const opts of [{ enabled: false }, { fields: [] }, { limit: 0 }, { limit: 1.5 }]) {
+    const { read, last } = search(empty, opts);
+    await read.read();
+    assert.match(last().error!, /不可用.*标题.*ID/);
+  }
+  assert.equal(calls, 0);
+  const { read, last } = search(empty);
+  await read.read();
+  assert.deepEqual(last(), { items: [], complete: true, hasMore: false });
+});
+
+test('缺口、失败、覆盖未知保留已有命中，均不后台复查', async () => {
+  for (const [state, explanation] of [['settled', /未收录/], ['failed', /失败/], [undefined, /覆盖未知/]] as const) {
+    let calls = 0;
+    const { read, last } = search(async function* () {
+      calls++;
+      yield batch('two');
+      yield { ...done, complete: false, ...(state ? { progress: { state } } : {}) };
+    });
+    await read.read();
+    await read.read('retry');
+    assert.equal(calls, 1);
+    assert.match(last().error!, explanation);
+    assert.equal(last().items[0]?.sessionId, 'two');
+    assert.equal(last().retryAfterMs, undefined);
+  }
+});
+
+test('复查仅限建立中，沿用本批起始排除集，退避次数有限且不伪造计数', async () => {
+  const requests: SessionSearchQuery[] = [];
+  const { read, last } = search(async function* (query, opts) {
+    requests.push(query);
+    assert.equal(opts.continuation, requests.length > 1 ? true : undefined);
+    yield batch('two');
+    yield { ...done, complete: false, hasMore: true, progress: {
+      state: 'indexing', ...(requests.length > 1 ? { counts: { indexed: 2, total: 4 } } : {}),
+    } };
+  }, { exclude: [SessionId('one')] });
+  await read.read();
+  assert.equal(last().complete, false);
+  assert.equal(last().hasMore, true);
+  assert.equal(last().counts, undefined);
+  for (const expected of [400, 1_000, 2_500]) {
+    assert.equal(last().retryAfterMs, expected);
+    await read.read('retry');
+    assert.deepEqual(last().counts, { indexed: 2, total: 4 });
+  }
+  assert.equal(last().retryAfterMs, undefined);
+  await read.read('retry');
+  assert.equal(requests.length, 4);
+  for (const query of requests) assert.deepEqual(query.excludeSessionIds, ['one']);
+});
+
+test('多页已有结果不自动复查，续查无进展就停，保留已到结果和真实覆盖', async () => {
+  let calls = 0;
+  const { read, last } = search(async function* () {
+    calls++;
+    yield batch(calls === 1 ? 'one' : 'two');
+    yield { ...done, hasMore: true, complete: false, progress: { state: 'indexing' } };
   });
-  const action = { type: 'resume-search', query: 'needle', revision: 5 } satisfies TuiAction;
-  handleAction(harness.ctx, config, harness.state, loggerStub(), action);
-  handleAction(harness.ctx, config, harness.state, loggerStub(), action);
-  await tick();
-  finishFirst();
-  await tick();
-  const replies = harness.pushed.map(event => event.payload as { building?: boolean; items: { sessionId: string }[] });
-  assert.deepEqual(replies.map(reply => reply.building || reply.items.map(item => item.sessionId)), [true, true, ['latest']]);
+  await read.read();
+  await read.read('more');
+  assert.equal(last().retryAfterMs, undefined);
+  await read.read('retry');
+  assert.equal(calls, 2);
+  await read.read('more');
+  assert.equal(last().stalled, true);
+  assert.equal(last().hasMore, true);
+  assert.equal(last().complete, false);
+  assert.deepEqual(last().items.map(item => item.sessionId), ['one', 'two']);
+  await read.read('more');
+  assert.equal(calls, 3);
+});
+
+test('部分结果后异常或缺失 done 保留结果并隐藏提供方的查询和原错误', async () => {
+  for (const throws of [false, true]) {
+    const { read, frames, last } = search(async function* () {
+      yield batch('one');
+      if (throws) throw new Error('private needle / sensitive data');
+    });
+    await read.read();
+    assert.match(last().error!, throws ? /失败/ : /中断/);
+    assert.equal(last().items.length, 1);
+    assert.doesNotMatch(JSON.stringify(frames), /private needle|sensitive/);
+  }
+});
+
+test('取消后迟到帧零回推', async () => {
+  const controller = new AbortController();
+  const { read, frames } = search(async function* () {
+    yield batch('one');
+    controller.abort();
+    yield batch('two');
+    yield done;
+  }, { controller });
+  await read.read();
+  assert.deepEqual(frames.map(frame => frame.items.length), [0, 1]);
+});
+
+test('UTF-16 多段含 emoji，任何一段越界、重叠、乱序或拆开代理对都退回原文', async () => {
+  const snippet = '甲🚀乙🔭丙';
+  const good = [{ start: 1, end: 3 }, { start: 4, end: 6 }];
+  for (const highlights of [
+    good, [{ start: 1, end: 2 }], [{ start: 2, end: 3 }], [{ start: -1, end: 1 }],
+    [...good, { start: 6, end: 8 }], [...good, { start: 5, end: 7 }], [...good].reverse(),
+    [{ start: 1, end: 1 }], [{ start: 1.5, end: 3 }],
+  ]) {
+    const { read, last } = search(async function* () {
+      yield { type: 'matches', items: [{
+        sessionId: SessionId('one'), createdAt: 0,
+        match: { field: 'response', time: 123, seq: null, snippet, highlights },
+      }] };
+      yield done;
+    });
+    await read.read();
+    assert.deepEqual(last().items, [{
+      sessionId: 'one', field: 'response', time: 123,
+      ...(highlights === good ? { segments: [
+        { text: '甲' }, { text: '🚀', highlight: true }, { text: '乙' }, { text: '🔭', highlight: true }, { text: '丙' },
+      ] } : { snippet }),
+    }]);
+  }
+});
+
+test('单条片段不是字符串时跳过高亮，保留该行和同批后续命中', async () => {
+  const { read, last } = search(async function* () {
+    yield { type: 'matches', items: ids.map((sessionId, i) => ({
+      sessionId, createdAt: 1, match: {
+        field: 'prompt', seq: null, time: 2, snippet: [null, 8041, 'ok'][i] as string,
+        highlights: [{ start: 0, end: 2 }],
+      },
+    })) };
+    yield done;
+  });
+  await read.read();
+  assert.equal(last().complete, true);
+  assert.deepEqual(last().items.map(item => item.sessionId), ids);
+  assert.equal(last().items[0]?.snippet, undefined);
+  assert.equal(last().items[1]?.snippet, '8041');
+  assert.equal(last().items[1]?.segments, undefined);
+  assert.deepEqual(last().items[2]?.segments, [{ text: 'ok', highlight: true }]);
+});
+
+test('逐条返回 4096 个 ID 时首条立即发布，所有整表快照复制总量不超过 3N', async () => {
+  const scope = Array.from({ length: 4096 }, (_, i) => SessionId(String(i)));
+  const { read, frames, last } = search(async function* () {
+    for (const id of scope) yield batch(id);
+    yield done;
+  }, { scope, limit: scope.length });
+  await read.read();
+  assert.equal(frames[1]?.items.length, 1);
+  assert.deepEqual(last().items.map(item => item.sessionId), scope);
+  assert.ok(frames.reduce((n, frame) => n + frame.items.length, 0) <= 3 * scope.length);
+});
+
+const host = createRequire(resolve('../../scripts/host/package.json'));
+const provider = host('@deepseek-ai/dsh-session-search-sqlite').default;
+
+async function sqliteFirstPage(ctx: Context, query: string, includeSessionIds: SessionId[]) {
+  const frames: SearchSnapshot[] = [];
+  const read = new ResumeSearch(ctx, { query, includeSessionIds }, false, AbortSignal.timeout(10_000), frame => frames.push(frame));
+  await read.read();
+  const last = () => frames.at(-1)!;
+  // A query waits for one SQLite indexing slice. Advance only scheduled rechecks.
+  for (let attempt = 0; attempt < 3 && last().retryAfterMs; attempt++) await read.read('retry');
+  assert.equal(last().error, undefined);
+  assert.equal(last().complete, true);
+  if (last().items.length) assert.equal(frames.find(frame => frame.items.length)?.building, true);
+  return { read, last };
+}
+
+async function sqliteSearch(ctx: Context, query: string, includeSessionIds: SessionId[]) {
+  return (await sqliteFirstPage(ctx, query, includeSessionIds)).last().items;
+}
+
+test('真实 SQLite 索引只在配置包含工具结果时默认命中 8041，手动 Shell 不参与补搜', async t => {
+  const sessionId = SessionId('example');
+  const header = buildSessionHeader(sessionId);
+  const record = { header, revision: '1' };
+  const manual = {
+    ...createUserMessage({ source: { kind: 'dsh-build' }, content: [{ type: 'text', text: 'shell-only linked-title' }] }),
+    meta: { 'dsh-build/shell': {
+      version: 1, executionId: 'exec', submissionId: 'submission', state: 'success',
+      cwd: '/work', command: 'echo shell-only linked-title', exitCode: 0, stdout: 'shell-only linked-title',
+    } },
+  };
+  const events = [
+    { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [manual] } },
+    { type: 'user/message', data: manual },
+    { type: 'user/message', data: createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'ordinary input 🚀迁移脚本 与 timeout 版本1778462 路径 /foo/nested/module.ts' }],
+    }) },
+    { type: 'tool/result', data: { message: { content: [{ type: 'text', text: 'result 8041' }] } } },
+    { type: 'session/title', data: { title: 'linked-title' } },
+  ].map((event, seq) => ({ ...event, seq, time: seq + 1 }));
+  assert.equal(hasShellRecord(events), true);
+  const mount = async (config: { indexToolResults?: boolean; defaultFields?: readonly string[] }) => {
+    const ctx = new Context();
+    t.after(() => ctx.fiber.dispose());
+    ctx.provide('sessionPersistence', {
+      drainFlushed() {},
+      list: async () => [record],
+      stat: async () => record,
+      open: async () => ({ inheritedEventCount: 0, read: async () => ({ events }), close() {} }),
+    });
+    ctx.provide('sessionQuery', { searchSessions(): never { throw new Error('legacy search'); } });
+    await ctx.plugin(provider, { indexPath: ':memory:', warmup: false, queryWaitMs: 5_000, ...config });
+    return ctx;
+  };
+  for (const [config, defaultHits, explicitHits] of [
+    [{}, 0, 0],
+    [{ indexToolResults: true }, 0, 1],
+    [{ indexToolResults: true, defaultFields: ['title', 'prompt', 'tool-result'] }, 1, 1],
+  ] as const) {
+    const ctx = await mount(config);
+    const query = (word: string) => sqliteSearch(ctx, word, [sessionId]);
+    assert.equal(ctx.sessionSearch.capabilities().indexedFields.includes('tool-result'), explicitHits === 1);
+    assert.equal((await query('ordinary'))[0]?.field, 'prompt');
+    assert.equal((await query('shell-only')).length, 0);
+    assert.equal((await query('linked-title'))[0]?.field, 'title');
+    const tool = await query('8041');
+    assert.equal(tool.length, defaultHits);
+    if (defaultHits) {
+      assert.equal(tool[0]?.field, 'tool-result');
+      assert.equal(tool[0]?.seq, 3);
+      assert.deepEqual(tool[0]?.segments?.filter(s => s.highlight), [{ text: '8041', highlight: true }]);
+    }
+    for (const word of ['移脚', '7784', 'o/nested/mo', '🚀迁移脚本 timeout']) {
+      const hostResult = await ctx.sessionSearch.search({ query: word, includeSessionIds: [sessionId] });
+      const match = hostResult.items[0]!.match;
+      const hit = (await query(word))[0]!;
+      assert.equal(hit.field, 'prompt');
+      assert.equal(hit.time, match.time);
+      assert.equal(hit.seq, match.seq);
+      assert.equal(hit.segments?.map(segment => segment.text).join(''), match.snippet);
+      assert.deepEqual(hit.segments?.filter(s => s.highlight).map(s => s.text),
+        match.highlights.map(h => match.snippet.slice(h.start, h.end)));
+      if (word.includes('🚀')) assert.equal(match.highlights.length, 2);
+    }
+    const result = await ctx.sessionSearch.search({ query: '8041', fields: ['tool-result'] });
+    assert.equal(result.items.length, explicitHits);
+  }
+  const titles = await mount({ defaultFields: ['title'] });
+  assert.deepEqual(await sqliteSearch(titles, 'ordinary', [sessionId]), []);
+  assert.equal((await sqliteSearch(titles, 'linked-title', [sessionId]))[0]?.field, 'title');
+});
+
+
+test('真实 SQLite 的全局前 100 被 101 条范围外强命中占满，项目内唯一弱命中仍在首批', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  const local = SessionId('inside');
+  const records = [local, ...Array.from({ length: 101 }, (_, i) => SessionId('outside-' + i))]
+    .map(id => ({ header: { ...buildSessionHeader(id), cwd: id === local ? '/w/main' : '/w/other' }, revision: '1' }));
+  const rows = records.map(({ header }) => ({ sessionId: header.id, cwd: header.cwd }));
+  const { locations } = await resolveResumeScopes({
+    currentCwd: '/w/main', rows,
+    resolver: { resolveMany: async paths => new Map(paths.map(dir => [dir, {
+      repoStatus: 'repo' as const, dirStatus: 'dir' as const, commonDir: dir + '/.git', worktreeRoot: dir, dir,
+    }])) },
+  });
+  const scope = searchSessionIds(rows, rows.filter((_, i) => locations[i]?.inCurrentProject).map(row => row.sessionId));
+  assert.deepEqual(scope, [local]);
+  ctx.provide('sessionPersistence', {
+    drainFlushed() {},
+    list: async () => records,
+    stat: async (id: SessionId) => records.find(r => r.header.id === id),
+    open: async (id: SessionId) => ({
+      inheritedEventCount: 0,
+      read: async () => ({ events: [{
+        seq: 0, time: 1,
+        ...(id === local
+          ? { type: 'user/message', data: createUserMessage({
+            source: { kind: 'user' }, content: [{ type: 'text', text: 'some less relevant prescopeneedlepost evidence' }],
+          }) }
+          : { type: 'session/title', data: { title: 'scopeneedle' } }),
+      }] }),
+      close() {},
+    }),
+  });
+  await ctx.plugin(provider, {
+    indexPath: ':memory:', warmup: false, queryWaitMs: 5_000, buildSessions: 128, buildSliceMs: 5_000, backgroundPauseMs: 0,
+  });
+  const all = rows.map(row => row.sessionId);
+  const { read, last } = await sqliteFirstPage(ctx, 'scopeneedle', all);
+  const first = last().items;
+  assert.equal(last().hasMore, true);
+  assert.equal(first.length, 100);
+  assert.ok(first.every(item => item.sessionId !== local && item.field === 'title'));
+  await read.read('more');
+  assert.equal(last().complete, true);
+  assert.equal(last().hasMore, false);
+  assert.deepEqual(last().items.slice(0, 100), first);
+  assert.equal(last().items.length, 102);
+  assert.deepEqual(new Set(last().items.map(item => item.sessionId)), new Set(all));
+  const hits = await sqliteSearch(ctx, 'scopeneedle', scope);
+  assert.deepEqual(hits.map(hit => [hit.sessionId, hit.field]), [[local, 'prompt']]);
 });

@@ -89,6 +89,8 @@ fn open_model(payload: serde_json::Value) -> TimelineModel {
 
 #[path = "support/active_tab.rs"]
 mod active_tab;
+#[path = "support/auxiliary.rs"]
+mod auxiliary;
 
 fn assert_user_scope(frame: &ratatui::buffer::Buffer) {
     for label in ["当前会话", "当前项目", "用户默认"] {
@@ -391,11 +393,14 @@ fn f2_and_ctrl_comma_toggle_the_panel_open_via_official_command() {
         let mut model = TimelineModel::new();
         // approval_request 是 durable 事件（fold 产出卡片 mutation）——按
         // 普通 ev 注入。
-        model.apply(&PresentationEvent::new(
-            1,
-            kind::APPROVAL_REQUEST,
-            json!({ "toolName": "bash", "callId": "c-9" }),
-        ));
+        model.apply(
+            &PresentationEvent::new(
+                1,
+                kind::APPROVAL_REQUEST,
+                json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-9" }),
+            )
+            .with_control(true),
+        );
         assert!(
             model.card_keyboard(),
             "审批卡 pending（未 park），卡片持有键盘"

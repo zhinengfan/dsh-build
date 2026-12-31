@@ -102,6 +102,10 @@ fn job_snapshot_preserves_unknown_fields_via_flatten() {
 #[test]
 fn child_transcript_uses_independent_presentation_model_and_roundtrips_camel_case() {
     let child = SubagentSnapshot {
+        provider: Some("fork".into()),
+        result: None,
+        can_send: true,
+        can_stop: true,
         kind: "child".into(),
         id: "child-1".into(),
         activity: "running".into(),
@@ -670,7 +674,7 @@ fn minimal_summary_updates_in_place_without_emitting_actions() {
             .map(|index| {
                 json!({
                     "id":format!("j{index}"),"kind":"bash","label":format!("job {index}"),
-                    "status":"running","origin":"background","reported":false
+                    "status":"running","origin":"tool","owner":"parent","scope":"current"
                 })
             })
             .collect::<Vec<_>>();
@@ -2948,7 +2952,7 @@ fn team_members_reflect_activity_and_keep_diagnostics_visible() {
             json!([]),
             json!([
                 { "kind": "child", "id": "child-1", "activity": activity, "mode": "continuable",
-                  "label": "scout", "depth": 2 },
+                  "label": "scout", "depth": 2, "canStop": activity == "running" },
                 { "kind": "diagnostic", "id": "diag-1", "activity": "inactive", "mode": "",
                   "label": "old-row", "reason": "corrupt record" }
             ]),
@@ -3541,7 +3545,7 @@ fn transcript_header_and_hint_are_width_limited_on_narrow_panels() {
         lines[0]
     );
     assert!(
-        lines[0].to_string().contains("运行中") && lines[0].to_string().contains("可继续"),
+        lines[0].to_string().contains("运行中") && lines[0].to_string().contains("只读"),
         "the activity/mode suffix survives label truncation: {:?}",
         lines[0]
     );

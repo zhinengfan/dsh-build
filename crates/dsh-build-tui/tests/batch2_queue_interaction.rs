@@ -1,11 +1,5 @@
-//!
-//! 覆盖： 队列交互（e 编辑、普通 Enter/Ctrl+Enter 立即派发、x 取消）；
-//! 行级按钮渲染（选中行右对齐 [Send now][edit][cancel]）；实时编辑往返
-//! （queue_edit_load → 每次变化 queue-edit-sync → Enter/Esc 结束保留修改并还原
-//! 编辑前草稿 / 条目消失退出 / 空文本不写回）； stash 存取（Esc×2 清空含
-//! chip 暂存、Ctrl+S 恢复、守卫不覆盖新草稿）与 Ctrl+C 暂存； 空闲态不再
-//! 复读上一条 prompt（Tab/→ 不采纳、无专用提示，↑ 历史与 slash 余段 ghost
-//! 保留）；Alt+Enter 普通模式换行。
+//! Queue row actions and editing, manual stash, composer and history interactions.
+//! Only a final Enter/Esc writes the original row. Ctrl+C parks the local edit.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -203,7 +197,7 @@ fn selected_row_renders_send_now_edit_cancel_right_aligned() {
 
 
 #[test]
-fn queue_edit_load_round_trip_stashes_draft_and_saves() {
+fn queue_edit_round_trip_keeps_its_own_snapshot_and_saves() {
     let mut model = queue_model(json!([prompt_row("p1", "排队原文", false)]));
     let mut textarea = TextArea::new();
     let shared = SharedState::new();
@@ -217,8 +211,8 @@ fn queue_edit_load_round_trip_stashes_draft_and_saves() {
     assert!(model.consume_queue_edit_load(&mut textarea), "edit entered");
     assert_eq!(textarea.text(), "排队原文", "row text loaded into composer");
     assert!(
-        model.has_draft_stash(),
-        "pre-edit draft stashed (Grok enter_queue_edit)"
+        !model.has_draft_stash(),
+        "a queue edit cannot take the manual stash"
     );
     assert!(model.queue_editing().is_some());
     assert!(
@@ -226,8 +220,7 @@ fn queue_edit_load_round_trip_stashes_draft_and_saves() {
         "edit hands the keyboard back to the composer (visible-only pane)"
     );
 
-    // 编辑后裸 Enter = 结束编辑：修改已在帧循环逐键写回真实队列，收尾只补发
-    // 最后一笔未同步文本；composer 还原进编辑前草稿。
+    // A single final write restores the original composer.
     textarea.set_text("排队原文（已编辑）");
     handle_key(&key(KeyCode::Enter), &shared, &mut textarea, &mut model);
     let actions = shared.sink.lock().unwrap().drain();
@@ -241,10 +234,9 @@ fn queue_edit_load_round_trip_stashes_draft_and_saves() {
         "pre-edit draft restored on finish"
     );
     assert!(model.queue_editing().is_none(), "edit mode exited");
-    // 收尾还原走编辑前快照（queue_edit_restore）；draft_stash 副本保留。
     assert!(
-        model.has_draft_stash(),
-        "Ctrl+S stash survives the finish restore"
+        !model.has_draft_stash(),
+        "finishing does not duplicate the draft"
     );
 }
 
@@ -381,36 +373,39 @@ fn queue_edit_exits_when_the_row_leaves_the_queue_snapshot() {
 }
 
 #[test]
-fn queue_edit_live_sync_flushes_each_change_once() {
+fn queue_edit_writes_only_at_finish_and_ctrl_c_keeps_the_local_change() {
     let mut model = queue_model(json!([prompt_row("p1", "排队原文", false)]));
     let mut textarea = TextArea::new();
-    model.apply(&control(
-        "queue_edit_load",
-        json!({ "id": "p1", "text": "排队原文" }),
-    ));
+    textarea.set_text("main");
+    let shared = SharedState::new();
+    let load = control("queue_edit_load", json!({"id": "p1", "text": "排队原文"}));
+    model.apply(&load);
     assert!(model.consume_queue_edit_load(&mut textarea));
-
-    textarea.set_text("排队原文+1");
-    let action = model
-        .take_queue_edit_sync(&textarea)
-        .expect("first change syncs");
+    for c in ['+', '1'] {
+        handle_key(&key(KeyCode::Char(c)), &shared, &mut textarea, &mut model);
+    }
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+    assert!(model.queue_has_keyboard());
+    assert_eq!(textarea.text(), "main");
+    model.apply(&load);
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(textarea.text(), "排队原文+1");
+    let action = model.finish_queue_edit(&mut textarea).expect("first save");
     assert_eq!(action.r#type, "queue-edit-sync");
     assert_eq!(action.submission_id.as_deref(), Some("p1"));
     assert_eq!(action.text.as_deref(), Some("排队原文+1"));
-    assert!(
-        model.take_queue_edit_sync(&textarea).is_none(),
-        "unchanged text is not rewritten"
-    );
-
-    textarea.set_text("");
-    assert!(
-        model.take_queue_edit_sync(&textarea).is_none(),
-        "empty text is never written to the queue"
-    );
+    assert!(model.finish_queue_edit(&mut textarea).is_none());
+    assert_eq!(textarea.text(), "main");
 }
 
 #[test]
-fn queue_live_edit_preserves_english_and_multiline_text() {
+fn queue_edit_preserves_english_and_multiline_text() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
     model.apply(&control(
@@ -420,12 +415,6 @@ fn queue_live_edit_preserves_english_and_multiline_text() {
     assert!(model.consume_queue_edit_load(&mut textarea));
     let multiline = "line one\nline two\n";
     textarea.set_text(multiline);
-    let action = model
-        .take_queue_edit_sync(&textarea)
-        .expect("multiline sync");
-    assert_eq!(action.r#type, "queue-edit-sync");
-    assert_eq!(action.text.as_deref(), Some(multiline));
-    assert_eq!(action.scope, None, "per-keystroke writes stay silent");
     let final_action = model
         .finish_queue_edit(&mut textarea)
         .expect("finish always asks the host for the real result");
@@ -706,145 +695,78 @@ fn queue_edit_load_revalidates_editable_before_capturing() {
 /// already saw and stays quiet. A stale result and a final failure are fenced by
 /// their sequence.
 #[test]
-fn queue_edit_write_failure_warns_quiet_consumption_does_not() {
+fn queue_edit_failed_save_is_recoverable_on_the_same_version_and_stale_receipts_are_ignored() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
-    model.apply(&control(
-        "queue_edit_load",
-        json!({"id":"p1","text":"original"}),
-    ));
+    let load = control("queue_edit_load", json!({"id":"p1","text":"original"}));
+    model.apply(&load);
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("unsaved edit");
-    let first = model.take_queue_edit_sync(&textarea).expect("first write");
-    let seq1 = first.revision.expect("write sequence");
-    assert_eq!(first.scope, None);
-
-    // A real host error while the edit is still open: concise user-facing
-    // warning, no claim about delivery.
+    let first = model.finish_queue_edit(&mut textarea).expect("first write");
+    let seq = first.revision.unwrap();
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":seq1}),
-    ));
-    let hint = model.command_hint_line().expect("honest warning");
-    let warning = hint
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>();
-    assert!(warning.contains("未保存"), "got {warning:?}");
-    assert!(!warning.contains("投递"), "no delivery claim: {warning:?}");
-
-    // The row is consumed normally: quiet, no internal-state recap.
-    model.apply(&control(
-        "queue_edit_sync_result",
-        json!({"id":"p1","status":"taken","seq":seq1}),
+        json!({"id":"p1","status":"failed","seq":seq}),
     ));
     assert!(
-        model.command_hint_line().is_none(),
-        "normal consumption clears the stale real-error warning and stays quiet"
+        model
+            .command_hint_line()
+            .unwrap()
+            .to_string()
+            .contains("Ctrl+L")
     );
-
-    // A newer write succeeds after a fresh failure: the warning is cleared.
-    textarea.set_text("saved edit");
-    let second = model.take_queue_edit_sync(&textarea).expect("second write");
-    let seq2 = second.revision.expect("write sequence");
-    assert!(seq2 > seq1);
+    model.apply(&load);
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(textarea.text(), "unsaved edit");
+    assert!(model.command_hint_line().is_none());
+    for status in ["updated", "taken", "gone", "failed", "invalid"] {
+        model.apply(&control(
+            "queue_edit_sync_result",
+            json!({"id":"p1","status":status,"seq":seq}),
+        ));
+        assert!(model.command_hint_line().is_none());
+        assert_eq!(textarea.text(), "unsaved edit");
+    }
+    let second = model.finish_queue_edit(&mut textarea).unwrap();
+    assert!(second.revision > first.revision);
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":seq2}),
+        json!({"id":"p1","status":"updated","seq":second.revision}),
     ));
-    assert!(model.command_hint_line().is_some());
-    textarea.set_text("saved again");
-    let third = model.take_queue_edit_sync(&textarea).expect("third write");
-    let seq3 = third.revision.expect("write sequence");
-    model.apply(&control(
-        "queue_edit_sync_result",
-        json!({"id":"p1","status":"updated","seq":seq3}),
-    ));
-    assert!(
-        model.command_hint_line().is_none(),
-        "a newer success clears the edit warning"
+    model.apply(&load);
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(
+        textarea.text(),
+        "original",
+        "a settled copy no longer overrides a host load"
     );
-
-    // A late `gone` from the older sequence is ignored.
-    model.apply(&control(
-        "queue_edit_sync_result",
-        json!({"id":"p1","status":"gone","seq":seq1}),
-    ));
-    assert!(
-        model.command_hint_line().is_none(),
-        "a stale gone cannot add a notice"
-    );
-
-    // Finishing re-sends the current text as `final`, with a newer sequence.
-    // A real final failure is reported concisely; a consumed final write is
-    // silent. Neither claims the other.
-    let final_action = model.finish_queue_edit(&mut textarea).expect("final retry");
-    assert_eq!(final_action.scope.as_deref(), Some("final-changed"));
-    assert_eq!(final_action.text.as_deref(), Some("saved again"));
-    let seq4 = final_action.revision.expect("final sequence");
-    assert!(seq4 > seq3);
-    model.apply(&control(
-        "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":seq4}),
-    ));
-    let hint = model.command_hint_line().expect("the final failure warns");
-    let warning = hint
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>();
-    assert!(warning.contains("编辑前草稿已还原"), "got {warning:?}");
-    assert!(!warning.contains("Ctrl+S"), "no recovery slot: {warning:?}");
-    // The final receipt is consumed once; a duplicate result cannot rewrite it.
-    model.apply(&control(
-        "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":seq4}),
-    ));
-    assert!(model.command_hint_line().is_some());
 }
 
-/// an unchanged final write reports `unchanged`, not a false "updated";
-/// a normal consumption is quiet, and an empty finish keeps its neutral hint.
 #[test]
 fn queue_edit_unchanged_final_is_not_a_success_and_success_clears_failure() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
-    model.apply(&control(
-        "queue_edit_load",
-        json!({"id":"p1","text":"original"}),
-    ));
+    let load = control("queue_edit_load", json!({"id":"p1","text":"original"}));
+    model.apply(&load);
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("changed");
-    let first = model.take_queue_edit_sync(&textarea).expect("write");
-    let seq1 = first.revision.expect("seq");
+    let first = model.finish_queue_edit(&mut textarea).unwrap();
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"gone","seq":seq1}),
+        json!({"id":"p1","status":"failed","seq":first.revision}),
     ));
-    textarea.set_text("changed again");
-    let second = model.take_queue_edit_sync(&textarea).expect("write");
-    let seq2 = second.revision.expect("seq");
+    model.apply(&load);
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    textarea.set_text("original");
+    let action = model.finish_queue_edit(&mut textarea).unwrap();
+    assert_eq!(action.scope.as_deref(), Some("final"));
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"updated","seq":seq2}),
+        json!({"id":"p1","status":"unchanged","seq":action.revision}),
     ));
-
-    // Empty finish after a successful write: EMPTY hint, not LOST.
-    textarea.set_text("");
-    assert!(model.finish_queue_edit(&mut textarea).is_none());
-    let hint = model.command_hint_line().expect("empty hint");
-    let text = hint
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>();
-    assert!(text.contains("内容为空"), "got {text:?}");
-    assert!(!text.contains("可能未保存"), "got {text:?}");
+    assert!(model.command_hint_line().is_none());
 }
 
-/// `unchanged` is a real result from the host: finishing without edits emits
-/// the final write but no warning/success is fabricated by Rust.
 #[test]
 fn queue_edit_final_sequence_is_monotonic_and_unchanged_is_neutral() {
     let mut model = queue_model(json!([prompt_row("p1", "same", false)]));
@@ -919,11 +841,6 @@ fn queue_edit_exits_when_the_row_stays_but_is_no_longer_editable() {
     );
     // a present-but-not-editable row gets one frame of grace so a staged
     // handoff can re-publish the same id as editable before being treated lost.
-    assert!(
-        !model.consume_queue_edit_exit(&mut textarea),
-        "the first check defers"
-    );
-    assert!(model.queue_editing().is_some());
     assert!(model.consume_queue_edit_exit(&mut textarea));
     assert_eq!(textarea.text(), "pre-edit draft");
     assert!(model.queue_editing().is_none());
@@ -933,11 +850,10 @@ fn queue_edit_exits_when_the_row_stays_but_is_no_longer_editable() {
     );
 }
 
-/// a staged handoff publishes a transient `preparing` snapshot, then the
-/// same id reappears as an editable Inbox next-turn. That must not cancel the
-/// live edit or add a false lost warning.
+/// Revalidate the last snapshot in the drain. A transient restriction on
+/// the same version does not cancel a local edit.
 #[test]
-fn queue_edit_survives_staged_handoff_reappearing_as_editable() {
+fn queue_edit_survives_transient_restriction_on_the_same_version() {
     let mut model = queue_model(json!([prompt_row("p1", "staged", false)]));
     let mut textarea = TextArea::new();
     textarea.set_text("pre-edit draft");
@@ -953,11 +869,8 @@ fn queue_edit_survives_staged_handoff_reappearing_as_editable() {
         "cancellable":false,"steerable":false,"editable":false,"viewable":true
     })])));
     assert!(model.queue_edit_exit_pending());
-    assert!(
-        !model.consume_queue_edit_exit(&mut textarea),
-        "the transient preparing frame defers"
-    );
-    // Same id is now the editable Inbox next-turn.
+    // The final snapshot in the same drain is authoritative.
+    // The same row is editable again.
     model.apply(&queue_payload(json!([prompt_row(
         "p1",
         "staged edited",
@@ -969,7 +882,7 @@ fn queue_edit_survives_staged_handoff_reappearing_as_editable() {
     );
     assert!(
         model.queue_editing().is_some(),
-        "the edit survives the handoff"
+        "the edit survives this transient restriction"
     );
     assert_eq!(textarea.text(), "staged edited");
 }
@@ -992,7 +905,10 @@ fn queue_edit_finish_clears_a_stale_exit_latch() {
     })])));
     assert!(model.queue_edit_exit_pending());
     // Esc/Enter finish in the same frame; final write is emitted.
-    assert!(model.finish_queue_edit(&mut textarea).is_some());
+    assert!(
+        model.finish_queue_edit(&mut textarea).is_none(),
+        "a taken row is never written"
+    );
     assert_eq!(textarea.text(), "pre-edit draft");
     assert!(
         !model.consume_queue_edit_exit(&mut textarea),
@@ -1012,13 +928,21 @@ fn queue_edit_defers_ctrl_s_and_draft_restore() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
     let shared = SharedState::new();
+    model.queue_mut().make_visible_only();
+    textarea.set_text("manual");
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
     textarea.set_text("pre-edit draft");
     model.apply(&control(
         "queue_edit_load",
         json!({"id":"p1","text":"original"}),
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
-    assert!(model.has_draft_stash(), "pre-edit draft is stashed");
+    assert!(model.has_draft_stash(), "manual draft remains stashed");
 
     // Ctrl+S must not restore the stash into the edited row.
     handle_key(
@@ -1138,7 +1062,7 @@ fn ctrl_c_stashes_the_draft_and_ctrl_s_restores_it() {
 }
 
 #[test]
-fn ctrl_s_keeps_the_stash_when_the_composer_has_a_new_draft() {
+fn occupied_ctrl_c_preserves_both_and_ctrl_s_exchanges_the_drafts() {
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
     let mut model = TimelineModel::new();
@@ -1152,18 +1076,40 @@ fn ctrl_s_keeps_the_stash_when_the_composer_has_a_new_draft() {
     assert!(model.has_draft_stash());
 
     textarea.set_text("新输入");
+    textarea.set_cursor(3);
+    textarea.set_selection(9, 3);
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "新输入");
+    assert_eq!(textarea.selection_range(), Some(3..9));
+    assert!(model.notice_line().unwrap().to_string().contains("Ctrl+S"));
     handle_key(
         &ctrl(KeyCode::Char('s')),
         &shared,
         &mut textarea,
         &mut model,
     );
-    assert_eq!(
-        textarea.text(),
-        "新输入",
-        "restore never silently clobbers a live draft"
+    assert_eq!(textarea.text(), "旧草稿");
+    assert!(model.has_draft_stash(), "the new draft moved to the stash");
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
     );
-    assert!(model.has_draft_stash(), "stash kept for a later retry");
+    assert_eq!(textarea.text(), "新输入");
+    assert_eq!(textarea.cursor(), 3);
+    assert_eq!(textarea.selection_range(), Some(3..9));
+    assert!(model.has_draft_stash());
+    assert!(
+        !textarea.can_undo(),
+        "undo cannot cross the ownership transfer"
+    );
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
 }
 
 #[test]
@@ -1484,7 +1430,7 @@ fn queue_edit_final_failure_restores_draft_without_losing_or_faking_success() {
         .map(|span| span.content.as_ref())
         .collect::<String>();
     assert!(warning.contains("未保存"), "got {warning:?}");
-    assert!(warning.contains("编辑前草稿已还原"), "got {warning:?}");
+    assert!(warning.contains("Ctrl+L 找回修改"), "got {warning:?}");
     assert!(
         !warning.contains("已更新")
             && !warning.contains("Ctrl+S")
@@ -1520,12 +1466,9 @@ fn queue_edit_final_failure_reports_real_errors_and_stays_quiet_when_consumed() 
             .iter()
             .map(|span| span.content.as_ref())
             .collect::<String>();
+        assert!(warning.contains("条目未保存"), "{status}: got {warning:?}");
         assert!(
-            warning.contains("队列条目未保存"),
-            "{status}: got {warning:?}"
-        );
-        assert!(
-            warning.contains("编辑前草稿已还原"),
+            warning.contains("Ctrl+L 找回修改"),
             "{status}: got {warning:?}"
         );
         assert!(!warning.contains("投递"), "{status}: {warning:?}");
@@ -1556,7 +1499,7 @@ fn queue_edit_final_failure_reports_real_errors_and_stays_quiet_when_consumed() 
 }
 
 /// A consumed row with an unsynced delta still exits quietly: the
-/// accepted losing the in-progress edit text, and the pre-edit draft is kept.
+/// recover the in-progress edit from Ctrl+L while keeping the pre-edit draft.
 #[test]
 fn queue_edit_lost_row_with_unsynced_delta_is_quiet_and_restores_draft() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
@@ -1577,7 +1520,7 @@ fn queue_edit_lost_row_with_unsynced_delta_is_quiet_and_restores_draft() {
     );
 }
 
-/// Late per-key results after a quiet lost-row exit stay quiet and cannot
+/// Late results after a quiet lost-row exit stay quiet and cannot
 /// rewrite the restored composer.
 #[test]
 fn queue_edit_late_results_after_quiet_exit_stay_quiet() {
@@ -1619,8 +1562,7 @@ fn queue_edit_empty_finish_keeps_its_neutral_hint() {
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("changed");
-    let sync = model.take_queue_edit_sync(&textarea).expect("sync");
-    let seq = sync.revision.expect("seq");
+    let seq = 0;
     model.apply(&control(
         "queue_edit_sync_result",
         json!({"id":"p1","status":"failed","seq":seq}),
@@ -1678,9 +1620,8 @@ fn queue_edit_sequences_never_collide_across_edits_of_the_same_row() {
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("first");
-    let first = model.take_queue_edit_sync(&textarea).expect("first write");
+    let first = model.finish_queue_edit(&mut textarea).expect("first write");
     let old_seq = first.revision.expect("seq");
-    assert!(model.finish_queue_edit(&mut textarea).is_some());
 
     // Start a new edit of the same row before the old results arrive.
     model.apply(&control(
@@ -1692,14 +1633,16 @@ fn queue_edit_sequences_never_collide_across_edits_of_the_same_row() {
     // first write; the reserved gap must make it a stale sequence.
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":old_seq + 1}),
+        json!({"id":"p1","status":"failed","seq":old_seq}),
     ));
     assert!(
         model.command_hint_line().is_none(),
         "old final result cannot warn the new edit before its first write"
     );
     textarea.set_text("second");
-    let second = model.take_queue_edit_sync(&textarea).expect("second write");
+    let second = model
+        .finish_queue_edit(&mut textarea)
+        .expect("second write");
     let new_seq = second.revision.expect("seq");
     assert!(new_seq > old_seq, "sequence continues across edits");
 
@@ -1743,12 +1686,6 @@ fn queue_edit_taken_by_normal_send_is_quiet_for_unchanged_and_changed_edits() {
         assert!(model.consume_queue_edit_load(&mut textarea));
         if let Some(text) = edited {
             textarea.set_text(text);
-            let sync = model.take_queue_edit_sync(&textarea).expect("sync");
-            let sync_seq = sync.revision.expect("seq");
-            model.apply(&control(
-                "queue_edit_sync_result",
-                json!({"id":"p1","status":"updated","seq":sync_seq}),
-            ));
         }
         let action = model.finish_queue_edit(&mut textarea).expect("final");
         let seq = action.revision.expect("seq");
@@ -1764,12 +1701,12 @@ fn queue_edit_taken_by_normal_send_is_quiet_for_unchanged_and_changed_edits() {
     }
 }
 
-/// A late per-key result after finish is fenced by the final sequence: it
+/// The final write sequence rejects results of earlier edits. An old result
 /// cannot fabricate a notice or mask the final receipt. The final real failure
 /// is reported concisely; an unconfirmed/consumed final write is not turned
 /// into a success claim.
 #[test]
-fn queue_edit_late_per_key_results_are_fenced_by_the_final_receipt() {
+fn queue_edit_old_sequences_are_fenced_by_the_matching_receipt() {
     let mut model = queue_model(json!([prompt_row("p1", "original", false)]));
     let mut textarea = TextArea::new();
     model.apply(&control(
@@ -1778,12 +1715,11 @@ fn queue_edit_late_per_key_results_are_fenced_by_the_final_receipt() {
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("changed");
-    let sync = model.take_queue_edit_sync(&textarea).expect("sync");
-    let sync_seq = sync.revision.expect("seq");
+    let sync_seq = 0;
     let final_action = model.finish_queue_edit(&mut textarea).expect("final");
     let final_seq = final_action.revision.expect("seq");
 
-    // Late per-key failure and success both arrive after finish; both are
+    // Both stale failure and stale success arrive after finish. They are
     // fenced, so neither invents a notice nor clears the pending final state.
     model.apply(&control(
         "queue_edit_sync_result",
@@ -1807,10 +1743,10 @@ fn queue_edit_late_per_key_results_are_fenced_by_the_final_receipt() {
         .iter()
         .map(|span| span.content.as_ref())
         .collect::<String>();
-    assert!(text.contains("队列条目未保存"), "got {text:?}");
+    assert!(text.contains("条目未保存"), "got {text:?}");
     assert!(!text.contains("投递"), "no delivery claim: {text:?}");
 
-    // A duplicate late per-key result cannot rewrite the final notice.
+    // A duplicate result cannot rewrite the final notice.
     model.apply(&control(
         "queue_edit_sync_result",
         json!({"id":"p1","status":"failed","seq":sync_seq}),
@@ -1825,7 +1761,7 @@ fn queue_edit_late_per_key_results_are_fenced_by_the_final_receipt() {
     assert_eq!(after, text);
 }
 
-/// final success must clear a per-key failure warning even when the
+/// A successful write clears an earlier failure warning even when the
 /// pre-edit composer draft starts with an image chip (the restore path does not
 /// clear the hint itself in that branch).
 #[test]
@@ -1862,16 +1798,18 @@ fn queue_edit_final_success_clears_warning_with_image_pre_draft() {
     ));
     assert!(model.consume_queue_edit_load(&mut textarea));
     textarea.set_text("changed");
-    let sync = model.take_queue_edit_sync(&textarea).expect("sync");
-    let sync_seq = sync.revision.expect("seq");
+    let failed = model.finish_queue_edit(&mut textarea).expect("save");
     model.apply(&control(
         "queue_edit_sync_result",
-        json!({"id":"p1","status":"failed","seq":sync_seq}),
+        json!({"id":"p1","status":"failed","seq":failed.revision}),
     ));
-    assert!(
-        model.command_hint_line().is_some(),
-        "per-key failure warning"
-    );
+    assert!(model.command_hint_line().is_some(), "final failure warning");
+    model.apply(&control(
+        "queue_edit_load",
+        json!({"id":"p1","text":"original"}),
+    ));
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(textarea.text(), "changed");
     let final_action = model.finish_queue_edit(&mut textarea).expect("final");
     let final_seq = final_action.revision.expect("seq");
     model.apply(&control(
@@ -1882,6 +1820,6 @@ fn queue_edit_final_success_clears_warning_with_image_pre_draft() {
     assert_eq!(model.image_chips().len(), 1);
     assert!(
         model.command_hint_line().is_none(),
-        "final success must clear this edit's per-key warning"
+        "final success must clear this edit's warning"
     );
 }

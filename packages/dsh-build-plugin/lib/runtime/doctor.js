@@ -1,4 +1,5 @@
 import { packageVersion, readOrcaHooks } from './orca-hooks.js';
+import { MODEL_HISTORY_TOOLS } from '../model-history.js';
 function record(value) {
     if (typeof value !== 'object' || value === null || Array.isArray(value))
         return undefined;
@@ -8,6 +9,48 @@ function identifier(value) {
     if (typeof value !== 'string' || !/^[\p{L}\p{N}_.@/+:-]{1,120}$/u.test(value))
         return undefined;
     return value;
+}
+const historyBundle = '@deepseek-ai/dsh-experimental-session-search';
+function historyTools(ctx, agent, text) {
+    const tools = ctx.get('tools');
+    if (!tools)
+        return text('未挂载工具服务', 'Tool service unavailable');
+    try {
+        // A native root can filter registrations (notably chat). Only a PTC
+        // root binds scoped registrations inside its sole run_code entry.
+        const entries = tools.getAll(agent);
+        const entry = entries.length === 1 ? entries[0] : undefined;
+        const direct = entry?.name === 'run_code' ? tools.getRegistration(entry.name, agent) : undefined;
+        const ptc = entry?.name === 'run_code' && (!direct || (entry !== direct && entry.origin !== direct));
+        const visible = [];
+        for (const name of MODEL_HISTORY_TOOLS) {
+            const tool = ptc ? tools.getRegistration(name, agent) : entries.find(entry => entry.name === name);
+            if (!tool)
+                continue;
+            const global = tools.getRegistration(name);
+            const replaced = !global || (tool !== global && tool.origin !== global);
+            visible.push(replaced ? name + text('（作用域内另行提供）', ' (scope-specific)') : name);
+        }
+        const mode = ptc ? text('PTC 程序内', 'Inside PTC') : text('直接调用', 'Direct');
+        return [`${mode} ${visible.length}/${MODEL_HISTORY_TOOLS.length}`, ...visible].join(' · ');
+    }
+    catch {
+        return text('无法确认当前工具注册', 'Could not verify scoped tools');
+    }
+}
+function historyIndex(ctx, text) {
+    const query = ctx.get('sessionQuery') ? text('已挂载', 'Present') : text('未挂载', 'Absent');
+    const scope = [text('零查询，未检查覆盖率', 'No queries. Coverage untested.'), `sessionQuery ${query}`];
+    try {
+        const capabilities = ctx.get('sessionSearch')?.capabilities();
+        if (!capabilities?.enabled)
+            return [text('不可用', 'Unavailable'), ...scope].join(' · ');
+        return [text('已启用', 'Enabled'), ...scope, text('服务上限 ', 'Service limit ') + capabilities.maxLimit,
+            text('收录字段 ', 'Indexed fields ') + capabilities.indexedFields.join(', ')].join(' · ');
+    }
+    catch {
+        return [text('能力未知', 'Unknown capabilities'), ...scope].join(' · ');
+    }
 }
 export async function readDoctorReport({ ctx, agent, provider, model, locale, orca, }) {
     const zh = locale === 'zh';
@@ -87,18 +130,45 @@ export async function readDoctorReport({ ctx, agent, provider, model, locale, or
             detail: runtime + ' (OSC 9/BEL)',
         });
     }
-    const preset = presets?.presetForSession?.(agent.session);
+    const preset = presets?.presetForSession?.(agent.session) ?? presets?.composedPreset?.(agent.ctx);
     add(text('Agent 预设', 'Agent preset'), preset ?? text('宿主默认', 'Host default'));
     add(text('模型', 'Model'), [provider, model].filter(Boolean).join(' / ') || unknown);
+    const inventory = bundles.status === 'fulfilled' ? bundles.value : undefined;
+    const selected = inventory?.find(bundle => bundle.name === historyBundle);
+    const selection = !inventory ? unknown : selected?.enabled
+        ? text('已显式选用', 'Explicitly selected') : text('未选用（默认关闭）', 'Not selected (off by default)');
+    add(text('模型历史 · 组合', 'Model history · Bundle'), [selection, historyBundle, selected?.error?.code, 'dsh.profile.bundles'].filter(Boolean).join(' · '), { summary: selection, tone: selected?.enabled && selected.error ? 'warn' : 'muted' });
+    const ownOnly = agent.session.header?.cwd === undefined;
+    const presetSummary = [
+        preset ?? unknown,
+        preset === 'chat' ? text('内置不提供', 'Excluded by default')
+            : preset === 'ptc' ? text('程序内调用', 'Program bindings') : undefined,
+        ownOnly ? text('仅本会话', 'Current session only') : text('跨会话需 header.cwd 相同', 'Requires identical header.cwd'),
+    ].filter(Boolean).join(' · ');
+    add(text('模型历史 · 预设', 'Model history · Preset'), [
+        preset ?? unknown,
+        text('内置 chat 不提供，standard、minimal、cordis 可提供，PTC 需看程序内绑定。', 'Built-in chat excludes these tools. Standard, minimal and cordis can offer them. Check bindings inside PTC.'),
+        ownOnly
+            ? text('缺少 header.cwd，仅可查本会话。', 'No header.cwd. Current session only.')
+            : text('跨会话要求 header.cwd 字符串完全相同。', 'Cross-session access requires identical header.cwd strings.'),
+    ].join(' · '), { summary: presetSummary });
+    add(text('模型历史 · 注册工具', 'Model history · Tools'), historyTools(ctx, agent, text));
+    add(text('模型历史 · 索引', 'Model history · Index'), historyIndex(ctx, text));
     if (web === undefined) {
         add(text('网页搜索', 'Web search'), text('当前配置未启用', 'Unavailable in this profile'));
     }
     else {
-        const webSettings = ctx.get('settings')?.describe().find((row) => String(row.ns) === 'web');
+        let webSettings;
+        try {
+            webSettings = ctx.get('settings')?.describe({ redactSecrets: true }).find(row => String(row.ns) === 'web');
+        }
+        catch {
+            webSettings = null;
+        }
         const explicit = identifier(record(webSettings?.value)?.searchProvider);
         const env = identifier(process.env.DSH_WEB_SEARCH_PROVIDER);
         const searchProviders = web.listProviders().search.map((row) => row.id);
-        const configured = explicit ?? env;
+        const configured = webSettings === null ? undefined : explicit ?? env;
         const unavailable = configured !== undefined && !searchProviders.includes(configured);
         const setting = { tone: unavailable ? 'warn' : 'ok' };
         const configuredLabel = configured !== undefined && !unavailable
@@ -107,7 +177,10 @@ export async function readDoctorReport({ ctx, agent, provider, model, locale, or
         const preferred = provider === 'deepseek-official' || provider === 'deepseek-account'
             ? 'deepseek-official'
             : provider === undefined ? undefined : 'deepseek-search-api';
-        if (explicit !== undefined) {
+        if (webSettings === null) {
+            add(text('网页搜索设置', 'Web search setting'), text('无法读取设置', 'Settings unavailable'), { tone: 'warn' });
+        }
+        else if (explicit !== undefined) {
             const user = identifier(record(webSettings?.user)?.searchProvider);
             const source = user === undefined ? text('配置档', 'Profile') : text('用户设置', 'User settings');
             add(text('网页搜索设置', 'Web search setting'), `${configuredLabel} · ${source}`, setting);

@@ -10,8 +10,8 @@
 //!    does NOT arm rewind, even when that busy Esc did not cancel; after the
 //!    grace expires the normal double-Esc gesture works;
 //! 6. Picker open consumes Esc first (picker closes, no rewind-open);
-//! 7. Timeline contextual Fork: `f` on a selected completed turn emits
-//!    `pply` with that turn's boundary seq;
+//! 7. Timeline `f` on an eligible turn emits
+//!    `fork-apply` with that turn's boundary seq;
 //! 8. mouse: row click selects, second click on the same row arms the
 //!    confirm phase; confirm-option clicks apply/cancel.
 
@@ -449,6 +449,16 @@ fn picker_open_esc_closes_picker_not_rewind_open() {
 fn fullscreen_timeline_fork_selected_turn_emits_fork_apply() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
+    model.apply(
+        &ev(
+            u32::MAX,
+            "chat_start",
+            json!({
+                "sessionId": "main", "instance": "source", "generation": 1, "forkAllowed": true
+            }),
+        )
+        .with_control(true),
+    );
 
     // Apply a complete turn (start → body → completed end). 回合导航：
     // start 侧组头「回合 1」默认可见可选；end 侧闭合头（携带 inclusive
@@ -456,10 +466,11 @@ fn fullscreen_timeline_fork_selected_turn_emits_fork_apply() {
     // end 头的 seq（合同不变）。
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
     model.apply(&ev(2, "user_message", json!({ "content": "hi" })));
+    model.apply(&ev(3, "assistant_message", json!({ "content": "hello" })));
     model.apply(&ev(
         5,
         "turn",
-        json!({ "turn": 1, "reason": { "kind": "completed" } }),
+        json!({ "turn": 1, "reason": { "kind": "completed" }, "hasFinalAssistantText": true }),
     ));
 
     // Switch to Fullscreen mode (required for the `f` fork arm).
@@ -501,7 +512,7 @@ fn fullscreen_timeline_fork_selected_turn_emits_fork_apply() {
         "selected turn content arms the fork at the completed turn's boundary"
     );
 
-    // Real key dispatch: press `f` → sink receives pply with boundary 5.
+    // Real key dispatch: press `f` → sink receives fork-apply with boundary 5.
     let mut textarea = TextArea::new();
     handle_key(&key(KeyCode::Char('f')), &shared, &mut textarea, &mut model);
     let actions = drain_types(&shared);
@@ -513,16 +524,19 @@ fn fullscreen_timeline_fork_selected_turn_emits_fork_apply() {
 }
 
 #[test]
-fn fullscreen_timeline_fork_on_non_completed_turn_emits_nothing() {
+fn fullscreen_timeline_fork_on_open_turn_types_f() {
     let shared = SharedState::new();
     let mut model = TimelineModel::new();
-    // Apply a turn that's still running (no reason) — not completed.
+    model.apply(&control(
+        "chat_start",
+        json!({"sessionId":"source","forkAllowed":true}),
+    ));
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
 
     // Toggle focus to Timeline.
     model.fullscreen_mut().toggle_focus();
 
-    // fork_selected_turn returns None (not completed).
+    // The open turn has no durable cut.
     assert!(
         model.fullscreen().fork_selected_turn().is_none(),
         "running turn is not forkable"
@@ -532,7 +546,8 @@ fn fullscreen_timeline_fork_on_non_completed_turn_emits_nothing() {
     let mut textarea = TextArea::new();
     handle_key(&key(KeyCode::Char('f')), &shared, &mut textarea, &mut model);
     let actions = drain_types(&shared);
-    assert!(actions.is_empty(), "f on non-completed turn emits nothing");
+    assert!(actions.is_empty());
+    assert_eq!(textarea.text(), "f");
 }
 
 #[test]
@@ -547,7 +562,7 @@ fn fullscreen_composer_focus_f_key_does_not_emit_fork_apply() {
         json!({ "turn": 1, "reason": { "kind": "completed" } }),
     ));
 
-    // Focus is Composer (default). `f` should NOT emit pply.
+    // Focus is Composer (default). `f` should not emit fork-apply.
     assert_eq!(
         model.fullscreen().focus(),
         FullscreenFocus::Composer,
@@ -733,7 +748,7 @@ fn rewind_picker_render_lines_include_header_and_footer() {
 
 
 /// 合同「确认 action 必须在 TS admission 时重新验证 exact active session、
-/// generation」的 Rust 侧前提：`pply`（Timeline contextual `f`）与
+/// generation」的 Rust 侧前提：`fork-apply`（Timeline contextual `f`）与
 /// `rewind-apply`（rewind picker y 确认）在构造点盖上模型当前持有的
 /// session id + generation（session_reset 载荷学到的值）。
 #[test]
@@ -751,7 +766,7 @@ fn fork_and_rewind_apply_carry_surface_identity_stamp() {
     // 清零会让所有 fork/rewind 确认盖章失效、TS admission 全部误拒）。
     model.apply(&control(
         "chat_start",
-        json!({ "sessionId": "session-a", "cwd": "/w" }),
+        json!({ "sessionId": "session-a", "cwd": "/w", "forkAllowed": true }),
     ));
 
     // 一个已完成 turn（fork/rewind 的合法边界行）。
@@ -760,7 +775,7 @@ fn fork_and_rewind_apply_carry_surface_identity_stamp() {
     model.apply(&ev(
         5,
         "turn",
-        json!({ "turn": 1, "reason": { "kind": "completed" } }),
+        json!({ "turn": 1, "reason": { "kind": "completed" }, "hasFinalAssistantText": true }),
     ));
 
     // contextual `f`：Fullscreen + Timeline 焦点 + 选中完成 turn。
@@ -828,8 +843,7 @@ fn fork_and_rewind_apply_carry_surface_identity_stamp() {
         "rewind-apply echoes the rewind picker projection revision"
     );
 
-    // 从未收到 session_reset 的模型（直启窗口）：章为 None —— TS 侧只在
-    // generation 0 时代容忍缺章。
+    // No published window or access decision: leave f to the composer.
     let bare_shared = SharedState::new();
     let mut bare = TimelineModel::new();
     bare.apply(&ev(1, "turn", json!({ "turn": 1 })));
@@ -848,19 +862,138 @@ fn fork_and_rewind_apply_carry_surface_identity_stamp() {
         &mut textarea,
         &mut bare,
     );
-    let unstamped = bare_shared
-        .sink
-        .lock()
-        .unwrap()
-        .drain()
-        .into_iter()
-        .next()
-        .expect("bare model still emits fork-apply");
-    assert_eq!(unstamped.session_id, None, "no session_reset → no stamp");
-    assert_eq!(unstamped.generation, None, "no session_reset → no stamp");
-    assert_eq!(
-        unstamped.projection_revision,
-        Some(5),
-        "contextual f still stamps its Rust-visible projection cut"
+    assert!(drain_types(&bare_shared).is_empty());
+    assert_eq!(textarea.text(), "f");
+}
+
+fn branch_view(reason: &str, text: Option<bool>, allowed: bool, replay: bool) -> TimelineModel {
+    let mut model = TimelineModel::new();
+    let start = control(
+        "chat_start",
+        json!({
+            "sessionId": "main", "generation": 7, "instance": "source", "forkAllowed": allowed
+        }),
     );
+    model.apply(&start);
+    if replay {
+        model.begin_history_batch_fold();
+    }
+    model.apply(&ev(1, "turn", json!({"turn": 1})));
+    model.apply(&ev(2, "user_message", json!({"content":"prompt"})));
+    if text == Some(true) {
+        model.apply(&ev(3, "assistant_message", json!({"content":"answer"})));
+    }
+    model.apply(&ev(4, "tool_call", json!({"id":"call", "name":"read"})));
+    model.apply(&ev(
+        5,
+        "tool_result",
+        json!({"id":"call", "name":"read", "result":"ok"}),
+    ));
+    if !reason.is_empty() {
+        model.apply(&ev(
+            9,
+            "turn",
+            json!({
+                "turn": 1, "reason":{"kind":reason}, "hasFinalAssistantText":text
+            }),
+        ));
+    }
+    if replay {
+        model.end_history_batch_fold();
+        let history = model.take_pure_history();
+        model = TimelineModel::new();
+        model.apply(&start);
+        model.restore_pure_history(history);
+    }
+    model.apply(&control("screen_mode", json!({"mode": "fullscreen"})));
+    assert!(model.fullscreen_mut().jump_to_turn_number(1));
+    model
+}
+
+#[test]
+fn timeline_branch_hint_and_key_share_the_turn_end_in_live_and_restored_history() {
+    for replay in [false, true] {
+        for (reason, text, allowed, available) in [
+            ("completed", Some(true), true, true),
+            ("aborted", Some(true), true, true),
+            ("error", Some(true), true, true),
+            ("max-tokens", Some(true), true, true),
+            ("interrupted", Some(true), true, false),
+            ("completed", Some(false), true, false),
+            ("completed", None, true, false),
+            ("completed", Some(true), false, false),
+            ("", Some(true), true, false),
+        ] {
+            let mut model = branch_view(reason, text, allowed, replay);
+            let expected = available.then_some(9);
+            assert_eq!(
+                model.fullscreen().fork_selected_turn(),
+                expected,
+                "{reason}, replay={replay}"
+            );
+            for width in [44, 80] {
+                let hint = model.bottom_bar_lines(width, true)[0].to_string();
+                assert_eq!(
+                    hint.contains("f 分支"),
+                    available,
+                    "{reason} {width}: {hint}"
+                );
+                assert_eq!(
+                    hint.contains("中断恢复的结尾不能分支"),
+                    reason == "interrupted",
+                    "{hint}"
+                );
+            }
+            let groups =
+                dsh_build_tui::shortcuts::ShortcutRegistry::new(model.shortcut_context()).groups();
+            let active = groups
+                .iter()
+                .flat_map(|(_, rows)| rows)
+                .any(|(_, action, active)| {
+                    *action == dsh_build_tui::i18n::k::SC_TL_FORK && *active
+                });
+            assert_eq!(active, available, "help {reason}");
+            let shared = SharedState::new();
+            let mut textarea = TextArea::new();
+            handle_key(&key(KeyCode::Char('f')), &shared, &mut textarea, &mut model);
+            let actions = shared.sink.lock().unwrap().drain();
+            assert_eq!(actions.len(), usize::from(available));
+            if available {
+                let action = &actions[0];
+                assert_eq!(action.r#type, "fork-apply");
+                assert_eq!(action.scope.as_deref(), Some("timeline"));
+                assert_eq!(action.boundary, expected);
+                assert_eq!(action.session_id.as_deref(), Some("main"));
+                assert_eq!(action.generation, Some(7));
+                assert_eq!(action.projection_revision, model.applied_seq());
+                assert_eq!(textarea.text(), "");
+            } else {
+                assert_eq!(textarea.text(), "f");
+                assert_eq!(model.fullscreen_focus(), FullscreenFocus::Composer);
+            }
+        }
+    }
+}
+
+#[test]
+fn access_is_live_window_state_and_old_snapshots_cannot_reactivate_it() {
+    let mut model = branch_view("completed", Some(true), true, true);
+    for (revision, allowed, expected) in [(3, false, None), (2, true, None), (4, true, Some(9))] {
+        model.apply(&control(
+            "status_snapshot",
+            json!({
+                "revision":revision, "asOfSeq":9, "values":{"forkAllowed":allowed}
+            }),
+        ));
+        assert_eq!(model.fullscreen().fork_selected_turn(), expected);
+    }
+    let history = model.take_pure_history();
+    let mut other = TimelineModel::new();
+    other.apply(&control(
+        "chat_start",
+        json!({"sessionId": "main", "instance": "replacement"}),
+    ));
+    other.restore_pure_history(history);
+    assert!(other.fullscreen_mut().jump_to_turn_number(1));
+    assert_eq!(other.fullscreen().fork_selected_turn(), None);
 }

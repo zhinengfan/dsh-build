@@ -24,13 +24,12 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import { handleAction, pinnedSessionIdsOf } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
 import { pickerObservation, pickerProjections, waitForResumePicker } from './helpers/resume-picker.js';
+import { buildResumePickerControlEvent, liveResumeSnapshot } from '../src/runtime/resume-picker-runtime.js';
 
 setUiLocale('zh');
 
@@ -50,7 +49,7 @@ function makeHarness(options: RegistrySpec = {}) {
   const calls: string[] = [];
   const pinnedIds: string[] = [];
   const archivedIds: string[] = [...(options.archivedIds ?? [])];
-  const registry =
+  let registry =
     options.registry === undefined
       ? {
           // A STATEFUL stand-in for the host registry (the host is the single
@@ -145,22 +144,27 @@ function makeHarness(options: RegistrySpec = {}) {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
   adoptLegacyWindow(state);
-  return { ctx, config: { batchDelayMs: 1 } as unknown as PluginConfig, state, logger: loggerStub(), pushed, calls, pinnedIds, archivedIds };
+  return {
+    ctx, config: { batchDelayMs: 1 } as unknown as PluginConfig, state, logger: loggerStub(),
+    pushed, calls, pinnedIds, archivedIds, disconnectRegistry: () => { registry = null; },
+  };
 }
 
 /** Run one lifecycle action and return the LAST re-pushed picker payload. */
 const act = async (
   harness: ReturnType<typeof makeHarness>,
-  action: TuiAction,
+  action: Extract<TuiAction, { type: 'resume-unarchive' | 'resume-pin' | 'resume-unpin' }>,
+  afterOpen?: () => void,
 ): Promise<{ notice?: string; sessions?: Array<Record<string, unknown>> } | undefined> => {
+  await buildResumePickerControlEvent(harness.ctx, harness.state);
+  const { snapshotId, revision } = liveResumeSnapshot(harness.state)!;
+  afterOpen?.();
   const since = harness.pushed.length;
-  handleAction(harness.ctx, harness.config, harness.state, harness.logger, action);
+  handleAction(harness.ctx, harness.config, harness.state, harness.logger, { ...action, snapshotId, revision });
   return (await waitForResumePicker(harness.pushed, since))?.payload as
     | { notice?: string; sessions?: Array<Record<string, unknown>> }
     | undefined;
@@ -183,14 +187,14 @@ test('恢复成功：调官方 unarchiveSession + 归档视图消失（默认视
 });
 
 test('恢复不可用：registry 未组合 → 面板内降级说明，零动作', async () => {
-  const harness = makeHarness({ registry: null });
-  const payload = await act(harness, { type: 'resume-unarchive', sessionId: 'session-target' });
+  const harness = makeHarness({ archivedIds: ['session-target'] });
+  const payload = await act(harness, { type: 'resume-unarchive', sessionId: 'session-target' }, harness.disconnectRegistry);
   assert.deepEqual(harness.calls, []);
   assert.match(payload?.notice ?? '', /恢复不可用/);
 });
 
 test('恢复不可用：registry 缺 unarchiveSession 面（旧宿主）→ 同样降级', async () => {
-  const harness = makeHarness({ registry: { archiveSession: async () => {}, archivedSessionIds: [] } });
+  const harness = makeHarness({ registry: { archiveSession: async () => {}, archivedSessionIds: ['session-target'] } });
   const payload = await act(harness, { type: 'resume-unarchive', sessionId: 'session-target' });
   assert.match(payload?.notice ?? '', /恢复不可用/);
 });
@@ -201,7 +205,7 @@ test('恢复抛错（宿主存储故障）→ 拒绝并回显原因', async () =
       unarchiveSession: async () => {
         throw new Error('storage offline');
       },
-      archivedSessionIds: [],
+      archivedSessionIds: ['session-target'],
     },
   });
   const payload = await act(harness, { type: 'resume-unarchive', sessionId: 'session-target' });

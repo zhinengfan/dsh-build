@@ -22,7 +22,7 @@ import { composeRuntimeCallbacks, handleAction, newSessionFromCommand, switchInt
 import type { RuntimeState } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandBridgeOptions, CommandRuntimeLike } from '../src/commands.js';
-import { setUiLocale } from '../src/i18n.js';
+import { setUiLocale, t } from '../src/i18n.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
@@ -225,12 +225,12 @@ test('inputStopped 期 image-only submit：按 submissionId 拒绝并让 Rust �
     type: 'submit',
     text: '',
     images: [{ mediaType: 'image/png', data: 'aGVsbG8=' }],
-    submissionId: 'img-residual-only',
+    attempt: 1, submissionId: 'img-residual-only',
   } as TuiAction);
   const rejected = harness.pushed.filter((e) => e.kind === 'image-submit-rejected');
   assert.equal(rejected.length, 1, 'image submit uses its associated reject handshake');
   assert.deepEqual(rejected[0]!.payload, {
-    submissionId: 'img-residual-only',
+    instance: windowOf(harness.state)!.instance, attempt: 1, submissionId: 'img-residual-only',
     reason: 'rejected: session switch in progress',
   });
   assert.equal(harness.pushed.filter((e) => e.kind === 'draft_restore').length, 0, 'do not restore text-only and lose chips');
@@ -245,7 +245,7 @@ test('inputStopped 期 text+image submit：单一 image reject 恢复完整草�
     type: 'submit',
     text: '请看这张图 [Image #1]',
     images: [{ mediaType: 'image/png', data: 'aGVsbG8=' }],
-    submissionId: 'img-residual-with-text',
+    attempt: 1, submissionId: 'img-residual-with-text',
   } as TuiAction);
   assert.equal(harness.pushed.filter((e) => e.kind === 'image-submit-rejected').length, 1);
   assert.equal(harness.pushed.filter((e) => e.kind === 'draft_restore').length, 0, 'the image reject restores both text and chips');
@@ -255,16 +255,21 @@ test('inputStopped 期 text+image submit：单一 image reject 恢复完整草�
 test('a stale Shell submission is returned to its source conversation', () => {
   const harness = makeHarness();
   harness.state.inputStopped = true;
+  const source = windowOf(harness.state)!;
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
     type: 'shell-execute',
-    sessionId: 'shell-source',
-    submissionId: 'shell-residual',
+    origin: { sessionId: source.sessionId, instance: source.instance, generation: 0, pane: 'main' },
+    sessionId: 'stale-command-target',
+    attempt: 1, submissionId: 'shell-residual',
     command: 'printf safe',
   });
   const rejected = harness.pushed.filter(e => e.kind === 'shell-submit-rejected');
   assert.equal(rejected.length, 1);
-  assert.equal(rejected[0]?.sessionId, 'shell-source');
-  assert.equal((rejected[0]?.payload as { submissionId: string }).submissionId, 'shell-residual');
+  assert.equal(rejected[0]?.sessionId, source.sessionId);
+  assert.deepEqual(rejected[0]?.payload, {
+    instance: source.instance, attempt: 1, submissionId: 'shell-residual',
+    reason: t('terminal.session_changed'),
+  });
   assert.deepEqual(harness.followups, []);
 });
 

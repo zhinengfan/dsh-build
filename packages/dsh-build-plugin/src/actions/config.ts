@@ -1,13 +1,17 @@
 import { normalizeThemeSetting } from "../config/theme.js";
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import { normalizeLanguageSection, normalizeStartupModeSection,
   normalizeSessionStartupSection, normalizeJobOutputThrottleSection,
   normalizeDisplaySection, normalizeStatusSection } from '../config/schema.js';
 import { LOCKED_DISPLAY_ITEM_IDS } from '../config/display-catalog.js';
+import { describeProfile, profileOps, settingsFailure, verifyProfileEdit,
+  type ProfileEdit, type ProfileEntry, type ProfileForm, type ProfileResult } from '../config/profile-settings.js';
 import { SCOPE_LABELS, type ConfigStore, type ScopeId } from '../config/scopes.js';
 import { advanceBaseline, bindSettingsDestination, commitSettings, isSettingsConflict, settingsSurfaceToken, type FieldChange,
   type SettingsPatch, type SettingsSettlement, type UnverifiedWrite } from '../config/settings-commit.js';
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { pushConfigSettlement, refreshConfigSurface } from '../pickers.js';
 import type { RuntimeState } from '../runtime/state.js';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
@@ -15,6 +19,59 @@ import { bindDefaultPresetSave } from '../runtime/agent-preset.js';
 import type { ConfigSaveField, ConfigSurface, TuiAction } from '../types.js';
 
 const SAVE_ORDER: readonly ScopeId[] = ['user', 'project', 'session'];
+
+// Cordis returns fresh service proxies. The same profile row can outlive both
+// the proxy and the panel that submitted its write.
+const pendingProfileWrites = new Set<string>();
+
+/** One confirmed edit, one guarded mutation. The caller keeps the draft until readback settles. */
+export async function saveProfileSettings<T extends object>(
+  ctx: Context, form: ProfileForm<T>, reviewed: ProfileEntry<T>, changes: ProfileEdit<T>,
+  options: { allowed?: () => boolean; onPending?: (readback: ProfileResult<T>) => void } = {},
+): Promise<ProfileResult<T>> {
+  const read = () => describeProfile(ctx).entry(form);
+  const edit = structuredClone(changes);
+  let fields = Object.keys(form.fields).filter(key => Object.hasOwn(edit, key));
+  const result = (current: ProfileEntry<T>, status: ProfileResult<T>['status'], reason?: string): ProfileResult<T> =>
+    ({ status, current, fields, reason, ...(current.profile === reviewed.profile
+      ? verifyProfileEdit(current, edit) : { saved: false, effective: false }) });
+  const before = read();
+  if (before.access !== 'available') return result(before, before.access, before.reason);
+  if (reviewed.access !== 'available') return result(before, reviewed.access, reviewed.reason);
+  if (reviewed.revision === undefined || !isDeepStrictEqual(reviewed, before)) return result(before, 'conflict');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let admitted: string | undefined;
+  try {
+    const ops = profileOps(form, before, edit);
+    if (!ops.length) return result(before, 'unknown', t('profile.unchanged'));
+    fields = ops.map(op => op.path[0]!);
+    const settings = ctx.get('settings');
+    if (!settings?.mutate) return result(before, 'missing');
+    if (options.allowed && !options.allowed()) return result(before, 'conflict');
+    const profile: { patchPath?: string } | undefined = ctx.get('profileContext');
+    const key = JSON.stringify([profile?.patchPath ?? before.profile, form.ns]);
+    if (pendingProfileWrites.has(key)) return result(before, 'unknown', t('profile.pending'));
+    pendingProfileWrites.add(key);
+    admitted = key;
+    if (options.onPending) {
+      timer = setTimeout(() => options.onPending?.(result(read(), 'unknown', t('profile.pending'))), 5000);
+      timer.unref();
+    }
+    await settings.mutate(form.ns, ops, reviewed.revision);
+  } catch (error) {
+    const current = read();
+    if (isSettingsConflict(error)) return result(current, 'conflict', 'SettingsConflictError');
+    const failure = settingsFailure(error);
+    return { ...result(current, failure.access, failure.reason), ...(failure.code && { code: failure.code }) };
+  } finally {
+    clearTimeout(timer);
+    if (admitted !== undefined) pendingProfileWrites.delete(admitted);
+  }
+  const current = read();
+  const confirmed = result(current, 'unknown', current.reason);
+  if (confirmed.saved) return { ...confirmed, status: 'saved' };
+  return confirmed;
+}
 
 function scalarSetting(id: string, field: ConfigSaveField, scope: ScopeId): SettingsPatch {
   const value = field.desired;
@@ -121,7 +178,7 @@ export function handleConfigSave(ctx: Context, state: RuntimeState, action: Extr
   const origin = { sessionId: action.sessionId, generation: action.generation };
   if (token === null) {
     const visible = deliveryToken(state);
-    if (visible.generation !== action.generation || visible.identity.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
+    if (visible.generation !== action.generation || visible.identity?.sessionId !== action.sessionId || !deliveryAllowed(state, visible)) {
       pushConfigSettlement(state, origin, { requestId: action.requestId, saved: {}, pending: false,
         text: t('settings.source_closed'), outcome: 'error' });
     }
@@ -138,10 +195,10 @@ export function handleConfigSave(ctx: Context, state: RuntimeState, action: Extr
     const results = extra ? [...failures, extra] : failures;
     const scopes = Object.keys(saved).filter((scope): scope is ScopeId => SAVE_ORDER.some(id => id === scope));
     const success = scopes.map(scope => SCOPE_LABELS[scope]).join(' · ');
-    const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
+    const describe = (error: unknown) => diagnosticText(error instanceof Error ? error.message : String(error));
     const shortReason = (error: unknown) => {
       if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
-        return error.code;
+        return diagnosticText(error.code);
       }
       return describe(error);
     };

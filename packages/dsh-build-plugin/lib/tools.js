@@ -1,4 +1,5 @@
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
+import { historyAdmission, historyResultView, isModelHistoryTool } from './model-history.js';
 /** Extract visible text from a ContentBlock[] (text blocks; images noted). */
 function textFromContentBlocks(content) {
     if (!Array.isArray(content))
@@ -75,6 +76,10 @@ export class ToolPresenter {
         this.tools = tools;
         this.agent = agent;
     }
+    /** PTC dispatches name their own binding and carry their own arguments. */
+    forProgram() {
+        return new ToolPresenter({ get: (name, scope) => this.tools?.getRegistration?.(name, scope) }, this.agent);
+    }
     /** Remember the call identity and raw arguments for result-time pairing. */
     rememberCall(name, callId, argsRaw) {
         if (callId === undefined)
@@ -137,9 +142,15 @@ export class ToolPresenter {
     }
     /** The completed-call view DTO for one `tool/result`. Never returns null. */
     presentResult(name, callId, result) {
+        return this.resultPresentation(name, callId, result).view;
+    }
+    resultPresentation(name, callId, result, historyProgram = false) {
         const call = callId !== undefined ? this.calls.get(callId) : undefined;
         const resolvedName = call?.name ?? name;
         const argsRaw = call?.argsRaw;
+        const admission = historyAdmission(call?.name ?? (name === 'tool' ? undefined : name), result, historyProgram);
+        if (admission.kind === 'failure')
+            return admission;
         // Keep the pairing record for `surfaceOp: replace` replays. A replacement
         // result may reuse the original callId after the first result settled, so
         // deleting here would silently fall back to the generic `tool` presenter.
@@ -157,7 +168,10 @@ export class ToolPresenter {
                 view = null;
             }
         }
-        return view ?? genericResultView(resolvedName, argsRaw, result);
+        if (view === null && isModelHistoryTool(resolvedName)) {
+            view = historyResultView(resolvedName, result, this.agent?.session?.id) ?? null;
+        }
+        return { kind: admission.kind, view: view ?? genericResultView(resolvedName, argsRaw, result) };
     }
 }
 //# sourceMappingURL=tools.js.map

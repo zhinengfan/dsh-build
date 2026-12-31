@@ -90,7 +90,22 @@ impl FrameBackend {
         if cells.first().is_some_and(|cell| cell.symbol() == accent) {
             cells.drain(0..2);
         }
-        !cells.is_empty() && cells.iter().all(|cell| cell.bg == band)
+        if cells.first().is_some_and(|cell| cell.symbol() == "▎") {
+            let marker = cells.remove(0);
+            assert!(
+                !marker
+                    .modifier
+                    .intersects(ratatui::style::Modifier::REVERSED | ratatui::style::Modifier::DIM)
+            );
+        }
+        let inverse = theme::selection_row_style_at(theme::color_support())
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED);
+        !cells.is_empty()
+            && cells.iter().all(|cell| {
+                cell.bg == band
+                    && (!inverse || cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+            })
     }
 
     fn band_rows(&self) -> Vec<u16> {
@@ -108,9 +123,12 @@ impl Backend for FrameBackend {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         for (x, y, cell) in content {
-            if x < self.buf.area.width && y < self.buf.area.height {
-                self.buf[(x, y)] = cell.clone();
-            }
+            assert!(
+                y < self.height()
+                    && usize::from(x) + cell.symbol().width().max(1) <= usize::from(self.width()),
+                "paint outside frame at {x},{y}: {cell:?}"
+            );
+            self.buf[(x, y)] = cell.clone();
         }
         Ok(())
     }
@@ -169,6 +187,13 @@ impl std::io::Write for FrameBackend {
     }
 }
 
+#[path = "support/interaction_frames.rs"]
+mod interaction_frames;
+
+#[path = "support/question.rs"]
+mod question;
+use question::preview_and_submit;
+
 fn control(kind: &str, payload: serde_json::Value) -> PresentationEvent {
     PresentationEvent::new(u32::MAX, kind, payload).with_control(true)
 }
@@ -188,7 +213,7 @@ fn multi_model(options: serde_json::Value) -> TimelineModel {
     question_model(
         "minimal",
         json!({
-            "requestId": "q-visual",
+            "revision":1,"phase":"blocking","requestId": "q-visual",
             "questions": [{
                 "id": "files",
                 "header": "Select",
@@ -251,7 +276,7 @@ fn option_rows_keep_the_digit_a_blank_and_the_radio_marker() {
         let mut model = question_model(
             mode,
             json!({
-                "requestId": "q-radio",
+                "revision":1,"phase":"blocking","requestId": "q-radio",
                 "questions": [{
                     "id": "files",
                     "question": "Which files?",
@@ -355,7 +380,7 @@ fn long_or_multiline_options_band_every_wrapped_row() {
 }
 
 #[test]
-fn space_toggles_multi_select_and_enter_submits_the_cursored_option() {
+fn space_toggles_multi_select_and_enter_previews_the_cursored_option() {
     let mut model = multi_model(options());
     // Space toggles the numbered option under the cursor and never submits.
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
@@ -369,19 +394,19 @@ fn space_toggles_multi_select_and_enter_submits_the_cursored_option() {
         text.contains("1  ●  a.ts") && text.contains("2  ○  b.ts") && text.contains("3  ●  c.ts"),
         "Space toggles exactly the cursored options: {text}"
     );
-    // Enter selects the cursored option (already checked here) and submits.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
-    assert_eq!(actions.len(), 1, "Enter submits the multi-selection");
+    // Previewing a checked option preserves the full selection.
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
+    assert_eq!(actions.len(), 1, "one confirmation submits the selection");
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["a.ts", "c.ts"]);
 }
 
 #[test]
-fn digits_select_and_submit_on_the_last_item() {
+fn digits_select_and_preview_on_the_last_item() {
     let mut model = multi_model(options());
     // A digit is an answer key, not a toggle: it selects the numbered option
-    // and, on the last item, submits the batch immediately (Grok semantics).
-    let actions = handle_question_key(&key(KeyCode::Char('3')), &mut model);
+    // and, on the last item, opens the batch preview before confirmation.
+    let actions = preview_and_submit(&mut model, KeyCode::Char('3'));
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["c.ts"]);
@@ -394,7 +419,7 @@ fn question_title_uses_a_static_theme_marker_instead_of_the_emoji() {
         let mut model = question_model(
             mode,
             json!({
-                "requestId": "q-title",
+                "revision":1,"phase":"blocking","requestId": "q-title",
                 "questions": [{ "id": "files", "question": "Which files?", "options": options() }],
             }),
         );
@@ -440,13 +465,13 @@ fn missing_options_and_labels_are_reported_verbatim() {
     // open-ended question is answerable as asked.
     let mut none = question_model(
         "minimal",
-        json!({ "requestId": "q-missing", "questions": [{ "id": "note", "question": "Continue?" }] }),
+        json!({ "revision":1,"phase":"blocking","requestId": "q-missing", "questions": [{ "id": "note", "question": "Continue?" }] }),
     );
     let text = render(&mut none, 60, 24).frame_text();
     // (the status row carries its own ○ glyph; inspect the option rows only)
     assert!(!text.contains("1  ○") && !text.contains("1  ●"), "{text}");
     assert!(text.contains("输入回答…"), "free-text row: {text}");
-    assert!(text.contains("Enter 提交"), "{text}");
+    assert!(text.contains("Enter 预览"), "{text}");
     assert!(
         text.lines()
             .any(|line| line.starts_with("┃ ◇ [1/1] Continue?")),
@@ -468,7 +493,7 @@ fn missing_options_and_labels_are_reported_verbatim() {
 #[test]
 fn hints_name_only_the_keys_that_are_live() {
     // One multi-select question with options: no ←→, no dots. Space toggles;
-    // Enter/digits select the cursor and submit on the last item.
+    // Enter and digits select an option and open the batch preview.
     let mut model = multi_model(options());
     let text = render(&mut model, 80, 24).frame_text();
     let hint = text
@@ -481,10 +506,10 @@ fn hints_name_only_the_keys_that_are_live() {
         "a single question has no switch key: {hint}"
     );
     assert!(hint.contains("空格切换"), "{hint}");
-    assert!(hint.contains("Enter/数字 提交"), "{hint}");
+    assert!(hint.contains("Enter/数字 预览"), "{hint}");
     assert!(hint.contains("Esc 暂放"), "{hint}");
 
-    // With a checked option Esc clears first, so the hint says so.
+    // A checked option survives parking.
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
     let text = render(&mut model, 80, 24).frame_text();
     assert!(
@@ -493,11 +518,11 @@ fn hints_name_only_the_keys_that_are_live() {
     );
 
     // Two questions: ←→ is live and named. The first item's Enter/digit
-    // selects and advances; the last item's selects and submits.
+    // selects and advances. The last item opens the preview.
     let mut many = question_model(
         "minimal",
         json!({
-            "requestId": "q-many",
+            "revision":1,"phase":"blocking","requestId": "q-many",
             "questions": [
                 { "id": "a", "question": "First?", "options": [{ "label": "x" }] },
                 { "id": "b", "question": "Second?", "options": [{ "label": "y" }] },
@@ -510,19 +535,19 @@ fn hints_name_only_the_keys_that_are_live() {
     assert!(handle_question_key(&key(KeyCode::Right), &mut many).is_empty());
     let text = render(&mut many, 80, 24).frame_text();
     assert!(
-        text.contains("Enter/数字选择"),
-        "the last item's answer key submits: {text}"
+        text.contains("Enter/数字 预览"),
+        "the last answer opens the preview: {text}"
     );
 
     // No options: no move/digit keys are invented. The free-text row is the
-    // answer surface; Enter submits only a nonblank draft.
+    // answer surface. Enter previews a nonblank draft.
     let mut none = question_model(
         "minimal",
-        json!({ "requestId": "q-none", "questions": [{ "id": "note", "question": "Continue?" }] }),
+        json!({ "revision":1,"phase":"blocking","requestId": "q-none", "questions": [{ "id": "note", "question": "Continue?" }] }),
     );
     let text = render(&mut none, 80, 24).frame_text();
     assert!(text.contains("输入回答…"), "{text}");
-    assert!(text.contains("Enter 提交"), "{text}");
+    assert!(text.contains("Enter 预览"), "{text}");
     assert!(text.contains("Esc 暂放"), "{text}");
     assert!(
         !text.contains("↑↓"),
@@ -557,8 +582,8 @@ fn hints_wrap_at_narrow_widths_and_keep_the_last_key_visible() {
             "width {width}: the final key survives: {text}"
         );
         assert!(
-            text.contains("Enter") && text.contains("提交"),
-            "width {width}: the submit key survives: {text}"
+            text.contains("Enter") && text.contains("预览"),
+            "width {width}: the preview key survives: {text}"
         );
         for row in frame.rows().iter() {
             assert!(
@@ -574,7 +599,7 @@ fn scrolled_card_names_the_range_and_the_scroll_gesture() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-scroll",
+            "revision":1,"phase":"blocking","requestId": "q-scroll",
             "questions": [{
                 "id": "long",
                 "question": "长问题\n".repeat(12),
@@ -643,7 +668,7 @@ fn english_locale_keeps_the_same_markers_and_hint_shape() {
     assert!(text.contains("1  ○  a.ts"), "{text}");
     assert!(text.contains("↑↓/Tab move"), "{text}");
     assert!(text.contains("space toggle"), "{text}");
-    assert!(text.contains("Enter/number submit"), "{text}");
+    assert!(text.contains("Enter/number preview"), "{text}");
     assert!(text.contains("Esc park"), "{text}");
     let hint = text
         .lines()
@@ -689,7 +714,7 @@ fn tenth_option_has_no_digit_shortcut_and_stays_reachable() {
         "no option row renders a two-digit shortcut: {text}"
     );
     assert!(
-        text.contains("空格切换") && text.contains("Enter/1-9 提交"),
+        text.contains("空格切换") && text.contains("Enter/1-9 预览"),
         "the hint says the digit answers stop at 9: {text}"
     );
     assert!(
@@ -697,9 +722,8 @@ fn tenth_option_has_no_digit_shortcut_and_stays_reachable() {
         "the move keys are still named for the tenth option: {text}"
     );
 
-    // Digits only reach the ninth option, and on the last item digit 9
-    // selects + submits it (Grok semantics) without touching the tenth.
-    let actions = handle_question_key(&key(KeyCode::Char('9')), &mut model);
+    // Digit 9 previews the ninth option without touching the tenth.
+    let actions = preview_and_submit(&mut model, KeyCode::Char('9'));
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-8"]);
@@ -709,7 +733,7 @@ fn tenth_option_has_no_digit_shortcut_and_stays_reachable() {
         assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     }
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-9"]);
 }
@@ -719,17 +743,17 @@ fn single_select_past_nine_names_the_limited_digits() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-ten-single",
+            "revision":1,"phase":"blocking","requestId": "q-ten-single",
             "questions": [{ "id": "pick", "question": "Pick one?", "options": ten_options() }],
         }),
     );
     let text = render(&mut model, 80, 30).frame_text();
-    assert!(text.contains("Enter/1-9 选择"), "{text}");
+    assert!(text.contains("Enter/1-9 预览"), "{text}");
     // ↑/↓ + Enter still reaches the tenth option.
     for _ in 0..9 {
         assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     }
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-9"]);
 }
@@ -739,11 +763,30 @@ fn question_card_owns_draft_clear_hint() {
     let mut model = multi_model(options());
     model.apply(&control("screen_mode", json!({ "mode": "fullscreen" })));
     let frame = render_with_draft(&mut model, 80, 24, "");
-    assert!(!frame.frame_text().contains("Ctrl+C 清空草稿"));
+    assert!(!frame.frame_text().contains("Ctrl+C 暂存草稿"));
     let frame = render_with_draft(&mut model, 80, 24, "draft");
     let text = frame.frame_text();
-    assert_eq!(count(&text, "Ctrl+C 清空草稿"), 1, "{text}");
+    assert_eq!(count(&text, "Ctrl+C 暂存草稿"), 1, "{text}");
     assert!(!frame.row_text(23).contains("Ctrl+C"));
+}
+
+#[test]
+fn custom_answer_row_owns_digits_skip_and_ctrl_c_even_with_a_chat_draft() {
+    let mut model = multi_model(options());
+    model.apply(&control("screen_mode", json!({ "mode": "fullscreen" })));
+    assert!(handle_question_key(&key(KeyCode::BackTab), &mut model).is_empty());
+    for ch in "s2".chars() {
+        assert!(handle_question_key(&key(KeyCode::Char(ch)), &mut model).is_empty());
+    }
+    for width in [44, 80] {
+        let text = render_with_draft(&mut model, width, 24, "draft").frame_text();
+        for hint in ["s2", "←→ 光标", "Ctrl+C 暂放保留"] {
+            assert!(text.contains(hint), "{text}");
+        }
+        for hint in ["Ctrl+C 暂存草稿", "s 跳过", "Enter/数字", "空格切换"] {
+            assert!(!text.contains(hint), "{text}");
+        }
+    }
 }
 
 #[test]
@@ -751,7 +794,7 @@ fn scroll_footer_denominator_is_the_real_body_row_count() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-total",
+            "revision":1,"phase":"blocking","requestId": "q-total",
             "questions": [{
                 "id": "long",
                 "question": (0..20).map(|n| format!("约束{n:02}\n")).collect::<String>(),
@@ -760,10 +803,9 @@ fn scroll_footer_denominator_is_the_real_body_row_count() {
             }],
         }),
     );
-    // A tall window shows the whole card: every row before the hint row is a
-    // real body row.
+    // The last detail row ends the body, regardless of how many hint lines follow.
     let tall = render(&mut model, 50, 40);
-    let body_len = tall.row_of("Esc 暂放") as usize;
+    let body_len = tall.row_of("底部详情") as usize + 1;
     assert!(body_len > 10, "the body really is long: {body_len}");
 
     // A short window scrolls; walk to the tail and read the pinned range.
@@ -829,7 +871,7 @@ fn long_single_model(multi: bool) -> TimelineModel {
     question_model(
         "minimal",
         json!({
-            "requestId": "q-offscreen",
+            "revision":1,"phase":"blocking","requestId": "q-offscreen",
             "questions": [{
                 "id": "pick",
                 "question": long_question(),
@@ -871,7 +913,7 @@ fn enter_on_off_screen_focus_reveals_then_confirms() {
         "the reveal shows the focused option: {}",
         frame.frame_text()
     );
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(
         actions.len(),
         1,
@@ -886,7 +928,7 @@ fn scrolling_past_the_focus_requires_a_reveal_before_enter() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-scroll-away",
+            "revision":1,"phase":"blocking","requestId": "q-scroll-away",
             "questions": [{
                 "id": "pick",
                 "question": "Short question",
@@ -916,7 +958,7 @@ fn scrolling_past_the_focus_requires_a_reveal_before_enter() {
         "the reveal brings the focus back: {}",
         frame.frame_text()
     );
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-0"]);
@@ -930,7 +972,7 @@ fn tab_while_scrolled_moves_and_reveals_the_focus() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-tab-scroll",
+            "revision":1,"phase":"blocking","requestId": "q-tab-scroll",
             "questions": [{
                 "id": "pick",
                 "question": "Short question",
@@ -950,7 +992,7 @@ fn tab_while_scrolled_moves_and_reveals_the_focus() {
         "Tab moves the focus and reveals it: {}",
         frame.frame_text()
     );
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1, "Enter answers the revealed focus");
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-1"]);
@@ -973,7 +1015,7 @@ fn digit_on_off_screen_target_reveals_before_answering() {
         "the digit reveals its target and focuses it: {}",
         frame.frame_text()
     );
-    let actions = handle_question_key(&key(KeyCode::Char('2')), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Char('2'));
     assert_eq!(
         actions.len(),
         1,
@@ -1015,7 +1057,7 @@ fn multi_space_toggles_the_visible_focus_and_reveals_before_touching_it() {
         frame.frame_text()
     );
     // Now the visible focus can be answered.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["first"]);
@@ -1036,7 +1078,7 @@ fn multi_enter_never_submits_an_empty_answer_for_an_option_question() {
     );
     // The next Enter selects that option; an option-bearing question never
     // confirms an empty set.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["first"]);
@@ -1047,7 +1089,7 @@ fn normal_up_down_still_moves_the_focus_and_enter_answers() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-normal",
+            "revision":1,"phase":"blocking","requestId": "q-normal",
             "questions": [{ "id": "pick", "question": "Pick one?", "options": options() }],
         }),
     );
@@ -1063,7 +1105,7 @@ fn normal_up_down_still_moves_the_focus_and_enter_answers() {
         "↓ still moves the focus in a card that fits: {}",
         frame.frame_text()
     );
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1, "Enter answers the visible focus");
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["b.ts"]);
@@ -1074,7 +1116,7 @@ fn multi_question_enter_hint_says_next_until_the_last_item() {
     let mut model = question_model(
         "minimal",
         json!({
-            "requestId": "q-two",
+            "revision":1,"phase":"blocking","requestId": "q-two",
             "questions": [
                 {
                     "id": "one",
@@ -1093,7 +1135,7 @@ fn multi_question_enter_hint_says_next_until_the_last_item() {
     );
     let text = render(&mut model, 80, 24).frame_text();
     assert!(
-        text.contains("Enter/数字 下一题") && !text.contains("Enter/数字 提交"),
+        text.contains("Enter/数字 下一题") && !text.contains("Enter/数字 预览"),
         "Enter advances to the later item here: {text}"
     );
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
@@ -1104,11 +1146,11 @@ fn multi_question_enter_hint_says_next_until_the_last_item() {
     );
     let text = render(&mut model, 80, 24).frame_text();
     assert!(
-        text.contains("Enter/数字 提交") && !text.contains("Enter/数字 下一题"),
-        "Enter submits on the last item: {text}"
+        text.contains("Enter/数字 预览") && !text.contains("Enter/数字 下一题"),
+        "Enter previews the last item: {text}"
     );
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["x"]);
@@ -1123,8 +1165,8 @@ fn fullscreen_approval() -> TimelineModel {
     model.apply(&PresentationEvent::new(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "reason": "runs a command" }),
+    ).with_control(true));
     model
 }
 
@@ -1139,7 +1181,7 @@ fn approval_card_keeps_its_own_keys_at_both_heights() {
         let frame = render(&mut model, 80, height);
         let text = frame.frame_text();
         assert!(
-            text.contains("↑↓/Tab 移动") && text.contains("Enter/数字选择"),
+            text.contains("Tab 选择") && text.contains("Enter 确认"),
             "{text}"
         );
         assert_eq!(count(&text, "Esc 暂放"), 1, "{text}");
@@ -1149,18 +1191,17 @@ fn approval_card_keeps_its_own_keys_at_both_heights() {
     assert!(handle_approval_key(&key(KeyCode::Esc), &mut model).is_none());
     assert!(model.blocking_parked());
     let text = render(&mut model, 80, 30).frame_text();
-    assert_eq!(count(&text, "[? 1 待审批 · Ctrl+A 展开]"), 1, "{text}");
-    assert!(!text.contains("Enter/数字选择"), "{text}");
+    assert_eq!(
+        count(&text, "[? 已暂放 1 条审批 · Tab 恢复整组]"),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("Enter 确认"), "{text}");
     let shared = SharedState::new();
     let mut textarea = TextArea::new();
-    handle_key(
-        &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
-        &shared,
-        &mut textarea,
-        &mut model,
-    );
+    handle_key(&key(KeyCode::Tab), &shared, &mut textarea, &mut model);
     let text = render(&mut model, 80, 30).frame_text();
-    assert_eq!(count(&text, "Enter/数字选择"), 1, "{text}");
+    assert_eq!(count(&text, "Enter 确认"), 1, "{text}");
     assert!(shared.sink.lock().unwrap().is_empty());
 }
 
@@ -1171,14 +1212,14 @@ fn question_card_parks_and_only_advertises_clearing_a_present_draft() {
         let mut textarea = TextArea::new();
         let mut model = question_model(
             mode,
-            json!({"requestId":"q-park","questions":[{"id":"pick","question":"Pick?","options":[{"label":"a"}]}]}),
+            json!({"revision":1,"phase":"blocking","requestId":"q-park","questions":[{"id":"pick","question":"Pick?","options":[{"label":"a"}]}]}),
         );
         let active = render(&mut model, 80, 24).frame_text();
         assert!(active.contains("Esc 暂放"));
         assert!(!active.contains("Esc 打断回合"));
-        assert!(!active.contains("Ctrl+C 清空草稿"));
+        assert!(!active.contains("Ctrl+C 暂存草稿"));
         let draft = render_with_draft(&mut model, 80, 24, "draft").frame_text();
-        assert!(draft.contains("Ctrl+C 清空草稿"));
+        assert!(draft.contains("Ctrl+C 暂存草稿"));
         handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
         assert!(model.blocking_parked());
         assert!(model.has_pending_questions());
@@ -1198,7 +1239,7 @@ fn invisible_card_on_a_tiny_terminal_pauses_answers_until_it_grows() {
         let mut model = question_model(
             "fullscreen",
             json!({
-                "requestId": "q-tiny",
+                "revision":1,"phase":"blocking","requestId": "q-tiny",
                 "questions": [{ "id": "pick", "question": "Pick?", "options": [{ "label": "a" }, { "label": "b" }] }],
             }),
         );
@@ -1225,8 +1266,30 @@ fn invisible_card_on_a_tiny_terminal_pauses_answers_until_it_grows() {
             frame.frame_text()
         );
         handle_key(&key(KeyCode::Enter), &shared, &mut textarea, &mut model);
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+        assert!(
+            render(&mut model, 80, 24)
+                .frame_text()
+                .replace(' ', "")
+                .contains("整组预览")
+        );
+        handle_key(
+            &KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                crossterm::event::KeyEventKind::Release,
+            ),
+            &shared,
+            &mut textarea,
+            &mut model,
+        );
+        handle_key(&key(KeyCode::Enter), &shared, &mut textarea, &mut model);
         let actions = shared.sink.lock().unwrap().drain();
         assert_eq!(actions.len(), 1, "the grown card answers again");
+        model.apply(&control(
+            "question_settled",
+            json!({"requestId":"q-tiny","revision":1,"outcome":"answered"}),
+        ));
         assert_eq!(actions[0].r#type, "question-answer");
         assert!(!model.has_pending_questions());
     }
@@ -1249,11 +1312,16 @@ fn focused_option_description_keeps_a_readable_secondary_foreground() {
         "the accent gutter stays outside the focus band"
     );
     // Grok's accent column is outside the option row's focus background.
-    let cells: Vec<&Cell> = all_cells.into_iter().skip(2).collect();
-    let band = theme::selection_row_bg();
+    assert_eq!(all_cells[2].symbol(), "▎");
     assert!(
-        !cells.is_empty() && cells.iter().all(|cell| cell.bg == band),
-        "focused option content is one full-width band"
+        !all_cells[2]
+            .modifier
+            .intersects(ratatui::style::Modifier::REVERSED | ratatui::style::Modifier::DIM)
+    );
+    let cells: Vec<&Cell> = all_cells.into_iter().skip(3).collect();
+    assert!(
+        frame.row_has_band(y),
+        "the highlight starts after the marker"
     );
     let controlled = matches!(
         theme::color_support(),
@@ -1279,10 +1347,18 @@ fn focused_option_description_keeps_a_readable_secondary_foreground() {
             );
         }
     } else {
-        assert_eq!(theme::selection_secondary_fg(), Color::Gray);
+        let secondary = if theme::color_support() == theme::ColorSupport::Mono {
+            Color::Reset
+        } else {
+            Color::Gray
+        };
+        assert_eq!(theme::selection_secondary_fg(), secondary);
+        assert!(cells.iter().any(|cell| cell.fg == secondary));
         assert!(
-            cells.iter().any(|cell| cell.fg == Color::Gray),
-            "16/Mono description still exists as Gray"
+            cells
+                .iter()
+                .all(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED)),
+            "16/Mono text uses inverse video only after the marker"
         );
         assert!(
             cells
@@ -1300,7 +1376,7 @@ fn focused_option_description_keeps_a_readable_secondary_foreground() {
 #[test]
 fn fullscreen_question_secondary_copy_is_muted_not_yellow() {
     let payload = json!({
-        "requestId": "q-muted",
+        "revision":1,"phase":"blocking","requestId": "q-muted",
         "questions": [{
             "id": "files",
             "header": "Select",
@@ -1334,7 +1410,7 @@ fn real_first_question_payload() -> serde_json::Value {
     // The payload that produced the acceptance screenshot: an open-ended
     // first item with no options, followed by option-bearing items.
     json!({
-        "requestId": "q-real",
+        "revision":1,"phase":"blocking","requestId": "q-real",
         "questions": [
             {
                 "id": "topic",
@@ -1359,7 +1435,7 @@ fn real_four_question_payload() -> serde_json::Value {
     // Exact batch from the acceptance session: 4 questions, the first one
     // open-ended (no `options`), the rest carrying choices.
     json!({
-        "requestId": "q-real-four",
+        "revision":1,"phase":"blocking","requestId": "q-real-four",
         "questions": [
             {
                 "id": "topic",
@@ -1424,7 +1500,7 @@ fn option_less_first_question_accepts_free_text_and_submits_custom() {
         text.contains("fix the header"),
         "typed answer is visible: {text}"
     );
-    assert!(text.contains("Ctrl+C 清空回答"), "{text}");
+    assert!(text.contains("Ctrl+C 暂放保留"), "{text}");
 
     // Enter on the first item advances to the second (no premature submit).
     let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
@@ -1434,11 +1510,11 @@ fn option_less_first_question_accepts_free_text_and_submits_custom() {
         text.contains("1  ○  New task"),
         "second item's options show: {text}"
     );
-    assert!(text.contains("Enter/数字 提交"), "{text}");
+    assert!(text.contains("Enter/数字 预览"), "{text}");
 
-    // Enter on the last item submits both answers; the option-less item uses
+    // The preview covers both answers. The option-less item uses
     // the host's `custom` field and never invents a selected option label.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers.len(), 2);
@@ -1462,7 +1538,7 @@ fn free_text_edits_at_the_cursor_across_utf8_characters() {
     let mut model = question_model(
         "fullscreen",
         json!({
-            "requestId": "q-edit",
+            "revision":1,"phase":"blocking","requestId": "q-edit",
             "questions": [{ "id": "text", "question": "Write an answer" }]
         }),
     );
@@ -1491,7 +1567,7 @@ fn free_text_edits_at_the_cursor_across_utf8_characters() {
     ] {
         assert!(handle_question_key(&key(code), &mut model).is_empty());
     }
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(
         actions[0].answers.as_ref().unwrap()[0].custom.as_deref(),
         Some("中界b!")
@@ -1499,7 +1575,7 @@ fn free_text_edits_at_the_cursor_across_utf8_characters() {
 }
 
 #[test]
-fn free_text_survives_question_switch_and_park_then_control_c_clears_only_the_answer() {
+fn free_text_and_chat_draft_survive_switch_and_control_c_parking() {
     let mut model = question_model("minimal", real_first_question_payload());
     for c in "abc".chars() {
         handle_question_key(&key(KeyCode::Char(c)), &mut model);
@@ -1529,16 +1605,13 @@ fn free_text_survives_question_switch_and_park_then_control_c_clears_only_the_an
     handle_key(&key(KeyCode::Tab), &shared, &mut editor, &mut model);
     assert!(render(&mut model, 90, 24).frame_text().contains("ab▌c"));
     let clear = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    for _ in 0..2 {
-        handle_key(&clear, &shared, &mut editor, &mut model);
-    }
+    handle_key(&clear, &shared, &mut editor, &mut model);
+    assert!(model.blocking_parked());
+    handle_key(&key(KeyCode::Tab), &shared, &mut editor, &mut model);
     assert_eq!(editor.text(), "chat draft");
     assert!(model.has_pending_questions());
     let updated = render(&mut model, 90, 24).frame_text();
-    assert!(
-        updated.contains("▌输入回答…") && !updated.contains("abc"),
-        "{updated}"
-    );
+    assert!(updated.contains("ab▌c"), "{updated}");
     assert!(shared.sink.lock().unwrap().drain().is_empty());
 }
 
@@ -1556,7 +1629,7 @@ fn option_less_card_and_live_job_summary_coexist_at_short_and_tall_heights() {
                 "initial": false,
                 "jobs": [{
                     "id": "job-1", "kind": "bash", "label": "pnpm test",
-                    "status": "running", "origin": "background",
+                    "status": "running", "origin": "tool", "owner": "parent", "scope": "current",
                     "startedAt": 10, "reported": false
                 }],
                 "subagents": []
@@ -1615,7 +1688,7 @@ fn the_accent_runs_down_the_whole_question_panel_not_only_the_title() {
         let mut model = question_model(
             mode,
             json!({
-                "requestId": "q-accent-panel",
+                "revision":1,"phase":"blocking","requestId": "q-accent-panel",
                 "questions": [{
                     "id": "files",
                     "header": "Select",
@@ -1685,7 +1758,7 @@ fn the_accent_gutter_keeps_options_and_hints_usable_at_narrow_widths() {
 #[test]
 fn multiple_free_text_answers_survive_switching_and_submit_without_loss() {
     let payload = json!({
-        "requestId": "q-multi-free",
+        "revision":1,"phase":"blocking","requestId": "q-multi-free",
         "questions": [
             { "id": "topic", "question": "What should change?" },
             {
@@ -1725,7 +1798,7 @@ fn multiple_free_text_answers_survive_switching_and_submit_without_loss() {
     let text = render(&mut model, 90, 28).frame_text();
     assert!(text.contains("补，粘贴内容▌充"), "{text}");
 
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers.len(), 3);

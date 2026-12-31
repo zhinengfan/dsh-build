@@ -3,6 +3,7 @@ export const SIDE_OPERATIONS = ['close', 'new'];
 export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
     'diff',
     'resume',
+    'workspace',
     // `/sessions` 与 `/resume` 同一个 handler（同一 picker 寿命），
     // 因此同样接管输入。
     'sessions',
@@ -12,6 +13,7 @@ export const OVERLAY_TAKES_OVER_INPUT_COMMANDS = [
     'undo',
     'jump',
     'model',
+    'aux-model',
     'preset',
     'effort',
     'settings',

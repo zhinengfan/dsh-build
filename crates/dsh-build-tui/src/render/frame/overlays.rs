@@ -19,6 +19,16 @@ pub(super) fn render_selection_modal(
     }
     let rendered = render_selection_modal_content(frame, model, area);
     if rendered {
+        if model.sheet.runtime.enter_quiet_hint()
+            && let Some(footer) = model.sheet.layout.footer
+        {
+            frame.render_widget(PanelClear, footer);
+            frame.render_widget(
+                Paragraph::new(super::chrome::enter_hint(footer.width))
+                    .style(crate::theme::panel_surface()),
+                footer,
+            );
+        }
         let bounds =
             super::chrome::toast_around_panel(area, model.sheet.panel, model.sheet.layout.header);
         let toast = super::chrome::render_toast(frame, model, bounds);
@@ -245,21 +255,25 @@ pub(crate) fn render_usage_overlay(
     if base.width < 12 || base.height < 4 {
         return;
     }
+    let balance = crate::usage_view::has_balance(model.status_snapshot());
     let help = model.sheet.help == Some(ModalLayer::Usage);
     if help {
+        let mut keys = vec![
+            ("↑/↓ · j/k", tr(k::SHEET_SCROLL_ROWS)),
+            ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
+            ("Ctrl+U/D", tr(k::SHEET_SCROLL_HALF)),
+            ("Home/End · g/G", tr(k::SHEET_SCROLL_ENDS)),
+        ];
+        if balance {
+            keys.push(("r", tr(k::SHEET_BALANCE_REFRESH)));
+        }
         let layout = render_help_doc_dialog(
             frame,
             model,
             base,
             ModalLayer::Usage,
             tr(k::USAGE_TITLE),
-            &[
-                ("↑/↓ · j/k", tr(k::SHEET_SCROLL_ROWS)),
-                ("PgUp/PgDn", tr(k::SHEET_SCROLL_PAGE)),
-                ("Ctrl+U/D", tr(k::SHEET_SCROLL_HALF)),
-                ("Home/End · g/G", tr(k::SHEET_SCROLL_ENDS)),
-                ("r", tr(k::SHEET_BALANCE_REFRESH)),
-            ],
+            &keys,
         );
         let more = model.sheet.more;
         model.sheet.runtime.sheet(
@@ -289,11 +303,11 @@ pub(crate) fn render_usage_overlay(
         search: None,
         footer: Some(format!(
             "{} · {}",
-            tr(if base.width >= 36 {
-                k::SHEET_USAGE_KEYS
+            if balance && base.width >= 36 {
+                tr(k::SHEET_USAGE_KEYS)
             } else {
-                k::SHEET_CLOSE_HINT
-            }),
+                modal.footer(usize::from(base.width.saturating_sub(14)))
+            },
             tr(k::SHEET_HELP)
         )),
         preferred_width: 66,
@@ -369,6 +383,9 @@ fn render_selection_modal_content(
     if !matches!(model.sheet.runtime.surface, UiSurface::Sheet(active) if Some(active) == sheet) {
         model.sheet.help_hover = false;
     }
+    if model.sheet.action_row != sheet {
+        model.sheet.action_row = None;
+    }
     if model.sheet.help != sheet {
         model.close_sheet_help();
     }
@@ -380,7 +397,22 @@ fn render_selection_modal_content(
             .sheet
             .runtime
             .hidden(frame.buffer_mut(), area, UiSurface::Sheet(sheet));
-        render_modal_resize_hint(frame, area);
+        if sheet == ModalLayer::Workspace && area.width >= 8 && area.height >= 2 {
+            frame.render_widget(PanelClear, area);
+            frame.render_widget(
+                Paragraph::new(tr(if crate::terminal_env::TerminalEnv::current().unicode {
+                    k::WS_RESIZE
+                } else {
+                    k::WS_RESIZE_ASCII
+                }))
+                .style(crate::theme::panel_surface()),
+                area,
+            );
+            let hint = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+            frame.render_widget(Paragraph::new(tr(k::WS_TINY_BACK)), hint);
+        } else {
+            render_modal_resize_hint(frame, area);
+        }
         return true;
     }
     match sheet {
@@ -400,6 +432,9 @@ fn render_selection_modal_content(
         ModalLayer::Diff => model.render_diff_picker(frame, area),
         ModalLayer::Jump => render_jump_picker_overlay(frame, model, area),
         ModalLayer::Model => render_model_picker_overlay(frame, model, area),
+        ModalLayer::Auxiliary => super::pages::auxiliary::render(frame, model, area),
+        ModalLayer::Workspace => super::pages::workspace(frame, model, area),
+        ModalLayer::DeleteSession => super::pages::delete_session(frame, model, area),
         ModalLayer::Permission => render_permission_picker_overlay(frame, model, area),
         ModalLayer::Preset => {
             if model
@@ -454,71 +489,40 @@ fn render_team_sheet(
         return;
     }
 
-    let (confirm_off, detail, confirm_msg) = {
-        let team = model.team_panel.as_ref().unwrap();
-        (
-            team.is_confirm_off(),
-            team.detail_text().map(|text| (text, team.detail_scroll())),
-            team.confirm_off_message().to_string(),
-        )
-    };
-
-    if confirm_off {
-        let doc = StaticDocSource {
-            title: tr(k::SHEET_TEAM_TITLE).to_string(),
-            lines: vec![Line::from(confirm_msg)],
-            scroll: 0,
-            buttons: vec![
-                DocButton {
-                    label: tr(k::SHEET_TEAM_CONFIRM).to_string(),
-                    selected: true,
-                },
-                DocButton {
-                    label: tr(k::SHEET_BACK).to_string(),
-                    selected: false,
-                },
-            ],
-            footer: Some(format!(
-                "Enter {} · Esc {}",
-                tr(k::SHEET_TEAM_CONFIRM),
-                tr(k::SHEET_BACK)
-            )),
-        };
-        let (layout, _btns) = DocDialog::render(frame, area, &doc);
-        model.sheet.layout = layout.clone();
-        model.sheet.panel = layout.panel;
-        model.sheet.more = layout.footer.unwrap_or_default();
-        let more = model.sheet.more;
-        model.sheet.runtime.sheet(
-            frame.buffer_mut(),
-            area,
-            layout.panel,
-            ModalLayer::Team,
-            |ctx| {
-                UiLeaf::help().declare(ctx, "team-help", more);
-            },
-        );
-        return;
-    }
-
-    if let Some((detail, requested_scroll)) = detail {
-        let doc = TeamDetailDoc {
-            title: tr(k::SHEET_TEAM_TITLE).to_string(),
-            text: detail,
-            scroll: requested_scroll,
-            footer: format!("Esc {}", tr(k::SHEET_BACK)),
-        };
-        let (layout, _) = DocDialog::render(frame, area, &doc);
-        // Measure the same wrapped document at the actually painted body width
-        // and height, then clamp the stored offset so resize/content updates can
-        // never leave the view out of range.
-        let body_w = usize::from(layout.body.width).max(1);
-        let page = usize::from(layout.body.height).max(1);
-        let wrapped_lines = doc.lines(body_w).len();
-        let max_scroll = wrapped_lines.saturating_sub(page);
-        if let Some(team) = model.team_panel.as_mut() {
-            team.set_detail_metrics(max_scroll, page);
-        }
+    let team = model.team_panel.as_mut().unwrap();
+    let mode = team.mode_document();
+    let is_mode = mode.is_some();
+    let detail = mode.or_else(|| {
+        team.detail_text(area.width).map(|text| {
+            (
+                tr(k::SHEET_TEAM_TITLE).to_string(),
+                text,
+                format!("Esc {}", tr(k::SHEET_BACK)),
+            )
+        })
+    });
+    if let Some((title, detail, footer)) = detail {
+        let layout =
+            if let Some(page) = team.render_job_detail(frame, area, model.screen_mode, &detail) {
+                page
+            } else {
+                let doc = TeamDetailDoc {
+                    title,
+                    text: detail,
+                    scroll: team.detail_scroll(),
+                    footer,
+                };
+                let (layout, _) = DocDialog::render(frame, area, &doc);
+                // Measure the same wrapped document at the actually painted body width
+                // and height, then clamp the stored offset so resize/content updates can
+                // never leave the view out of range.
+                let body_w = usize::from(layout.body.width).max(1);
+                let page = usize::from(layout.body.height).max(1);
+                let wrapped_lines = doc.lines(body_w).len();
+                let max_scroll = wrapped_lines.saturating_sub(page);
+                team.set_detail_metrics(max_scroll, page);
+                layout
+            };
         model.sheet.layout = layout.clone();
         model.sheet.panel = layout.panel;
         model.sheet.more = layout.footer.unwrap_or_default();
@@ -532,7 +536,9 @@ fn render_team_sheet(
                 UiLeaf::default()
                     .scrolling()
                     .declare(ctx, "team-detail-scroll", layout.panel);
-                UiLeaf::help().declare(ctx, "team-help", more);
+                if !is_mode {
+                    UiLeaf::help().declare(ctx, "team-help", more);
+                }
             },
         );
         return;
@@ -601,20 +607,38 @@ fn render_team_sheet(
     let mut vp = model.team_panel.as_ref().unwrap().viewport;
     let layout = {
         let team = model.team_panel.as_ref().unwrap();
-        team.render_members(frame, area, &mut vp)
-            .unwrap_or_else(|| {
-                ListSheet::render(
-                    frame,
-                    area,
-                    &TeamListSource {
-                        team,
-                        compact_sheet,
-                        compact_width: usize::from(area.width),
-                    },
-                    &mut vp,
-                )
-            })
+        team.render_jobs(
+            frame,
+            area,
+            model.screen_mode,
+            &mut vp,
+            model
+                .user_terminal
+                .has_background(model.session_id.as_deref()),
+        )
+        .or_else(|| team.render_members(frame, area, &mut vp))
+        .unwrap_or_else(|| {
+            ListSheet::render(
+                frame,
+                area,
+                &TeamListSource {
+                    team,
+                    compact_sheet,
+                    compact_width: usize::from(area.width),
+                },
+                &mut vp,
+            )
+        })
     };
+    if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+        // Brackets and bold mark the active tab. Inverted padding can leave
+        // half a wide cell highlighted when switching to the jobs page.
+        for &tab in &layout.tabs {
+            frame
+                .buffer_mut()
+                .set_style(tab, Style::default().remove_modifier(Modifier::REVERSED));
+        }
+    }
     {
         let team = model.team_panel.as_mut().unwrap();
         team.sync_viewport(layout.body, vp);
@@ -823,7 +847,9 @@ pub(crate) fn render_submission_queue_overlay(
     base: Rect,
 ) -> Option<Rect> {
     let (layout, spec) = minimal_queue_layout(model, base, model.composer_block_rect())?;
-    let lines = model.queue_mut().overlay_lines(layout.body.width as usize);
+    let lines = model
+        .queue_mut()
+        .overlay_window(layout.body.width as usize, layout.body.height as usize);
     model.queue_mut().bind_overlay(layout.body);
     paint_sheet_frame(frame, &layout, &spec);
     frame.render_widget(Paragraph::new(lines), layout.body);
@@ -979,6 +1005,14 @@ pub(crate) fn render_work_surface_overlays(
                     UiLeaf::pointer(PointerTarget::Reader).declare(ctx, "reader-pointer", area);
                 },
             );
+            if plan_reader && crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                // The plan reader is already separated by its border. Preserve
+                // contrast outside it even when the modal backdrop applies DIM.
+                let buffer = frame.buffer_mut();
+                for pos in area.positions().filter(|pos| !panel.contains(*pos)) {
+                    buffer[pos].modifier.remove(Modifier::DIM);
+                }
+            }
             return Some(panel);
         }
         return None;

@@ -17,13 +17,13 @@ import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { archivedSessionIdsOf, handleAction } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import type { NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
+import type { ExitDrafts, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
+import { ensureLiveEntry } from '../src/runtime/live-entry.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
 
 import { pickerObservation, pickerProjections, waitForResumePicker } from './helpers/resume-picker.js';
+import { buildResumePickerControlEvent, liveResumeSnapshot } from '../src/runtime/resume-picker-runtime.js';
 
 setUiLocale('zh');
 
@@ -133,8 +133,6 @@ function makeHarness(options: Options = {}) {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
@@ -149,12 +147,13 @@ function makeHarness(options: Options = {}) {
   };
 }
 
-const archive = async (harness: ReturnType<typeof makeHarness>, sessionId = 'session-target') => {
+const archive = async (harness: ReturnType<typeof makeHarness>, sessionId = 'session-target', values?: ExitDrafts) => {
+  await buildResumePickerControlEvent(harness.ctx, harness.state);
+  const { snapshotId, revision } = liveResumeSnapshot(harness.state)!;
   const since = harness.pushed.length;
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-archive',
-    sessionId,
-  } as TuiAction);
+    type: 'resume-archive', sessionId, snapshotId, revision, values,
+  });
   return (await waitForResumePicker(harness.pushed, since))?.payload as
     { notice?: string; sessions?: unknown[] } | undefined;
 };
@@ -172,6 +171,52 @@ test('真会话归档成功：调官方 seam + 立即重推列表（带 notice�
   const payload = await archive(harness);
   assert.deepEqual(harness.archiveCalls, ['session-target']);
   assert.match(payload?.notice ?? '', /已归档会话 session-target/);
+});
+
+test('只保护归档目标和它的侧聊、成员、表单及未绑定输入', async () => {
+  const id = 'session-target';
+  for (const drafts of [
+    { draftSessions: [id] },
+    { draftSessions: ['side'], draftRoots: [id] },
+    { draftSessions: ['team-member'], draftRoots: [id] },
+    { formSessions: [id] },
+  ]) {
+    const h = makeHarness();
+    const payload = await archive(h, id, drafts);
+    assert.deepEqual(h.archiveCalls, []);
+    assert.match(payload?.notice ?? '', /请先回到原会话/);
+  }
+  const other = makeHarness();
+  await archive(other, id, { draftSessions: ['unrelated'], formSessions: ['other'] });
+  assert.deepEqual(other.archiveCalls, [id]);
+});
+
+test('后台实例有工作或读不到状态时，归档不会先停止活动再调用宿主', async () => {
+  const id = 'session-target';
+  for (const reason of ['running', 'pending', 'unknown', 'claim', 'queue', 'request', 'unreadable']) {
+    const h = makeHarness();
+    const canceled: string[] = [];
+    const message = { id: 'one', content: [] };
+    const session = { id, seq: 0, snapshotEvents() {
+      if (reason === 'unreadable') throw new Error('session closed');
+      return reason === 'claim' ? [
+        { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [message] } },
+        { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [], removedCount: 1 } },
+      ] : [];
+    } };
+    const entry = ensureLiveEntry(h.state, { agent: {
+      id, session, status: reason === 'running' ? 'running' : 'idle',
+      inbox: { nextTurn: reason === 'queue' ? [message] : [], nextStep: [] },
+      cancel: () => canceled.push(id),
+    } } as unknown as AgentHandle);
+    if (reason === 'request') entry.approvalAnswerer = { pendingKeys: () => ['ask'] } as typeof entry.approvalAnswerer;
+    if (reason === 'pending') entry.submissions.begin('preparing', 1);
+    if (reason === 'unknown') entry.submissions.begin('held', 1).finish!({ acceptance: 'unknown' });
+    const payload = await archive(h, id);
+    assert.deepEqual(h.archiveCalls, [], reason);
+    assert.deepEqual(canceled, []);
+    assert.match(payload?.notice ?? '', /请先回到原会话/, reason);
+  }
 });
 
 test('读不到日志 → 拒绝归档（草稿守卫不接受不确定）', async () => {

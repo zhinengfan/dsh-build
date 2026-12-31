@@ -1,4 +1,5 @@
 use super::*;
+use crate::diff_picker::unavailable_text;
 
 #[derive(Debug, Clone)]
 pub(super) enum ChangeRow {
@@ -85,6 +86,7 @@ pub(super) enum FileSource {
     Change {
         path: Option<String>,
         target: Option<Target>,
+        unavailable: Option<String>,
     },
 }
 
@@ -140,6 +142,7 @@ struct File {
     display: String,
     presented: bool,
     previewable: bool,
+    unavailable: Option<String>,
     binary: bool,
     oversized: bool,
     added: u64,
@@ -317,6 +320,28 @@ impl PresentationModel {
         let Some(raw) = event.payload.get("changes") else {
             return;
         };
+        if raw["turn"] != event.payload["turn"]
+            || raw["seq"]
+                .as_u64()
+                .is_none_or(|seq| seq > u64::from(event.seq))
+        {
+            return;
+        }
+        if let Some(reason) = raw["unavailable"].as_str() {
+            let title = format!(
+                "{} · {}",
+                tr(k::CHANGE_HISTORY),
+                unavailable_text(Some(reason))
+            );
+            self.push_change_row(
+                event,
+                scope,
+                ChangeRow::Summary(title.clone()),
+                &title,
+                tr(k::CHANGE_CURRENT),
+            );
+            return;
+        }
         let Ok(changes) = serde_json::from_value::<Changes>(raw.clone()) else {
             return;
         };
@@ -392,7 +417,14 @@ impl PresentationModel {
             if file.presented {
                 label.push_str(&format!(" · {}", tr(k::CHANGE_PRESENT)));
             }
-            let target = file.previewable.then(|| Target {
+            let unavailable = if file.binary {
+                Some("binary".to_owned())
+            } else if file.oversized {
+                Some("oversized".to_owned())
+            } else {
+                file.unavailable
+            };
+            let target = (file.previewable && unavailable.is_none()).then(|| Target {
                 token: changes.token.clone(),
                 seq: changes.seq,
                 turn: changes.turn,
@@ -410,6 +442,7 @@ impl PresentationModel {
                     source: FileSource::Change {
                         path: file.path,
                         target,
+                        unavailable,
                     },
                     pending: None,
                 },
@@ -487,7 +520,11 @@ impl PresentationModel {
                         .map_or_else(String::new, |path| format!("{path}\n"));
                     node.body.push_str(tr(k::CHANGE_LOADING));
                 } else {
-                    node.body = tr(k::CHANGE_NO_DIFF).to_owned();
+                    let reason = match source {
+                        FileSource::Change { unavailable, .. } => unavailable.as_deref(),
+                        FileSource::Delivered { .. } => None,
+                    };
+                    node.body = unavailable_text(reason).to_owned();
                 }
             }
         }
@@ -517,7 +554,7 @@ impl PresentationModel {
                 .take(9)
                 .collect::<Vec<_>>();
             let preview = if lines.is_empty() {
-                tr(k::CHANGE_NO_DIFF).to_owned()
+                unavailable_text(payload["unavailable"].as_str()).to_owned()
             } else {
                 lines.join("\n")
             };

@@ -42,14 +42,7 @@ pub(super) fn handle_timeline_gestures(
         {
             shared.sink.lock().unwrap().push(action);
         }
-        // Timeline contextual Fork — when a completed turn row is
-        // selected in Timeline focus, `f` emits `pply` with that
-        // turn's boundary seq. This arm is checked before the general
-        // fullscreen nav arm so the key does not fall through to textarea
-        // input.
-        // NOTE: The guard below intentionally does NOT consume the key when
-        // the screen is not Fullscreen — the arm falls through to the
-        // fallback textarea input in that case.
+        // An unavailable branch falls through to ordinary composer input.
         KeyEvent {
             code: KeyCode::Char('f'),
             modifiers,
@@ -57,25 +50,17 @@ pub(super) fn handle_timeline_gestures(
             ..
         } if modifiers.is_empty()
             && model.screen_mode() == ScreenMode::Fullscreen
-            && model.fullscreen().fork_selected_turn().is_some() =>
+            && let Some(boundary) = model.fullscreen().fork_selected_turn() =>
         {
-            if let Some(boundary) = model.fullscreen().fork_selected_turn() {
-                let action = TuiAction::fork_apply(Some(boundary));
-                // pply 盖 surface identity + Rust-visible
-                // projection revision；TS admission 在 freeze 前 exact 比对。
-                shared
-                    .sink
-                    .lock()
-                    .unwrap()
-                    .push(stamp_branch_identity(action, model));
-                // fork 转型已在 TS 同步段冻结输入，host 的
-                // `input_lock` 控制在同一 JS turn 内推送 —— 这里先武装一个
-                // 短命本地闩（deadline 自愈）封住 action 往返窗口：窗口内
-                // Enter 不清 draft、不发 action（TS admission 拒绝时 deadline
-                // 到期自动解锁，拒绝 toast 已可见）。
-                model.arm_input_lock(None, Some(LOCAL_INPUT_LATCH_WINDOW.as_millis() as u64));
-                model.dirty = true;
-            }
+            let action = TuiAction::fork_apply(boundary);
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .push(stamp_branch_identity(action, model));
+            // Protect the draft until the host lock arrives or admission is refused.
+            model.arm_input_lock(None, Some(LOCAL_INPUT_LATCH_WINDOW.as_millis() as u64));
+            model.dirty = true;
         }
         // stable copy gesture in Fullscreen Timeline/Viewer. Composer owns
         // ordinary `y`; Minimal preserves native terminal selection.

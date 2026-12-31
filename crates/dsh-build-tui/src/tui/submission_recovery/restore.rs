@@ -4,146 +4,188 @@
 
 use super::*;
 
-/// Composer text for a chip-only restore: the original prose was already
-/// delivered with a degraded text submit, so only the unsent images' anchors
-/// may come back. The legacy restore path upgrades exactly these occurrences
-/// into chip elements; the user's new draft, if any, still wins in
-/// `consume_draft_restore`.
-pub(super) fn chip_placeholders(chips: &[ImageChip]) -> String {
-    chips
-        .iter()
-        .map(|chip| format!("[Image #{}]", chip.display_number))
-        .collect::<Vec<_>>()
-        .join(" ")
+impl DraftStash {
+    /// Rebuild by saved byte ranges. Searching for labels would confuse a
+    /// literal "[Image #1]" in the prose with the owned element.
+    pub(crate) fn mount(&mut self, editor: &mut TextArea) {
+        editor.set_text(&self.text);
+        for (range, chip) in &mut self.chips {
+            chip.element_id = editor.replace_range_with_element(
+                range.clone(),
+                &self.text[range.clone()],
+                KIND_IMAGE,
+                Some(image_chip_display(chip.display_number)),
+            );
+        }
+        for range in &self.paste_ranges {
+            let text = &self.text[range.clone()];
+            editor.replace_range_with_element(
+                range.clone(),
+                text,
+                KIND_PASTE,
+                Some(paste::folded_paste_display(text)),
+            );
+        }
+        for (range, chip) in &mut self.references {
+            chip.mount(editor, range.clone());
+        }
+        editor.set_cursor(self.cursor.min(self.text.len()));
+        if let Some(range) = &self.selection {
+            if self.cursor == range.start {
+                editor.set_selection(range.end, range.start);
+            } else {
+                editor.set_selection(range.start, range.end);
+            }
+        }
+        editor.clear_history();
+    }
+
+    /// Save edits within a failed row without reading from the live composer.
+    pub(super) fn update(&mut self, editor: &TextArea) {
+        let by_id = |id| {
+            editor
+                .elements()
+                .iter()
+                .find(|element| element.id == id)
+                .map(|e| e.range.clone())
+        };
+        self.chips.retain_mut(|(range, chip)| {
+            if let Some(updated) = by_id(chip.element_id) {
+                *range = updated;
+                true
+            } else {
+                false
+            }
+        });
+        self.references.retain_mut(|(range, chip)| {
+            if let Some(updated) = by_id(chip.element_id()) {
+                *range = updated;
+                true
+            } else {
+                false
+            }
+        });
+        self.paste_ranges = editor
+            .elements()
+            .iter()
+            .filter(|element| element.kind == KIND_PASTE)
+            .map(|element| element.range.clone())
+            .collect();
+        self.text = editor.text().to_owned();
+        self.selection = editor.selection_range();
+        self.cursor = editor.cursor();
+    }
 }
 
 impl TimelineModel {
-    /// Restore only the empty composer still owned by this exact submission.
-    /// Later typing (including whitespace or a subsequent submit/clear) wins
-    /// while the submission's editor context is still current. A copy that
-    /// predates a session round-trip uses the empty-composer guard only (the
-    /// global revision no longer describes that editor context). The original
-    /// remains in prompt history for explicit editable recovery.
-    pub fn consume_text_submit_restore(&mut self, textarea: &mut TextArea) -> bool {
-        if self.recovery.text_submit_restore.is_empty()
-            || self.input_lock_alive()
-            || self.resume_target.is_some()
+    /// Explicitly move a refused copy. The frame loop only consumes controls
+    /// from the host and can never pick a failed operation on the user's behalf.
+    fn take_for_edit(&mut self, editor: &mut TextArea, attachments: bool) -> bool {
+        if self.input_lock_alive() || self.resume_wait.installing() || self.queue_editing.is_some()
         {
             return false;
         }
-        // a live queue edit owns the composer. Do not
-        // restore an unrelated submit draft into it — the next frame would
-        // write that draft into the real queue row. The copy stays queued and
-        // lands after the edit ends.
-        if self.queue_editing.is_some() {
-            return false;
-        }
-        // Entries owned by another session stay queued for the switch back;
-        // they must never settle into (or be discarded from) this composer.
-        let Some(position) = self
-            .recovery
-            .text_submit_restore
-            .iter()
-            .position(|pending| self.restore_owner_is_current(pending.session_id.as_deref()))
-        else {
+        let Some(i) = self.recovery.text_submit_restore.iter().position(|draft| {
+            draft.attachments == attachments
+                && !matches!(
+                    draft.phase,
+                    Delivery::Unknown
+                        | Delivery::Detached
+                        | Delivery::Shell
+                        | Delivery::QueueEdit { .. }
+                )
+                && self.restore_owner_is_current(
+                    draft.session_id.as_deref(),
+                    draft.instance.as_deref(),
+                )
+        }) else {
             return false;
         };
-        if !self.recovery.text_submit_restore[position]
-            .references
-            .is_empty()
-            && !textarea.text().is_empty()
+        let pending = &self.recovery.text_submit_restore[i];
+        if !attachments
+            && editor.text().is_empty()
+            && pending.draft_instance == self.draft_instance
+            && pending.submitted_at != self.recovery.draft_edit_revision
+            && pending.draft.references.is_empty()
         {
             return false;
         }
-        let pending = self.recovery.text_submit_restore.remove(position);
-        let same_editor_context = pending.session_id.as_deref() == self.session_id.as_deref()
-            && pending.session_epoch == self.recovery.session_epoch;
-        if (pending.references.is_empty()
-            && same_editor_context
-            && self.recovery.draft_edit_revision != pending.draft_revision)
-            || !textarea.text().is_empty()
-            || !self.image_chips.is_empty()
-        {
-            let failure = pending.failure_hint.unwrap_or_default();
-            let kept = tr(k::SUBMIT_NEW_DRAFT_KEPT);
-            self.command_hint = Some(CommandHint::new(
-                format!("{kept} · {failure}"),
-                HintOutcome::Warning,
-            ));
-            self.dirty = true;
+        if !editor.text().is_empty() || !self.image_chips.is_empty() {
+            let draft = &self.recovery.text_submit_restore[i];
+            if !draft.attachments {
+                self.command_hint = Some(CommandHint::new(
+                    format!("{} · Ctrl+L", tr(k::SUBMIT_NEW_DRAFT_KEPT)),
+                    HintOutcome::Warning,
+                ));
+            } else if draft.phase == Delivery::ImagesOnly {
+                self.set_paste_notice(tr(k::PASTE_IMAGE_CHIPS_KEPT));
+            } else if draft.attachments && self.paste_notice_text().is_none() {
+                self.set_paste_notice(tr(k::PASTE_IMAGE_DRAFT_KEPT));
+            }
             return false;
         }
-        textarea.set_text(&pending.text);
-        self.restore_references(textarea, pending.references);
-        textarea.set_cursor(pending.text.len());
-        self.sync_composer_after_edit(textarea);
-        if let Some(hint) = pending.failure_hint {
-            self.command_hint = Some(CommandHint::new(hint, HintOutcome::Error));
-        }
-        self.dirty = true;
+        self.move_input_row(i, editor);
         true
     }
 
-    /// The exact composer buffer a shell submit leaves behind for its
-    /// preserved image chips (`[Image #1] [Image #2] `), in insertion order.
-    /// Empty means the submit left no chip in the composer.
-    fn preserved_chip_baseline(chips: &[ImageChip]) -> String {
-        let mut text = String::new();
-        for chip in chips {
-            text.push_str(&format!("[Image #{}] ", chip.display_number));
-        }
-        text
+    pub(super) fn move_input_row(&mut self, index: usize, editor: &mut TextArea) {
+        let draft = self.take_input_row(index).draft;
+        self.history_close();
+        self.apply_draft_stash(editor, draft);
+        self.close_composer_menus();
+        self.dirty = true;
     }
 
-    /// Whether the live composer is still the same chip-only leftover the
-    /// shell submit deliberately preserved. This is not newer user input, so
-    /// the rejected draft may replace it (including its metadata).
-    ///
-    /// The textarea lives outside the model: a `session_reset` can leave its
-    /// chip elements in place while the live `image_chips` metadata is gone
-    /// (or belongs to the session being left). The saved chips are the
-    /// authority here, so match the element evidence — exact baseline text
-    /// plus one KIND_IMAGE element per saved chip at the same placeholder —
-    /// instead of requiring the live metadata to still be present.
-    fn composer_holds_preserved_chips(&self, textarea: &TextArea, chips: &[ImageChip]) -> bool {
-        if chips.is_empty() || textarea.text() != Self::preserved_chip_baseline(chips) {
-            return false;
-        }
-        let image_elements: Vec<_> = textarea
-            .elements()
-            .iter()
-            .filter(|element| element.kind == KIND_IMAGE)
-            .collect();
-        if image_elements.len() != chips.len() {
-            return false;
-        }
-        let text = textarea.text();
-        image_elements.iter().zip(chips).all(|(element, chip)| {
-            let placeholder = format!("[Image #{}]", chip.display_number);
-            text.get(element.range.clone()) == Some(placeholder.as_str())
-        })
+    #[doc(hidden)]
+    pub fn consume_text_submit_restore(&mut self, editor: &mut TextArea) -> bool {
+        self.take_for_edit(editor, false)
     }
 
-    /// 帧循环消费 `draft_restore`，把 text + chips 重建回 composer。submit
-    /// 会清空 textarea，所以「空文本 + 无 chips」是提交后基线。
-    ///
-    /// 三类副本：
-    /// - 旧路径（图片 rejected / shell rejected / 会话 stash）：副本按来源
-    ///   会话寻址；若用户在 rejected 回执到达前已开始新草稿，丢弃旧副本、
-    ///   保留新输入（「旧结果只丢弃并保留输入」）；会话切换后副本留在队列，
-    ///   切回来源会话才重建。Shell reject 的副本额外标记
-    ///   `preserved_composer_chips`：提交路径刻意留下的同一组 chip 是原草稿
-    ///   的残片，不是新输入，整份草稿（含 `!cmd` 前缀与 chip 元数据）重装；
-    /// - pre-step 读失败恢复：只应用来源会话匹配的副本；composer 非空时保留
-    ///   副本、显示一次等待 notice，清空后按原顺序重建，绝不覆盖新草稿。
-    ///
-    /// rejected reason 的 notice 已在 apply 时写入 paste_notice。
-    /// 返回是否真的重建了。
-    pub fn consume_draft_restore(&mut self, textarea: &mut TextArea) -> bool {
+    #[doc(hidden)]
+    pub fn consume_draft_restore(&mut self, editor: &mut TextArea) -> bool {
+        self.take_for_edit(editor, true) || self.consume_host_restore(editor)
+    }
+
+    /// Shell keeps its pictures in the composer while executing the text.
+    /// A new chip may have the same display number. Only the original bytes
+    /// and element ownership constitute the unchanged remainder.
+    fn shell_remainder(&self, textarea: &TextArea, draft: &DraftStash) -> bool {
+        let images = &draft.chips;
+        if images.is_empty() || textarea.elements().len() != images.len() {
+            return false;
+        }
+        let mut offset = 0;
+        for ((_, saved), element) in images.iter().zip(textarea.elements()) {
+            let token = format!("[Image #{}] ", saved.display_number);
+            if element.kind != KIND_IMAGE
+                || element.range.start != offset
+                || !textarea.text()[offset..].starts_with(&token)
+            {
+                return false;
+            }
+            // A switch can clear live chip metadata before restoring the editor.
+            if !self.image_chips.is_empty()
+                && !self.image_chips.iter().any(|live| {
+                    live.element_id == element.id
+                        && live.order == saved.order
+                        && Arc::ptr_eq(&saved.data_b64, &live.data_b64)
+                })
+            {
+                return false;
+            }
+            offset += token.len();
+        }
+        offset == textarea.text().len()
+    }
+
+    pub(crate) fn consume_host_restore(&mut self, textarea: &mut TextArea) -> bool {
+        if self.input_actions_open() {
+            return false;
+        }
         // A transition freeze owns the composer: restoring into it now would
         // put the draft on a surface the switch is about to replace, losing
         // it before the source session can take it back.
-        if self.input_lock_alive() || self.resume_target.is_some() {
+        if self.input_lock_alive() || self.resume_wait.installing() {
             return false;
         }
         // keep async draft/recovery copies out of a live
@@ -153,15 +195,24 @@ impl TimelineModel {
         if self.queue_editing.is_some() {
             return false;
         }
+        if let Some(i) = self.recovery.text_submit_restore.iter().position(|row| {
+            row.phase == Delivery::Shell
+                && self.restore_owner_is_current(row.session_id.as_deref(), row.instance.as_deref())
+        }) {
+            let row = &self.recovery.text_submit_restore[i];
+            if (textarea.text().is_empty() && self.image_chips.is_empty())
+                || self.shell_remainder(textarea, &row.draft)
+            {
+                self.move_input_row(i, textarea);
+                return true;
+            }
+        }
         // Only entries owned by the current session (or the legacy
         // unaddressed family) are eligible. A recovery entry addressed to a
         // session the user switched away from stays queued and is applied if
         // they switch back; it never leaks into the new composer.
         let Some(position) = self.recovery.draft_restore.iter().position(|draft| {
-            draft
-                .session_id
-                .as_deref()
-                .is_none_or(|id| self.session_id.as_deref() == Some(id))
+            self.restore_owner_is_current(draft.session_id.as_deref(), draft.instance.as_deref())
         }) else {
             return false;
         };
@@ -195,56 +246,17 @@ impl TimelineModel {
         } else {
             false
         };
-        let preserved_baseline = restore.preserved_composer_chips
-            && self.composer_holds_preserved_chips(textarea, &restore.chips);
-        let draft_diverged = if preserved_baseline {
-            // The composer still holds exactly the chip leftover this submit
-            // preserved: same draft, not newer input.
-            false
-        } else {
-            // Every restore family (text, recovery, chip-only, shell and
-            // legacy image reject) treats whitespace/newlines as real new
-            // input. Only a genuinely empty buffer (and no chips) is free;
-            // `trim()` here used to let shell/legacy restore overwrite a
-            // whitespace-only draft.
-            !textarea.text().is_empty() || !self.image_chips().is_empty()
-        };
-        if draft_diverged {
-            if restore.recovery || restore.defer_until_empty {
-                // A failed pre-step batch / rejected shell submit: never
-                // discard the old input and never overwrite the newer draft.
-                // Keep it queued until the composer is empty; the notice is
-                // refreshed only after the previous one expired (no per-frame
-                // spam for recovery; shell relies on its own paste notice).
-                if restore.recovery && self.paste_notice_text().is_none() {
-                    self.set_paste_notice(tr(k::DRAFT_RECOVERY_WAITING));
-                }
-                return false;
+        if !textarea.text().is_empty() || !self.image_chips().is_empty() {
+            if !restore.recovery {
+                // A host suggestion without a submitted original is ephemeral.
+                self.recovery.draft_restore.remove(position);
+            } else if restore.recovery && self.paste_notice_text().is_none() {
+                self.set_paste_notice(tr(k::DRAFT_RECOVERY_WAITING));
             }
-            // Legacy image-rejection semantics: a newer draft wins and the
-            // old copy is discarded (its reason notice was already shown).
-            // A degraded chip-only copy suppresses the generic reject notice,
-            // so name the loss here instead of letting the unsent images
-            // disappear silently.
-            if restore.chip_only {
-                self.set_paste_notice(tr(k::PASTE_IMAGE_CHIPS_DISCARDED));
-            } else if self.paste_notice_text().is_none() {
-                // A late image rejection from another session never wrote its
-                // reason notice here; the draft is about to be discarded
-                // because newer input won, so say that instead of silently
-                // losing it.
-                self.set_paste_notice(tr(k::PASTE_IMAGE_DRAFT_DISCARDED));
-            }
-            self.recovery.draft_restore.remove(position);
             return false;
         }
         self.recovery.draft_restore.remove(position);
-        let DraftRestore {
-            text,
-            chips,
-            references,
-            ..
-        } = restore;
+        let DraftRestore { text, chips, .. } = restore;
         // set_text 之后 buffer 里是「含字面占位符」的纯文本；把每个 chip 的
         // 占位符 range 原位升级为 atomic element（`replace_range_with_element`
         // 保留 buffer 文本、只重建 element 元数据）——与 paste 路径的
@@ -284,7 +296,7 @@ impl TimelineModel {
                 range
             } else {
                 let Some(start) = normalized.find(&placeholder) else {
-                    // Legacy best-effort path (image reject / session stash):
+                    // A plain host restore can omit ordinal metadata.
                     // unchanged semantics. Recovery never reaches here with a
                     // missing placeholder (validated above).
                     continue;
@@ -304,6 +316,7 @@ impl TimelineModel {
                 token_ordinal: chip.token_ordinal,
                 media_type: chip.media_type.clone(),
                 data_b64: chip.data_b64.clone(),
+                preview: chip.preview.clone(),
                 name: chip.name.clone(),
             });
             max_display = max_display.max(chip.display_number);
@@ -311,7 +324,8 @@ impl TimelineModel {
         // 计数器随 submit 归零（per-draft 编号）：恢复后抬到已恢复编号，
         // 避免下一次 paste 的占位符与恢复的 chip 撞号。
         self.image_counter = max_display;
-        self.restore_references(textarea, references);
+        self.reference_chips.clear();
+        textarea.clear_history();
         if self.paste_notice_text() == Some(tr(k::DRAFT_RECOVERY_WAITING)) {
             self.paste_notice = None;
         }
@@ -333,27 +347,27 @@ impl TimelineModel {
     }
 
     pub(crate) fn stash_draft(&mut self, textarea: &TextArea) {
-        if !textarea.text().trim().is_empty() {
-            let draft = self.capture_editor_draft(textarea);
-            let revision = self.recovery.draft_edit_revision;
-            self.recovery
-                .stashed_drafts
-                .insert(self.session_id.clone(), (revision, draft));
-        }
+        let draft = self.capture_editor_draft(textarea);
+        let revision = self.recovery.draft_edit_revision;
+        self.recovery
+            .stashed_drafts
+            .insert(self.session_id.clone(), (revision, draft));
     }
 
     pub(crate) fn restore_draft_stash(&mut self, textarea: &mut TextArea) -> bool {
-        if !textarea.text().trim().is_empty() || !self.image_chips().is_empty() {
-            return false;
-        }
         let Some((_, stash)) = self.recovery.stashed_drafts.remove(&self.session_id) else {
             return false;
         };
+        if !textarea.text().is_empty() || !self.image_chips.is_empty() {
+            self.stash_draft(textarea);
+        }
+        self.history_close();
         self.apply_draft_stash(textarea, stash);
+        self.close_composer_menus();
+        self.transient_notice = None;
         true
     }
 
-    /// An empty editor can coexist with a draft explicitly stashed by Esc twice.
     pub fn capture_session_draft(&mut self, textarea: &TextArea) {
         let Some(session) = self.session_id.clone() else {
             return;
@@ -375,8 +389,7 @@ impl TimelineModel {
     /// 帧循环顶部消费 switch 换装（`session_reset(sessionSwitch)`
     /// 落地）。与 `draft_restore` 的 diverged-guard 不同，换装是权威操作：
     /// 旧草稿已在 resume-apply 时归源会话所有，不得泄漏到目标会话 —— 无条
-    /// 目时即为「清空」。chips 重建走 `consume_draft_restore` 同款 best-effort
-    /// 路径（占位符不在文本里时跳过该 chip）。返回是否真的换装了。
+    /// 目时即为「清空」。图片、引用和粘贴块按原编辑器的字节范围重建。
     pub fn consume_switch_draft_restore(&mut self, textarea: &mut TextArea) -> bool {
         // A live queue edit belongs to the current session; a switch restore
         // must not overwrite it mid-edit. `session_reset` clears the edit first,

@@ -10,6 +10,7 @@ import type { CommandFileReceiptResolver } from '@deepseek-ai/dsh-commands';
 import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { uiLocale } from '../i18n.js';
+import type { ExitDrafts, ModelDrafts } from '../types.js';
 import type { SubmitImagePayload } from '../attachments.js';
 import type { WorkingDirectoryLike } from '../skills.js';
 import type { LiveSessionEntry } from './state.js';
@@ -33,14 +34,28 @@ interface Receipt {
   live: () => boolean;
 }
 
-const executingSubmission = new AsyncLocalStorage<{ session: Session; submissionId: string }>();
+const executingSubmission = new AsyncLocalStorage<{
+  session: Session;
+  submissionId?: string;
+  drafts?: ExitDrafts & ModelDrafts;
+}>();
+
+export function currentCommand(session: Session) {
+  const execution = executingSubmission.getStore();
+  return execution?.session === session ? execution : undefined;
+}
+
+export function commandExitDrafts(session: Session): (ExitDrafts & ModelDrafts) | undefined {
+  return currentCommand(session)?.drafts;
+}
 
 export function withCommandSubmission<T>(
   session: Session,
   submissionId: string | undefined,
   execute: () => Promise<T>,
+  drafts?: ExitDrafts & ModelDrafts,
 ): Promise<T> {
-  return submissionId === undefined ? execute() : executingSubmission.run({ session, submissionId }, execute);
+  return executingSubmission.run({ session, submissionId, drafts }, execute);
 }
 
 export class CommandFileReceipts {
@@ -100,7 +115,7 @@ export function beginCommandFiles(ctx: Context, session: Session, submissionId: 
 
 const pendingCommands = new WeakMap<LiveSessionEntry, Set<AbortController>>();
 
-export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortSignal; dispose(): void } {
+export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortSignal; cancel(): boolean; dispose(): void } {
   const controller = new AbortController();
   let pending = pendingCommands.get(entry);
   if (pending === undefined) {
@@ -109,7 +124,15 @@ export function trackCommandAdmission(entry: LiveSessionEntry): { signal: AbortS
   }
   const batch = pending;
   batch.add(controller);
-  return { signal: controller.signal, dispose: () => { batch.delete(controller); } };
+  return {
+    signal: controller.signal,
+    cancel: () => {
+      if (controller.signal.aborted || !batch.has(controller)) return false;
+      controller.abort(attachmentError('已取消准备', 'Preparation cancelled.'));
+      return true;
+    },
+    dispose: () => { batch.delete(controller); },
+  };
 }
 
 export function cancelCommandAdmissions(entry: LiveSessionEntry): void {

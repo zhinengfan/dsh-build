@@ -1,18 +1,13 @@
 import { constants } from 'node:fs';
-import { lstat, open, realpath, stat } from 'node:fs/promises';
+import { open, realpath, stat } from 'node:fs/promises';
 import { basename, relative, resolve } from 'node:path';
 import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
-import { canPreviewPath, cleanDisplayText, gitChanges as git, isSensitivePreviewLine, maxDiffBytes } from './change-safety.js';
+import { cleanDisplayText, gitChanges as git, inside, inspectChangeFile, maxDiffBytes, previewAllowed, previewBudget, previewIssue, unavailable, } from './change-safety.js';
 import { parseOrcaFile, runOrcaFile } from './orca-file.js';
 import { RepoIdentityResolver } from './repo-identity.js';
-import { sessionChangedFiles } from './turn-changes.js';
 function diffArgs(staged) {
     return ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--find-renames', ...(staged ? ['--cached'] : [])];
-}
-function inside(root, path) {
-    const rel = relative(root, path);
-    return !!rel && rel !== '..' && !rel.startsWith('../');
 }
 function parseCounts(stats) {
     const counts = new Map();
@@ -36,24 +31,32 @@ function parseCounts(stats) {
 const untrackedLimit = 256 * 1024;
 async function untrackedPreview(target) {
     if (await realpath(target) !== target)
-        return [];
+        return unavailable('restricted');
     const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
         const info = await file.stat();
-        if (!info.isFile() || info.size > untrackedLimit)
-            return [];
+        if (!info.isFile() || await realpath(target) !== target)
+            return unavailable('restricted');
+        if (info.size > untrackedLimit)
+            return unavailable('oversized');
+        if (info.size > previewBudget)
+            return unavailable('restricted');
         const buffer = Buffer.alloc(info.size);
         const { bytesRead } = await file.read(buffer);
+        if (bytesRead !== info.size)
+            return unavailable('incomplete');
         const text = buffer.toString('utf8', 0, bytesRead);
-        if (!text || text.includes('\0'))
-            return [];
+        if (!text)
+            return unavailable('no-text');
+        if (text.includes('\0'))
+            return unavailable('binary');
         const lines = text.split(/\r?\n/);
         if (lines.at(-1) === '')
             lines.pop();
-        if (lines.some(isSensitivePreviewLine))
-            return [];
+        if (!previewAllowed([{ lines }]))
+            return unavailable('restricted');
         const body = lines.slice(0, 11).map(line => '+' + line);
-        return [`A  @@ -0,0 +1,${body.length} @@`, ...body].map(previewLine);
+        return { lines: [`A  @@ -0,0 +1,${lines.length} @@`, ...body].map(previewLine) };
     }
     finally {
         await file.close();
@@ -62,7 +65,7 @@ async function untrackedPreview(target) {
 function previewLine(line) {
     return cleanDisplayText(line.slice(0, 160)).replace(/[\ud800-\udbff]$/u, '�');
 }
-export async function listDiffEntries(session, cwd, staged = false, signal) {
+export async function listDiffEntries(cwd, staged = false, signal) {
     signal?.throwIfAborted();
     const repo = await new RepoIdentityResolver().resolve(cwd, 'roots');
     signal?.throwIfAborted();
@@ -70,17 +73,6 @@ export async function listDiffEntries(session, cwd, staged = false, signal) {
     const root = repo.worktreeRoot ?? dir;
     const entries = new Map();
     let notice;
-    const stagedPaths = new Set();
-    for (const file of await sessionChangedFiles(session)) {
-        if (!inside(root, file.path))
-            continue;
-        const path = relative(dir, file.path);
-        entries.set(path, {
-            path, display: cleanDisplayText(path), status: 'M', source: 'session', staged,
-            added: file.added, deleted: file.deleted, binary: !!file.binary, oversized: !!file.oversized,
-            previewable: false,
-        });
-    }
     if (!repo.worktreeRoot) {
         notice = t(repo.repoStatus === 'not-git' ? 'diff.noGit' : 'diff.failed');
     }
@@ -104,15 +96,12 @@ export async function listDiffEntries(session, cwd, staged = false, signal) {
                     continue;
                 const name = row.slice(3);
                 const path = relative(dir, resolve(root, name));
-                if (staged)
-                    stagedPaths.add(path);
-                const prior = entries.get(path);
                 const count = (useIndex ? cachedCounts : counts).get(name);
                 const entry = {
-                    path, display: cleanDisplayText(path), source: prior?.source ?? 'git', staged: useIndex,
+                    path, display: cleanDisplayText(path), source: 'git', staged: useIndex,
                     status: code === 'R' || code === 'A' || code === 'D' || code === '?' ? code : 'M',
-                    added: count?.added ?? prior?.added ?? 0, deleted: count?.deleted ?? prior?.deleted ?? 0,
-                    binary: !!(count?.binary || prior?.binary), oversized: !!prior?.oversized,
+                    added: count?.added ?? 0, deleted: count?.deleted ?? 0,
+                    binary: !!count?.binary, oversized: false,
                     previewable: !!count && (code !== 'R' || !!(count.added || count.deleted)),
                 };
                 entries.set(path, entry);
@@ -121,12 +110,6 @@ export async function listDiffEntries(session, cwd, staged = false, signal) {
         catch {
             notice = t('diff.failed');
         }
-    if (staged) {
-        for (const path of entries.keys()) {
-            if (!stagedPaths.has(path))
-                entries.delete(path);
-        }
-    }
     const files = [...entries.values()];
     for (let start = 0; start < files.length; start += 32) {
         signal?.throwIfAborted();
@@ -135,12 +118,30 @@ export async function listDiffEntries(session, cwd, staged = false, signal) {
             // the label short but send an unambiguous absolute target.
             if (dir !== root)
                 entry.path = resolve(dir, entry.path);
-            const info = await lstat(resolve(dir, entry.path)).catch(() => undefined);
-            entry.oversized ||= !!info && info.size > (entry.status === '?' ? untrackedLimit : maxDiffBytes);
-            if (entry.status === '?' && info?.isFile() && canPreviewPath(entry)) {
-                entry.previewable = (await untrackedPreview(resolve(dir, entry.path)).catch(() => [])).length > 0;
+            const target = resolve(dir, entry.path);
+            let issue = previewIssue(entry);
+            try {
+                const checked = await inspectChangeFile(target, root, entry.status === 'D');
+                if (checked.issue || checked.target !== target)
+                    issue = 'restricted';
+                else if ((checked.info?.size ?? 0) > (entry.status === '?' ? untrackedLimit : maxDiffBytes)) {
+                    issue = 'oversized';
+                }
+                else if (!issue && entry.status === '?') {
+                    issue = (await untrackedPreview(target)).unavailable;
+                }
+                else if (!issue && !entry.previewable) {
+                    issue = 'no-text';
+                }
             }
-            entry.previewable &&= canPreviewPath(entry) && (!info || info.isFile());
+            catch {
+                issue = 'restricted';
+            }
+            entry.oversized ||= issue === 'oversized';
+            entry.binary ||= issue === 'binary';
+            entry.previewable = !issue;
+            if (issue)
+                entry.unavailable = issue;
         }));
     }
     if (!files.length && !notice)
@@ -152,34 +153,42 @@ export async function readDiffPreview(cwd, path, staged, signal) {
         const repo = await new RepoIdentityResolver().resolve(cwd, 'roots');
         const root = repo.worktreeRoot;
         const target = resolve(repo.dir ?? cwd, path);
-        if (!root || !inside(root, target) || !canPreviewPath({ path: target }))
-            return [];
-        const info = await lstat(target).catch(error => {
-            if (error.code !== 'ENOENT')
-                throw error;
-        });
-        if (info && (!info.isFile() || info.size > maxDiffBytes || await realpath(target) !== target))
-            return [];
+        if (!root)
+            return unavailable(repo.repoStatus === 'not-git' ? 'no-git' : 'incomplete');
+        if (!inside(root, target) || previewIssue({ path: target }))
+            return unavailable('restricted');
+        const checked = await inspectChangeFile(target, root, true).catch(() => undefined);
+        if (!checked || checked.issue || checked.target !== target)
+            return unavailable('restricted');
+        if ((checked.info?.size ?? 0) > maxDiffBytes)
+            return unavailable('oversized');
         const name = relative(root, target);
-        let diff = await git(root, [...diffArgs(staged === true), '--', name], signal);
-        if (!diff && staged === 'auto')
-            diff = await git(root, [...diffArgs(true), '--', name], signal);
-        if (!diff && staged !== true && info && info.size <= untrackedLimit) {
+        const diff = await git(root, [...diffArgs(staged), '--', name], signal);
+        if (!diff && !staged && checked.info) {
             const other = await git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', name], signal);
             if (other === name + '\0')
                 return await untrackedPreview(target);
         }
+        if (diff.length > previewBudget)
+            return unavailable('restricted');
         const lines = diff.split('\n');
+        if (diff.includes('\0') || lines.some(line => line.startsWith('Binary files ')))
+            return unavailable('binary');
+        if (!previewAllowed([{ lines }]))
+            return unavailable('restricted');
         const start = lines.findIndex(line => line.startsWith('@@ '));
-        if (start < 0 || diff.includes('\0') || lines.some(isSensitivePreviewLine))
-            return [];
+        if (start < 0)
+            return unavailable('no-text');
         const preview = lines.slice(start, start + 12);
         if (preview.at(-1) === '')
             preview.pop();
-        return preview.map(previewLine);
+        return { lines: preview.map(previewLine) };
     }
-    catch {
-        return [];
+    catch (error) {
+        const code = error?.code;
+        if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+            return unavailable('oversized');
+        return unavailable(code === 'EACCES' || code === 'EPERM' ? 'restricted' : 'incomplete');
     }
 }
 const requests = new WeakMap();
@@ -205,7 +214,7 @@ export async function runDiffCommand(session, cwd, input, push, signal, revision
         const info = query ? await stat(resolve(cwd, query)).catch(() => undefined) : undefined;
         if (info?.isFile())
             return await runOrcaFile('diff', args, cwd, active);
-        const catalog = await listDiffEntries(session, cwd, args.staged, active);
+        const catalog = await listDiffEntries(cwd, args.staged, active);
         active.throwIfAborted();
         if (query && !info?.isDirectory()) {
             const matches = catalog.entries.filter(entry => entry.path.toLowerCase().includes(query.toLowerCase())
@@ -230,11 +239,6 @@ export async function runDiffCommand(session, cwd, input, push, signal, revision
             state.list = undefined;
     }
 }
-export async function sessionDiffPreview(session, cwd, path, staged, signal) {
-    const dir = await realpath(cwd).catch(() => cwd);
-    const recorded = (await sessionChangedFiles(session)).find(file => file.path === resolve(dir, path));
-    return recorded && !canPreviewPath(recorded) ? [] : await readDiffPreview(cwd, path, staged, signal);
-}
 export async function diffPickerAction(session, cwd, action, push) {
     const state = requestsFor(session);
     const staged = !!action.values?.staged;
@@ -254,11 +258,11 @@ export async function diffPickerAction(session, cwd, action, push) {
     const { requestId, text: path } = action;
     const controller = new AbortController();
     state.preview = { id: requestId, controller };
-    const lines = await sessionDiffPreview(session, cwd, path, staged, controller.signal);
+    const preview = await readDiffPreview(cwd, path, staged, controller.signal);
     if (state.preview?.controller === controller)
         state.preview = undefined;
     if (!controller.signal.aborted)
         push({ kind: 'diff_preview', control: true, seq: RESYNC_CONTROL_SEQ,
-            payload: { requestId, path, staged, lines } });
+            payload: { requestId, path, staged, ...preview } });
 }
 //# sourceMappingURL=diff-catalog.js.map

@@ -220,9 +220,14 @@ fn rendered_body_thinking_and_auxiliary_copy_use_terminal_roles() {
     let body = backend.find_ascii("BODYMAIN");
     assert_region(backend, &body, "assistant body", p.md_text, false);
 
-    // The thinking role needs additional DIM only at low color depths.
     let thinking = backend.find_ascii("THINKMAIN");
-    assert_region(backend, &thinking, "thinking body", p.thinking, !elevated);
+    assert_region(
+        backend,
+        &thinking,
+        "thinking body",
+        p.thinking,
+        level == dsh_build_tui::theme::ColorSupport::Ansi16,
+    );
 
     // Worked marker row.
     let worked_row = (0..height)

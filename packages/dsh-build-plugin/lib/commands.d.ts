@@ -158,10 +158,13 @@ export declare class CommandBridge {
      */
     execute(ctx: {
         commands: Pick<CommandRuntimeLike, 'list' | 'execute'>;
+        submitSteer?: (text: string) => void;
     }, agent: Agent, line: string, prepareAttachments?: (signal: AbortSignal) => Promise<readonly CommandSubmitAttachment[]>, signal?: AbortSignal): Promise<{
         kind: 'executed';
         text?: string;
         outcome?: CommandOutcome;
+    } | {
+        kind: 'submitted';
     } | {
         kind: 'skill';
         name: string;

@@ -1,9 +1,5 @@
-//! Approval / Ask-User-Question interaction acceptance tests:
-//! the approval card is a grok permission-prompt-style option walk
-//! (Tab/Shift+Tab/↑/↓, 1/2 direct, Enter/Space confirm, Esc parks the
-//! keyboard); questions keep digit/Space/Enter answers and gain Tab walk,
-//! ←/→ question navigation and the Esc unselect → park ladder. The emitted
-//! actions carry the exact keys for the TS bridges.
+//! Questions advance to a batch preview. Only a separate confirmation
+//! emits an action and only a matching receipt dismisses the card.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
@@ -24,8 +20,8 @@ fn approval_model() -> TimelineModel {
     model.apply(&ev(
         1,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-42", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-42", "reason": "runs a command" }),
+    ).with_control(true));
     model
 }
 
@@ -115,8 +111,8 @@ fn approval_model_with_arguments() -> TimelineModel {
     model.apply(&ev(
         2,
         "approval_request",
-        json!({ "toolName": "bash", "callId": "c-42", "reason": "runs a command" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-42", "reason": "runs a command" }),
+    ).with_control(true));
     model
 }
 
@@ -229,22 +225,29 @@ fn approval_without_paired_arguments_ignores_ctrl_f() {
     assert_eq!(approve.r#type, "approve");
 }
 
+#[path = "support/question.rs"]
+mod question;
+use question::preview_and_submit;
+
 #[test]
-fn question_single_select_answers_immediately() {
+fn question_single_select_requires_group_confirmation() {
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": "q-1",
-            "questions": [{
-                "id": "dest",
-                "question": "Where to save?",
-                "options": [{ "label": "/tmp" }, { "label": "/repo" }],
-            }],
-        }),
-    ));
-    let actions = handle_question_key(&key(KeyCode::Char('2')), &mut model);
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": "q-1",
+                "questions": [{
+                    "id": "dest",
+                    "question": "Where to save?",
+                    "options": [{ "label": "/tmp" }, { "label": "/repo" }],
+                }],
+            }),
+        )
+        .with_control(true),
+    );
+    let actions = preview_and_submit(&mut model, KeyCode::Char('2'));
     assert_eq!(actions.len(), 1);
     let action = &actions[0];
     assert_eq!(action.r#type, "question-answer");
@@ -260,21 +263,24 @@ fn question_single_select_answers_immediately() {
 }
 
 #[test]
-fn question_multi_select_space_toggles_then_enter_selects_cursor_and_submits() {
+fn question_multi_select_space_toggles_then_enter_previews_the_selection() {
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": "q-2",
-            "questions": [{
-                "id": "files",
-                "question": "Which files?",
-                "multiSelect": true,
-                "options": [{ "label": "a.ts" }, { "label": "b.ts" }, { "label": "c.ts" }],
-            }],
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": "q-2",
+                "questions": [{
+                    "id": "files",
+                    "question": "Which files?",
+                    "multiSelect": true,
+                    "options": [{ "label": "a.ts" }, { "label": "b.ts" }, { "label": "c.ts" }],
+                }],
+            }),
+        )
+        .with_control(true),
+    );
     // Space toggles the cursor option (grok `toggle_option`) and never answers.
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
     assert!(model.has_pending_questions());
@@ -282,9 +288,8 @@ fn question_multi_select_space_toggles_then_enter_selects_cursor_and_submits() {
     assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     assert!(handle_question_key(&key(KeyCode::Char(' ')), &mut model).is_empty());
     assert!(model.has_pending_questions());
-    // Enter selects the cursored option (already checked here) and, on the
-    // last item, submits the whole batch.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    // Enter keeps both selections in the preview.
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().unwrap();
     assert_eq!(answers[0].selected, vec!["a.ts", "c.ts"]);
@@ -292,11 +297,10 @@ fn question_multi_select_space_toggles_then_enter_selects_cursor_and_submits() {
 }
 
 #[test]
-fn question_multi_select_digit_selects_and_submits_on_the_last_item() {
+fn question_multi_select_digit_selects_and_previews_on_the_last_item() {
     let mut model = question_model("q-multi-digit", true, 3);
-    // A digit selects the numbered option and, on the last item, submits it:
-    // it no longer acts as a toggle-only key.
-    let actions = handle_question_key(&key(KeyCode::Char('2')), &mut model);
+    // A digit selects the numbered option and, on the last item, opens the preview.
+    let actions = preview_and_submit(&mut model, KeyCode::Char('2'));
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-1"]);
@@ -306,10 +310,9 @@ fn question_multi_select_digit_selects_and_submits_on_the_last_item() {
 #[test]
 fn question_enter_selects_the_cursor_option_instead_of_confirming_an_empty_set() {
     let mut model = question_model("q-enter-select", true, 3);
-    // Nothing is checked; Enter still selects the cursored option and submits
-    // it, never an empty multi-select set.
+    // With nothing checked, Enter includes the focused option in the preview.
     assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-1"]);
@@ -339,8 +342,8 @@ fn question_single_select_space_toggles_without_answering() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("1  ○  opt-0"), "space untoggles: {text}");
-    // Enter then selects the cursored option and submits.
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    // Enter includes the focused option in the preview.
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers");
     assert_eq!(answers[0].selected, vec!["opt-0"]);
@@ -349,26 +352,29 @@ fn question_single_select_space_toggles_without_answering() {
 #[test]
 fn question_multiple_items_advance_and_emit_all_answers() {
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": "q-many",
-            "questions": [
-                {
-                    "id": "kind",
-                    "question": "Which kind?",
-                    "options": [{ "label": "one" }, { "label": "two" }],
-                },
-                {
-                    "id": "files",
-                    "question": "Which files?",
-                    "multiSelect": true,
-                    "options": [{ "label": "a.ts" }, { "label": "b.ts" }],
-                },
-            ],
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": "q-many",
+                "questions": [
+                    {
+                        "id": "kind",
+                        "question": "Which kind?",
+                        "options": [{ "label": "one" }, { "label": "two" }],
+                    },
+                    {
+                        "id": "files",
+                        "question": "Which files?",
+                        "multiSelect": true,
+                        "options": [{ "label": "a.ts" }, { "label": "b.ts" }],
+                    },
+                ],
+            }),
+        )
+        .with_control(true),
+    );
 
     // The first single-select answer advances but does not resolve the
     // request; the second question remains visible and becomes current.
@@ -385,9 +391,8 @@ fn question_multiple_items_advance_and_emit_all_answers() {
         "current question: {visible}"
     );
 
-    // The last-item digit selects its option and submits the whole batch in
-    // one press (grok last-question semantics); no separate Enter is needed.
-    let actions = handle_question_key(&key(KeyCode::Char('1')), &mut model);
+    // The last digit opens the preview. Only confirmation sends the batch.
+    let actions = preview_and_submit(&mut model, KeyCode::Char('1'));
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().expect("answers present");
     assert_eq!(answers.len(), 2);
@@ -404,14 +409,17 @@ fn question_multiple_items_advance_and_emit_all_answers() {
 #[test]
 fn question_without_options_requires_text_before_enter() {
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": "q-3",
-            "questions": [{ "id": "note", "question": "Continue?" }],
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": "q-3",
+                "questions": [{ "id": "note", "question": "Continue?" }],
+            }),
+        )
+        .with_control(true),
+    );
     for code in [
         KeyCode::Enter,
         KeyCode::Char(' '),
@@ -422,7 +430,7 @@ fn question_without_options_requires_text_before_enter() {
         assert!(handle_question_key(&key(code), &mut model).is_empty());
         assert!(model.has_pending_questions());
     }
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().unwrap();
     assert_eq!(answers[0].custom.as_deref(), Some("y"));
@@ -434,19 +442,22 @@ fn question_model(request_id: &str, multi: bool, options: usize) -> TimelineMode
     let opts = (0..options)
         .map(|i| json!({ "label": format!("opt-{i}") }))
         .collect::<Vec<_>>();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": request_id,
-            "questions": [{
-                "id": "nav",
-                "question": "Pick one?",
-                "multiSelect": multi,
-                "options": opts,
-            }],
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": request_id,
+                "questions": [{
+                    "id": "nav",
+                    "question": "Pick one?",
+                    "multiSelect": multi,
+                    "options": opts,
+                }],
+            }),
+        )
+        .with_control(true),
+    );
     model
 }
 
@@ -457,7 +468,7 @@ fn question_single_select_up_down_then_enter_picks_cursor() {
     assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     assert!(handle_question_key(&key(KeyCode::Down), &mut model).is_empty());
     // Enter picks the option under the cursor (index 2 → "opt-2").
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     assert_eq!(actions.len(), 1);
     let answers = actions[0].answers.as_ref().unwrap();
     assert_eq!(answers[0].selected, vec!["opt-2"]);
@@ -473,7 +484,7 @@ fn question_tab_walks_options_and_wraps() {
     }
     // BackTab walks backwards (wraps too — 2 options back from opt-0).
     assert!(handle_question_key(&key(KeyCode::BackTab), &mut model).is_empty());
-    let actions = handle_question_key(&key(KeyCode::Enter), &mut model);
+    let actions = preview_and_submit(&mut model, KeyCode::Enter);
     let answers = actions[0].answers.as_ref().unwrap();
     assert_eq!(
         answers[0].selected,
@@ -485,17 +496,20 @@ fn question_tab_walks_options_and_wraps() {
 #[test]
 fn question_left_right_navigate_questions_without_answering() {
     let mut model = TimelineModel::new();
-    model.apply(&ev(
-        1,
-        "question",
-        json!({
-            "requestId": "q-nav",
-            "questions": [
-                { "id": "a", "question": "First?", "options": [{ "label": "x" }] },
-                { "id": "b", "question": "Second?", "options": [{ "label": "y" }] },
-            ],
-        }),
-    ));
+    model.apply(
+        &ev(
+            1,
+            "question",
+            json!({
+                "revision":1,"phase":"blocking","requestId": "q-nav",
+                "questions": [
+                    { "id": "a", "question": "First?", "options": [{ "label": "x" }] },
+                    { "id": "b", "question": "Second?", "options": [{ "label": "y" }] },
+                ],
+            }),
+        )
+        .with_control(true),
+    );
     assert!(handle_question_key(&key(KeyCode::Right), &mut model).is_empty());
     let visible = model
         .live_tail()
@@ -558,9 +572,9 @@ fn question_card_keeps_digits_radio_markers_and_live_hints() {
     );
     // One question, two options: the hint names only the keys that are live
     // (no ←→ without another question, no middot stacking). Space toggles;
-    // Enter/digits select and submit the last item.
+    // Enter/digits select and preview the last item.
     assert!(
-        text.contains("↑↓/Tab 移动  空格切换  Enter/数字选择  s 跳过  Esc 暂放"),
+        text.contains("↑↓/Tab 移动  空格切换  Enter/数字 预览  s 跳过  Esc 暂放"),
         "hint: {text}"
     );
     // The keyboard cursor is not drawn into the logical text; it is a

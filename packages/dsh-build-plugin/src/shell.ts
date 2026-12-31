@@ -106,7 +106,7 @@ export interface ShellCarrierIdentity {
  * `agent/inbox/spliced` insert and later as the official `user/message`; both
  * carry `source.kind='dsh-build'` and `meta['dsh-build/shell']`. This helper
  * validates the full historical record and returns the identities used to
- * deduplicate the same execution during replay and search.
+ * deduplicate the same execution during replay.
  */
 export function shellCarrierIdentity(message: unknown): ShellCarrierIdentity | null {
   if (message === null || typeof message !== 'object') return null;

@@ -21,7 +21,6 @@ pub(super) fn handle_global_quit(
         if model.quit_arm_fresh() {
             model.quit_confirm_armed = None;
             shared.sink.lock().unwrap().push(TuiAction::quit());
-            shared.quit_requested.store(true, Ordering::SeqCst);
         } else {
             model.quit_confirm_armed = Some(Instant::now());
         }
@@ -151,7 +150,11 @@ pub(super) fn handle_sheet_key(
             emit_resume_actions(actions, model, textarea, shared);
             Vec::new()
         }
-        Usage if key.code == KeyCode::Char('r') && key.modifiers.is_empty() => {
+        Usage
+            if key.code == KeyCode::Char('r')
+                && key.modifiers.is_empty()
+                && crate::usage_view::has_balance(model.status_snapshot()) =>
+        {
             vec![TuiAction::account_balance_refresh()]
         }
         Usage => {
@@ -166,6 +169,15 @@ pub(super) fn handle_sheet_key(
         Preset => handle_preset_picker_key(key, model).into_iter().collect(),
         Settings => handle_settings_picker_key(key, model),
         Model => handle_model_picker_key(key, model),
+        Auxiliary => model.auxiliary_key(key),
+        Workspace => {
+            model.handle_workspace_key(key);
+            Vec::new()
+        }
+        DeleteSession => {
+            model.handle_delete_key(key);
+            Vec::new()
+        }
         Permission => handle_permission_picker_key(key, model),
         Login => handle_login_key(key, model),
         Todo | Team => return KeyDisposition::Pass,
@@ -226,10 +238,8 @@ pub(super) fn handle_shortcuts_overlay(
     KeyDisposition::Consumed
 }
 
-/// 未 park 的审批/提问卡拥有键盘：先于命令菜单、Viewer、工作面与
-/// Composer。Ctrl+C 按卡自己的契约分派（空草稿取消请求，非空草稿先清）；
-/// 其余键归 question/approval 的既有阶梯，零动作也必须消费，不能漏进
-/// Composer。
+/// 未 park 的审批/提问卡先于命令菜单、Viewer 和 Composer 消费输入。
+/// Ctrl+C 暂放卡片并保留自填内容。主输入有草稿时沿用主输入的清空操作。
 pub(super) fn handle_blocking_card(
     key: &KeyEvent,
     shared: &SharedState,
@@ -237,15 +247,19 @@ pub(super) fn handle_blocking_card(
     model: &mut TimelineModel,
 ) -> KeyDisposition {
     match *key {
-        // a blocking card owns the keyboard (approval or question pending
-        // and not parked) — it precedes the completion menu and every other
-        // surface (contract: Approval/Question 先于 Viewer/Timeline/
-        // Composer/补全菜单 消费输入). Ctrl+C here is the card's own
-        // contract: an empty draft cancels the request (approval →
-        // `approval-cancel` so the turn keeps going; question → turn cancel,
-        // its runtime signal aborts and the bridge settles an empty answer
-        // set); a non-empty draft clears first (grok clear-first gesture).
         _ if model.card_keyboard() => {
+            if model.question_focused()
+                && key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('n' | 'p'))
+            {
+                if key.kind == KeyEventKind::Press {
+                    model.cycle_question(key.code == KeyCode::Char('n'));
+                }
+                return KeyDisposition::Consumed;
+            }
+            if key.kind != KeyEventKind::Press && (key.code == KeyCode::Esc || is_ctrl_c(key)) {
+                return KeyDisposition::Consumed;
+            }
             if model.has_plan_review() {
                 if let Some(action) = model.handle_plan_review_key(key) {
                     shared.sink.lock().unwrap().push(action);
@@ -270,19 +284,31 @@ pub(super) fn handle_blocking_card(
                     code: KeyCode::Char('c'),
                     modifiers: KeyModifiers::CONTROL,
                     ..
-                } => match model.questions.last_mut() {
-                    Some(question) if question.cursor_on_custom() => {
-                        question.clear_freeform();
+                } => {
+                    if key.kind == KeyEventKind::Press {
+                        if model.active_freeform_question().is_some()
+                            || (textarea.text().is_empty() && model.image_chips().is_empty())
+                        {
+                            model.park_blocking_card();
+                        } else {
+                            super::composer::clear_composer_draft(textarea, model);
+                        }
                     }
-                    _ => super::composer::clear_composer_draft(textarea, model),
-                },
+                }
                 _ => {
-                    if !model.questions.is_empty() {
+                    if model.question_focused() {
+                        let preview = model.questions.last().is_some_and(|q| q.preview);
                         let actions = handle_question_key(key, model);
+                        if !actions.is_empty()
+                            || (!preview && model.questions.last().is_some_and(|q| q.preview))
+                        {
+                            model.sheet.runtime.guard_card_transition(key.code);
+                        }
                         for action in actions {
                             shared.sink.lock().unwrap().push(action);
                         }
                     } else if let Some(action) = handle_approval_key(key, model) {
+                        model.sheet.runtime.guard_card_transition(key.code);
                         shared.sink.lock().unwrap().push(action);
                     }
                 }

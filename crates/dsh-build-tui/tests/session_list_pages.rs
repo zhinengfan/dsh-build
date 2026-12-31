@@ -64,7 +64,14 @@ fn mixed_payload() -> serde_json::Value {
 }
 
 fn tab(picker: &mut ResumePicker) {
-    assert!(picker.handle_key(&key(KeyCode::Tab)).is_none());
+    let action = picker.handle_key(&key(KeyCode::Tab));
+    if picker.query.is_empty() {
+        assert!(action.is_none());
+    } else {
+        let action = action.unwrap();
+        assert_eq!(action.r#type, "resume-search");
+        assert_eq!(action.query.as_deref(), Some(picker.query.text()));
+    }
 }
 
 fn letters(picker: &mut ResumePicker, text: &str) {
@@ -123,6 +130,37 @@ fn site_and_condition_filters_compose_with_a_query() {
     tab(&mut picker);
     assert_eq!(visible_ids(&picker), ["old"]);
     assert_eq!(picker.query.text(), "shared");
+}
+
+#[test]
+fn body_only_search_requests_filter_ids_before_local_title_matching() {
+    let mut data = across_worktrees();
+    data["projectScopeIncomplete"] = json!(true);
+    let mut picker = open(data);
+    let scope = |picker: &ResumePicker| {
+        assert_eq!(picker.row_count(), 0);
+        picker.search_request().search_scope.unwrap()
+    };
+    picker.handle_paste("body only");
+    assert_eq!(scope(&picker).include_session_ids, ["here", "sibling"]);
+    assert!(scope(&picker).scope_incomplete);
+    assert!(lines_text(&picker).contains("范围未齐"));
+    tab(&mut picker);
+    assert_eq!(scope(&picker).include_session_ids, ["here"]);
+    assert!(!scope(&picker).scope_incomplete);
+    tab(&mut picker);
+    assert_eq!(
+        scope(&picker).include_session_ids,
+        ["here", "sibling", "elsewhere"]
+    );
+    picker.handle_key(&ctrl('u'));
+    assert_eq!(scope(&picker).include_session_ids, ["here"]);
+    picker.handle_key(&ctrl('d'));
+    assert_eq!(scope(&picker).include_session_ids, ["other-draft"]);
+    tab(&mut picker);
+    assert!(scope(&picker).include_session_ids.is_empty());
+    picker.handle_key(&ctrl('d'));
+    assert_eq!(scope(&picker).include_session_ids, ["old"]);
 }
 
 #[test]

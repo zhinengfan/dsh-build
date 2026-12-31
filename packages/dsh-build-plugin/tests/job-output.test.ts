@@ -18,19 +18,19 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { ConfigStore } from '../src/config/scopes.js';
 import { updateWorkspaceSection, workspaceSettingsPath } from '../src/config/workspace.js';
 import { PresentationProjector } from '../src/projection.js';
+import { jobKey } from '../src/runtime/task-origin.js';
 import { WorkSurfaceBridge } from '../src/runtime/work-surfaces.js';
-import type { JobChunkLike, JobOutputReadLike } from '../src/runtime/work-surfaces.js';
+import type { JobChunk as JobChunkLike, JobOutputRead as JobOutputReadLike } from '@deepseek-ai/dsh-jobs';
 import type { PresentationEvent } from '../src/types.js';
 
 const CONTROL_SEQ = 0xffffffff;
 const agent = { id: 'parent', session: { id: SessionId('parent') } } as never;
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /** Controlled registry: records readAt calls and hands the test the listener. */
 function fakeRegistry(options: {
   chunksByCall?: JobChunkLike[][];
   nexts?: number[];
+  losses?: boolean[];
   /** Call indices (0-based) where readAt throws (unexpected read failure). */
   readAtThrows?: boolean[];
 } = {}) {
@@ -64,7 +64,7 @@ function fakeRegistry(options: {
       const chunks = options.chunksByCall?.[callIndex] ?? [];
       const next = options.nexts?.[callIndex] ?? from;
       callIndex += 1;
-      return { chunks, next, lossy: false };
+      return { chunks, next, lossy: options.losses?.[callIndex - 1] ?? false };
     },
     events: {
       subscribe: (_filter: unknown, registered: (event: unknown) => void) => {
@@ -80,7 +80,8 @@ function fakeRegistry(options: {
     registry,
     readAtCalls,
     unsubscribe,
-    emit: (event: unknown) => listener?.(event),
+    emit: (event: { type: string; [key: string]: unknown }) =>
+      listener?.(event.type === 'output' ? { owner: jobView.owner, ...event } : event),
     /** Advance the ring total (hot-switch tests re-anchor against this). */
     setTotal: (total: number) => {
       (jobView.output as { total: number }).total = total;
@@ -126,18 +127,13 @@ test('C5 subscription is owner-filtered and registered anchors the cursor at 0',
   const bridge = makeBridge(host.registry, pushed, 20);
   await bridge.start();
   assert.ok(host.subscribed, 'bridge subscribed to the registry event stream');
-  // The filter shape is the host's `{ owner }` — this session's jobs plus
-  // unowned ones (the registry enforces the fence; the bridge never widens it).
-  const subscribeCall = (host.registry.events.subscribe as unknown as {
-    mock?: unknown;
-  }) as { calls?: unknown };
-  void subscribeCall;
   host.emit({ type: 'registered', job: { ...host.registry.get('bash-1'), id: 'bash-1' } });
   assert.equal(host.readAtCalls.length, 0, 'registered only anchors the cursor');
   bridge.dispose();
 });
 
-test('C5 output pulses read non-consuming deltas: no reread, no loss', async () => {
+test('C5 output pulses read non-consuming deltas: no reread, no loss', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -150,9 +146,9 @@ test('C5 output pulses read non-consuming deltas: no reread, no loss', async () 
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', owner: SessionId('parent'), total: 7 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   host.emit({ type: 'output', id: 'bash-1', owner: SessionId('parent'), total: 14 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   // Offsets are exactly the previous cursor → this read's next: nothing
   // re-read, nothing skipped.
   assert.deepEqual(
@@ -185,7 +181,8 @@ test('C5 output pulses read non-consuming deltas: no reread, no loss', async () 
   bridge.dispose();
 });
 
-test('C5 gapBefore chunks pass through verbatim for the omission line', async () => {
+test('C5 gapBefore chunks pass through verbatim for the omission line', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 64, text: 'after the gap\n', channel: 'stderr', gapBefore: true }]],
@@ -195,7 +192,7 @@ test('C5 gapBefore chunks pass through verbatim for the omission line', async ()
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', total: 79 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   const batch = jobOutputs(pushed)[0];
   assert.deepEqual((batch?.payload as { chunks: Array<Record<string, unknown>> }).chunks, [
     { at: 64, text: 'after the gap\n', channel: 'stderr', gapBefore: true },
@@ -204,7 +201,8 @@ test('C5 gapBefore chunks pass through verbatim for the omission line', async ()
   bridge.dispose();
 });
 
-test('C5 throttle coalesces dense pulses into one event', async () => {
+test('C5 throttle coalesces dense pulses into one event', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -221,7 +219,7 @@ test('C5 throttle coalesces dense pulses into one event', async () => {
   host.emit({ type: 'output', id: 'bash-1', total: 4 });
   host.emit({ type: 'output', id: 'bash-1', total: 6 });
   assert.equal(host.readAtCalls.length, 3, 'every pulse is read immediately (cursor tracks)');
-  await sleep(90);
+  t.mock.timers.tick(90);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1, 'one presentation flush per window');
   const payload = batches[0]?.payload as {
@@ -237,7 +235,8 @@ test('C5 throttle coalesces dense pulses into one event', async () => {
   bridge.dispose();
 });
 
-test('C5 disabled notifications (off/absent) make zero reads and zero events', async () => {
+test('C5 disabled notifications (off/absent) make zero reads and zero events', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   for (const throttle of [undefined, 0]) {
     const pushed: PresentationEvent[] = [];
     const host = fakeRegistry({
@@ -249,14 +248,15 @@ test('C5 disabled notifications (off/absent) make zero reads and zero events', a
     host.emit({ type: 'registered', job: host.registry.get('bash-1') });
     host.emit({ type: 'output', id: 'bash-1', total: 2 });
     host.emit({ type: 'settled', job: { ...host.registry.get('bash-1'), status: 'completed' }, cause: 'producer', awaited: true });
-    await sleep(50);
+    t.mock.timers.tick(50);
     assert.equal(host.readAtCalls.length, 0, 'off: no reads');
     assert.equal(jobOutputs(pushed).length, 0, 'off: no notifications');
     bridge.dispose();
   }
 });
 
-test('C5 settled flushes the tail immediately and carries terminal facts', async () => {
+test('C5 settled flushes the tail immediately and carries terminal facts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -305,12 +305,13 @@ test('C5 settled flushes the tail immediately and carries terminal facts', async
   assert.equal(payload.coalesced, 2, 'the initial pulse + the final tail count as two');
   // Post-settlement output is gone from the bookkeeping: no ghost cursors.
   host.emit({ type: 'output', id: 'bash-1', total: 99 });
-  await sleep(30);
+  t.mock.timers.tick(30);
   assert.equal(jobOutputs(pushed).length, 1, 'no notifications after settlement');
   bridge.dispose();
 });
 
-test('C5 a job first seen mid-stream anchors at the attach total and notifies the first post-attach pulse', async () => {
+test('C5 a job first seen mid-stream anchors at the attach total and notifies the first post-attach pulse', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 40, text: 'new\n' }]],
@@ -322,7 +323,7 @@ test('C5 a job first seen mid-stream anchors at the attach total and notifies th
   const bridge = makeBridge(host.registry, pushed, 20);
   await bridge.start();
   host.emit({ type: 'output', id: 'bash-1', total: 44 });
-  await sleep(50);
+  t.mock.timers.tick(50);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1, 'the first pulse after attach is notified');
   assert.equal((batches[0]?.payload as { fromTotal: number }).fromTotal, 40);
@@ -330,7 +331,8 @@ test('C5 a job first seen mid-stream anchors at the attach total and notifies th
   bridge.dispose();
 });
 
-test('C5 a settlement before another pulse still flushes post-attach bytes', async () => {
+test('C5 a settlement before another pulse still flushes post-attach bytes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 12, text: 'POST\n', channel: 'stdout' }]],
@@ -346,7 +348,7 @@ test('C5 a settlement before another pulse still flushes post-attach bytes', asy
     cause: 'producer',
     awaited: false,
   });
-  await sleep(50);
+  t.mock.timers.tick(50);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1, 'settlement tail read still notifies post-attach bytes');
   const payload = batches[0]?.payload as {
@@ -361,7 +363,8 @@ test('C5 a settlement before another pulse still flushes post-attach bytes', asy
   bridge.dispose();
 });
 
-test('C5 a straddling readAt chunk is clipped at the real byte cursor, including UTF-8', async () => {
+test('C5 a straddling readAt chunk is clipped at the real byte cursor, including UTF-8', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     // at=38, text "ab你好"; a cursor at byte 41 is inside 你 (UTF-8 starts at
@@ -374,7 +377,7 @@ test('C5 a straddling readAt chunk is clipped at the real byte cursor, including
   const bridge = makeBridge(host.registry, pushed, 20);
   await bridge.start();
   host.emit({ type: 'output', id: 'bash-1', total: 46 });
-  await sleep(50);
+  t.mock.timers.tick(50);
   const payload = jobOutputs(pushed)[0]?.payload as {
     fromTotal: number;
     chunks: Array<{ at: number; text: string; gapBefore?: boolean }>;
@@ -387,7 +390,8 @@ test('C5 a straddling readAt chunk is clipped at the real byte cursor, including
 });
 
 
-test('C5 notifications are control-only: zero durable shape, no tool/result, no log write', async () => {
+test('C5 notifications are control-only: zero durable shape, no tool/result, no log write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 0, text: 'out\n', channel: 'stdout' }]],
@@ -397,7 +401,7 @@ test('C5 notifications are control-only: zero durable shape, no tool/result, no 
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', total: 4 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   for (const event of jobOutputs(pushed)) {
     assert.equal(event.control, true, 'every notification is a control event');
     assert.equal(event.seq, CONTROL_SEQ, 'sentinel seq — never a durable slot');
@@ -413,7 +417,8 @@ test('C5 notifications are control-only: zero durable shape, no tool/result, no 
   bridge.dispose();
 });
 
-test('C5 dispose ownership: late events are inert, subscription balanced', async () => {
+test('C5 dispose ownership: late events are inert, subscription balanced', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 0, text: 'x\n' }]],
@@ -426,12 +431,13 @@ test('C5 dispose ownership: late events are inert, subscription balanced', async
   assert.equal(host.unsubscribe.count, 1, 'registry subscription disposed');
   const countBefore = pushed.length;
   host.emit({ type: 'output', id: 'bash-1', total: 2 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.equal(pushed.length, countBefore, 'dispose kills pending batches and timers: zero post-dispose pushes');
   assert.equal(host.readAtCalls.length, 0, 'no reads after dispose');
 });
 
-test('C5 fragmented chunks ride verbatim — line counting is the renderer\u2019s job', async () => {
+test('C5 fragmented chunks ride verbatim — line counting is the renderer\u2019s job', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -446,7 +452,7 @@ test('C5 fragmented chunks ride verbatim — line counting is the renderer\u2019
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', total: 7 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   const payload = jobOutputs(pushed)[0]?.payload as {
     chunks: Array<{ at: number; text: string }>;
     newLines?: unknown;
@@ -462,7 +468,8 @@ test('C5 fragmented chunks ride verbatim — line counting is the renderer\u2019
   bridge.dispose();
 });
 
-test('C5 a batch past 64KiB keeps the TAIL: whole oldest chunks drop from the head', async () => {
+test('C5 a batch past 64KiB keeps the TAIL: whole oldest chunks drop from the head', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const K = 1024;
   const oldChunk = { at: 0, text: 'a'.repeat(50 * K), channel: 'stdout' } as const;
@@ -475,7 +482,7 @@ test('C5 a batch past 64KiB keeps the TAIL: whole oldest chunks drop from the he
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', total: 100 * K });
-  await sleep(60);
+  t.mock.timers.tick(60);
   const payload = jobOutputs(pushed)[0]?.payload as {
     chunks: Array<{ at: number; text: string; gapBefore?: boolean }>;
     truncatedHead?: boolean;
@@ -496,7 +503,8 @@ test('C5 a batch past 64KiB keeps the TAIL: whole oldest chunks drop from the he
   bridge.dispose();
 });
 
-test('C5 a single chunk over 64KiB keeps its own tail with the loss marked', async () => {
+test('C5 a single chunk over 64KiB keeps its own tail with the loss marked', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const K = 1024;
   const host = fakeRegistry({
@@ -507,7 +515,7 @@ test('C5 a single chunk over 64KiB keeps its own tail with the loss marked', asy
   await bridge.start();
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.emit({ type: 'output', id: 'bash-1', total: 70 * K });
-  await sleep(60);
+  t.mock.timers.tick(60);
   const payload = jobOutputs(pushed)[0]?.payload as {
     chunks: Array<{ at: number; text: string; gapBefore?: boolean }>;
     truncatedHead?: boolean;
@@ -526,7 +534,8 @@ test('C5 a single chunk over 64KiB keeps its own tail with the loss marked', asy
   bridge.dispose();
 });
 
-test('C5 hot-switching to off drops the pending batch, re-anchors, and never replays', async () => {
+test('C5 hot-switching to off drops the pending batch, re-anchors, and never replays', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -549,14 +558,14 @@ test('C5 hot-switching to off drops the pending batch, re-anchors, and never rep
   host.setTotal(10);
   host.emit({ type: 'output', id: 'bash-1', total: 10 });
   assert.equal(host.readAtCalls.length, 1, 'off reads nothing');
-  await sleep(320);
+  t.mock.timers.tick(320);
   assert.equal(jobOutputs(pushed).length, 0, 'the mid-flight timer never flushes');
   // Re-enable: the next delta starts from the re-anchored total — the
   // off-window bytes are NOT replayed.
   throttle = 40;
   host.setTotal(15);
   host.emit({ type: 'output', id: 'bash-1', total: 15 });
-  await sleep(120);
+  t.mock.timers.tick(120);
   assert.deepEqual(
     host.readAtCalls.map((call) => call.from),
     [0, 10],
@@ -573,7 +582,8 @@ test('C5 hot-switching to off drops the pending batch, re-anchors, and never rep
   bridge.dispose();
 });
 
-test('C5 removed recycles the cursor, pending batch, and timer (no ghost notifications)', async () => {
+test('C5 removed recycles the cursor, pending batch, and timer (no ghost notifications)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [[{ at: 0, text: 'gone soon\n', channel: 'stdout' }]],
@@ -586,18 +596,19 @@ test('C5 removed recycles the cursor, pending batch, and timer (no ghost notific
   host.emit({ type: 'output', id: 'bash-1', total: 10 });
   assert.equal(host.readAtCalls.length, 1);
   host.emit({ type: 'removed', job: host.registry.get('bash-1') });
-  await sleep(300);
+  t.mock.timers.tick(300);
   assert.equal(jobOutputs(pushed).length, 0, 'the pending batch never flushes after removal');
   // A late output pulse for the removed id re-anchors first-seen style —
   // no read from the recycled cursor, no resurrected batch.
   host.emit({ type: 'output', id: 'bash-1', total: 14 });
-  await sleep(80);
+  t.mock.timers.tick(80);
   assert.equal(host.readAtCalls.length, 1, 'no reads against a removed job');
   assert.equal(jobOutputs(pushed).length, 0, 'no notifications for a removed job');
   bridge.dispose();
 });
 
-test('C5 a failed read with the job still present keeps the cursor: the next pulse retries the same delta', async () => {
+test('C5 a failed read with the job still present keeps the cursor: the next pulse retries the same delta', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     chunksByCall: [
@@ -613,7 +624,7 @@ test('C5 a failed read with the job still present keeps the cursor: the next pul
   host.setTotal(7);
   host.emit({ type: 'output', id: 'bash-1', total: 7 });
   assert.equal(host.readAtCalls.length, 1, 'the pulse attempted one read');
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.equal(jobOutputs(pushed).length, 0, 'the failed pulse flushes nothing');
   assert.equal(host.readAtCalls.length, 1, 'no timer-driven re-read of its own (a read position, not a retry policy)');
   // The job is still present (probe succeeds), so the cursor is NOT advanced
@@ -621,7 +632,7 @@ test('C5 a failed read with the job still present keeps the cursor: the next pul
   // [0, 7) bytes are neither lost nor marked as a fabricated gap.
   host.setTotal(14);
   host.emit({ type: 'output', id: 'bash-1', total: 14 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(
     host.readAtCalls.map((call) => call.from),
     [0, 0],
@@ -646,7 +657,8 @@ test('C5 a failed read with the job still present keeps the cursor: the next pul
   bridge.dispose();
 });
 
-test('C5 a failed read for a job gone between commit and read clears the cursor (no ghost reads)', async () => {
+test('C5 a failed read for a job gone between commit and read clears the cursor (no ghost reads)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   const host = fakeRegistry({
     readAtThrows: [true],
@@ -663,7 +675,7 @@ test('C5 a failed read for a job gone between commit and read clears the cursor 
   // re-anchors first-seen style (no read at all) instead of reading from a
   // cursor into a job that no longer exists.
   host.emit({ type: 'output', id: 'bash-1', total: 14 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.equal(host.readAtCalls.length, 1, 'no reads against a gone job');
   assert.equal(jobOutputs(pushed).length, 0, 'no notifications for a gone job');
   bridge.dispose();
@@ -759,7 +771,8 @@ test('a quieter shared default delays and then drops pending notifications after
   }
 });
 
-test('C5 off→on re-anchors every live job at its current total and delivers the first pulse', async () => {
+test('C5 off→on re-anchors every live job at its current total and delivers the first pulse', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 0;
   const host = fakeRegistry({
@@ -777,7 +790,7 @@ test('C5 off→on re-anchors every live job at its current total and delivers th
   await bridge.refresh(false);
   host.setTotal(18);
   host.emit({ type: 'output', id: 'bash-1', total: 18 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(host.readAtCalls.map((call) => call.from), [11], 'seeded at the enable total');
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1, 'the first post-enable pulse is notified');
@@ -790,7 +803,8 @@ test('C5 off→on re-anchors every live job at its current total and delivers th
   bridge.dispose();
 });
 
-test('C5 off→on re-anchors an existing cursor so off-window bytes never replay', async () => {
+test('C5 off→on re-anchors an existing cursor so off-window bytes never replay', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 20;
   const host = fakeRegistry({
@@ -805,7 +819,7 @@ test('C5 off→on re-anchors an existing cursor so off-window bytes never replay
   host.emit({ type: 'registered', job: host.registry.get('bash-1') });
   host.setTotal(12);
   host.emit({ type: 'output', id: 'bash-1', total: 12 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(host.readAtCalls.map((call) => call.from), [0], 'enabled cursor started at 0');
   // Off window grows the ring without a cursor reset; the existing cursor is
   // stale. Off transition drops pending and re-anchors, and the next off→on
@@ -815,7 +829,7 @@ test('C5 off→on re-anchors an existing cursor so off-window bytes never replay
   host.setTotal(24);
   throttle = 20;
   await bridge.refresh(false);
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(
     host.readAtCalls.map((call) => call.from),
     [0],
@@ -827,7 +841,8 @@ test('C5 off→on re-anchors an existing cursor so off-window bytes never replay
   bridge.dispose();
 });
 
-test('C5 off→on with a job created while off and no observed output event still delivers post-enable bytes', async () => {
+test('C5 off→on with a job created while off and no observed output event still delivers post-enable bytes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 0;
   const host = fakeRegistry({
@@ -844,7 +859,7 @@ test('C5 off→on with a job created while off and no observed output event stil
   await bridge.refresh(false);
   host.setTotal(23);
   host.emit({ type: 'output', id: 'bash-1', total: 23 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(host.readAtCalls.map((call) => call.from), [12]);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1);
@@ -852,7 +867,8 @@ test('C5 off→on with a job created while off and no observed output event stil
   bridge.dispose();
 });
 
-test('C5 off→on settle before the next pulse flushes the post-enable tail', async () => {
+test('C5 off→on settle before the next pulse flushes the post-enable tail', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 0;
   const host = fakeRegistry({
@@ -872,7 +888,7 @@ test('C5 off→on settle before the next pulse flushes the post-enable tail', as
     cause: 'producer',
     awaited: false,
   });
-  await sleep(20);
+  t.mock.timers.tick(20);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1, 'settlement flushes the tail');
   assert.equal((batches[0]?.payload as { fromTotal: number }).fromTotal, 4);
@@ -884,7 +900,8 @@ test('C5 off→on settle before the next pulse flushes the post-enable tail', as
   bridge.dispose();
 });
 
-test('C5 off→on seeds synchronously before an in-flight refresh completes', async () => {
+test('C5 off→on seeds synchronously before an in-flight refresh completes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 0;
   const host = fakeRegistry({
@@ -921,7 +938,7 @@ test('C5 off→on seeds synchronously before an in-flight refresh completes', as
   await inFlight;
   host.setTotal(14);
   host.emit({ type: 'output', id: 'bash-1', total: 14 });
-  await sleep(60);
+  t.mock.timers.tick(60);
   assert.deepEqual(host.readAtCalls.map((call) => call.from), [5]);
   const batches = jobOutputs(pushed);
   assert.equal(batches.length, 1);
@@ -929,7 +946,8 @@ test('C5 off→on seeds synchronously before an in-flight refresh completes', as
   bridge.dispose();
 });
 
-test('C5 off→on after dispose is inert (no reads, events, or timers)', async () => {
+test('C5 off→on after dispose is inert (no reads, events, or timers)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const pushed: PresentationEvent[] = [];
   let throttle = 0;
   const host = fakeRegistry({ chunksByCall: [[{ at: 0, text: 'x\n', channel: 'stdout' }]], nexts: [2] });
@@ -939,8 +957,204 @@ test('C5 off→on after dispose is inert (no reads, events, or timers)', async (
   host.setTotal(2);
   throttle = 20;
   await bridge.refresh(false);
-  await sleep(10);
+  t.mock.timers.tick(10);
   assert.equal(host.readAtCalls.length, 0, 'dispose wins over the boundary refresh');
   assert.equal(jobOutputs(pushed).length, 0, 'zero post-dispose notifications');
+  bridge.dispose();
+});
+
+const details = (events: PresentationEvent[]) => events.filter(e => e.kind === 'job_detail_output')
+  .map(e => e.payload as unknown as { requestId: string; rowKey: string; fromTotal: number; toTotal: number; earliest: number;
+    chunks: JobChunkLike[]; lossy: boolean; failed?: boolean });
+
+test('the selected owner and job must match the registry before a detail read', async () => {
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({ chunksByCall: [[{ at: 0, text: 'private' }], [{ at: 0, text: 'shared' }]],
+    nexts: [7, 6] });
+  const owned = host.registry.get('bash-1');
+  const shared = { ...owned, owner: undefined };
+  let current: typeof owned | typeof shared = owned;
+  const bridge = makeBridge({ ...host.registry, list: () => [owned, shared], get: () => current }, pushed, 0);
+  await bridge.start();
+  const ownKey = jobKey(owned.owner, owned.id);
+  const sharedKey = jobKey(undefined, shared.id);
+  bridge.follow(owned.id, 'missing');
+  bridge.follow('different', 'wrong-id', ownKey);
+  bridge.follow(owned.id, 'foreign', jobKey('foreign', owned.id));
+  assert.deepEqual(details(pushed), []);
+  bridge.follow(shared.id, 'ambiguous', sharedKey);
+  assert.equal(host.readAtCalls.length, 0);
+  assert.deepEqual(details(pushed)[0], { sessionId: 'parent', generation: 7, jobId: shared.id,
+    rowKey: sharedKey, requestId: 'ambiguous', fromTotal: 0, toTotal: 0, failed: true });
+  bridge.follow(owned.id, 'owned', ownKey);
+  current = shared;
+  bridge.follow(shared.id, 'shared', sharedKey);
+  assert.deepEqual(details(pushed).slice(1).map(d => [d.rowKey, d.chunks[0]?.text]),
+    [[ownKey, 'private'], [sharedKey, 'shared']]);
+  bridge.dispose();
+});
+
+test('removing or settling an unowned job with the same ID leaves the owned reader and notice alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({
+    chunksByCall: [[], [{ at: 0, text: 'first' }], [{ at: 0, text: 'first' }]],
+    nexts: [0, 5, 5], losses: [false, false, false],
+  });
+  const bridge = makeBridge(host.registry, pushed, 100);
+  await bridge.start();
+  bridge.follow('bash-1', 'owned', jobKey('parent', 'bash-1'));
+  const shared = { ...host.registry.get('bash-1'), owner: undefined };
+  host.emit({ type: 'registered', job: shared });
+  host.setTotal(5);
+  host.emit({ type: 'output', id: 'bash-1', total: 5 });
+  host.emit({ type: 'settled', job: { ...shared, status: 'completed' } });
+  host.emit({ type: 'removed', job: shared });
+  t.mock.timers.tick(110);
+  assert.equal(jobOutputs(pushed).length, 1);
+  assert.deepEqual(details(pushed).map(row => [row.requestId, row.toTotal]), [['owned', 0], ['owned', 5]]);
+  bridge.dispose();
+});
+
+test('explicit reads remain available with notifications off, resume at absolute bytes and trim UTF-8 overlap', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({
+    chunksByCall: [
+      [{ at: 0, text: '甲乙' }],
+      [{ at: 3, text: '乙😀', gapBefore: true }, { at: 10, text: '丙\n' }, { at: 14, text: '丙\n' }],
+      [{ at: 21, text: '尾' }, { at: 24, text: '行', gapBefore: true }],
+    ],
+    nexts: [6, 18, 27], losses: [false, false, true],
+  });
+  host.setTotal(6);
+  const bridge = makeBridge(host.registry, pushed, 0);
+  await bridge.start();
+  bridge.follow('bash-1', 'open-1', jobKey('parent', 'bash-1'));
+  assert.deepEqual(details(pushed)[0], { sessionId: 'parent', generation: 7, jobId: 'bash-1',
+    rowKey: jobKey('parent', 'bash-1'), requestId: 'open-1', fromTotal: 0, toTotal: 6, earliest: 0,
+    chunks: [{ at: 0, text: '甲乙' }], lossy: false });
+  host.setTotal(18);
+  for (const total of [10, 14, 18]) host.emit({ type: 'output', id: 'bash-1', total });
+  t.mock.timers.tick(100);
+  assert.deepEqual(details(pushed)[1]!.chunks, [
+    { at: 6, text: '😀' }, { at: 10, text: '丙\n' }, { at: 14, text: '丙\n' },
+  ]);
+  host.registry.get('bash-1').output.earliest = 21;
+  host.setTotal(27);
+  host.emit({ type: 'output', id: 'bash-1', total: 27 });
+  host.emit({ type: 'settled', job: { ...host.registry.get('bash-1'), status: 'completed' },
+    cause: 'producer', awaited: false });
+  t.mock.timers.tick(1000);
+  assert.deepEqual(host.readAtCalls.map(c => c.from), [0, 6, 18]);
+  assert.deepEqual(details(pushed)[2]!.chunks, [
+    { at: 21, text: '尾', gapBefore: true }, { at: 24, text: '行', gapBefore: true },
+  ]);
+  assert.equal(details(pushed)[2]!.lossy, true);
+  assert.equal(details(pushed)[2]!.earliest, 21);
+  assert.deepEqual(jobOutputs(pushed), []);
+  bridge.dispose();
+});
+
+test('promotion skips the formatted tool prefix only for notices, never shares the model cursor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry();
+  host.setRemoved(true);
+  let retained = '前缀';
+  const model = { cursor: 0, read() { this.cursor = Buffer.byteLength(retained); } };
+  const calls: unknown[][] = [];
+  const registry = {
+    ...host.registry, read: () => model.read(),
+    readAt: (id: string, from: number, caller: string) => {
+      calls.push([id, from, caller]);
+      return { chunks: [{ at: 0, text: retained }], next: Buffer.byteLength(retained), lossy: false };
+    },
+  };
+  const bridge = makeBridge(registry, pushed, 1000);
+  await bridge.start();
+  host.setRemoved(false);
+  const job = host.registry.get('bash-1');
+  host.emit({ type: 'registered', job: { ...job, attached: true } });
+  host.setTotal(6);
+  bridge.follow(job.id, 'foreground', jobKey(job.owner, job.id));
+  assert.equal(calls.length, 0);
+  host.emit({ type: 'detached', job });
+  assert.equal(calls.length, 0);
+  bridge.follow(job.id, 'one', jobKey(job.owner, job.id));
+  retained += '续读';
+  host.setTotal(12);
+  host.emit({ type: 'output', id: job.id, owner: job.owner, total: 12 });
+  bridge.follow(job.id, 'two', jobKey(job.owner, job.id));
+  bridge.follow(undefined, 'one'); // A stale close cannot affect a reopened detail.
+  t.mock.timers.tick(1000);
+  assert.deepEqual(calls.map(c => c[1]), [0, 6, 0]);
+  assert.ok(calls.every(([id, , caller]) => id === job.id && caller === job.owner));
+  assert.deepEqual(details(pushed).map(d => [d.requestId, d.chunks[0]?.text]), [['one', '前缀'], ['two', '前缀续读']]);
+  assert.deepEqual((jobOutputs(pushed)[0]?.payload as { chunks: unknown[] }).chunks, [{ at: 6, text: '续读' }]);
+  retained += '后';
+  host.setTotal(15);
+  host.emit({ type: 'output', id: job.id, owner: job.owner, total: 15 });
+  t.mock.timers.tick(100);
+  assert.deepEqual(details(pushed).at(-1)!.chunks, [{ at: 12, text: '后' }]);
+  assert.equal(model.cursor, 0);
+  bridge.follow(undefined, 'two');
+  bridge.dispose();
+});
+
+test('a closed, removed or replaced detail never forwards the next read to a different job', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const reason of ['close', 'remove', 'replaced', 'dispose']) {
+    const host = fakeRegistry();
+    const pushed: PresentationEvent[] = [];
+    const bridge = makeBridge(host.registry, pushed, 0);
+    await bridge.start();
+    const job = host.registry.get('bash-1');
+    bridge.follow(job.id, 'reader', jobKey(job.owner, job.id));
+    host.emit({ type: 'output', id: job.id, total: 10 });
+    if (reason === 'close') bridge.follow(undefined, 'reader');
+    if (reason === 'remove') host.emit({ type: 'removed', job });
+    if (reason === 'dispose') bridge.dispose();
+    if (reason === 'replaced') host.registry.get = () => ({ ...job, startedAt: 2000 });
+    t.mock.timers.tick(1000);
+    assert.equal(host.readAtCalls.length, 1);
+    assert.equal(details(pushed).filter(d => !d.failed).length, 1);
+    if (reason === 'replaced') assert.equal(details(pushed).at(-1)?.failed, true);
+    bridge.dispose();
+  }
+});
+
+test('an entirely evicted UTF-8 tail still advances the display offset and reports loss', async () => {
+  const host = fakeRegistry({ nexts: [123], losses: [true] });
+  host.setTotal(123);
+  host.registry.get('bash-1').output.earliest = 123;
+  const pushed: PresentationEvent[] = [];
+  const bridge = makeBridge(host.registry, pushed, undefined);
+  await bridge.start();
+  bridge.follow('bash-1', 'empty', jobKey('parent', 'bash-1'));
+  const [read] = details(pushed);
+  assert.deepEqual([read!.chunks, read!.toTotal, read!.earliest, read!.lossy], [[], 123, 123, true]);
+  bridge.dispose();
+});
+
+test('a settled ring can retire a prefix on re-read without a new byte or output pulse', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pushed: PresentationEvent[] = [];
+  const host = fakeRegistry({ chunksByCall: [[{ at: 0, text: '甲乙' }], []], nexts: [6, 6] });
+  const job = host.registry.get('bash-1');
+  job.status = 'completed';
+  host.setTotal(6);
+  const bridge = makeBridge(host.registry, pushed, 0);
+  await bridge.start();
+  bridge.follow('bash-1', 'open', jobKey('parent', 'bash-1'));
+  job.output.earliest = 3;
+  await bridge.refresh();
+  t.mock.timers.tick(100);
+  await bridge.refresh();
+  t.mock.timers.tick(100);
+  assert.deepEqual(host.readAtCalls.map(c => c.from), [0, 6]);
+  assert.equal(details(pushed)[1]?.earliest, 3);
+  assert.deepEqual(details(pushed)[1]?.chunks, []);
+  assert.deepEqual(jobOutputs(pushed), []);
   bridge.dispose();
 });

@@ -4,7 +4,7 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands';
  * `CommandBridge` wiring, not the picker UI.
  *
  * - model-apply: same persistent ModelSelectionRef updated; saveSelection
- *   best-effort; model_detail + command_result pushed; stale revision rejects.
+ *   only for explicit profile scope. A stale revision cannot change either selection.
  * model picker chain (flat list): model-pick-model chains the reasoning
  *   stage for reasoning routes, applies directly otherwise.
  * - /permission decoration: bare `/permission` pushes permission_picker; a
@@ -12,7 +12,7 @@ import { CommandDefinitionId } from '@deepseek-ai/dsh-commands';
  * - image handshake: a text-only route rejects the image submit BEFORE
  *   admission (draft preserved, image-submit-rejected pushed, no followup).
  * same-lane ordering (Note 同一 FIFO): model-apply and image submit
- *   share `state.submitLane`, so the two directions cannot cross — a slow
+ *   share the session's submit lane, so the two directions cannot cross — a slow
  *   apply lets the later image submit read the NEW route; a slow admission
  *   lets the later apply switch route only AFTER the image completed.
  */
@@ -31,15 +31,14 @@ import {
   handleAction,
 } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { setUiLocale } from '../src/i18n.js';
+import { setUiLocale, t } from '../src/i18n.js';
 
 // This suite asserts Chinese UI text independently of the process locale.
 setUiLocale('zh');
 import type { PresentationEvent, TuiAction } from '../src/types.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import type { AdmittedImageRefLike, AttachmentStoreLike } from '../src/attachments.js';
 import { adoptLegacyWindow, bindTestWindow, windowOf, activeModelSelectionOf, ModelFixture } from './helpers/window.js';
+import { modelRequest } from './helpers/model-picker.js';
 
 function loggerStub(): Logger {
   return { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger;
@@ -105,8 +104,6 @@ function makeState(opts: { ref: ModelFixture; revision?: number }): {
     lastSeq: -1,
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
     workSurfaces: null,
@@ -148,6 +145,12 @@ function deferred<T>(): Promise<T> & { settled: boolean; resolve: (value: T) => 
 }
 
 function llmCtx(overrides: Record<string, unknown>): Context {
+  if (overrides.llm) overrides = { ...overrides, llm: {
+    listProviders: () => [{ id: 'r0-controlled' }],
+    listModels: async () => [{ id: 'r0-model-a' }, { id: 'r0-model-b' }],
+    resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high', name: 'High' }] } }),
+    ...overrides.llm,
+  } };
   return { get: (key: string): unknown => overrides[key] } as unknown as Context;
 }
 
@@ -173,7 +176,7 @@ test('model-apply：成功切换写同一 ref + 推 model_detail/command_result'
     provider: 'r0-controlled',
     model: 'r0-model-a',
     reasoningEffort: 'high',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -198,12 +201,13 @@ test('model-apply：旧 revision 拒绝，ref 与 Agent 不变', async () => {
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV - 1,
+    ...await modelRequest(ctx, state),
+    revision: state.modelCatalogRevision - 1,
   });
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(activeModelSelectionOf(state)?.model, 'deepseek-v4-flash', 'stale apply does not change the ref');
-  assert.ok(pushed.some((e) => e.kind === 'command_result' && (e.payload as { text: string }).text.includes('已过期')), 'stale revision rejected');
+  assert.ok(pushed.some((e) => e.kind === 'model_picker' && (e.payload as { text: string }).text.includes('已过期')), 'stale revision rejected');
 });
 
 test('model-apply：同一 AgentHandle 跨切换持久（不替换 Agent，后续 submit 仍走原 agent）', async () => {
@@ -230,7 +234,7 @@ test('model-apply：同一 AgentHandle 跨切换持久（不替换 Agent，后�
     provider: 'r0-controlled',
     model: 'r0-model-a',
     reasoningEffort: 'high',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -256,7 +260,7 @@ test('model-pick-model：reasoning 模型链入 effort 阶段（C3 扁平列表�
     },
   });
 
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'r0-controlled', model: 'r0-model-a', revision: 2 });
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', provider: 'r0-controlled', model: 'r0-model-a', ...await modelRequest(ctx, state) });
   await new Promise((r) => setTimeout(r, 10));
   const reasoningEv = pushed.filter((e) => e.kind === 'model_picker').pop();
   assert.equal((reasoningEv?.payload as { stage: string }).stage, 'reasoning', 'flat Enter（reasoning 模型）→ effort 子阶段载荷');
@@ -280,11 +284,12 @@ test('model-pick-model：非 reasoning 模型直接应用（不推 effort 阶段
     },
   });
 
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', requestId: 'pick-1', provider: 'r0-controlled', model: 'r0-model-b', revision: 3 });
+  const request = await modelRequest(ctx, state);
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-pick-model', provider: 'r0-controlled', model: 'r0-model-b', ...request });
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(pushed.some((e) => e.kind === 'model_picker' && (e.payload as { stage: string }).stage === 'resolved'));
   assert.equal(activeModelSelectionOf(state)?.model, IMAGE_MODEL.model, 'waits for the picker to accept the result');
-  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-apply', provider: 'r0-controlled', model: 'r0-model-b', revision: 3 });
+  handleAction(ctx, {} as never, state, loggerStub(), { type: 'model-apply', provider: 'r0-controlled', model: 'r0-model-b', ...request });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(activeModelSelectionOf(state)?.model, 'r0-model-b');
 });
@@ -309,7 +314,7 @@ test('image handshake：text-only route 在 admission 前拒绝，保留草稿�
     type: 'submit',
     text: '[Image #1] 看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'sub-1',
+    attempt: 1, submissionId: 'sub-1',
   });
   await new Promise((r) => setTimeout(r, 15));
 
@@ -320,81 +325,96 @@ test('image handshake：text-only route 在 admission 前拒绝，保留草稿�
   );
 });
 
-test('image degraded without a store: sent text stays out of the composer, images are reported unsent', async () => {
+test('missing storage retains the draft until explicit text-only delivery on a new attempt', async () => {
   const followups: unknown[] = [];
-  const { state, pushed } = makeState({
-    ref: { current: IMAGE_MODEL, assembled: undefined },
-    revision: 0,
-  });
+  const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined }, revision: 0 });
   bindTestWindow(state, { handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } } as unknown as AgentHandle });
-  const ctx = llmCtx({
-    llm: {
-      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
-    },
-    // No `attachments` handle: the approved text-only degradation path.
-  });
-
-  handleAction(ctx, {} as never, state, loggerStub(), {
-    type: 'submit',
-    text: '带图文字',
-    images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'img-degraded-text',
-  });
-  await new Promise((r) => setTimeout(r, 20));
-
-  assert.equal(followups.length, 1, 'the text is delivered once');
-  assert.deepEqual((followups[0] as { content?: unknown[] }).content, [
-    { type: 'text', text: '带图文字' },
-  ]);
-  const rejected = pushed.filter((e) => e.kind === 'image-submit-rejected');
-  assert.equal(rejected.length, 1, 'one receipt settles the image handshake');
-  const payload = rejected[0]!.payload as {
-    submissionId: string;
-    restore?: boolean;
-    restoreText?: boolean;
-    notice?: boolean;
+  const ctx = llmCtx({});
+  const action = {
+    type: 'submit' as const, text: '带图文字[Image #1]',
+    images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
+    attempt: 1, submissionId: 'img-with-text',
   };
-  assert.equal(payload.submissionId, 'img-degraded-text');
-  assert.equal(payload.restore, undefined, 'the pending copy must still be consumed');
-  assert.equal(payload.restoreText, false, 'already-delivered text must never be restored');
-  assert.equal(payload.notice, false, 'the localized command_result is the only notice');
-  assert.equal(
-    pushed.some((e) => e.kind === 'image-submit-accepted'),
-    false,
-    'the images were not accepted',
-  );
-  assert.ok(
-    pushed.some(
-      (e) => e.kind === 'command_result' && /图片未发送/.test((e.payload as { text: string }).text),
-    ),
-    'the visible notice says the images were not sent',
-  );
-  assert.ok(
-    pushed.some(
-      (e) => e.kind === 'command_result' && /恢复图片草稿/.test((e.payload as { text: string }).text),
-    ),
-    'the visible notice says the unsent image draft was kept',
-  );
+  handleAction(ctx, {} as never, state, loggerStub(), action);
+  await windowOf(state)!.submitLane.whenIdle();
+  assert.equal(followups.length, 0);
+  const rejected = pushed.filter(e => e.kind === 'image-submit-rejected');
+  assert.equal(rejected.length, 1);
+  assert.deepEqual(rejected[0]!.payload, {
+    instance: windowOf(state)!.instance, attempt: 1, submissionId: action.submissionId,
+    recipient: windowOf(state)!.sessionId, reason: t('image.no_store'), notice: false, canSendText: true,
+  });
+  assert.equal(pushed.some(e => e.kind === 'image-submit-accepted'), false);
+  assert.ok(pushed.some(e => e.kind === 'command_result' && /整份草稿已保留/.test((e.payload as { text: string }).text)));
+  for (let i = 0; i < 2; i++) {
+    handleAction(ctx, {} as never, state, loggerStub(), { ...action, attempt: 2, scope: 'text-only' });
+  }
+  await windowOf(state)!.submitLane.whenIdle();
+  assert.equal(followups.length, 1);
+  const message = followups[0] as { id: string; content: unknown[] };
+  assert.deepEqual(message.content, [{ type: 'text', text: '带图文字' }]);
+  const accepted = pushed.filter(e => e.kind === 'image-submit-accepted');
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0]!.payload, {
+    instance: windowOf(state)!.instance, attempt: 2, submissionId: action.submissionId,
+    recipient: windowOf(state)!.sessionId, submitted: true, retainedImages: true, messageId: message.id,
+  });
+  assert.ok(pushed.some(e => e.kind === 'command_result' && /图片仍在原记录/.test((e.payload as { text: string }).text)));
 });
+
+for (const kind of ['skill', 'not-a-command']) {
+  test(`Only text preserves ordinary ${kind} input without a second command lookup`, async () => {
+    const followups: unknown[] = [];
+    const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
+    const entry = bindTestWindow(state, {
+      handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } },
+      commandBridge: { execute: async () => ({ kind }) },
+    })!;
+    Object.assign(entry.handle.agent, { session: entry.session });
+    const ctx = llmCtx({ commands: {} });
+    const action = {
+      type: 'command-submit' as const, line: '/task text[Image #1]',
+      images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
+      attempt: 1, submissionId: 'cmd-' + kind, sessionId: entry.sessionId,
+    };
+    handleAction(ctx, {} as never, state, loggerStub(), action);
+    await new Promise(resolve => setImmediate(resolve));
+    await entry.submitLane.whenIdle();
+    assert.equal(entry.submissions.lookup(action.submissionId)?.result?.canSendText, true);
+    assert.equal(followups.length, 0);
+    entry.commandBridge = null;
+    for (let i = 0; i < 2; i++) {
+      handleAction(ctx, {} as never, state, loggerStub(), { ...action, attempt: 2, scope: 'text-only' });
+    }
+    await entry.submitLane.whenIdle();
+    assert.equal(followups.length, 1);
+    assert.partialDeepStrictEqual(followups[0], { content: [{ type: 'text', text: '/task text' }] });
+    const accepted = pushed.filter(event => event.kind === 'image-submit-accepted');
+    assert.equal(accepted.length, 1);
+    assert.partialDeepStrictEqual(accepted[0]!.payload, { attempt: 2, retainedImages: true });
+  });
+}
 
 test('missing attachment storage restores the whole side question without sending its text', async () => {
   const parent = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
   const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
   state.sideParent = parent.state;
+  state.languageEffective = 'en';
   const followups: unknown[] = [];
   bindTestWindow(state, { handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } } as unknown as AgentHandle });
   const ctx = llmCtx({ llm: { resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }) } });
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit', text: 'Describe this [Image #1]', images: [{ mediaType: 'image/png', data: 'aGk=' }],
-    submissionId: 'side-image',
+    attempt: 1, submissionId: 'side-image',
   });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(followups, []);
   assert.deepEqual(pushed.find(event => event.kind === 'image-submit-rejected')?.payload,
-    { submissionId: 'side-image', reason: 'Attachments are unavailable.' });
+    { instance: windowOf(state)!.instance, attempt: 1, submissionId: 'side-image',
+      recipient: windowOf(state)!.sessionId, reason: t('image.no_store', {}, 'en'), canSendText: true, notice: false });
 });
 
-test('image-only degraded without a store: nothing is restored into the composer but chips stay recoverable', async () => {
+test('image-only without a store: the whole draft stays recoverable', async () => {
   const followups: unknown[] = [];
   const { state, pushed } = makeState({
     ref: { current: IMAGE_MODEL, assembled: undefined },
@@ -412,7 +432,7 @@ test('image-only degraded without a store: nothing is restored into the composer
     // The real composer sends the chip anchor, not an empty string.
     text: '[Image #1] ',
     images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
-    submissionId: 'img-degraded-only',
+    attempt: 1, submissionId: 'img-degraded-only',
   });
   await new Promise((r) => setTimeout(r, 20));
 
@@ -426,6 +446,7 @@ test('image-only degraded without a store: nothing is restored into the composer
     notice?: boolean;
   };
   assert.equal(payload.submissionId, 'img-degraded-only');
+  assert.equal((payload as { canSendText?: boolean }).canSendText, false);
   assert.equal(payload.restore, undefined, 'the unsent chips keep the default restore path');
   assert.equal(payload.restoreText, undefined, 'image-only restores the draft text too');
   assert.equal(payload.notice, false, 'no duplicate internal-English Rust notice');
@@ -436,7 +457,7 @@ test('image-only degraded without a store: nothing is restored into the composer
   );
   const results = pushed.filter((e) => e.kind === 'command_result');
   assert.ok(results.some((e) => /图片未发送/.test((e.payload as { text: string }).text)));
-  assert.ok(results.some((e) => /恢复图片草稿/.test((e.payload as { text: string }).text)));
+  assert.ok(results.some((e) => /整份草稿已保留/.test((e.payload as { text: string }).text)));
 });
 
 test('/permission 裸调用推 permission_picker；带参走官方 handler', async () => {
@@ -564,7 +585,7 @@ test('R1 submitBare overlay 标注 registry 视图快照；执行仍只装饰裸
   assert.ok(!pushed.some((e) => e.kind === 'permission_picker'), 'no picker for a paramd line');
 });
 
-// model-apply 与 image submit 共用 state.submitLane；两个方向的顺序
+// model-apply 与 image submit 共用同一会话的提交队列，两个方向的顺序
 // 都不能交叉：
 //   a) slow apply 在前 → 后到的 image submit 必须等 apply settle 后才
 //      进入 admission，读到的 current selection 是新 route；
@@ -617,7 +638,7 @@ test('lane 方向 a：slow model-apply 先到，image submit 后到 —— capab
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   // 让 enqueue 微任务跑完：apply task 已在 lane，resolveCallConfig 已 await。
   await Promise.resolve();
@@ -629,6 +650,7 @@ test('lane 方向 a：slow model-apply 先到，image submit 后到 —— capab
   // 后到的 image submit 入队：lane 串行，apply 未 settle 前 image submit 等待。
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-resolved', attempt: 1,
     text: '看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
@@ -691,6 +713,7 @@ test('lane 方向 b：slow image admission 先到，model-apply 后到 —— �
   // 先 image submit：capability + admission 尚未 settle（deferred）。
   handleAction(ctx, {} as never, state, loggerStub(), {
     type: 'submit',
+    submissionId: 'image-model', attempt: 1,
     text: '看图',
     images: [{ mediaType: 'image/png', data: 'aGk=' }],
   });
@@ -705,7 +728,7 @@ test('lane 方向 b：slow image admission 先到，model-apply 后到 —— �
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-b',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await Promise.resolve();
   await Promise.resolve();
@@ -766,7 +789,7 @@ test('lane identity guard：等待期间替换 handle agent 或 ref，旧 apply 
   });
 
   // 先入队一个 blocking task（模拟 slow image admission），占住 lane 槽位。
-  state.submitLane.enqueue(
+  windowOf(state)!.submitLane.enqueue(
     (): boolean => true,
     (): Promise<void> => blockTask as unknown as Promise<void>,
     (): void => {},
@@ -777,7 +800,7 @@ test('lane identity guard：等待期间替换 handle agent 或 ref，旧 apply 
     type: 'model-apply',
     provider: 'r0-controlled',
     model: 'r0-model-a',
-    revision: REV,
+    ...await modelRequest(ctx, state),
   });
   await Promise.resolve();
   await Promise.resolve();

@@ -9,7 +9,8 @@ import { RESYNC_CONTROL_SEQ, type TuiAction } from '../types.js';
 import { currentLiveEntryOf, type RuntimeState } from '../runtime/state.js';
 import { t } from '../i18n.js';
 import { commitSettings, isSettingsConflict, settingsSurfaceToken } from '../config/settings-commit.js';
-import { handleConfigSave } from './config.js';
+import { handleConfigSave, saveProfileSettings } from './config.js';
+import { handleAuxiliaryAction } from '../runtime/auxiliary-panel.js';
 import type { CommandRuntimeLike } from '../commands.js';
 import { applyAgentPreset, pushAgentPreset } from '../runtime/agent-preset.js';
 
@@ -169,6 +170,9 @@ export function handlePickerAction(ctx: Context, state: RuntimeState, logger: Lo
     }
     case 'config-save':
       handleConfigSave(ctx, state, action);
+      break;
+    case 'auxiliary-preview': case 'auxiliary-apply': case 'auxiliary-refresh': case 'auxiliary-close':
+      handleAuxiliaryAction(state, action, saveProfileSettings);
       break;
     case 'account-balance-refresh':
       state.accountBalance?.refresh(true);

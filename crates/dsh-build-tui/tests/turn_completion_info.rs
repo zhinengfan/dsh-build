@@ -211,12 +211,13 @@ fn completed_turn_shows_elapsed_total_and_local_end_time_in_both_modes() {
 }
 
 #[test]
-fn missing_usage_or_clock_omits_only_that_segment_never_zero() {
+fn missing_usage_is_unavailable_and_never_a_numeric_zero() {
     let mut model = TimelineModel::new();
     apply_display(&mut model, true);
     completed_turn(&mut model, 1, 1, 4_796_200.0, 4_800_000.0, None, false);
     let row = worked_row(&mut model);
     assert!(row.contains("耗时 3.8s"), "reliable elapsed remains: {row}");
+    assert!(row.contains("本轮用量不可用"), "{row}");
     assert!(!row.contains("Tokens"), "no invented usage total: {row}");
     assert!(!row.contains("tok/s"), "no invented speed: {row}");
     assert!(!row.contains("0.0s"), "no invented elapsed: {row}");
@@ -672,4 +673,53 @@ fn detailed_and_debug_usage_has_its_own_hover_row_even_at_44_columns() {
             model.handle_fullscreen_mouse(moved(0, timing as u16));
         }
     }
+}
+
+#[test]
+fn completion_never_uses_a_cumulative_snapshot_or_fills_an_unknown_cache_bucket() {
+    for mode in [ScreenMode::Minimal, ScreenMode::Fullscreen] {
+        let mut model = TimelineModel::new();
+        model.screen_mode = mode;
+        apply_display(&mut model, true);
+        model.apply(&control(
+            "status_snapshot",
+            json!({"revision":1,"values":{
+                "inputTokens":98765,"outputTokens":99999,"cacheReadTokens":0,"cacheWriteTokens":100,
+                "tokPerSec":8765
+            }}),
+        ));
+        completed_turn(&mut model, 1, 1, 10.0, 2100.0, None, false);
+        let text = if mode == ScreenMode::Minimal {
+            model
+                .take_commits(160)
+                .into_iter()
+                .flat_map(|block| block.lines)
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            viewport_rows(&mut model, 160, 32).join("\n")
+        };
+        assert!(text.contains("本轮用量不可用"), "{text}");
+        assert!(
+            !text.contains("tok/s") && !text.contains("Tokens"),
+            "{text}"
+        );
+    }
+    let mut model = TimelineModel::new();
+    apply_display(&mut model, true);
+    model.apply(&ev(1, "turn", json!({"turn":1})));
+    model.apply(&ev(2, "assistant_message", json!({"content":"body"})));
+    model.apply(&ev(3, "turn", json!({
+        "turn":1,"reason":{"kind":"completed"},
+        "turnUsage":{"uncachedInputTokens":10,"outputTokens":5,"totalTokens":26,"cacheWriteTokens":0}
+    })));
+    model.fullscreen_mut().jump_end();
+    assert!(model.fullscreen_mut().toggle_completion_usage());
+    let text = viewport_rows(&mut model, 160, 32).join("\n");
+    assert!(
+        text.contains("缓存读 暂无数据") && text.contains("缓存写 0 tok"),
+        "{text}"
+    );
+    assert!(!text.contains("缓存命中"), "{text}");
 }

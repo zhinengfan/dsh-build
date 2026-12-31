@@ -20,6 +20,15 @@ fn query(editor: &QueryEditor) -> (String, usize) {
 fn observe_surface(model: &TimelineModel, surface: UiSurface) -> Change {
     use ModalLayer::*;
     match surface {
+        UiSurface::Sheet(Workspace) => {
+            observe(model, |m| m.sheet.workspace.as_ref().map(|p| p.position()))
+        }
+        UiSurface::Sheet(DeleteSession) => {
+            observe(model, |m| m.sheet.delete.as_ref().map(|p| p.focus))
+        }
+        UiSurface::Sheet(Auxiliary) => {
+            observe(model, |m| m.sheet.auxiliary.as_ref().map(|p| p.position()))
+        }
         UiSurface::Sheet(Model) => observe(model, |m| {
             m.model_picker().map(|p| {
                 (
@@ -140,14 +149,15 @@ fn observe_surface(model: &TimelineModel, surface: UiSurface) -> Change {
                         q.current_index,
                         q.option_cursor,
                         q.scroll_offset,
-                        q.selections.clone(),
+                        q.selected().to_vec(),
+                        q.preview,
                         q.freeform_editor().map(query),
                         q.review.as_ref().map(|r| r.input_position()),
                     )
                 }),
                 m.approvals
-                    .front()
-                    .map(|a| (a.cursor, a.scroll, a.expanded)),
+                    .get(m.approval_focus)
+                    .map(|a| (m.approval_focus, a.cursor, a.scroll, a.expanded)),
             )
         }),
         UiSurface::Workspace => observe(model, |m| {
@@ -177,7 +187,12 @@ pub(crate) fn watch_feedback(
     let (_, shown) = model.toast()?;
     let changed = observe_surface(model, surface);
     let sheet = model.sheet_to_render();
-    let help = (model.sheet.help, model.sheet.help_scroll);
+    let help = (
+        model.sheet.help,
+        model.sheet.help_scroll,
+        model.sheet.action_row,
+        model.sheet.action_index,
+    );
     let reader = model.presentation().viewer().is_some();
     let card = model.card_keyboard();
     let shortcuts = model.shortcuts_open();
@@ -190,7 +205,13 @@ pub(crate) fn watch_feedback(
         *shown,
         Box::new(move |m| {
             sheet != m.sheet_to_render()
-                || help != (m.sheet.help, m.sheet.help_scroll)
+                || help
+                    != (
+                        m.sheet.help,
+                        m.sheet.help_scroll,
+                        m.sheet.action_row,
+                        m.sheet.action_index,
+                    )
                 || reader != m.presentation().viewer().is_some()
                 || card != m.card_keyboard()
                 || completion

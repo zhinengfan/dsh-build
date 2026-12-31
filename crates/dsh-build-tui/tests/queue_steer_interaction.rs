@@ -1,6 +1,6 @@
 //! queue/steer interaction contract.
 //!
-//! Covers the entry chords (including Grok's Ctrl+'), dynamic queue hints,
+//! Covers the queue entry points, versioned actions, dynamic queue hints,
 //! keyboard ownership return, full-text viewing, and mouse selection/hover/
 //! action hits shared with the real frame geometry.
 
@@ -129,6 +129,80 @@ fn frame(model: &mut TimelineModel, width: u16, height: u16) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn a_new_row_after_the_last_claim_waits_for_explicit_queue_focus() {
+    let receipt = json!({
+        "id": "q1", "kind": "prompt", "state": "running", "phase": "host-claimed",
+        "summary": "sent", "cancellable": false, "steerable": false,
+    });
+    for focus in ["tab", "click", "/queue", "ctrl-g"] {
+        let mut model = TimelineModel::new();
+        model.screen_mode = ScreenMode::Fullscreen;
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        model.apply(&control(
+            "submission_queue_open",
+            json!({"items": [full_prompt("q1", "first")]}),
+        ));
+        assert!(model.queue_has_keyboard());
+        model.apply(&queue_payload(json!([receipt])));
+        assert!(model.queue_open() && !model.queue_has_keyboard());
+        editor.insert_str("draft1");
+        let items = json!([full_prompt("q2", "next"), receipt]);
+        model.apply(&queue_payload(items.clone()));
+        assert!(model.queue_open() && !model.queue_has_keyboard());
+        for code in [KeyCode::Backspace, KeyCode::Char('x')] {
+            handle_key(&key(code), &shared, &mut editor, &mut model);
+        }
+        assert_eq!(editor.text(), "draftx");
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+
+        match focus {
+            "tab" => handle_key(&key(KeyCode::Tab), &shared, &mut editor, &mut model),
+            "click" => {
+                frame(&mut model, 100, 30);
+                let row = model.queue().row_rect("q2").unwrap();
+                let click = MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: row.x + 3,
+                    row: row.y,
+                    modifiers: KeyModifiers::NONE,
+                };
+                assert!(model.handle_queue_mouse(&click).unwrap().action.is_none());
+            }
+            "/queue" => model.apply(&control("submission_queue_open", json!({"items":items}))),
+            "ctrl-g" => {
+                let toggle = ctrl(KeyCode::Char('g'));
+                handle_key(&toggle, &shared, &mut editor, &mut model);
+                assert!(!model.queue_open());
+                handle_key(&toggle, &shared, &mut editor, &mut model);
+            }
+            _ => unreachable!(),
+        }
+        assert!(model.queue_has_keyboard(), "{focus}");
+        handle_key(&key(KeyCode::Char('x')), &shared, &mut editor, &mut model);
+        let actions = shared.sink.lock().unwrap().drain();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].r#type, "queue-cancel");
+        assert_eq!(actions[0].submission_id.as_deref(), Some("q2"));
+        assert_eq!(editor.text(), "draftx");
+    }
+}
+
+#[test]
+fn untouched_queue_auto_closes_on_claim_and_reopens_without_the_keyboard() {
+    let mut model = TimelineModel::new();
+    let receipt = json!({"id":"q1","kind":"prompt","phase":"host-claimed","summary":"sent"});
+    model.apply(&queue_payload(json!([full_prompt("q1", "first")])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    model.apply(&queue_payload(json!([receipt])));
+    assert!(!model.queue_open());
+    model.apply(&queue_payload(json!([full_prompt("q2", "next"), receipt])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
+    model.apply(&queue_payload(json!([full_prompt("q2", "next")])));
+    assert!(model.queue_open() && !model.queue_has_keyboard());
 }
 
 #[test]
@@ -567,10 +641,13 @@ fn compact_hint_names_the_real_pointer_gesture_and_enter_send_now() {
     model.open_queue();
     let hint = model.queue_focused_hint();
     assert!(
-        hint.starts_with("Esc 退出聚焦 · Tab 消息列表"),
-        "the exit actions lead the segment so narrow clipping keeps them: {hint}"
+        hint.starts_with("v 全文 · e 编辑 · Enter 插话 · x 撤回"),
+        "the selected row actions lead the narrow hint: {hint}"
     );
-    assert!(hint.contains("点击行菜单"), "{hint}");
+    assert!(
+        hint.contains("点击行菜单") && hint.contains("Esc 退出聚焦"),
+        "{hint}"
+    );
     assert!(
         !hint.contains("Enter 菜单"),
         "the hint must not claim Enter opens a menu: {hint}"
@@ -645,4 +722,209 @@ fn minimal_keeps_slash_queue_and_renders_the_full_text_viewer() {
         visible.contains("Minimal长消息"),
         "full text painted: {screen}"
     );
+}
+
+#[test]
+fn row_actions_carry_the_exact_snapshot_version_and_steer_restores_composer_focus() {
+    for (code, name) in [
+        (KeyCode::Char('v'), "queue-view"),
+        (KeyCode::Char('e'), "queue-edit"),
+        (KeyCode::Char('x'), "queue-cancel"),
+        (KeyCode::Char('s'), "queue-steer"),
+        (KeyCode::Enter, "queue-send-now"),
+    ] {
+        let mut model = TimelineModel::new();
+        model.screen_mode = ScreenMode::Fullscreen;
+        model.fullscreen_mut().set_focus(FullscreenFocus::Timeline);
+        let mut row = full_prompt("B", "draft");
+        row["text"] = json!(null);
+        row["revision"] = json!(37);
+        model.apply(&queue_payload(json!([row])));
+        model.open_queue();
+        let mut textarea = TextArea::new();
+        textarea.set_text("D");
+        let shared = SharedState::new();
+        handle_key(&key(code), &shared, &mut textarea, &mut model);
+        let actions = shared.sink.lock().unwrap().drain();
+        assert_eq!(actions.len(), 1, "{name}");
+        assert_eq!(actions[0].r#type, name);
+        assert_eq!(actions[0].submission_id.as_deref(), Some("B"));
+        assert_eq!(actions[0].snapshot_id, Some(37));
+        assert_eq!(textarea.text(), "D");
+        if matches!(name, "queue-steer" | "queue-send-now") {
+            assert!(!model.queue_has_keyboard());
+            assert_eq!(model.fullscreen_focus(), FullscreenFocus::Composer);
+        }
+    }
+}
+
+#[test]
+fn concurrent_claim_and_return_do_not_apply_the_parked_edit_to_another_version() {
+    let mut model = TimelineModel::new();
+    model.screen_mode = ScreenMode::Fullscreen;
+    model.apply(&control(
+        "chat_start",
+        json!({"sessionId":"sid","instance":"current","generation":1}),
+    ));
+    let mut textarea = TextArea::new();
+    let shared = SharedState::new();
+    textarea.set_text("A");
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert!(model.has_draft_stash());
+    textarea.set_text("D");
+    let rows = |rev, phase| {
+        control(
+            "submission_queue",
+            json!({
+                "instance":"current","activity":"running","items":[
+                    {"id":"B","revision":rev,"kind":"prompt","phase":phase,
+                     "summary":"original","editable":true,"viewable":true},
+                    full_prompt("C","untouched")
+                ]
+            }),
+        )
+    };
+    let load = |instance, rev| {
+        control(
+            "queue_edit_load",
+            json!({
+                "instance":instance,"id":"B","revision":rev,"text":"original"
+            }),
+        )
+    };
+    model.apply(&rows(4, "host-queued"));
+    model.open_queue();
+    for (instance, rev) in [("previous", 4), ("current", 2)] {
+        model.apply(&load(instance, rev));
+        assert!(!model.consume_queue_edit_load(&mut textarea));
+        assert_eq!(textarea.text(), "D");
+    }
+    model.apply(&load("current", 4));
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    textarea.set_text("parked copy");
+    model.apply(&rows(6, "host-claimed"));
+    assert!(model.consume_queue_edit_exit(&mut textarea));
+    assert_eq!(textarea.text(), "D");
+    assert!(model.has_draft_stash());
+    model.apply(&rows(8, "host-queued"));
+    model.apply(&load("current", 8));
+    assert!(model.consume_queue_edit_load(&mut textarea));
+    assert_eq!(textarea.text(), "original");
+    handle_key(
+        &ctrl(KeyCode::Char('c')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "D");
+    handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
+    handle_key(
+        &ctrl(KeyCode::Char('l')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    let screen = frame(&mut model, 44, 24);
+    assert!(
+        screen.contains("parked copy") && screen.replace(' ', "").contains("队列修改未写入"),
+        "{screen}"
+    );
+    handle_key(&key(KeyCode::Esc), &shared, &mut textarea, &mut model);
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "A");
+    textarea.set_text("");
+    handle_key(
+        &ctrl(KeyCode::Char('l')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    handle_key(&key(KeyCode::Char('e')), &shared, &mut textarea, &mut model);
+    assert_eq!(textarea.text(), "parked copy");
+    handle_key(
+        &ctrl(KeyCode::Char('s')),
+        &shared,
+        &mut textarea,
+        &mut model,
+    );
+    assert_eq!(textarea.text(), "D");
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+}
+
+#[test]
+fn uncertain_dispatch_allows_only_an_on_demand_check_of_the_matching_original() {
+    let mut model = TimelineModel::new();
+    let mut textarea = TextArea::new();
+    let shared = SharedState::new();
+    model.apply(&control(
+        "submission_queue_open",
+        json!({"activity":"idle","items":[{
+            "id":"B","revision":23,"phase":"dispatch-unknown","kind":"prompt",
+            "summary":"original","cancellable":true,"editable":true,"steerable":true,
+            "viewable":true, "text":"cached copy"
+        }]}),
+    ));
+    assert!(model.queue_focused_hint().contains("v 核对"));
+    assert!(!model.queue().can_resume() && !model.queue().can_clear());
+    for code in [
+        KeyCode::Char('e'),
+        KeyCode::Char('x'),
+        KeyCode::Char('s'),
+        KeyCode::Char('r'),
+        KeyCode::Enter,
+        KeyCode::Char('v'),
+    ] {
+        handle_key(&key(code), &shared, &mut textarea, &mut model);
+    }
+    let actions = shared.sink.lock().unwrap().drain();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].r#type, "queue-view");
+    assert_eq!(actions[0].snapshot_id, Some(23));
+    assert!(
+        model.presentation().viewer().is_none(),
+        "no cached body before checking"
+    );
+    for (id, revision) in [("C", 23), ("B", 21), ("B", 23)] {
+        model.apply(&control(
+            "queue_view_load",
+            json!({"id":id,"revision":revision,"text":"matching original"}),
+        ));
+        assert_eq!(
+            model.presentation().viewer().is_some(),
+            id == "B" && revision == 23
+        );
+    }
+}
+
+#[test]
+fn a_long_minimal_queue_keeps_the_selected_row_and_its_actions_on_screen() {
+    let mut model = TimelineModel::new();
+    model.screen_mode = ScreenMode::Minimal;
+    let rows: Vec<_> = (0..25)
+        .map(|i| full_prompt(&i.to_string(), &format!("{i:02} row")))
+        .collect();
+    model.apply(&queue_payload(json!(rows)));
+    model.open_queue();
+    let mut textarea = TextArea::new();
+    let shared = SharedState::new();
+    for _ in 0..24 {
+        handle_key(&key(KeyCode::Down), &shared, &mut textarea, &mut model);
+    }
+    let screen = frame(&mut model, 44, 24);
+    assert!(
+        screen.contains("24 row") && screen.replace(' ', "").contains("e编辑"),
+        "{screen}"
+    );
+    assert!(model.queue().row_rect("24").is_some());
+    assert!(model.queue().row_rect("0").is_none());
 }

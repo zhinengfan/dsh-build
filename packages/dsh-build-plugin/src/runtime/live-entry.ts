@@ -4,11 +4,16 @@
 //! 按哪种 clear 语义释放、何时摘除登记」。不新增所有权记账、通用 disposer
 //! 注册表或包装层 —— 条目字段上的显式 disposer 仍是唯一机制。
 
+import { randomUUID } from 'node:crypto';
+import { SubmissionLedger } from './submission-receipt.js';
+import { SubmitLane } from './submit-lane.js';
+import { SubmissionQueueProjection } from './submission-queue.js';
 import { cancelChangePreviews } from './turn-changes.js';
 import { cancelCommandAdmissions } from './command-attachments.js';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import {
   currentLiveEntryOf,
+  clearSessionWatermark,
   liveTableOf,
   type LiveSessionEntry,
   type RuntimeState,
@@ -37,8 +42,8 @@ function disposeOwned(
  */
 function disposeObservationSurfaces(entry: LiveSessionEntry): string[] {
   const failures: string[] = [];
-  cancelCommandAdmissions(entry);
-  cancelChangePreviews(entry.session);
+  disposeOwned(failures, 'cancelCommandAdmissions', () => cancelCommandAdmissions(entry));
+  disposeOwned(failures, 'cancelChangePreviews', () => cancelChangePreviews(entry.session));
   const queueWatch = entry.disposeQueueWatch;
   entry.disposeQueueWatch = null;
   disposeOwned(failures, 'disposeQueueWatch', queueWatch);
@@ -117,37 +122,49 @@ export function disposeEntrySurfaces(entry: LiveSessionEntry, opts: { clear: boo
 
 /** 摘除一个已完成拆除的条目登记；当前窗口选择器同步悬空。 */
 export function dropLiveEntry(state: RuntimeState, entry: LiveSessionEntry): void {
-  state.mcpDiagnostics?.close();
-  state.userTerminal?.hideFor(entry.handle.agent);
+  if (liveTableOf(state).get(entry.sessionId) !== entry) return;
+  const failures: string[] = [];
   liveTableOf(state).delete(entry.sessionId);
-  if (state.activeSessionId === entry.sessionId) state.activeSessionId = null;
+  if (state.activeSessionId === entry.sessionId) {
+    state.activeSessionId = null;
+    disposeOwned(failures, 'mcpDiagnostics.close', () => state.mcpDiagnostics?.close());
+    disposeOwned(failures, 'resumeFrameRead.abort', () => state.resumeFrameRead?.abort());
+    disposeOwned(failures, 'resumeSearch.abort', () => state.resumeSearch?.controller.abort());
+  }
+  disposeOwned(failures, 'userTerminal.hideFor', () => state.userTerminal?.hideFor(entry.handle.agent));
+  if (failures.length) throw new AggregateError(failures, 'Session view cleanup failed');
 }
 
 /** Fork/rewind 老路径：句柄死亡的全量拆除（带 clear）。 */
 export function disposeChatBindings(state: RuntimeState): string[] {
-  state.mcpDiagnostics?.close();
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
-  const failures = disposeEntrySurfaces(entry, { clear: true });
-  dropLiveEntry(state, entry);
-  return failures;
+  return disposeLiveEntry(state, entry, { clear: true });
 }
 
 /** 保活切换的失败目标清理：同量拆、零 clear/零 resolve（6 中间态防线；
  * mutation 3 钉在此处）。 */
 export function disposeChatWindowForSwitch(state: RuntimeState): string[] {
-  state.mcpDiagnostics?.close();
   const entry = currentLiveEntryOf(state);
   if (entry === null) return [];
-  const failures = disposeEntrySurfaces(entry, { clear: false });
-  dropLiveEntry(state, entry);
+  return disposeLiveEntry(state, entry, { clear: false });
+}
+
+export function disposeLiveEntry(state: RuntimeState, entry: LiveSessionEntry, opts: { clear: boolean }): string[] {
+  const failures = disposeEntrySurfaces(entry, opts);
+  try {
+    dropLiveEntry(state, entry);
+  } catch (error) {
+    if (error instanceof AggregateError) failures.push(...error.errors.map(String));
+    else failures.push('dropLiveEntry: ' + String(error));
+  }
   return failures;
 }
 
 /** 窗口判定：该条目当前是否是被投影到屏幕的会话窗口（batcher sink 的投递
  * 门、后台路径的镜像锁步门都以此为准 —— 表驱动，无第二状态源）。 */
 export function isWindowEntry(state: RuntimeState, entry: LiveSessionEntry): boolean {
-  return state.activeSessionId === entry.sessionId;
+  return currentLiveEntryOf(state) === entry;
 }
 
 /** 取得（或登记）该句柄的活会话表条目。同 id 旧条目句柄不一致 = 外部已把
@@ -164,13 +181,19 @@ export function ensureLiveEntry(
   if (existing !== undefined && existing.handle === handle) return existing;
   if (existing !== undefined) {
     const failures = disposeEntrySurfaces(existing, { clear: true });
+    dropLiveEntry(state, existing);
     if (failures.length > 0) {
       throw new Error(`live entry replacement cleanup failed: ${failures.join('; ')}`);
     }
-    dropLiveEntry(state, existing);
   }
+  // A failed disposal may retain its watermark until another handle binds.
+  clearSessionWatermark(state, sessionId);
   const entry: LiveSessionEntry = {
     sessionId,
+    instance: randomUUID(),
+    submissions: new SubmissionLedger(),
+    submitLane: new SubmitLane(),
+    queueProjection: new SubmissionQueueProjection(),
     session: agent.session,
     handle,
     modelSelectionIntent: 0,
@@ -225,6 +248,10 @@ export function unbindChatWindow(state: RuntimeState, entry: LiveSessionEntry): 
   const failures = disposeObservationSurfaces(entry);
   // 窗口悬空：选择器只指向条目，不持有资源；存活面仍在条目里，等待下一次
   // bind 或 teardown。
-  if (isWindowEntry(state, entry)) state.activeSessionId = null;
+  if (isWindowEntry(state, entry)) {
+    state.resumeFrameRead?.abort();
+    state.resumeSearch?.controller.abort();
+    state.activeSessionId = null;
+  }
   return failures;
 }

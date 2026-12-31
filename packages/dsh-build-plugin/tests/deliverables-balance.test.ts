@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, on } from 'node:events';
 import { setImmediate } from 'node:timers/promises';
-import { Context } from '@deepseek-ai/cordis';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { Context } from '@deepseek-ai/cordis';
+import type { PluginConfig } from '../src/types.js';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { AccountBalance, type BalanceAccount } from '../src/runtime/account-balance.js';
-import { installDeliverables, presentedFiles } from '../src/runtime/deliverables.js';
+import { bindPresentSetting, presentedFiles } from '../src/runtime/deliverables.js';
 
 type Update = Awaited<ReturnType<BalanceAccount['watch']> extends AsyncIterable<infer Event> ? Event : never>;
 type Balance = Awaited<ReturnType<BalanceAccount['getBalance']>>;
@@ -59,48 +59,45 @@ test('a new account invalidates a pending balance and a failed refresh labels it
   }
 });
 
-test('the official tool remains installed but new steps omit it while deliveries are off', async () => {
-  const ctx = new Context();
-  let registry!: Pick<Context['tools'], 'get' | 'getAll'>;
-  const file = '/workspace/result.md';
-  ctx.provide('agents', {
-    list: () => [step.agent],
-    turnBoundaryOf: () => ({ openTurnStartSeq: 4, lastTurn: 1 }),
-  } as unknown as Context['agents']);
-  ctx.provide('workingDirectory', {
-    ensure: () => '/workspace',
+test('the user setting can only restrict the preset executor, including agents created while disabled', () => {
+  const events = new EventEmitter();
+  const restricted = new Set<string>();
+  const agent = (id: string) => ({
+    ctx: { tools: {
+      restrict(filter: { deny: string[] }) {
+        assert.deepEqual(filter, { deny: ['present'] });
+        assert.ok(!restricted.has(id));
+        restricted.add(id);
+        return () => restricted.delete(id);
+      },
+    } },
   });
-  ctx.provide('fs', {
-    lstat: () => ({ type: 'file' }),
-    resolve: () => file,
-    stat: () => ({ type: 'file' }),
-    processPath: (path: string) => path,
-  });
-  let enabled = true;
-  const step = { agent: { session: { id: 'deliverables-test-session' } } };
-  ctx.provide('tools', {
-    get: () => undefined,
-    include(source: typeof registry) { registry = source; },
-  } as unknown as Context['tools']);
-  try {
-    let refresh: ReturnType<typeof installDeliverables>;
-    await ctx.inject(['agents', 'tools'], scope => {
-      refresh = installDeliverables(scope, (id) => id === step.agent.session.id && enabled);
-    });
-    const definition = registry.get('present', step.agent)!;
-    assert.equal(definition.name, 'present');
-    const exec = {
-      agent: { session: {} }, signal: new AbortController().signal,
-    } as Parameters<ToolDefinition['execute']>[1];
-    assert.deepEqual(await definition.execute({ files: [{ path: 'result.md' }] }, exec), {
-      turn: 1, files: [{ path: file }],
-    });
-    enabled = false;
-    refresh!(step.agent as Parameters<NonNullable<typeof refresh>>[0]);
-    assert.equal(registry.get('present', step.agent), undefined);
-  } finally {
-    await ctx.fiber.dispose();
-  }
+  const agents = [agent('native')];
+  let enabled = false;
+  let dispose: () => void = () => assert.fail('no disposer');
+  const ctx = {
+    on: events.on.bind(events),
+    agents: { list: () => agents },
+    effect: (setup: () => () => void) => { dispose = setup(); },
+  } as unknown as Context;
+  bindPresentSetting(ctx, { presentEnabled: { get: () => enabled } } as PluginConfig);
+  const child = agent('ptc');
+  agents.push(child);
+  events.emit('agent/created', { agent: child });
+  assert.deepEqual([...restricted], ['native', 'ptc']);
+  enabled = true;
+  events.emit('settings/document-updated', 'other', 1);
+  assert.equal(restricted.size, 2);
+  events.emit('settings/document-updated', 'dsh-build', 2);
+  assert.equal(restricted.size, 0);
+  enabled = false;
+  events.emit('settings/document-updated', 'dsh-build', 3);
+  events.emit('settings/document-updated', 'dsh-build', 4);
+  assert.deepEqual([...restricted], ['native', 'ptc']);
+  events.emit('agent/disposed', { agent: child });
+  assert.deepEqual([...restricted], ['native']);
+  dispose();
+  assert.equal(restricted.size, 0);
 });
 
 test('file delivery from one turn uses the latest description of each exact path', () => {

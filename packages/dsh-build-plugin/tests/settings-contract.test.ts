@@ -20,6 +20,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
+import { SettingsConflictError, type SettingsNamespace, type SettingsPathOp } from '@deepseek-ai/dsh-settings';
+import z from '@deepseek-ai/schemastery';
+import { saveProfileSettings } from '../src/actions/config.js';
+import { describeProfile, settingsFailure, type ProfileForm } from '../src/config/profile-settings.js';
 
 import { buildSettingsPickerPayload, ConfigStore } from '../src/config/scopes.js';
 import { UserSettingsLayer } from '../src/config/user-settings.js';
@@ -34,8 +38,6 @@ import type { RuntimeState } from '../src/index.js';
 import { CommandBridge } from '../src/commands.js';
 import type { CommandRuntimeLike } from '../src/commands.js';
 import { setUiLocale, uiLocale, type UiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { ConfigSaveField, NativeBinding, PluginConfig, PresentationEvent, TuiAction } from '../src/types.js';
 import { currentLiveEntryOf } from '../src/runtime/state.js';
@@ -49,6 +51,181 @@ function loggerStub(): Logger {
 
 const config = { batchDelayMs: 1 } as unknown as PluginConfig;
 
+function publicSettings() {
+  const form: ProfileForm<{ color: string }> = { ns: 'sample', fields: { color: value => typeof value === 'string' } };
+  const row = {
+    ns: form.ns, revision: 7, base: { color: 'green' }, user: { color: 'blue', other: 'keep' },
+    value: { color: 'blue' }, secrets: [{ path: ['private'], set: true }],
+    schema: z.object({ color: z.string(), other: z.string(), private: z.string().role('secret') }).toJSON() as unknown,
+  };
+  const calls: { ns: string; ops: readonly SettingsPathOp[]; revision: number }[] = [];
+  const service = {
+    writable: true,
+    rows: [row],
+    reads: 0,
+    describe(options: unknown) {
+      assert.deepEqual(options, { redactSecrets: true });
+      this.reads++;
+      return this.rows;
+    },
+    async mutate(ns: string, ops: readonly SettingsPathOp[], revision: number) {
+      calls.push({ ns, ops, revision });
+      await this.write();
+    },
+    async write() { row.user.color = 'red'; row.revision++; },
+  };
+  const services: Record<string, unknown> = { settings: service, profileContext: { name: 'demo' } };
+  const ctx = { get: (name: string) => services[name] } as unknown as Context;
+  const read = () => describeProfile(ctx).entry(form);
+  const base = read();
+  const save = (color: string | null = 'red') => saveProfileSettings(ctx, form, base, { color });
+  return { form, row, calls, service, services, ctx, read, base, save };
+}
+
+test('profile errors hide secrets before shortening and strip terminal and direction controls', () => {
+  const failure = settingsFailure(new Error('x'.repeat(205) + ' Authorization: Bearer <sample>'));
+  assert.doesNotMatch(failure.reason, /xxx|sample/);
+  for (const label of ['Authorization: Digest <sample>', 'api_key: <sample>', 'cookie: <sample>']) {
+    const multiline = settingsFailure(new Error('unlabelled private fragment\r\n' + label));
+    assert.equal(multiline.reason, failure.reason);
+  }
+  const display = settingsFailure(new Error('\x1b[31mDenied\x1b[0m\u202e\u0085oops\nignored'));
+  assert.equal(display.reason, 'Denied  oops');
+  assert.equal(settingsFailure('a'.repeat(501)).reason.length, 200);
+});
+
+test('redacted profile edits exclude secrets, unrelated fields, missing entries and missing services', async () => {
+  const h = publicSettings();
+  assert.deepEqual(h.base.user, { color: 'blue' });
+  assert.equal(h.base.profile, 'demo');
+  assert.equal(describeProfile(h.ctx).entry({ ns: 'sample', fields: { private: () => true } }).access, 'missing');
+  await saveProfileSettings(h.ctx, h.form, h.base, { color: 'red', other: 'bad' } as { color: string });
+  h.row.secrets.push({ path: ['color', 'nested'], set: true });
+  assert.equal((await h.save()).status, 'missing');
+  h.service.writable = false;
+  h.service.rows = [];
+  assert.equal((await h.save(null)).status, 'missing');
+  delete h.services.settings;
+  assert.equal((await h.save()).status, 'missing');
+  assert.deepEqual(h.calls, []);
+});
+
+test('redacted forms never expose or replace a union with a dormant secret field', async () => {
+  const h = publicSettings();
+  h.row.schema = z.object({
+    color: z.union([z.string(), z.object({ token: z.string().role('secret') })]),
+  }).toJSON();
+  assert.equal(h.read().access, 'missing');
+  assert.deepEqual(h.read().user, {});
+  assert.equal((await h.save()).status, 'missing');
+  assert.deepEqual(h.calls, []);
+});
+
+test('pending profile writes are read back and cannot be repeated through a reopened form', async test => {
+  test.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = publicSettings();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  h.service.write = async () => {
+    await gate;
+    h.row.user.color = h.row.value.color = 'red';
+  };
+  let pending: string | undefined;
+  const write = saveProfileSettings(h.ctx, h.form, h.base, { color: 'red' }, {
+    onPending: result => {
+      pending = result.status;
+      assert.equal(result.current.user.color, 'blue');
+      assert.equal(result.saved, false);
+    },
+  });
+  test.mock.timers.tick(5000);
+  assert.equal(pending, 'unknown');
+  h.services.settings = new Proxy(h.service, {});
+  assert.equal((await saveProfileSettings(h.ctx, h.form, h.read(), { color: 'red' })).status, 'unknown');
+  assert.equal(h.calls.length, 1);
+  release();
+  assert.equal((await write).status, 'saved');
+  assert.equal(h.calls.length, 1);
+});
+
+test('a result in a different profile cannot verify the original write', async () => {
+  const h = publicSettings();
+  h.service.write = async () => {
+    h.services.profileContext = { name: 'switched' };
+    h.row.user.color = h.row.value.color = 'red';
+  };
+  const result = await h.save();
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.saved, false);
+  assert.equal(result.effective, false);
+  assert.equal(result.current.profile, 'switched');
+});
+
+test('read-only profile and explicit refusal keep the profile, field and reason for both save and unset', async () => {
+  const h = publicSettings();
+  h.service.writable = false;
+  for (const value of ['red', null]) assert.equal((await h.save(value)).status, 'denied');
+  assert.deepEqual(h.calls, []);
+  h.service.writable = true;
+  h.service.write = async () => { throw Object.assign(new Error('local policy'), { code: 'EACCES' }); };
+  const result = await h.save(null);
+  assert.equal(result.status, 'denied');
+  assert.deepEqual(result.fields, ['color']);
+  assert.match(result.reason!, /EACCES.*local policy/);
+  assert.deepEqual(h.calls, [{ ns: 'sample', ops: [{ op: 'unset', path: ['color'] }], revision: 7 }]);
+  assert.equal(result.current.user.color, 'blue');
+});
+
+test('SettingsConflictError returns actual values without resending at the fresh revision', async () => {
+  const h = publicSettings();
+  h.service.write = async () => {
+    h.row.user.color = h.row.value.color = 'yellow';
+    h.row.revision++;
+    throw new SettingsConflictError('sample' as SettingsNamespace, 7, 8);
+  };
+  const conflict = await h.save();
+  assert.equal(conflict.status, 'conflict');
+  assert.deepEqual(conflict.current.user, { color: 'yellow' });
+  assert.equal(conflict.current.revision, 8);
+  assert.equal((await h.save()).status, 'conflict');
+  assert.deepEqual(h.calls.map(item => item.revision), [7]);
+});
+
+test('a lost write receipt triggers readback and no retry, even when the write actually landed', async () => {
+  const h = publicSettings();
+  h.service.write = async () => {
+    h.row.user.color = h.row.value.color = 'red';
+    throw new Error('lost response');
+  };
+  const result = await h.save();
+  assert.equal(result.status, 'unknown');
+  assert.equal(result.reason, 'lost response');
+  assert.equal(result.saved, true);
+  assert.equal(result.effective, true);
+  assert.equal(h.service.reads, 3);
+  assert.equal(h.calls.length, 1);
+});
+
+test('profile verification distinguishes the persisted override, live value and failed readback', async () => {
+  const h = publicSettings();
+  const saved = await h.save();
+  assert.equal(saved.status, 'saved');
+  assert.equal(saved.effective, false);
+  assert.equal(saved.current.value.color, 'blue');
+  assert.deepEqual(h.calls, [{ ns: 'sample', ops: [{ op: 'set', path: ['color'], value: 'red' }], revision: 7 }]);
+  const same = publicSettings();
+  same.service.write = async () => { same.row.value.color = 'red'; };
+  const liveOnly = await same.save();
+  assert.equal(liveOnly.status, 'unknown');
+  assert.equal(liveOnly.saved, false);
+  assert.equal(liveOnly.effective, true);
+  const unreadable = publicSettings();
+  unreadable.service.write = async () => { unreadable.service.describe = () => { throw new Error('failed read'); }; };
+  const unknown = await unreadable.save();
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.reason, 'failed read');
+  assert.equal(unreadable.calls.length, 1);
+});
 
 test('settings_picker 载荷：有序字段表 + Bool/Enum 形状 + scope/revision/notice', () => {
   const payload = buildSettingsPickerPayload({
@@ -194,8 +371,6 @@ function makeHarness(
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
   } as unknown as RuntimeState;
@@ -561,6 +736,24 @@ test('an external conflict retains that field while unrelated edits are confirme
   }
 });
 
+test('setting recompute errors cannot echo a private value in the full or short receipt', async () => {
+  const h = makeHarness();
+  try {
+    bindTestWindow(h.state, { recomputeConfigs: () => { throw new Error('authorization: Bearer <synthetic-value>'); } });
+    const id = String(++requestId);
+    handleAction(h.ctx, config, h.state, h.logger, {
+      type: 'config-save', scope: 'settings', requestId: id, sessionId: 'session-1',
+      generation: h.state.transitionCoordinator.generation,
+      values: { session: { fields: { theme: { base: null, desired: 'gruvbox' } } } },
+    });
+    const result = await waitForSettingsSave(h, id);
+    assert.notEqual(result.outcome, 'success');
+    assert.doesNotMatch(JSON.stringify(result), /authorization|synthetic-value/i);
+  } finally {
+    h.dispose();
+  }
+});
+
 test('partial receipts keep the unconfirmed status and the error code in both languages', async () => {
   const previous = uiLocale();
   for (const locale of ['en', 'zh'] satisfies UiLocale[]) {
@@ -900,6 +1093,7 @@ test('an unsettled write keeps its place after timeout and ignores stale intent 
   const h = makeHarness({ store });
   try {
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const address = { sessionId: token.identity.sessionId, generation: token.generation };
     commitSettings(h.state, { ...address, requestId: '1', scope: 'user', patch: { language: 'zh' } },
       token, (result) => results.push(result), 5);
@@ -1006,6 +1200,7 @@ test('a confirmed save updates a switched-away live session without reopening it
     await updateWorkspaceSection(workspaceSettingsPath(h.dir), () => ({ language: 'zh' }));
     const source = bindTestWindow(h.state, { configStore: store })!;
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const results: SettingsSettlement[] = [];
     commitSettings(h.state, { ...token.identity, generation: token.generation, requestId: '1',
       scope: 'user', patch: { language: 'en' },
@@ -1073,6 +1268,7 @@ test('late success applies the original choice after waiting', async () => {
     await updateWorkspaceSection(workspaceSettingsPath(h.dir), () => ({ language: 'zh' }));
     bindTestWindow(h.state, { configStore: store });
     const token = deliveryToken(h.state);
+    assert.ok(token.identity);
     const results: SettingsSettlement[] = [];
     const finished = new Promise<void>((resolve) => {
       commitSettings(h.state, { ...token.identity, generation: token.generation, requestId: '1',
@@ -1316,6 +1512,7 @@ test('project writes merge unrelated status items and reject a stale item or dis
       display?: { preset: 'verbose' };
     }) => new Promise<SettingsSettlement>((resolve) => {
       const token = deliveryToken(h.state);
+      assert.ok(token.identity);
       commitSettings(h.state, {
         sessionId: token.identity.sessionId!,
         generation: token.generation,

@@ -1,34 +1,7 @@
-/**
- * 审批归属 + 提问归属（busy-session-switch-supersede
- *
- * 合同钉位：
- * - 审批归属：切走后源回合冒出的审批保持 pending（零 'cancelled' resolve、
- *   零清空、表项可枚举）；切回（durable 重放天然重建审批卡）后 y/n 应答走
- *   原 resolver（waterfall promise 被 decide 兑现）。审批卡片**不重推**
- *   （发明重推通道 = 与 durable 重放重复，规格 §1 禁止）。
- * - 提问归属：切走不清空、绝不用空答案 Resolve；切回时以**同一 requestId**
- *   重推 `question` 控制事件（载荷与首推同形状）供 Rust 重建卡片；应答走
- *   原 resolver（不新建提问、不重发模型请求）。
- * - 进程重启语义：纯内存态 —— 待答表随进程消失、旧 requestId 应答打空、
- *   零持久化写入面。
- * - timed 语义回归：宿主计时继续走（signal abort → 原始 reason 透传），
- *   切走不清空 timed 表项、已 abort 的表项不重推。
- * - 路由 fail-closed：异会话 answer 按当前投影会话的桥执行 —— 打空、零
- *   settle、零副作用（同 key/requestId 撞号也不串账）。
- * - 回滚场景：切换失败回滚到 source 后，source 的审批/提问归属不受影响
- *   （表项原样、切回重推正常）；teardown 全量 clear 语义不回归（已钉，
- *   本文件守卫臂回归补当前会话 live 接线钉）。
- *
- * 时序合同（规格 §3）：本片阶段守卫仍拦「当前会话 pendingApprovals/
- * pendingQuestions > 0」时切换 —— 场景只能是「切走后源回合继续跑、跑
- * 到一半冒出审批/提问」；后台会话的挂起**不拦**切回（切回正是应答路径）。
- *
- * 驱动形态： switch-observe.test.ts 同族假宿主缝 + agent 级 waterfall
- * 监听直调（approval-question.test.ts 同款 listener 形状）。
- */
+/** Live requests survive unbinding. Only an exact rebind may display and settle them. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Context } from '@deepseek-ai/cordis';
+import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { UserQuestionError, type AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions';
@@ -41,13 +14,10 @@ import { teardown } from '../src/runtime/teardown.js';
 import type { RuntimeState } from '../src/index.js';
 import { liveTableOf, pendingConfirmationsOf } from '../src/runtime/state.js';
 import { resumeGuardHint } from '../src/runtime/session-startup.js';
-import { QuestionBridge } from '../src/questions.js';
 import { setUiLocale } from '../src/i18n.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, PluginConfig, TuiAction } from '../src/types.js';
-import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+import { testAgentModel, adoptLegacyWindow } from './helpers/window.js';
 
 setUiLocale('zh');
 
@@ -270,8 +240,6 @@ function makeHarness(): Harness {
     snapshotBuilder: null,
     disposeSnapshotTimer: null,
     workSurfaces: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     fileReferenceQuery: null,
     transitionCoordinator: new AgentTransitionCoordinator(),
     deliveredWindow: null,
@@ -282,7 +250,7 @@ function makeHarness(): Harness {
   const fireApproval = (agent: FakeAgent, req: { callId?: string; toolName: string; signal?: AbortSignal }) => {
     const listener = [...(agent.listeners.get('approval/request') ?? [])].at(-1);
     assert.ok(listener, `approval answerer installed on ${agent.id}`);
-    return listener(req, () => Promise.resolve('unavailable')) as Promise<
+    return listener({ ...req, agent }, () => Promise.resolve('unavailable')) as Promise<
       'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
     >;
   };
@@ -296,7 +264,7 @@ function makeHarness(): Harness {
   ) => {
     const listener = [...(agent.listeners.get('user-questions/request') ?? [])].at(-1);
     assert.ok(listener, `question bridge installed on ${agent.id}`);
-    return listener(req, () =>
+    return listener({ ...req, agent }, () =>
       Promise.reject(new Error('question bridge must own the request')),
     ) as Promise<{ answers: Array<{ id: string; selected: string[] }> }>;
   };
@@ -330,6 +298,22 @@ async function bindInitial(h: Harness): Promise<void> {
   await flush();
 }
 
+function approvalAction(h: Harness, approvalKey: string) {
+  const event = h.pushed.filter(event => event.kind === 'approval_request' && event.control).at(-1);
+  assert.ok(event);
+  const { requestId, revision, callId } = event.payload as { requestId: string; revision: number; callId: string };
+  assert.equal(callId, approvalKey);
+  return { type: 'approve' as const, origin: { ...h.state.deliveredWindow!, pane: 'main' as const }, requestId, revision, approvalKey };
+}
+
+function answerAction(h: Harness, requestId: string) {
+  const { revision } = h.questionEvents().at(-1)!.payload as { revision: number };
+  return {
+    type: 'question-answer' as const, origin: { ...h.state.deliveredWindow!, pane: 'main' as const }, requestId, revision,
+    answers: [{ id: 'q1', selected: ['继续'] }],
+  };
+}
+
 interface Tracked<T> {
   settled: boolean;
   value: T | null;
@@ -353,14 +337,40 @@ function tracked<T>(promise: Promise<T>): Tracked<T> {
   return t;
 }
 
-// unbind 合同：挂起在场时切走零 clear 零 resolve（放开守卫后的行为预钉）
+test('a disconnected window neither retains invisible prompts nor changes a host withdrawal', async () => {
+  const h = makeHarness();
+  await bindInitial(h);
+  const agent = h.agents.get('session-a')!;
+  const entry = liveTableOf(h.state).get('session-a')!;
+  const questions = [{ id: 'scope', question: 'Proceed?' }];
+  const controller = new AbortController();
+  const approval = h.requestApproval(agent, { toolName: 'bash', signal: controller.signal });
+  const question = h.requestQuestion(agent, { questions, signal: controller.signal });
+  const native = h.state.native!;
+  const push = native.pushEvents;
+  const offline = new Error('offline');
+  try {
+    native.pushEvents = () => { throw offline; };
+    const reason = new UserQuestionError('withdrawn', 'ASK_ABORTED');
+    controller.abort(reason);
+    await assert.rejects(question, error => error === reason);
+    assert.equal(await approval, 'cancelled');
+    assert.equal(await h.requestApproval(agent, { toolName: 'bash' }), 'unavailable');
+    await assert.rejects(h.requestQuestion(agent, { questions }), error => error === offline);
+    assert.equal(entry.approvalAnswerer!.pendingCount(), 0);
+    assert.equal(entry.questionBridge!.pendingCount(), 0);
+  } finally {
+    native.pushEvents = push;
+  }
+});
 
 test('unbind 合同：挂起在场时切走零 clear 零 resolve（AC2 审批/提问两半的直接行为钉）', async () => {
   const h = makeHarness();
   await bindInitial(h);
   const agentA = h.agents.get('session-a')!;
-  // A 当前窗口、挂起在场（放开守卫后「挂着切走」的真实形态）。
+  // A 当前窗口、挂起在场。
   const approval = tracked(h.requestApproval(agentA, { callId: 'c-x', toolName: 'bash' }));
+  const approvalId = approvalAction(h, 'c-x').requestId;
   const question = tracked(h.requestQuestion(agentA, { questions: [{ id: 'q1', question: '继续吗？' }] }));
   await flush();
   assert.equal(approval.settled, false);
@@ -370,7 +380,7 @@ test('unbind 合同：挂起在场时切走零 clear 零 resolve（AC2 审批/�
   await flush();
   assert.equal(approval.settled, false, '切走零 cancelled resolve（审批）');
   assert.equal(question.settled, false, '切走零空答案 resolve（提问）');
-  assert.deepEqual(entryA.approvalAnswerer!.pendingKeys(), ['c-x'], '审批表项原样');
+  assert.deepEqual(entryA.approvalAnswerer!.pendingKeys(), [approvalId], '审批表项原样');
   assert.equal(entryA.questionBridge!.pendingCount(), 1, '提问表项原样');
 });
 
@@ -396,21 +406,24 @@ test('AC2 审批半：切走后冒审批保持 pending（零 cancelled、可枚�
   assert.equal(request.settled, false, '后台审批绝不被静默应答');
   // 表项可枚举 + 按会话归属（待确认表读面）。
   const entryA = liveTableOf(h.state).get('session-a')!;
-  assert.deepEqual(entryA.approvalAnswerer!.pendingKeys(), ['c-bg-1'], '零永久搁置（表项可枚举）');
+  const [approvalId] = entryA.approvalAnswerer!.pendingKeys();
+  assert.ok(approvalId?.startsWith('ap-'));
   assert.deepEqual(pendingConfirmationsOf(h.state), [
-    { sessionId: 'session-a', approvals: ['c-bg-1'], questions: [] },
+    { sessionId: 'session-a', approvals: [approvalId], questions: [] },
   ]);
-  // 后台会话的呈现不投屏（寻址与窗口门），且审批桥零重推通道。
+  // 后台会话的呈现不投屏。
   assert.equal(h.pushed.filter((event) => event.kind === 'approval_request').length, 0);
 
-  // 切回：整卷重放天然重建审批卡（durable approval/asked 折 approval_request）。
+  // 切回时同时保留独立的历史记录和活请求。
   await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-a');
   await flush();
   const replay = h.pushed.filter((event) => event.kind === 'approval_request');
-  assert.equal(replay.length, 1, '重放卷重建审批卡（durable，无重推通道）');
+  assert.equal(replay.filter(e => !e.control).length, 1);
+  assert.equal(replay.filter(e => e.control).length, 1);
+  assert.equal(approvalAction(h, 'c-bg-1').requestId, approvalId);
 
-  // y/n 应答按当前投影会话的桥执行 —— 原 resolver 被兑现（模型侧收到应答）。
-  handleAction(h.ctx, h.config, h.state, h.logger, { type: 'approve', approvalKey: 'c-bg-1' });
+  // 应答走当前窗口的原回调。
+  handleAction(h.ctx, h.config, h.state, h.logger, approvalAction(h, 'c-bg-1'));
   await flush();
   assert.equal(request.settled, true, '原 waterfall promise 被 decide 兑现');
   assert.equal(request.value, 'allowed-once');
@@ -467,7 +480,7 @@ test('AC2 提问半：切走零空答案 resolve 零 clear，切回同 requestId
   assert.equal(bridgeA.pendingCount(), 1);
 
   // 应答走原 resolver：原 promise 身份被兑现（同一 waterfall 请求）。
-  assert.equal(bridgeA.answer(requestId, [{ id: 'q1', selected: ['继续'] }]), true);
+  assert.equal(bridgeA.respond(answerAction(h, requestId)), true);
   assert.deepEqual(await request.promise, { answers: [{ id: 'q1', selected: ['继续'] }] });
   assert.equal(bridgeA.pendingCount(), 0, '应答后表项摘除');
 
@@ -480,51 +493,27 @@ test('AC2 提问半：切走零空答案 resolve 零 clear，切回同 requestId
 });
 
 
-test('进程重启语义：纯内存态 —— 新 state 待答表为空、旧 requestId 应答打空、零持久化面', async () => {
-  // 进程内：桥产生挂起提问。
-  const oldBridge = new QuestionBridge(() => {});
-  const oldContext = new Context();
-  oldBridge.install({ ctx: oldContext });
-  const oldRequest = oldContext.waterfall(
-    'user-questions/request',
-    { questions: [{ id: 'q1', question: '继续吗？' }] },
-    () => Promise.reject(new Error('question bridge must own the request')),
-  );
-  assert.equal(oldBridge.pendingCount(), 1);
-  const oldRequestId = oldBridge.pendingRequestIds()[0]!;
-  void oldRequest;
-
-  // 「重启」：全新 RuntimeState（活会话表/桥全空）—— 提问随请求消失。
-  const h = makeHarness();
-  assert.deepEqual(
-    pendingConfirmationsOf(h.state),
-    [],
-    '新进程按会话待确认表为空（不做持久化恢复）',
-  );
-  // 旧 requestId 应答打空（fail-closed 返回 false，零副作用）。
-  const freshBridge = new QuestionBridge(() => {});
-  assert.equal(freshBridge.pendingRequestIds().length, 0);
-  assert.equal(freshBridge.answer(oldRequestId, [{ id: 'q1', selected: ['继续'] }]), false,
-    '旧进程的 requestId 在新进程打空');
-  // 零持久化写入面：桥的全部出流是 pushControl 回调（构造参数唯一外联），
-  // configStore/settings 等写缝不在其签名内 —— 结构保证，此处行为复核
-  // （旧桥即使 answer 也不触任何存储面）。
-  let sinkCalls = 0;
-  const countingBridge = new QuestionBridge(() => {
-    sinkCalls += 1;
-  });
-  const countingContext = new Context();
-  countingBridge.install({ ctx: countingContext });
-  void countingContext.waterfall(
-    'user-questions/request',
-    { questions: [{ id: 'q2', question: '另一问' }] },
-    () => Promise.reject(new Error('question bridge must own the request')),
-  );
-  assert.equal(sinkCalls, 1, '请求路径唯一出流是控制事件推送');
-  assert.equal(countingBridge.answer(countingBridge.pendingRequestIds()[0]!, []), true);
-  assert.equal(sinkCalls, 1, '应答路径零额外出流（无任何存储写调用）');
+test('a fresh handle for the same ID cannot answer an earlier process or instance', async () => {
+  const first = makeHarness();
+  const next = makeHarness();
+  await bindInitial(first);
+  await bindInitial(next);
+  const questions = [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }] }];
+  const old = tracked(first.requestQuestion(first.agents.get('session-a')!, { questions }));
+  const current = tracked(next.requestQuestion(next.agents.get('session-a')!, { questions }));
+  const oldId = first.state.questionBridge!.pendingRequestIds()[0]!;
+  const newId = next.state.questionBridge!.pendingRequestIds()[0]!;
+  assert.notEqual(oldId, newId);
+  next.state.callbacks!.onAction(answerAction(first, newId));
+  next.state.callbacks!.onAction(answerAction(next, oldId));
+  await flush();
+  assert.equal(old.settled, false);
+  assert.equal(current.settled, false);
+  next.state.callbacks!.onAction(answerAction(next, newId));
+  assert.deepEqual(await current.promise, { answers: [{ id: 'q1', selected: ['继续'] }] });
+  first.state.callbacks!.onAction(answerAction(first, oldId));
+  await old.promise;
 });
-
 
 test('timed 语义回归：切走不清空 timed 表项，宿主到点 abort 原因透传，死表项不重推', async () => {
   const h = makeHarness();
@@ -575,8 +564,12 @@ test('路由 fail-closed：异会话 answer 打空零副作用；同 key 撞号�
   const approvalB = tracked(h.requestApproval(agentB, { callId: 'c-shared', toolName: 'bash' }));
   await flush();
 
-  // stale UI 提交（异会话 answer）：approve 只命中当前投影会话 B 的表项。
-  handleAction(h.ctx, h.config, h.state, h.logger, { type: 'approve', approvalKey: 'c-shared' });
+  const staleId = liveTableOf(h.state).get('session-a')!.approvalAnswerer!.pendingKeys()[0]!;
+  h.state.callbacks!.onAction({ ...approvalAction(h, 'c-shared'), requestId: staleId });
+  await flush();
+  assert.equal(approvalB.settled, false);
+  assert.equal(approvalA.settled, false);
+  handleAction(h.ctx, h.config, h.state, h.logger, approvalAction(h, 'c-shared'));
   await flush();
   assert.equal(approvalB.settled, true, '当前会话的审批被正常结算');
   assert.equal(approvalB.value, 'allowed-once');
@@ -591,7 +584,7 @@ test('路由 fail-closed：异会话 answer 打空零副作用；同 key 撞号�
   const requestIdA = liveTableOf(h.state).get('session-a')!.questionBridge!.pendingRequestIds()[0]!;
   handleAction(h.ctx, h.config, h.state, h.logger, {
     type: 'question-answer',
-    requestId: requestIdA,
+    requestId: requestIdA, origin: { ...h.state.deliveredWindow!, pane: 'main' }, revision: 1,
     answers: [{ id: 'q1', selected: ['继续'] }],
   });
   await flush();
@@ -616,6 +609,8 @@ test('回滚场景：切换失败回滚后 source 的审批/提问归属不受�
   await flush();
   const requestId = liveTableOf(h.state).get('session-a')!.questionBridge!.pendingRequestIds()[0]!;
   const entryBefore = liveTableOf(h.state).get('session-a');
+  const originalApprovals = entryBefore!.approvalAnswerer!.pendingKeys();
+  assert.equal(originalApprovals.length, 1);
 
   // 切 B→A 的目标重放失败（只拦 agent-a 的 session_reset）→ rollback 重绑 B。
   const goodPush = h.state.native!.pushEvents.bind(h.state.native);
@@ -651,7 +646,7 @@ test('回滚场景：切换失败回滚后 source 的审批/提问归属不受�
   assert.equal(question.settled, false, '回滚不结算后台提问');
   const entryAfter = liveTableOf(h.state).get('session-a');
   assert.equal(entryAfter, entryBefore, '活会话表条目身份不变（cleanupTarget no-op）');
-  assert.deepEqual(entryAfter!.approvalAnswerer!.pendingKeys(), ['c-bg-1']);
+  assert.deepEqual(entryAfter!.approvalAnswerer!.pendingKeys(), originalApprovals);
   assert.deepEqual(entryAfter!.questionBridge!.pendingRequestIds(), [requestId]);
 
   // 恢复正常投递后再切：重推正常、原 resolver 可应答。
@@ -666,7 +661,7 @@ test('回滚场景：切换失败回滚后 source 的审批/提问归属不受�
   const repushed = h.questionEvents();
   assert.equal(repushed.length, 1, '回滚不影响重建契约：提问重推恰一次');
   assert.equal((repushed[0]!.payload as { requestId?: string }).requestId, requestId, '同一 requestId');
-  handleAction(h.ctx, h.config, h.state, h.logger, { type: 'approve', approvalKey: 'c-bg-1' });
+  handleAction(h.ctx, h.config, h.state, h.logger, approvalAction(h, 'c-bg-1'));
   await flush();
   assert.equal(approval.settled, true, '审批原 resolver 仍可兑现');
   assert.equal(approval.value, 'allowed-once');
@@ -692,14 +687,14 @@ test('守卫回归（S5b）：当前会话挂起审批/提问 → 守卫放行�
   await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-a');
   await flush();
   assert.equal((h.state.handle!.agent as unknown as FakeAgent).id, 'agent-a', '挂起在场 → 切回照常');
-  handleAction(h.ctx, h.config, h.state, h.logger, { type: 'approve', approvalKey: 'c-1' });
+  handleAction(h.ctx, h.config, h.state, h.logger, approvalAction(h, 'c-1'));
   await flush();
   assert.equal(approval.settled, true);
   assert.equal(approval.value, 'allowed-once');
 
   // 提问挂起：同样不拦；切走（B）再切回 A 触发 的重推（首推在 A 窗口、
   // 切走后挂起、切回重建卡片），应答链路照常。
-  const question = tracked(h.requestQuestion(agentA, { questions: [{ id: 'q1', question: '继续吗？' }] }));
+  const question = tracked(h.requestQuestion(agentA, { questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }] }] }));
   await flush();
   assert.equal(resumeGuardHint(h.ctx, h.state), null, 'pendingQuestions 不再拒绝（AC5）');
   const bridgeAForId = liveTableOf(h.state).get('session-a')!.questionBridge!;
@@ -720,7 +715,7 @@ test('守卫回归（S5b）：当前会话挂起审批/提问 → 守卫放行�
     '同一 requestId（不新建提问）',
   );
   const bridgeA = liveTableOf(h.state).get('session-a')!.questionBridge!;
-  assert.equal(bridgeA.answer(bridgeA.pendingRequestIds()[0]!, [{ id: 'q1', selected: ['继续'] }]), true);
+  assert.equal(bridgeA.respond(answerAction(h, pendingRequestId)), true);
   assert.deepEqual(await question.promise, { answers: [{ id: 'q1', selected: ['继续'] }] });
   const questionEventsAfterAnswer = h.questionEvents().length;
   await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-b');
@@ -744,18 +739,14 @@ test('守卫回归（S5b）：当前会话挂起审批/提问 → 守卫放行�
 
 
 test('重推幂等：repushPending 重复调用重发同一 requestId 原事件，登记零副作用', async () => {
-  const pushed: PresentationEvent[] = [];
-  const bridge = new QuestionBridge((event) => pushed.push(event));
-  const context = new Context();
-  bridge.install({ ctx: context });
-  void context.waterfall(
-    'user-questions/request',
-    { questions: [{ id: 'q1', question: '继续吗？' }] },
-    () => Promise.reject(new Error('question bridge must own the request')),
-  );
-  assert.equal(pushed.length, 1, '首推一次');
+  const h = makeHarness();
+  await bindInitial(h);
+  const bridge = h.state.questionBridge!;
+  const req = h.requestQuestion(h.agents.get('session-a')!, { questions: [{ id: 'q1', question: '继续吗？', options: [{ label: '继续' }] }] });
+  assert.equal(h.questionEvents().length, 1);
   assert.equal(bridge.repushPending(), 1);
   assert.equal(bridge.repushPending(), 1);
+  const pushed = h.questionEvents();
   assert.equal(pushed.length, 3, '首推 + 两次重推');
   const ids = new Set(
     pushed.map((event) => (event.payload as { requestId?: string }).requestId),
@@ -767,6 +758,8 @@ test('重推幂等：repushPending 重复调用重发同一 requestId 原事件�
     '重推载荷与首推逐字段相同',
   );
   assert.equal(bridge.pendingCount(), 1, '重推零登记副作用（不新建、不结算）');
+  h.state.callbacks!.onAction(answerAction(h, bridge.pendingRequestIds()[0]!));
+  await req;
 });
 
 
@@ -783,7 +776,7 @@ test('动作形状：approve/question-answer 走 handleAction 分段不被 unkno
   assert.doesNotThrow(() => {
     handleAction(h.ctx, h.config, h.state, h.logger, {
       type: 'question-answer',
-      requestId: 'q-no-such',
+      requestId: 'q-no-such', revision: 1,
       answers: [],
     } as TuiAction);
   });
@@ -808,7 +801,7 @@ test('plan review switches back to its original request and rejects decisions fr
   const originalWindow = h.state.deliveredWindow!;
   const approve = (window: typeof originalWindow, key = callId): void => {
     handleAction(h.ctx, h.config, h.state, h.logger, {
-      ...window, type: 'plan-review-decision', value: 'approve', requestId, approvalKey: key,
+      ...window, origin: { ...window, pane: 'main' }, revision: 1, type: 'plan-review-decision', value: 'approve', requestId, approvalKey: key,
     });
   };
   await switchIntoSession(h.ctx, h.config, h.state, h.logger, 'session-b');
@@ -824,7 +817,7 @@ test('plan review switches back to its original request and rejects decisions fr
   await flush();
   assert.equal(request.settled, false);
   handleAction(h.ctx, h.config, h.state, h.logger, {
-    ...returnedWindow, type: 'plan-review-decision', value: 'continue', requestId,
+    ...returnedWindow, origin: { ...returnedWindow, pane: 'main' }, revision: 1, type: 'plan-review-decision', value: 'continue', requestId,
     approvalKey: callId, text: 'Keep the original\nAdd a validation step.',
   });
   assert.deepEqual(await request.promise, {
@@ -836,7 +829,7 @@ test('plan review switches back to its original request and rejects decisions fr
   const closed = tracked(h.requestQuestion(agentA, { questions }));
   const closeId = (h.questionEvents().at(-1)!.payload as { requestId: string }).requestId;
   handleAction(h.ctx, h.config, h.state, h.logger, {
-    ...returnedWindow, type: 'plan-review-decision', value: 'close', requestId: closeId, approvalKey: callId,
+    ...returnedWindow, origin: { ...returnedWindow, pane: 'main' }, revision: 1, type: 'plan-review-decision', value: 'close', requestId: closeId, approvalKey: callId,
   });
   await assert.rejects(closed.promise, error =>
     error instanceof UserQuestionError && error.code === 'ASK_CANCELLED',
@@ -846,7 +839,7 @@ test('plan review switches back to its original request and rejects decisions fr
   const approved = tracked(h.requestQuestion(agentA, { questions }));
   const approvedId = (h.questionEvents().at(-1)!.payload as { requestId: string }).requestId;
   handleAction(h.ctx, h.config, h.state, h.logger, {
-    ...returnedWindow, type: 'plan-review-decision', value: 'approve', requestId: approvedId, approvalKey: callId,
+    ...returnedWindow, origin: { ...returnedWindow, pane: 'main' }, revision: 1, type: 'plan-review-decision', value: 'approve', requestId: approvedId, approvalKey: callId,
   });
   assert.deepEqual(await approved.promise, { answers: [{ id: 'review', selected: ['Ship it'] }] });
 });

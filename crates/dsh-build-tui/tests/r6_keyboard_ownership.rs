@@ -18,7 +18,7 @@ fn team_snapshot(revision: u64, job_ids: &[&str], members: serde_json::Value) ->
         kind::WORK_SURFACE_SNAPSHOT,
         json!({
             "sessionId":"parent","generation":1,"revision":revision,"initial":false,
-            "jobs":job_ids.iter().map(|id|json!({"id":id,"kind":"bash","label":id,"status":"running","origin":"background"})).collect::<Vec<_>>(),
+            "jobs":job_ids.iter().map(|id|json!({"id":id,"kind":"bash","label":id,"status":"running","origin":"tool","owner":"parent","scope":"current"})).collect::<Vec<_>>(),
             "subagents":members,"team":{"available":true,"enabled":true,"saving":false,"tasks":[]}
         }),
     )
@@ -753,8 +753,8 @@ fn global_toggles_are_inert_under_an_unparked_blocking_card() {
     model.apply(&PresentationEvent::new(
         1,
         kind::APPROVAL_REQUEST,
-        json!({ "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
-    ));
+        json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-7", "reason": "rm -rf" }),
+    ).with_control(true));
     assert!(model.card_keyboard());
     handle_key(
         &key(KeyCode::Char('t'), KeyModifiers::CONTROL),

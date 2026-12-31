@@ -15,8 +15,9 @@ import {
 } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
 import { setUiLocale, t } from '../src/i18n.js';
-import { clearUnclaimedQueue, resumeUnclaimedQueue } from '../src/runtime/queue-actions.js';
-import { CLAIM_RECEIPT_MS, isContextInjection } from '../src/runtime/submission-queue.js';
+import { reconcileDispatches } from '../src/runtime/submission-receipt.js';
+import { submitTextViaLane, clearUnclaimedQueue, currentQueueItems, pushQueueSnapshot, queueItemViewText } from '../src/runtime/queue-actions.js';
+import { CLAIM_RECEIPT_MS, clearableRows, isContextInjection } from '../src/runtime/submission-queue.js';
 import { SubmitLane } from '../src/runtime/submit-lane.js';
 import { QUEUE_SNAPSHOT_TEXT_MAX, SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
@@ -126,8 +127,7 @@ test('strict remove-then-steer converges on a claim race without duplicate deliv
   };
   const state = {
     handle: { agent },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
+    transitionCoordinator: new AgentTransitionCoordinator(),
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -145,9 +145,7 @@ test('strict remove-then-steer converges on a claim race without duplicate deliv
 test('cancel falls back from local staging to official Inbox remove', () => {
   let removed = '';
   const state = {
-    handle: { agent: { inbox: { remove: (id: string) => { removed = id; return true; } } } },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
+    handle: { agent: { inbox: { nextStep: [], nextTurn: [message('m9', 'text')], remove: (id: string) => { removed = id; return true; } } } },
     native: null,
     tuiReady: false,
   } as unknown as RuntimeState;
@@ -169,8 +167,6 @@ test('host delivery keeps busy queue and explicit steer paths distinct', async (
     inputStopped: false,
     handle: { agent },
     session: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     native: null,
     tuiReady: false,
@@ -181,16 +177,12 @@ test('host delivery keeps busy queue and explicit steer paths distinct', async (
 
   handleAction(ctx, {} as never, state, logger, { type: 'submit', text: 'ordinary' });
   handleAction(ctx, {} as never, state, logger, { type: 'submit', text: 'explicit', scope: 'steer' });
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(calls, ['queue', 'steer']);
 });
 
 test('plugin notice in the Inbox is not a queued submission (cancelled-shell residue)', () => {
-  // 纠偏③（golden 发现②/③）: the manual-shell carrier is
-  // injected into the Inbox (source.kind 'dsh-build' — our own producer kind
-  // in the 0.1.7-rc.2 merge-extensible MessageSourceMap) after a cancelled
-  // foreground shell. Counting it kept「· 队列 1」(and a panel row) alive
-  // forever; the snapshot must exclude it while user submissions stay.
+  // A manual-shell carrier is read-only and does not inflate pending counts.
   const lane = new SubmitLane();
   const projection = new SubmissionQueueProjection();
   const notice = {
@@ -204,10 +196,21 @@ test('plugin notice in the Inbox is not a queued submission (cancelled-shell res
     inbox: { nextStep: [notice], nextTurn: [queued] },
   } as unknown as Agent;
   const items = projection.snapshot(agent, lane);
-  assert.deepEqual(items.map((item) => item.id), ['m1'], 'plugin notice excluded, user row kept');
-  assert.equal(items[0]?.summary, '排队真实消息');
+  assert.deepEqual(items.map((item) => item.id), ['notice-1', 'm1']);
+  assert.equal(items[0]?.kind, 'context');
+  assert.equal(items[0]?.text, undefined);
+  assert.equal(items[1]?.summary, '排队真实消息');
+  assert.equal(projection.pendingCount(agent, lane), 1);
 });
 
+
+function versionOf(state: RuntimeState, id = 'm1'): number {
+  return currentQueueItems(state).find(row => row.id === id)!.revision;
+}
+
+function scopeOf(state: RuntimeState) {
+  return { rows: clearableRows(currentQueueItems(state)).map(({ id, revision }) => ({ id, revision })) };
+}
 
 interface CapturedEvent {
   kind: string;
@@ -216,14 +219,15 @@ interface CapturedEvent {
 
 function stateWith(
   agent: unknown,
-  extra: Partial<RuntimeState> = {},
+  { submitLane, queueProjection, ...extra }: Partial<RuntimeState> & {
+    submitLane?: SubmitLane; queueProjection?: SubmissionQueueProjection;
+  } = {},
 ): { state: RuntimeState; events: CapturedEvent[] } {
   const events: CapturedEvent[] = [];
   const state = {
     handle: { agent },
     session: null,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
+    transitionCoordinator: new AgentTransitionCoordinator(),
     native: {
       pushEvents: (batch: CapturedEvent[]) => {
         for (const event of batch) events.push({ kind: event.kind, payload: event.payload });
@@ -232,15 +236,17 @@ function stateWith(
     tuiReady: true,
     ...extra,
   } as unknown as RuntimeState;
-  adoptLegacyWindow(state);
+  const entry = adoptLegacyWindow(state)!;
+  if (submitLane) Object.assign(entry, { submitLane });
+  if (queueProjection) Object.assign(entry, { queueProjection });
   return { state, events };
 }
 
 test('edit-load resolves the full staged text and pushes the queue_edit_load control event', () => {
   const agent = { status: 'idle' };
   const { state, events } = stateWith(agent);
-  state.queueProjection.register('p1', 'prompt', '完整草稿文本', '完整草稿文本');
-  state.submitLane.enqueue(
+  windowOf(state)!.queueProjection.register('p1', 'prompt', '完整草稿文本', '完整草稿文本');
+  windowOf(state)!.submitLane.enqueue(
     () => true,
     () => {},
     () => undefined,
@@ -250,7 +256,7 @@ test('edit-load resolves the full staged text and pushes the queue_edit_load con
   assert.equal(queueItemEditText(state, 'p1'), '完整草稿文本');
   assert.equal(editQueueItem(state, 'p1'), true);
   const load = events.find((event) => event.kind === 'queue_edit_load');
-  assert.deepEqual(load?.payload, { id: 'p1', text: '完整草稿文本' });
+  assert.deepEqual(load?.payload, { id: 'p1', text: '完整草稿文本', revision: versionOf(state, 'p1'), instance: windowOf(state)!.instance });
 });
 
 test('edit-load resolves persistent Inbox row text and refuses image rows', () => {
@@ -306,7 +312,7 @@ test('live edit replaces a persistent Inbox row in place with the same identity'
   // Order/identity are unchanged; the row's real content follows the edit.
   assert.equal(nextTurn[0]?.id, 'm1');
   assert.equal(nextTurn[0]?.content[0]?.text, '编辑后的文本');
-  const items = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane);
+  const items = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
   assert.equal(items.length, 1);
   assert.equal(items[0]?.id, 'm1');
   assert.equal(items[0]?.summary, '编辑后的文本');
@@ -333,7 +339,7 @@ test('live edit writes English and multiline text verbatim to the real row', () 
   assert.equal(syncQueueItemEdit(state, 'm1', text), 'updated');
   assert.equal(nextTurn[0]?.content[0]?.text, text, 'no trim or line folding');
   assert.equal(queueItemEditText(state, 'm1'), text);
-  const row = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0];
+  const row = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0];
   assert.equal(row?.text, text);
 });
 
@@ -350,12 +356,12 @@ test('live edit updates a staged row in place and keeps its FIFO position', asyn
   });
   let releaseBlocker!: () => void;
   const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve; });
-  state.submitLane.enqueue(() => true, () => blocker, () => {});
+  windowOf(state)!.submitLane.enqueue(() => true, () => blocker, () => {});
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '原始草稿' });
-  const stagedId = state.submitLane.snapshot()[0]!.id;
-  assert.equal(state.submitLane.snapshot().length, 1, 'staged before lane run');
+  const stagedId = windowOf(state)!.submitLane.snapshot()[0]!.id;
+  assert.equal(windowOf(state)!.submitLane.snapshot().length, 1, 'staged before lane run');
 
   assert.equal(syncQueueItemEdit(state, stagedId, '编辑后的草稿'), 'updated');
   assert.equal(
@@ -363,22 +369,22 @@ test('live edit updates a staged row in place and keeps its FIFO position', asyn
     'unchanged',
     'the staged draft is deduped too',
   );
-  assert.equal(state.submitLane.textOf(stagedId), '编辑后的草稿');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '编辑后的草稿');
   assert.equal(queueItemEditText(state, stagedId), '编辑后的草稿');
-  assert.equal(state.submitLane.snapshot()[0]!.id, stagedId, 'identity stays');
+  assert.equal(windowOf(state)!.submitLane.snapshot()[0]!.id, stagedId, 'identity stays');
   assert.equal(
-    state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0]?.summary,
+    windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0]?.summary,
     '编辑后的草稿',
     'the row summary follows the live text',
   );
   assert.equal(syncQueueItemEdit(state, stagedId, '第二版'), 'updated');
-  assert.equal(state.submitLane.textOf(stagedId), '第二版');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '第二版');
   assert.equal(syncQueueItemEdit(state, stagedId, '   '), 'empty');
-  assert.equal(state.submitLane.textOf(stagedId), '第二版', 'empty text never writes');
+  assert.equal(windowOf(state)!.submitLane.textOf(stagedId), '第二版', 'empty text never writes');
   assert.equal(syncQueueItemEdit(state, 'missing', 'x'), 'gone');
 
   releaseBlocker();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(delivered, ['第二版'], 'the lane delivers the latest in-place draft');
 });
 
@@ -395,20 +401,20 @@ test('live edit of a staged row keeps surrounding FIFO order', async () => {
   });
   let releaseBlocker!: () => void;
   const blocker = new Promise<void>((resolve) => { releaseBlocker = resolve; });
-  state.submitLane.enqueue(() => true, () => blocker, () => {});
+  windowOf(state)!.submitLane.enqueue(() => true, () => blocker, () => {});
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '第一条' });
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, {
     info() {}, warn() {}, error() {}, debug() {},
   } as unknown as Logger, { type: 'submit', text: '第二条' });
-  const [first, second] = state.submitLane.snapshot();
+  const [first, second] = windowOf(state)!.submitLane.snapshot();
   assert.equal(syncQueueItemEdit(state, first!.id, '第一条已编辑'), 'updated');
-  assert.deepEqual(state.submitLane.snapshot().map((item) => item.id), [first!.id, second!.id]);
-  assert.equal(state.submitLane.snapshot()[0]?.text, '第一条已编辑');
+  assert.deepEqual(windowOf(state)!.submitLane.snapshot().map((item) => item.id), [first!.id, second!.id]);
+  assert.equal(windowOf(state)!.submitLane.snapshot()[0]?.text, '第一条已编辑');
 
   releaseBlocker();
-  await state.submitLane.whenIdle();
+  await windowOf(state)!.submitLane.whenIdle();
   assert.deepEqual(delivered, ['第一条已编辑', '第二条']);
 });
 
@@ -435,7 +441,7 @@ test('non-text content blocks are never editable or silently dropped by write-ba
   assert.equal(editQueueItem(state, 'f1'), false);
   assert.equal(syncQueueItemEdit(state, 'f1', 'text only'), 'invalid', 'write-back refuses to drop the file block');
   assert.equal(replaceCalls, 0, 'no text-only replacement was attempted');
-  const row = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane)[0];
+  const row = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)[0];
   assert.equal(row?.editable, false);
   assert.equal(row?.viewable, true, 'viewing stays available');
 });
@@ -527,12 +533,12 @@ test('a staged handoff falls through to the same-id Inbox row', () => {
       },
     },
   };
-  const lane = {
+  const lane = Object.assign(new SubmitLane(), {
     snapshot: () => [{ id: 'm1', state: 'running', text: 'old' }],
     textOf: () => 'old',
     editText: () => false,
-  };
-  const { state } = stateWith(agent, { submitLane: lane as never });
+  });
+  const { state } = stateWith(agent, { submitLane: lane });
   assert.equal(
     syncQueueItemEdit(state, 'm1', 'after handoff'),
     'updated',
@@ -553,10 +559,10 @@ test('a failed final write is forwarded with its sequence and no success toast',
   };
   const { state, events } = stateWith(agent);
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'changed', scope: 'final-changed', revision: 5,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: versionOf(state), text: 'changed', scope: 'final-changed', revision: 5,
   });
   assert.deepEqual(events.find((event) => event.kind === 'queue_edit_sync_result')?.payload, {
-    id: 'm1', status: 'failed', seq: 5,
+    id: 'm1', instance: windowOf(state)!.instance, status: 'failed', seq: 5,
   });
   assert.equal(
     events.some((event) => event.kind === 'command_result'),
@@ -588,7 +594,7 @@ test('live edit reports unchanged text without writing or claiming success', () 
   // Same text as the real row: no durable splice and, importantly, no
   // "queue entry updated" toast for a write that never happened.
   handleAction(ctx, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'current', scope: 'final', revision: 7,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: versionOf(state), text: 'current', scope: 'final', revision: 7,
   });
   assert.equal(replaceCalls, 0, 'identical final write is host-deduped');
   assert.equal(
@@ -596,15 +602,15 @@ test('live edit reports unchanged text without writing or claiming success', () 
     false,
     'unchanged final write is not a success toast',
   );
-  assert.deepEqual(events.at(-1)?.payload, { id: 'm1', status: 'unchanged', seq: 7 });
+  assert.deepEqual(events.at(-1)?.payload, { id: 'm1', instance: windowOf(state)!.instance, status: 'unchanged', seq: 7 });
 
   // A real per-keystroke write answers the sequence silently; its final
   // retry (still unchanged) also stays silent.
   handleAction(ctx, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'changed', revision: 8,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: versionOf(state), text: 'changed', revision: 8,
   });
   assert.equal(replaceCalls, 1);
-  assert.deepEqual(events.at(-1)?.payload, { id: 'm1', status: 'updated', seq: 8 });
+  assert.deepEqual(events.at(-1)?.payload, { id: 'm1', instance: windowOf(state)!.instance, status: 'updated', seq: 8 });
   assert.equal(
     events.some((event) => event.kind === 'command_result'),
     false,
@@ -612,23 +618,18 @@ test('live edit reports unchanged text without writing or claiming success', () 
   );
   const toastsBeforeFinal = events.filter((event) => event.kind === 'command_result').length;
   handleAction(ctx, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'changed', scope: 'final-changed', revision: 9,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: versionOf(state), text: 'changed', scope: 'final-changed', revision: 9,
   });
   assert.equal(replaceCalls, 1, 'final retry is deduped');
   const finalResult = events.find(
     (event) => event.kind === 'queue_edit_sync_result'
       && (event.payload as { seq?: number }).seq === 9,
   );
-  assert.deepEqual(finalResult?.payload, { id: 'm1', status: 'unchanged', seq: 9 });
-  const finalToast = events.at(-1);
-  assert.deepEqual(
-    finalToast?.payload,
-    { text: t('queue.updated'), outcome: 'success' },
-    'a net change that was already written still reports success at finish',
-  );
+  assert.deepEqual(finalResult?.payload, { id: 'm1', instance: windowOf(state)!.instance, status: 'unchanged', seq: 9 });
   assert.equal(
     events.filter((event) => event.kind === 'command_result').length,
-    toastsBeforeFinal + 1,
+    toastsBeforeFinal,
+    'an unchanged retry does not claim it wrote the message again',
   );
 });
 
@@ -651,11 +652,11 @@ test('a changed final write toasts only after the real replace', () => {
   };
   const { state, events } = stateWith(agent);
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'changed', scope: 'final', revision: 3,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: versionOf(state), text: 'changed', scope: 'final', revision: 3,
   });
   assert.equal(replaceCalls, 1);
   const result = events.find((event) => event.kind === 'queue_edit_sync_result');
-  assert.deepEqual(result?.payload, { id: 'm1', status: 'updated', seq: 3 });
+  assert.deepEqual(result?.payload, { id: 'm1', instance: windowOf(state)!.instance, status: 'updated', seq: 3 });
   const success = events.find((event) => event.kind === 'command_result');
   assert.deepEqual(success?.payload, { text: t('queue.updated'), outcome: 'success' });
 });
@@ -664,10 +665,10 @@ test('a gone live-edit write answers Rust with an honest control result', () => 
   const agent = { status: 'idle', inbox: { nextStep: [], nextTurn: [] } };
   const { state, events } = stateWith(agent);
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
-    type: 'queue-edit-sync', submissionId: 'm1', text: 'lost text', scope: 'final', revision: 4,
+    type: 'queue-edit-sync', submissionId: 'm1', snapshotId: 2, text: 'lost text', scope: 'final', revision: 4,
   });
   const result = events.find((event) => event.kind === 'queue_edit_sync_result');
-  assert.deepEqual(result?.payload, { id: 'm1', status: 'gone', seq: 4 });
+  assert.deepEqual(result?.payload, { id: 'm1', instance: windowOf(state)!.instance, status: 'gone', seq: 4 });
   assert.equal(
     events.some((event) => event.kind === 'command_result'),
     false,
@@ -675,7 +676,7 @@ test('a gone live-edit write answers Rust with an honest control result', () => 
   );
 });
 
-test('send-now promotes the selected row: steer while running, followup when idle', () => {
+test('send-now promotes the selected row: steer while running, keep in place when idle', () => {
   const calls: string[] = [];
   const makeAgent = (status: string) => {
     const nextTurn = [{ id: 'm1', content: [{ type: 'text', text: '排队消息' }] }];
@@ -704,8 +705,9 @@ test('send-now promotes the selected row: steer while running, followup when idl
   );
 
   const idle = stateWith(makeAgent('idle'));
-  assert.deepEqual(sendNowQueueItem(idle.state, 'm1'), { status: 'sent', mode: 'followup' });
-  assert.deepEqual(calls, ['steer', 'followup']);
+  assert.deepEqual(sendNowQueueItem(idle.state, 'm1'), { status: 'gone' });
+  assert.deepEqual(calls, ['steer']);
+  assert.deepEqual(currentQueueItems(idle.state).map(row => row.id), ['m1']);
 });
 
 test('send-now restores the removed row at its original slot when dispatch throws', () => {
@@ -722,6 +724,7 @@ test('send-now restores the removed row at its original slot when dispatch throw
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       get nextTurn() { return nextTurn; },
       nextStep,
@@ -746,7 +749,7 @@ test('send-now restores the removed row at its original slot when dispatch throw
     followup: () => {},
   };
   const { state } = stateWith(agent);
-  state.queueProjection.register('m2', 'prompt', '第二条', '第二条');
+  windowOf(state)!.queueProjection.register('m2', 'prompt', '第二条', '第二条');
 
   const result = sendNowQueueItem(state, 'm2');
   assert.equal(result.status, 'failed');
@@ -757,7 +760,7 @@ test('send-now restores the removed row at its original slot when dispatch throw
   assert.deepEqual(spliced, [
     { target: 'next-turn', start: 1, deleteCount: 0, inserted: [rows[1]] },
   ]);
-  const queueRows = state.queueProjection.snapshot(agent as unknown as Agent, state.submitLane);
+  const queueRows = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
   assert.deepEqual(queueRows.map((row) => row.id), ['m1', 'm2', 'm3']);
   assert.equal(queueRows[1]?.summary, '第二条');
 });
@@ -770,6 +773,7 @@ test('send-now never duplicates a message the host accepted before throwing', ()
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep,
@@ -798,12 +802,81 @@ test('send-now never duplicates a message the host accepted before throwing', ()
   const { state } = stateWith(agent);
 
   const result = sendNowQueueItem(state, 'm1');
-  assert.equal(result.status, 'failed');
-  if (result.status !== 'failed') return;
-  assert.equal(result.outcome, 'restored');
+  assert.deepEqual(result, { status: 'sent', mode: 'steer' });
   assert.deepEqual(nextTurn, [], 'the removed row is not copied back');
   assert.deepEqual(nextStep.map((value) => (value as { id: string }).id), ['m1']);
   assert.deepEqual(spliced, [], 'a pending identity is never re-inserted');
+});
+
+test('switching views during removal restores the captured Inbox unless the driver is releasing', () => {
+  for (const changed of ['frozen', 'hidden', 'releasing']) {
+    const original = message('a', 'unsent');
+    const nextTurn = [original];
+    const agent = {
+      status: 'running', ctx: quietCtx, session: { seq: 11, snapshotEvents: () => [] },
+      inbox: {
+        nextTurn, nextStep: [],
+        remove() {
+          nextTurn.pop();
+          if (changed === 'frozen') state.inputStopped = true;
+          if (changed === 'hidden') state.activeSessionId = null;
+          if (changed === 'releasing') state.releases = new Map([[entry.handle, Promise.resolve()]]);
+          return true;
+        },
+        splice(target: string, index: number, count: number, rows: typeof nextTurn) {
+          assert.equal(target, 'next-turn');
+          nextTurn.splice(index, count, ...rows);
+        },
+      },
+      steer() { assert.fail('no steer after loss of delivery'); },
+    } as unknown as Agent;
+    const { state } = stateWith(agent);
+    const entry = windowOf(state)!;
+    const result = sendNowQueueItem(state, 'a');
+    const released = changed === 'releasing';
+    assert.partialDeepStrictEqual(result, { status: 'failed', outcome: released ? 'lost' : 'restored' });
+    assert.deepEqual(nextTurn, released ? [] : [original]);
+    assert.deepEqual(entry.queueProjection.uncertainIds(agent), released ? ['a'] : []);
+  }
+});
+
+test('a switch during removal retains the original and the removal boundary without claiming a steer', () => {
+  const original = message('queue-switch', 'original');
+  const nextTurn = [original];
+  const agent = {
+    status: 'running', ctx: quietCtx, session: { seq: 11, snapshotEvents: () => [] },
+    inbox: {
+      nextTurn, nextStep: [],
+      remove() {
+        nextTurn.pop();
+        state.activeSessionId = null;
+        return true;
+      },
+    },
+    steer() { assert.fail('steer must not run after losing the owner'); },
+  } as unknown as Agent;
+  const { state } = stateWith(agent);
+  const entry = windowOf(state)!;
+  const result = sendNowQueueItem(state, 'queue-switch');
+  assert.partialDeepStrictEqual(result, { status: 'failed', outcome: 'lost', beforeSteer: true });
+  state.activeSessionId = entry.sessionId;
+  assert.equal(entry.queueProjection.uncertainDispatch(agent, 'queue-switch')?.from, 11);
+  assert.ok(queueItemViewText(state, 'queue-switch')?.includes(t('queue.steer_not_called')));
+  reconcileDispatches(state, agent, [{ type: 'user/message', seq: 10, data: original }] as never);
+  assert.deepEqual(entry.queueProjection.uncertainIds(agent), ['queue-switch']);
+  reconcileDispatches(state, agent, [{ type: 'user/message', seq: 11, data: original }] as never);
+  assert.deepEqual(entry.queueProjection.uncertainIds(agent), []);
+});
+
+test('cancelling a staged main draft reports cancellation and does not restore it', async () => {
+  const agent = { status: 'idle', inbox: { nextTurn: [], nextStep: [] } } as unknown as Agent;
+  const { state, events } = stateWith(agent);
+  submitTextViaLane(state, agent, queueEditLogger, 'draft', 'queue', 'draft-id');
+  assert.equal(clearUnclaimedQueue(state).staged, 1);
+  await windowOf(state)!.submitLane.whenIdle();
+  assert.partialDeepStrictEqual(events.find(e => e.kind === 'submission-receipt')?.payload, {
+    submissionId: 'draft-id', acceptance: 'not-accepted', reason: t('queue.cancelled'), restore: false,
+  });
 });
 
 test('send-now reports an unrecoverable failure instead of silently losing the row', () => {
@@ -812,6 +885,7 @@ test('send-now reports an unrecoverable failure instead of silently losing the r
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep: [] as unknown[],
@@ -842,6 +916,7 @@ test('send-now treats a committed write-back as restored even if splice reports 
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep: [] as unknown[],
@@ -879,6 +954,7 @@ test('send-now failure receipts distinguish restored, uncertain and lost', () =>
     return {
       status: 'running',
       ctx: observable ? quietCtx : undefined,
+      session: { seq: 10 },
       inbox: {
         nextTurn,
         nextStep: [] as unknown[],
@@ -889,7 +965,7 @@ test('send-now failure receipts distinguish restored, uncertain and lost', () =>
         },
         splice: (...args: unknown[]) => {
           if (spliceThrows) throw new Error('durable append failed');
-          nextTurn.push(args[3] as never);
+          nextTurn.push(...args[3] as unknown[]);
           return [];
         },
       },
@@ -903,7 +979,7 @@ test('send-now failure receipts distinguish restored, uncertain and lost', () =>
     {} as never,
     restored.state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(restored.state) },
   );
   const restoredReceipt = restored.events.find((event) => event.kind === 'command_result');
   assert.equal((restoredReceipt?.payload as { outcome?: string }).outcome, 'warning');
@@ -915,7 +991,7 @@ test('send-now failure receipts distinguish restored, uncertain and lost', () =>
     {} as never,
     lost.state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(lost.state) },
   );
   const lostReceipt = lost.events.find((event) => event.kind === 'command_result');
   assert.equal((lostReceipt?.payload as { outcome?: string }).outcome, 'error');
@@ -928,7 +1004,7 @@ test('send-now failure receipts distinguish restored, uncertain and lost', () =>
     {} as never,
     uncertain.state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(uncertain.state) },
   );
   const uncertainReceipt = uncertain.events.find((event) => event.kind === 'command_result');
   assert.equal((uncertainReceipt?.payload as { outcome?: string }).outcome, 'error');
@@ -947,6 +1023,7 @@ test('send-now treats a thrown undefined as a failure with a non-success receipt
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep,
@@ -972,7 +1049,7 @@ test('send-now treats a thrown undefined as a failure with a non-success receipt
     {} as never,
     state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(state) },
   );
   const receipt = events.find((event) => event.kind === 'command_result');
   assert.equal((receipt?.payload as { outcome?: string }).outcome, 'warning');
@@ -998,7 +1075,7 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
       remove: (id: string) => {
         if (id !== 'm1') return false;
         nextTurn.length = 0;
-        state.queueProjection.forget(id);
+        windowOf(state)!.queueProjection.forget(id);
         return true;
       },
       splice: (target: string, start: number, deleteCount: number, inserted: unknown[]) => {
@@ -1014,14 +1091,14 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
   const created = stateWith(agent);
   state = created.state;
   const events = created.events;
-  state.queueProjection.register('m1', 'image', '保留摘要', '保留摘要');
+  windowOf(state)!.queueProjection.register('m1', 'image', '保留摘要', '保留摘要');
 
   handleAction(
     { get: () => undefined } as unknown as Context,
     {} as never,
     state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(state) },
   );
   const receipt = events.find((event) => event.kind === 'command_result');
   assert.equal((receipt?.payload as { outcome?: string }).outcome, 'success');
@@ -1031,11 +1108,11 @@ test('send-now reports the actual next-turn landing and keeps image metadata whe
     'a row that landed in next-turn is not reported as merged into the current turn',
   );
   assert.ok(
-    !String((receipt?.payload as { text?: string }).text).includes('下一回合'),
+    String((receipt?.payload as { text?: string }).text).includes('追加到下一回合队列'),
     'a tail-inserted next-turn row must not promise it is the next turn',
   );
-  const projected = state.queueProjection
-    .snapshot(agent as unknown as Agent, state.submitLane)
+  const projected = windowOf(state)!.queueProjection
+    .snapshot(agent as unknown as Agent, windowOf(state)!.submitLane)
     .find((item) => item.id === 'm1');
   assert.equal(projected?.kind, 'image', 'the pre-remove image kind survives the lifecycle forget');
   assert.equal(projected?.summary, '保留摘要', 'the pre-remove summary survives the lifecycle forget');
@@ -1095,6 +1172,7 @@ test('send-now restores relative to surviving neighbours under a synchronous pre
   const agent = {
     status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep: [] as unknown[],
@@ -1134,8 +1212,9 @@ test('send-now tells the user an idle restored row will not resume by itself', (
   const row = message('m1', 'queued');
   const nextTurn = [row];
   const agent = {
-    status: 'idle',
+    status: 'running',
     ctx: quietCtx,
+    session: { seq: 10 },
     inbox: {
       nextTurn,
       nextStep: [] as unknown[],
@@ -1149,8 +1228,8 @@ test('send-now tells the user an idle restored row will not resume by itself', (
         return list.splice(start, deleteCount, ...inserted);
       },
     },
-    steer: () => {},
-    followup: () => { throw new Error('wake failed before the turn started'); },
+    steer: () => { agent.status = 'idle'; throw new Error('turn just ended'); },
+    followup: () => assert.fail('never silently convert to a followup'),
   };
   const { state, events } = stateWith(agent);
 
@@ -1159,7 +1238,7 @@ test('send-now tells the user an idle restored row will not resume by itself', (
     {} as never,
     state,
     queueEditLogger,
-    { type: 'queue-send-now', submissionId: 'm1' },
+    { type: 'queue-send-now', submissionId: 'm1', snapshotId: versionOf(state) },
   );
   const receipt = events.find((event) => event.kind === 'command_result');
   assert.equal((receipt?.payload as { outcome?: string }).outcome, 'warning');
@@ -1238,8 +1317,8 @@ test('send-now does not blind-insert when remove throws after committing', () =>
 test('send-now refuses staged rows: the submit lane already delivers them next', () => {
   const agent = { status: 'idle', inbox: { nextStep: [], nextTurn: [] } };
   const { state } = stateWith(agent);
-  state.queueProjection.register('p1', 'prompt', '排队文本', '排队文本');
-  state.submitLane.enqueue(() => true, () => {}, () => undefined, undefined, { id: 'p1' });
+  windowOf(state)!.queueProjection.register('p1', 'prompt', '排队文本', '排队文本');
+  windowOf(state)!.submitLane.enqueue(() => true, () => {}, () => undefined, undefined, { id: 'p1' });
   assert.deepEqual(sendNowQueueItem(state, 'p1'), { status: 'gone' });
 });
 
@@ -1376,158 +1455,6 @@ test('queue snapshot names the observable authority states', () => {
   ]);
 });
 
-test('resume dispatches exactly the unclaimed tail and leaves every other row in place', () => {
-  const first = { id: 'm1', content: [{ type: 'text', text: '第一条' }, { type: 'image' }] };
-  const second = { id: 'm2', content: [{ type: 'text', text: '第二条' }] };
-  const claimed = { id: 's1', content: [{ type: 'text', text: '已插话' }] };
-  const { state, calls, nextTurn, nextStep } = pauseHarness({
-    nextStep: [claimed],
-    nextTurn: [first, second],
-  });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.equal(result.itemId, 'm2', 'the tail wakes the driver; head order is kept');
-  assert.equal(result.remaining, 1, 'only the untouched head remains queued');
-  assert.deepEqual(calls, ['followup:m2']);
-  assert.deepEqual(
-    nextTurn.map((message) => (message as { id: string }).id),
-    ['m1'],
-    'the untouched row keeps its slot, identity and attachments',
-  );
-  assert.deepEqual(nextStep, [claimed], 'claimed next-step rows are never touched');
-  assert.equal((first.content as unknown[]).length, 2, 'the head attachment is intact');
-});
-
-test('a claimed identity that leaves the queue during the pass is never re-dispatched', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  // The host claims the tail between our pick and our remove.
-  const inbox = (state as unknown as { handle: { agent: { inbox: { remove: (id: string) => boolean } } } })
-    .handle.agent.inbox;
-  const remove = inbox.remove;
-  inbox.remove = (id: string) => {
-    const index = nextTurn.findIndex((message) => (message as { id: string }).id === id);
-    if (index < 0) return false;
-    nextTurn.splice(index, 1);
-    return true;
-  };
-  // Claim m2 before the dispatch (a synchronous listener before our call).
-  nextTurn.pop();
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.deepEqual(calls, ['followup:m1']);
-  assert.deepEqual(nextTurn, [], 'nothing was resurrected');
-  void remove;
-});
-
-test('a repeated resume press never re-dispatches the identity already sent', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  const agent = (state as unknown as { handle: { agent: { followup: (message: unknown) => void } } })
-    .handle.agent;
-  agent.followup = (message: unknown) => {
-    calls.push(`followup:${(message as { id: string }).id}`);
-  };
-  const firstResult = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(firstResult.status, 'resent');
-  assert.equal((firstResult as { itemId: string }).itemId, 'm2');
-  assert.deepEqual(nextTurn.map((message) => (message as { id: string }).id), ['m1']);
-  const secondResult = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(secondResult.status, 'resent');
-  assert.deepEqual(
-    calls,
-    ['followup:m2', 'followup:m1'],
-    'each identity is dispatched at most once',
-  );
-  assert.equal(
-    resumeUnclaimedQueue(state, queueEditLogger).status,
-    'empty',
-    'an empty queue has nothing left to re-dispatch',
-  );
-});
-
-test('a throw after the host claimed the dispatched row never re-inserts it', () => {
-  const first = message('m1', '第一条');
-  const second = message('m2', '第二条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first, second] });
-  const agent = (state as unknown as {
-    handle: { agent: { followup: (message: unknown) => void } };
-  }).handle.agent;
-  const ctxListeners: Array<(payload: { agent?: unknown; message?: unknown }) => void> = [];
-  (agent as unknown as { ctx: unknown }).ctx = {
-    on: (_name: string, listener: (payload: { agent?: unknown; message?: unknown }) => void) => {
-      ctxListeners.push(listener);
-      return () => {};
-    },
-  };
-  agent.followup = (message: unknown) => {
-    // The pinned host claims the identity, then throws.
-    const claimedId = (message as { id: string }).id;
-    calls.push(`followup:${claimedId}`);
-    for (const listener of ctxListeners) listener({ agent, message });
-    throw new Error('host claimed then refused');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent', 'a claimed delivery is reported as sent');
-  assert.deepEqual(
-    nextTurn.map((message) => (message as { id: string }).id),
-    ['m1'],
-    'the claimed identity is not re-inserted',
-  );
-});
-
-test('a throw with no usable evidence channel is never blind-inserted', () => {
-  const first = message('m1', '第一条');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [first] });
-  const agent = (state as unknown as { handle: { agent: { followup: () => void } } }).handle.agent;
-  // No `ctx.on` at all: both channels are unavailable.
-  agent.followup = () => {
-    calls.push('followup');
-    throw new Error('refused after an unknown point');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'failed');
-  assert.equal((result as { outcome: string }).outcome, 'uncertain');
-  assert.deepEqual(nextTurn, [], 'uncertainty is reported, never re-inserted');
-});
-
-test('a discard notification after the throw is not resurrected', () => {
-  const first = message('m1', '第一条');
-  const { state, nextTurn } = pauseHarness({ nextTurn: [first] });
-  const agent = (state as unknown as {
-    handle: { agent: { followup: () => void } };
-  }).handle.agent;
-  const listeners: Array<{ name: string; run: (payload: { agent?: unknown; message?: unknown }) => void }> = [];
-  (agent as unknown as { ctx: unknown }).ctx = {
-    on: (name: string, listener: (payload: { agent?: unknown; message?: unknown }) => void) => {
-      listeners.push({ name, run: listener });
-      return () => {};
-    },
-  };
-  agent.followup = () => {
-    for (const listener of listeners) {
-      if (listener.name === 'agent/inbox/discarded') listener.run({ agent, message: first });
-    }
-    throw new Error('canceled while dispatching');
-  };
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'failed');
-  assert.equal((result as { outcome: string }).outcome, 'discarded');
-  assert.deepEqual(nextTurn, [], 'a discarded identity is never brought back');
-});
-
-test('resume refuses while a turn runs and when the session is switching', () => {
-  const { state, calls } = pauseHarness({ nextTurn: [message('m1', 'a')], status: 'running' });
-  assert.equal(resumeUnclaimedQueue(state, queueEditLogger).status, 'running');
-  assert.deepEqual(calls, []);
-  const idle = pauseHarness({ nextTurn: [message('m1', 'a')] });
-  idle.state.transitionCoordinator = { inProgress: true } as never;
-  assert.equal(resumeUnclaimedQueue(idle.state, queueEditLogger).status, 'unavailable');
-  assert.deepEqual(idle.calls, []);
-});
-
 test('clear removes staged drafts and unclaimed rows but keeps claimed ones', () => {
   const lane = new SubmitLane();
   const projection = new SubmissionQueueProjection();
@@ -1634,60 +1561,17 @@ test('clear never touches a claimed identity and reports only what it removed', 
   };
   const { state } = stateWith(agent, { queueProjection: projection });
   projection.register('m1', 'prompt', '未认领');
-  projection.noteClaim('s1', message('s1', '已附着当前回合'), Date.now());
+  projection.noteClaim('taken', message('taken', '已取走'), Date.now());
   const tally = clearUnclaimedQueue(state);
   assert.deepEqual(tally, { staged: 0, host: 1, claimed: 0, failed: 0, injected: 0 });
   assert.deepEqual(nextTurn, []);
   assert.deepEqual(nextStep, [message('s1', '已附着当前回合')]);
   assert.deepEqual(
     projection.claimReceipts().map((row) => row.id),
-    ['s1'],
+    ['taken'],
     'the claimed receipt survives a clear (it is not in the Inbox any more)',
   );
 });
-
-test('resume and clear act only on the CURRENT session after a switch', () => {
-  // Old agent still holds rows; the live window now points at a new agent.
-  const oldTurn = [message('old1', '旧会话排队')];
-  const oldAgent = {
-    status: 'idle',
-    inbox: { nextStep: [], nextTurn: oldTurn, remove: () => true },
-    followup: () => assert.fail('the old session must never be dispatched'),
-  };
-  const newTurn = [message('new1', '新会话排队')];
-  const calls: string[] = [];
-  const newAgent = {
-    status: 'idle',
-    inbox: {
-      nextStep: [],
-      nextTurn: newTurn,
-      remove: (id: string) => {
-        const index = newTurn.findIndex((item) => (item as { id: string }).id === id);
-        if (index < 0) return false;
-        newTurn.splice(index, 1);
-        return true;
-      },
-      append: () => undefined,
-      splice: () => undefined,
-    },
-    followup: (item: unknown) => calls.push(`followup:${(item as { id: string }).id}`),
-  };
-  const { state } = stateWith(newAgent);
-  // Rebind the live window to the new agent, keeping the old rows alive.
-  bindTestWindow(state, { handle: { agent: newAgent } as unknown as AgentHandle });
-  void oldAgent;
-  const resumed = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(resumed.status, 'resent');
-  assert.deepEqual(calls, ['followup:new1']);
-  assert.deepEqual(
-    oldTurn.map((item) => (item as { id: string }).id),
-    ['old1'],
-    'the old session queue is untouched',
-  );
-  const cleared = clearUnclaimedQueue(state);
-  assert.equal(cleared.host + cleared.staged, 0, 'nothing left in the current session');
-});
-
 
 function injected(id: string, text: string): unknown {
   return {
@@ -1696,31 +1580,6 @@ function injected(id: string, text: string): unknown {
     source: { kind: 'dsh-build' },
   };
 }
-
-test('resume never dispatches a host injection and never hops a user row over it', () => {
-  const user = message('u1', '真实用户排队');
-  const host = injected('h1', 'manual shell carrier');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [user, host] });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'blocked', 'a non-user tail has no safe wake seam');
-  assert.deepEqual(calls, [], 'nothing was dispatched');
-  assert.deepEqual(
-    nextTurn.map((item) => (item as { id: string }).id),
-    ['u1', 'h1'],
-    'the user row did not jump past the injected tail',
-  );
-  assert.equal((result as { remaining: number }).remaining, 1, 'remaining counts user rows only');
-});
-
-test('resume dispatches the tail when it is a real user row, even with injections above', () => {
-  const host = injected('h1', 'manual shell carrier');
-  const user = message('u1', '真实用户排队');
-  const { state, calls, nextTurn } = pauseHarness({ nextTurn: [host, user] });
-  const result = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(result.status, 'resent');
-  assert.deepEqual(calls, ['followup:u1']);
-  assert.deepEqual(nextTurn.map((item) => (item as { id: string }).id), ['h1']);
-});
 
 test('clear keeps host injections and reports the real user-row counts', () => {
   const user = message('u1', '用户一');
@@ -1750,14 +1609,10 @@ test('clear keeps host injections and reports the real user-row counts', () => {
   );
 });
 
-test('an old human row without a source field is still clearable and resumable', () => {
+test('an old human row without a source field is still clearable', () => {
   const legacy = { id: 'old1', content: [{ type: 'text', text: '无 source 的人类消息' }] };
-  const { state, calls } = pauseHarness({ nextTurn: [legacy] });
-  const resumed = resumeUnclaimedQueue(state, queueEditLogger);
-  assert.equal(resumed.status, 'resent');
-  assert.deepEqual(calls, ['followup:old1']);
-  const { state: second } = pauseHarness({ nextTurn: [legacy] });
-  assert.equal(clearUnclaimedQueue(second).host, 1);
+  const { state } = pauseHarness({ nextTurn: [legacy] });
+  assert.equal(clearUnclaimedQueue(state).host, 1);
 });
 
 test('a claim receipt is not projected for an injected identity', () => {
@@ -1799,12 +1654,12 @@ function stampedHarness(): {
       append: () => undefined,
       splice: () => undefined,
     },
-    followup: (item: unknown) => calls.push(`followup:${(item as { id: string }).id}`),
+    wake: () => calls.push('wake'),
   });
   const newAgent = makeAgent('session-new', newTurn);
   const { state, events } = stateWith(newAgent);
   bindTestWindow(state, { handle: { agent: newAgent } as unknown as AgentHandle });
-  state.deliveredWindow = { sessionId: 'session-new', generation: 1 };
+  state.deliveredWindow = { sessionId: 'session-new', instance: windowOf(state)!.instance, generation: 1 };
   state.transitionCoordinator = {
     generation: 1,
     inProgress: false,
@@ -1828,16 +1683,28 @@ test('a stale stamped clear never mutates the new session queue', () => {
   );
 });
 
+test('a matching queue session and generation cannot override a stale instance', () => {
+  const { state, entries, calls } = stampedHarness();
+  state.deliveredWindow = { sessionId: 'session-new', instance: 'previous', generation: 1 };
+  for (const type of ['queue-resume-unclaimed', 'queue-clear-unclaimed'] as const) {
+    handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
+      type, sessionId: 'session-new', generation: 1,
+    });
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(entries.newTurn.length, 1);
+});
+
 test('a stamped clear from the CURRENT window still operates', () => {
   const { state, entries } = stampedHarness();
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
-    type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1,
+    type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1, values: scopeOf(state),
   });
   assert.deepEqual(entries.newTurn, [], 'the current window can clear its queue');
 });
 
 test('a same-session older generation is refused, the current generation works', () => {
-  const { state, entries } = stampedHarness();
+  const { state, entries, calls, events } = stampedHarness();
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
     type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 0,
   });
@@ -1845,7 +1712,10 @@ test('a same-session older generation is refused, the current generation works',
   handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
     type: 'queue-resume-unclaimed', sessionId: 'session-new', generation: 1,
   });
-  assert.deepEqual(entries.newTurn, [], 'the current stamp resumes for real');
+  assert.deepEqual(calls, ['wake']);
+  assert.deepEqual(entries.newTurn, [message('new1', '新会话排队')]);
+  assert.ok(events.some(event => event.kind === 'submission_queue'
+    && (event.payload as { wake?: string }).wake === 'requested'));
 });
 
 test('a missing or partial stamp fails closed with a visible refusal', () => {
@@ -1879,4 +1749,223 @@ test('a frozen transition refuses stamped actions even with a matching window', 
     type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1,
   });
   assert.deepEqual(entries.newTurn.map((item) => (item as { id: string }).id), ['new1']);
+});
+
+test('队列转插话时若移除监听器同步停止，原件回原位，不插话、不唤醒', () => {
+  const rows = [message('a', 'a'), message('b', 'b'), message('c', 'c')];
+  const before = [...rows];
+  const agent = {
+    status: 'running', ctx: quietCtx,
+    inbox: {
+      nextStep: [], nextTurn: rows,
+      remove: () => {
+        rows.splice(1, 1);
+        windowOf(state)!.submitLane.markStopped(agent as unknown as Agent);
+        return true;
+      },
+      splice: (_target: string, at: number, count: number, inserted: unknown[]) => rows.splice(at, count, ...inserted),
+    },
+    steer: () => assert.fail('old steer must not wake the Agent'),
+  };
+  const { state } = stateWith(agent);
+  assert.equal(steerQueueItem(state, 'b'), false);
+  assert.deepEqual(rows, before);
+  assert.strictEqual(rows[1], before[1]);
+});
+
+test('mixed rows preserve target order and shield context and question replies from direct actions', () => {
+  const extra = (id: string, kind: string) => ({ id, source: { kind }, content: [{ type: 'text', text: id }] });
+  const agent = {
+    status: 'running',
+    inbox: {
+      nextStep: [extra('host', 'context')],
+      nextTurn: [extra('reply', 'user-question-reply'), message('user', 'one')],
+      remove: () => assert.fail('read-only row removed'),
+      replace: () => assert.fail('read-only row edited'),
+    },
+  };
+  const { state } = stateWith(agent);
+  const rows = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent, windowOf(state)!.submitLane);
+  assert.deepEqual(rows.map(row => [row.id, row.kind, row.phase]), [
+    ['host', 'context', 'host-stepped'], ['reply', 'reply', 'host-queued'], ['user', 'prompt', 'host-queued'],
+  ]);
+  for (const row of rows.slice(0, 2)) {
+    assert.ok(!row.cancellable && !row.steerable && !row.editable && !row.viewable);
+    assert.equal(cancelQueueItem(state, row.id), false);
+    assert.equal(queueItemEditText(state, row.id), undefined);
+    assert.notEqual(syncQueueItemEdit(state, row.id, 'wrong'), 'updated');
+    assert.deepEqual(sendNowQueueItem(state, row.id), { status: 'gone' });
+  }
+  assert.equal(windowOf(state)!.queueProjection.pendingCount(agent as unknown as Agent, windowOf(state)!.submitLane), 1);
+});
+
+test('a returned claim is a single waiting row and never reappears as a receipt after removal', () => {
+  const projection = new SubmissionQueueProjection();
+  const b = message('B', 'returned');
+  const nextTurn = [b, message('C', 'later')];
+  const agent = { status: 'idle', inbox: { nextStep: [], nextTurn } } as unknown as Agent;
+  projection.noteClaim('B', b);
+  assert.deepEqual(projection.snapshot(agent).map(row => row.phase), ['host-queued', 'host-queued']);
+  nextTurn.shift();
+  assert.deepEqual(projection.snapshot(agent).map(row => row.id), ['C']);
+});
+
+test('silent notification channels alone do not authorize reinsertion after a steer exception', () => {
+  const nextTurn = [message('B', 'original')];
+  const agent = {
+    status: 'running', ctx: quietCtx,
+    inbox: {
+      nextStep: [], nextTurn, remove() { nextTurn.shift(); return true; },
+      splice() { assert.fail('unknown delivery must not write back'); },
+    },
+    steer() { throw new Error('unobserved'); },
+  };
+  const { state } = stateWith(agent);
+  assert.partialDeepStrictEqual(sendNowQueueItem(state, 'B'), { status: 'failed', outcome: 'uncertain' });
+  const unknown = windowOf(state)!.queueProjection.snapshot(agent as unknown as Agent)[0];
+  assert.equal(unknown?.phase, 'dispatch-unknown');
+  assert.equal(windowOf(state)!.queueProjection.pendingCount(agent as unknown as Agent, windowOf(state)!.submitLane), 1,
+    'unresolved promotion keeps the source session marked pending');
+  assert.ok(unknown?.viewable && !unknown.steerable && !unknown.cancellable && !unknown.editable);
+});
+
+test('a stale row version cannot write, withdraw, steer or view an intervening same-ID replacement', () => {
+  const nextTurn = [message('B', 'same text')];
+  const agent = {
+    status: 'running',
+    inbox: {
+      nextStep: [], nextTurn,
+      remove: () => assert.fail('stale remove'),
+      replace: () => assert.fail('stale replace'),
+    },
+  };
+  const { state } = stateWith(agent);
+  const original = versionOf(state, 'B');
+  nextTurn[0] = message('B', 'same text');
+  assert.notEqual(versionOf(state, 'B'), original);
+  assert.equal(cancelQueueItem(state, 'B', original), false);
+  assert.equal(syncQueueItemEdit(state, 'B', 'wrong', original), 'invalid');
+  assert.equal(editQueueItem(state, 'B', original), false);
+  assert.equal(viewQueueItem(state, 'B', original), false);
+  assert.deepEqual(sendNowQueueItem(state, 'B', original), { status: 'gone' });
+  assert.equal(nextTurn.length, 1);
+});
+
+test('replacement projects one settled row, including after a post-commit observer failure', () => {
+  const nextTurn = [message('B', 'before')];
+  const agent = {
+    status: 'running',
+    inbox: {
+      nextStep: [], nextTurn,
+      replace(id: string, after: unknown) {
+        nextTurn.shift();
+        windowOf(state)!.queueProjection.discard(id);
+        pushQueueSnapshot(state);
+        nextTurn.push(after);
+        pushQueueSnapshot(state);
+        throw new Error('already committed');
+      },
+    },
+  };
+  const { state, events } = stateWith(agent);
+  const old = versionOf(state, 'B');
+  assert.equal(syncQueueItemEdit(state, 'B', 'after', old), 'updated');
+  assert.notEqual(versionOf(state, 'B'), old);
+  assert.deepEqual(events.map(event => event.kind), ['submission_queue']);
+  assert.partialDeepStrictEqual(events[0]?.payload, { items: [{ id: 'B', text: 'after' }] });
+  assert.equal(syncQueueItemEdit(state, 'B', 'late', old), 'invalid');
+});
+
+test('a concurrent claim precludes a stale write and a returned original gets a fresh revision', () => {
+  const nextTurn = [message('B', 'before')];
+  const agent = { status: 'running', inbox: { nextStep: [], nextTurn, replace: () => assert.fail('taken') } };
+  const { state } = stateWith(agent);
+  const original = versionOf(state, 'B');
+  const b = nextTurn.shift();
+  windowOf(state)!.queueProjection.noteClaim('B', b);
+  assert.equal(syncQueueItemEdit(state, 'B', 'draft', original), 'taken');
+  nextTurn.push(b);
+  assert.notEqual(versionOf(state, 'B'), original);
+  assert.equal(syncQueueItemEdit(state, 'B', 'draft', original), 'invalid');
+});
+
+test('clear confirmation covers the exact order, identities, versions and eligibility shown', () => {
+  for (const change of ['append', 'remove', 'replace', 'reorder', 'reply', 'missing']) {
+    const { state, entries, events } = stampedHarness();
+    const rows = entries.newTurn;
+    rows.push(message('C', 'later'));
+    const values = scopeOf(state);
+    if (change === 'append') rows.push(message('D', 'new'));
+    if (change === 'remove') rows.shift();
+    if (change === 'replace') rows[1] = message('C', 'later');
+    if (change === 'reorder') rows.reverse();
+    if (change === 'reply') rows[1] = { id: 'C', source: { kind: 'user-question-reply' } };
+    const before = [...rows];
+    handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
+      type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1,
+      ...(change === 'missing' ? {} : { values }),
+    });
+    assert.deepEqual(rows, before, change);
+    assert.ok(events.some(e => (e.payload as { text?: string }).text === t('queue.clear_changed')), change);
+  }
+});
+
+test('clear rechecks after each removal and reports skipped, refused and unknown rows individually', () => {
+  const { state, entries, events } = stampedHarness();
+  const rows = entries.newTurn;
+  rows.push(message('B', 'stale'), message('C', 'refused'), message('D', 'unknown'), injected('context', 'hidden'));
+  const calls: string[] = [];
+  const inbox = windowOf(state)!.handle.agent.inbox;
+  inbox.remove = (id: string) => {
+    calls.push(id);
+    if (id === 'C') return false;
+    if (id === 'D') throw new Error('unclear');
+    rows.shift();
+    rows[0] = message('B', 'edited outside');
+    rows.push(message('E', 'new'));
+    return true;
+  };
+  handleAction({ get: () => undefined } as unknown as Context, {} as never, state, queueEditLogger, {
+    type: 'queue-clear-unclaimed', sessionId: 'session-new', generation: 1, values: scopeOf(state),
+  });
+  assert.deepEqual(calls, ['new1', 'C', 'D']);
+  const result = events.find(e => e.kind === 'queue_clear_result')?.payload as { text: string };
+  assert.deepEqual(result.text.split('\n'), [
+    '1. 已撤回 · 新会话排队', '2. 已变化，跳过 · stale', '3. 未撤回 · refused', '4. 撤回结果未知 · unknown',
+  ]);
+  assert.deepEqual(currentQueueItems(state).map(row => row.id), ['B', 'C', 'D', 'context', 'E']);
+});
+
+test('uncertain promotion cannot use the first insertion or canceled removal as proof of the second send', () => {
+  const nextTurn = [message('B', 'original')];
+  const log = [
+    { seq: 0, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [...nextTurn] } },
+    { seq: 1, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, outcome: 'canceled', inserted: [] } },
+  ];
+  const session = { seq: 1, snapshotEvents: () => log };
+  const agent = {
+    session, ctx: quietCtx, status: 'running',
+    inbox: { nextTurn, nextStep: [], remove() { nextTurn.shift(); session.seq++; return true; } },
+    steer() { session.seq++; throw new Error('unobserved append'); },
+  };
+  const { state } = stateWith(agent);
+  assert.partialDeepStrictEqual(sendNowQueueItem(state, 'B'), { status: 'failed', outcome: 'uncertain' });
+  assert.match(queueItemViewText(state, 'B')!, /^original\n送达未知.*\nB$/);
+  assert.equal(sendNowQueueItem(state, 'B').status, 'gone');
+  log.push({ seq: 2, type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [message('B', 'original')] } });
+  assert.equal(queueItemViewText(state, 'B'), undefined);
+  assert.deepEqual(currentQueueItems(state), []);
+});
+
+test('a canceled and reinserted original cannot be edited using the pre-removal version', () => {
+  const original = message('B', 'same body');
+  const nextTurn = [original];
+  const { state } = stateWith({ status: 'idle', inbox: { nextStep: [], nextTurn } });
+  const first = versionOf(state, 'B');
+  nextTurn.shift();
+  windowOf(state)!.queueProjection.discard('B', original as Agent['inbox']['nextTurn'][number]);
+  nextTurn.push(original);
+  assert.notEqual(versionOf(state, 'B'), first);
+  assert.equal(syncQueueItemEdit(state, 'B', 'do not write', first), 'invalid');
+  assert.equal(cancelQueueItem(state, 'B', first), false);
 });

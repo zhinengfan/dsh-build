@@ -716,7 +716,7 @@ test('status_snapshot：runningTasks 只计非终态；缺失 status 的 job 不
   assert.equal(v.values.runningTasks, 1, '仅 running 计 1（killed/failed/无 status 不计）');
 });
 
-test('status_snapshot：contextWindow 缺失时 context 整项隐藏（分母缺失规则）', async () => {
+test('status_snapshot：contextWindow 缺失时保留实际占用量，不计算比例', async () => {
   const session = makeSession();
   const deps = makeDeps(session);
   deps.values.contextPressure = { projectedTokens: 281000 };
@@ -724,6 +724,6 @@ test('status_snapshot：contextWindow 缺失时 context 整项隐藏（分母缺
   await builder.refresh();
   const v = pushed[0]!.payload as unknown as StatusSnapshotPayload;
   assert.equal('contextPct' in v.values, false);
-  assert.equal('contextUsed' in v.values, false);
-  assert.equal('contextMax' in v.values, false, '分母缺失 → 整项隐藏');
+  assert.equal(v.values.contextUsed, 281000);
+  assert.equal('contextMax' in v.values, false);
 });

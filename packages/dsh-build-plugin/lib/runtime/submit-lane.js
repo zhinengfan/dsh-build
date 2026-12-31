@@ -1,23 +1,51 @@
 /**
- * dsh-build — serialized submit lane.
- *
- * The Rust TUI emits `submit` actions; image submits must first run official
- * DSH admission (`admitEncodedImages`), which is asynchronous. DSH queues
- * followups in CALL order, so a detached image admission lets a later text
- * submit call `agent.followup` first — the later prompt precedes the image
- * prompt, and multiple image submits can likewise reorder by admission
- * completion. This lane funnels EVERY user-message submit through one FIFO:
- * each task starts only after the previous one fully settled (for image
- * submits: admission completed AND the message content handed to
- * `agent.followup`), so followup call order is exactly action order.
- */
-/**
  * Serialized FIFO of one-shot submit tasks. `enqueue` never rejects the
  * caller and never wedges the lane: a throwing task is reported and the next
  * task still runs.
  */
 export class SubmitLane {
     tail = Promise.resolve();
+    admissions = new WeakMap();
+    /** Stop and wake intent belong to one live driver, never to a session ID. */
+    admission(agent) {
+        let state = this.admissions.get(agent);
+        if (!state) {
+            state = { stopEpoch: 0, turn: 0 };
+            this.admissions.set(agent, state);
+        }
+        if (agent.status === 'idle' && state.stop === 'stopping')
+            state.stop = 'stopped';
+        // Maintenance is publicly idle. Only unlock an invoked wake on idle
+        // if we observed its turn start, or a newer turn replaces it below.
+        if (agent.status === 'idle' && state.wake?.started)
+            delete state.wake;
+        if (agent.status === 'running' && state.stop === 'stopped')
+            delete state.stop;
+        return state;
+    }
+    stamp(agent) {
+        const { stopEpoch, turn } = this.admission(agent);
+        return { stopEpoch, turn };
+    }
+    stopEpoch(agent) {
+        return this.admission(agent).stopEpoch;
+    }
+    markStopped(agent) {
+        const state = this.admission(agent);
+        state.stopEpoch++;
+        state.stop = agent.status === 'running' ? 'stopping' : 'stopped';
+        delete state.wake;
+    }
+    /** A subsequent turn may start without an intermediate idle notification. */
+    turnStarted(agent) {
+        const state = this.admission(agent);
+        state.turn++;
+        delete state.stop;
+        delete state.wake;
+    }
+    canSteer(agent) {
+        return agent.status === 'running' && this.admission(agent).stop === undefined;
+    }
     tracked = new Map();
     /**
      * Schedule `task` after every previously-enqueued task settled.
@@ -26,7 +54,7 @@ export class SubmitLane {
      *   session that is now disposed / stopped / replaced is DROPPED instead of
      *   firing against a stale agent (teardown or a session switch in flight).
      * - `task` may be async; the lane waits for it (an image submit must not
-     *   release the slot before `followup` was called).
+     *   release the slot before admission and delivery finish).
      * - `onError` receives task failures (logged by the caller; never surfaces
      *   to the TUI or the terminal streams).
      * `onDrop` (optional): called exactly once when the task is dropped
@@ -40,6 +68,8 @@ export class SubmitLane {
             this.tracked.set(trackedId, {
                 state: 'queued',
                 cancelled: false,
+                hasImages: tracking?.hasImages,
+                cancelPreparation: tracking?.cancelPreparation,
                 onChange: tracking?.onChange,
                 text: tracking?.text,
                 onTextEdit: tracking?.onTextEdit,
@@ -81,10 +111,15 @@ export class SubmitLane {
     whenIdle() {
         return this.tail;
     }
-    /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+    /** Disarm local cancellation immediately before giving a message to the host. */
+    handingOff(id) {
+        const item = this.tracked.get(id);
+        if (item)
+            delete item.cancelPreparation;
+    }
     cancel(id) {
         const item = this.tracked.get(id);
-        if (item === undefined || item.state !== 'queued')
+        if (!item || item.cancelled || (item.state === 'running' && !item.cancelPreparation?.()))
             return false;
         item.cancelled = true;
         item.onChange?.();
@@ -123,6 +158,8 @@ export class SubmitLane {
             .map(([id, item]) => ({
             id,
             state: item.state,
+            ...(item.hasImages ? { hasImages: true } : {}),
+            ...(item.cancelPreparation && item.state === 'running' ? { cancellable: true } : {}),
             ...(item.text === undefined ? {} : { text: item.text }),
         }));
     }

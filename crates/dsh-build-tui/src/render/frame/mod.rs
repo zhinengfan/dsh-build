@@ -4,6 +4,7 @@ mod chrome;
 mod composer;
 mod layout;
 mod overlays;
+mod pages;
 mod pickers;
 mod timeline;
 
@@ -215,6 +216,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                     // Full-buffer draw must not print wide-char continuation
                     // cells as literal spaces (CJK artifact) — normalize them.
                     clear_wide_continuations(buf);
+                    if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                        crate::theme::adapt_buffer(buf, buf.area);
+                    }
                 });
                 match result {
                     Ok(()) => model.ack_commits_n(end - base),
@@ -244,6 +248,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                             buf.set_line(0, y as u16, line, buf.area.width);
                         }
                         clear_wide_continuations(buf);
+                        if crate::theme::color_support() == crate::theme::ColorSupport::Mono {
+                            crate::theme::adapt_buffer(buf, buf.area);
+                        }
                     });
                     if result.is_err() {
                         failed = true;
@@ -272,7 +279,7 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
                 .buffer_mut()
                 .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
             model.update_terminal_area(area);
-            if model.selection_modal_hidden() {
+            if model.selection_modal_tiny() {
                 render_selection_modal(frame, model, area);
                 sync_cursor_shape(false, headless);
                 return;
@@ -406,7 +413,9 @@ pub(crate) fn render_normal_frame<B: Backend<Error = io::Error> + std::io::Write
             // or a blocking card (approval/question) holds the keyboard.
             // The composer owns the keyboard while a card is parked; an
             // *active* card (card_keyboard) owns it, not merely a visible one.
-            let composer_focused = !model.modal_overlay_open() && !model.card_keyboard();
+            let composer_focused = !model.input_actions_open()
+                && !model.modal_overlay_open()
+                && !model.card_keyboard();
             let input = Rect::new(area.x, input_y, area.width, composer_rows);
             let composer = composer::paint_composer_block(
                 frame,
@@ -584,7 +593,6 @@ pub(crate) fn render_frame_reading<B: Backend<Error = io::Error> + std::io::Writ
         crate::tui::cancel_composer_gesture(model, textarea, *textarea_state);
     }
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
     // Phase 2 （重做）: 配置选择器不再走 terminal alternate
     // screen 裸渲染（旧方案整屏接管、minimal 下还要临时 push/pop 副屏，一次
     // 配置操作体感如同模式切换），改在普通渲染管线内以 frame 内浮层呈现
@@ -862,7 +870,7 @@ fn paint_chat_pane(
         .buffer_mut()
         .set_style(area, Style::default().bg(crate::theme::palette().bg_base));
     model.update_terminal_area(modal_area);
-    if model.selection_modal_hidden() {
+    if model.selection_modal_tiny() {
         render_selection_modal(frame, model, modal_area);
         model.presentation_mut().set_timeline_rect(None);
         sync_cursor_shape(false, headless);
@@ -891,13 +899,14 @@ fn paint_chat_pane(
             let hint_y = area.y;
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    tr(k::SMALL_TIER_HINT),
+                    chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                     crate::theme::muted(),
                 ))),
                 Rect::new(area.x, hint_y, area.width, 1),
             );
             let composer_focused = model.fullscreen_focus() == FullscreenFocus::Composer
                 && !model.modal_overlay_open()
+                && !model.input_actions_open()
                 && !model.card_keyboard();
             let composer = composer::paint_composer_block(
                 frame,
@@ -989,7 +998,7 @@ fn paint_chat_pane(
     } else if tier_hint_rows > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                tr(k::SMALL_TIER_HINT),
+                chrome::fitted_hint(area.width, k::SMALL_TIER_HINT, k::SMALL_TIER_COMPACT),
                 crate::theme::muted(),
             ))),
             Rect::new(area.x, area.y, area.width, 1),
@@ -1024,10 +1033,12 @@ fn paint_chat_pane(
         y += rows;
     }
 
-    if let Some(q) = model.questions.last_mut() {
+    if model.question_focused()
+        && let Some(q) = model.questions.last_mut()
+    {
         q.layout.area = Rect::new(area.x, y, area.width, blocking_rows);
     }
-    if let Some(card) = model.approvals.front_mut() {
+    if let Some(card) = model.approvals.get_mut(model.approval_focus) {
         card.buttons.clear();
     }
     if blocking_rows > 0 {
@@ -1037,7 +1048,7 @@ fn paint_chat_pane(
         // neutral so theme::muted() can inherit the terminal fg.
         let lines =
             model.bounded_blocking_lines(area.width as usize, blocking_rows as usize, draft_empty);
-        if let Some(card) = model.approvals.front_mut() {
+        if let Some(card) = model.approvals.get_mut(model.approval_focus) {
             for (button, _) in &mut card.buttons {
                 button.x += area.x;
                 button.y = y + lines.len().saturating_sub(1) as u16;
@@ -1084,6 +1095,7 @@ fn paint_chat_pane(
     // when the Composer owns the keyboard and no modal covers it.
     let composer_focused = model.fullscreen_focus() == FullscreenFocus::Composer
         && !model.modal_overlay_open()
+        && !model.input_actions_open()
         && !model.card_keyboard();
     let input = Rect::new(area.x, y, area.width, composer_rows);
     let composer = composer::paint_composer_block(

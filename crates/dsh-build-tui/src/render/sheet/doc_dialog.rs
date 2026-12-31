@@ -38,6 +38,20 @@ impl DocDialog {
         area: Rect,
         source: &impl DocDialogSource,
     ) -> (SheetFrameLayout, Vec<Rect>) {
+        Self::render_for_mode(
+            frame,
+            area,
+            source,
+            crate::fullscreen::ScreenMode::Fullscreen,
+        )
+    }
+
+    pub(crate) fn render_for_mode(
+        frame: &mut crate::terminal::Frame<'_>,
+        area: Rect,
+        source: &impl DocDialogSource,
+        mode: crate::fullscreen::ScreenMode,
+    ) -> (SheetFrameLayout, Vec<Rect>) {
         let probe_w = area.width.saturating_sub(8).clamp(24, 72) as usize;
         let probe_lines = source.lines(probe_w);
         let buttons = source.buttons();
@@ -60,7 +74,7 @@ impl DocDialog {
             max_height_limit: None,
             row_count: probe_lines.len(),
         };
-        let mut layout = SheetFrameLayout::compute(area, &spec);
+        let mut layout = SheetFrameLayout::for_mode(area, &spec, mode);
         paint_sheet_frame(frame, &layout, &spec);
 
         let mut button_rects = Vec::new();

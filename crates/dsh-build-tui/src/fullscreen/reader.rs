@@ -57,6 +57,7 @@ struct ReaderBlock {
     /// Source payload copied by `y` (code blocks use the parser's clean body;
     /// UI labels/banners never enter it).
     copy: String,
+    fenced: Option<Range<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,7 @@ struct ReaderLine {
     heading: bool,
     code: bool,
     blank_before: bool,
+    original: Option<usize>,
     content: Option<Range<usize>>,
     diff_gap: bool,
 }
@@ -81,6 +83,7 @@ impl ReaderLine {
             heading: false,
             code: false,
             blank_before: false,
+            original: None,
         }
     }
 
@@ -508,6 +511,7 @@ struct ReadLine {
     start: TextPoint,
     before: Break,
     source: Option<Origin>,
+    original: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -859,6 +863,13 @@ impl Reader {
             || (self.detached && self.node_id == u64::MAX)
         {
             return None;
+        }
+        let block = self
+            .document
+            .iter()
+            .find(|block| Some(block.id) == self.selected)?;
+        if let Some(range) = &block.fenced {
+            return self.full_copy.get(range.clone());
         }
         self.selected_body()
     }
@@ -1272,7 +1283,8 @@ impl Reader {
             &self.document,
             inner_width,
             (self.is_summary() || self.literal).then_some(self.full_copy.as_str()),
-            self.message.map(|seq| (seq, self.full_copy.as_str())),
+            self.message,
+            &self.full_copy,
             compact,
         );
         if self.missing_image
@@ -1794,6 +1806,10 @@ impl Reader {
                 let text = row.line.to_string();
                 let column =
                     selection::MARKER_GUTTER + selection::display_width(&text[..read.skip]);
+                let painted = &text[read.skip..read.end];
+                let raw = read
+                    .original
+                    .and_then(|offset| super::read::source_text(&self.full_copy, offset, painted));
                 super::read::push_content(
                     &mut self.read_layout,
                     y as u16,
@@ -1801,8 +1817,12 @@ impl Reader {
                     width as u16,
                     Fragment {
                         start: read.start,
-                        text: text[read.skip..read.end].into(),
-                        before: read.before.clone(),
+                        text: raw.unwrap_or(painted).into(),
+                        before: super::read::source_break(
+                            &self.full_copy,
+                            read.original,
+                            &read.before,
+                        ),
                         source: read.source.clone(),
                         version: self.read_revision,
                     },
@@ -1849,7 +1869,9 @@ impl Reader {
             {
                 line.style
             } else if selected {
-                crate::theme::picker_label(true).bg(line.style.bg.unwrap_or(Color::Reset))
+                crate::theme::picker_label(true)
+                    .bg(line.style.bg.unwrap_or(Color::Reset))
+                    .remove_modifier(Modifier::REVERSED | Modifier::DIM)
             } else {
                 Style::default()
             };
@@ -2031,6 +2053,7 @@ fn detail_block(index: usize, section: &ToolDetailSection) -> Option<ReaderBlock
     }
     let _ = index;
     Some(ReaderBlock {
+        fenced: None,
         id: make_id(TAG_DETAIL, &[section.kind.code()]),
         lines,
         copy: detail_section_copy(section),
@@ -2063,6 +2086,7 @@ fn observer_block(index: usize, section: &ExecutionSection) -> Option<ReaderBloc
     }
     let key_hash = hash_text(&section.key);
     Some(ReaderBlock {
+        fenced: None,
         id: make_id(TAG_OBSERVER, &[index as u64, key_hash]),
         lines,
         copy: observer_section_copy(section),
@@ -2148,6 +2172,7 @@ fn build_row_blocks(rows: &[(ReaderLine, String)]) -> Vec<ReaderBlock> {
                 .map(|(_, copy)| copy.as_str())
                 .collect::<String>();
             blocks.push(ReaderBlock {
+                fenced: None,
                 id: make_id(TAG_PARAGRAPH, &[start as u64]),
                 lines,
                 copy,
@@ -2209,6 +2234,7 @@ fn flush_plain_group(
         lines.push(ReaderLine::plain(line, body_style()));
     }
     blocks.push(ReaderBlock {
+        fenced: None,
         id: make_id(TAG_PARAGRAPH, &[start as u64]),
         lines,
         copy,
@@ -2365,6 +2391,7 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
                 .collect();
             if !lines.is_empty() {
                 blocks.push(ReaderBlock {
+                    fenced: None,
                     id: make_id(TAG_TABLE, &[source_start as u64]),
                     lines,
                     copy,
@@ -2390,8 +2417,15 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
             let mut lines: Vec<ReaderLine> = output.lines[i..end]
                 .iter()
                 .cloned()
-                .map(|line| {
+                .enumerate()
+                .map(|(offset, line)| {
                     let mut line = ReaderLine::new(markdown_line(line, thinking));
+                    line.original = super::read::original_offset(
+                        text,
+                        &original_starts,
+                        output.line_source_map[i + offset],
+                        &line.text,
+                    );
                     line.code = true;
                     line
                 })
@@ -2400,6 +2434,15 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
                 let fence = source_line_of(&starts, span.source_byte_range.start).saturating_sub(1);
                 first.blank_before = blank_before(fence);
                 blocks.push(ReaderBlock {
+                    fenced: original_starts.get(fence).and_then(|&start| {
+                        let close = source_line_of(&starts, span.source_byte_range.end);
+                        let end = original_starts
+                            .get(close + 1)
+                            .copied()
+                            .unwrap_or(text.len());
+                        let raw = text.get(start..end)?.trim_start();
+                        (raw.starts_with("```") || raw.starts_with("~~~")).then_some(start..end)
+                    }),
                     id: make_id(
                         TAG_CODE,
                         &[original_starts
@@ -2441,6 +2484,12 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
             .map(|index| {
                 let mut line =
                     ReaderLine::new(markdown_line(output.lines[index].clone(), thinking));
+                line.original = super::read::original_offset(
+                    text,
+                    &original_starts,
+                    output.line_source_map[index],
+                    &line.text,
+                );
                 line.code = code[index];
                 line.blank_before = index == start && blank_before(output.line_source_map[index]);
                 line.heading = output
@@ -2459,6 +2508,10 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
             .copied()
             .unwrap_or(0)
             .min(text.len());
+        let start_byte = lines
+            .first()
+            .and_then(|line| line.original)
+            .map_or(start_byte, |offset| offset.min(start_byte));
         let end_byte = original_starts
             .get(last_source.saturating_add(1))
             .copied()
@@ -2466,6 +2519,7 @@ fn build_markdown_blocks(text: &str, thinking: bool) -> Vec<ReaderBlock> {
             .min(text.len())
             .max(start_byte);
         blocks.push(ReaderBlock {
+            fenced: None,
             id: make_id(TAG_PARAGRAPH, &[start_byte as u64]),
             lines,
             copy: text[start_byte..end_byte].to_string(),
@@ -2478,11 +2532,14 @@ fn build_layout(
     document: &[ReaderBlock],
     width: usize,
     literal: Option<&str>,
-    message: Option<(u32, &str)>,
+    message_id: Option<u32>,
+    original: &str,
     compact: bool,
 ) -> (Vec<ReaderRow>, Vec<BlockSpan>) {
     let mut rows = Vec::new();
     let mut blocks = Vec::with_capacity(document.len());
+    let message = message_id.map(|id| (id, original));
+    let mut previous = None;
     let mut source = literal.map(|text| text.lines().peekable());
     let mut base = Some(0usize);
     let mut order = 0;
@@ -2499,13 +2556,21 @@ fn build_layout(
         } else {
             usize::from(index > 0 && !compact)
         };
+        let mapped = block
+            .lines
+            .first()
+            .and_then(|line| super::read::original_gap(original, previous, line.original))
+            .is_some();
         for _ in 0..gaps {
             order += 1;
-            let read = (block.lines.first().is_some_and(|l| l.blank_before)
-                || literal.is_some()
-                || message.is_some_and(|(_, text)| {
-                    base.is_some_and(|byte| text.get(byte..).is_some_and(|s| s.starts_with('\n')))
-                }))
+            let read = (!mapped
+                && (block.lines.first().is_some_and(|l| l.blank_before)
+                    || literal.is_some()
+                    || message.is_some_and(|(_, text)| {
+                        base.is_some_and(|byte| {
+                            text.get(byte..).is_some_and(|s| s.starts_with('\n'))
+                        })
+                    })))
             .then(|| {
                 let source = message.and_then(|(seq, _)| {
                     base.map(|start| Origin {
@@ -2515,6 +2580,7 @@ fn build_layout(
                 });
                 base = base.map(|n| n + 1);
                 ReadLine {
+                    original: None,
                     skip: 0,
                     end: 0,
                     diff_gap: false,
@@ -2549,11 +2615,11 @@ fn build_layout(
                 block: block.id,
                 line: line_index,
             };
+            let gap = super::read::original_gap(original, previous, line.original);
+            previous = line.original.map(|start| start + line.text.len());
             let exact = message.and_then(|(seq, text)| {
-                let start = base?;
-                text.get(start..)?
-                    .starts_with(&line.text)
-                    .then_some((seq, start))
+                let start = line.original.or(base)?;
+                super::read::source_text(text, start, &line.text).map(|_| (seq, start))
             });
             let mut previous = None;
             for row in &mut produced {
@@ -2573,7 +2639,9 @@ fn build_layout(
                 let last = segments.next_back().or(first);
                 let end = last.map_or(0, |s| s.local_start + s.logical_end - s.logical_start);
                 let mut before = if previous.is_none() {
-                    if line_index == 0 && gaps == 0 {
+                    if let Some(before) = &gap {
+                        before.clone()
+                    } else if line_index == 0 && gaps == 0 {
                         Break::Block
                     } else {
                         Break::Hard
@@ -2591,6 +2659,7 @@ fn build_layout(
                     byte
                 };
                 row.read = Some(ReadLine {
+                    original: line.original.map(|offset| offset + byte),
                     skip,
                     end,
                     diff_gap: line.diff_gap && byte == range.start,
@@ -2711,7 +2780,7 @@ fn source_line_of(starts: &[usize], byte: usize) -> usize {
         .saturating_sub(1)
 }
 
-fn source_line_starts(text: &str) -> Vec<usize> {
+pub(super) fn source_line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (index, byte) in text.bytes().enumerate() {
         if byte == b'\n' {

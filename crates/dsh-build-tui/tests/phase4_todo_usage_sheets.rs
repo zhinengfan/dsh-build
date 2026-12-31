@@ -557,9 +557,19 @@ fn slash_todo_is_idempotent_in_both_layouts() {
 fn scoped_help_selection_copy_is_localized_and_model_specific() {
     use dsh_build_tui::i18n::{Locale, set_locale};
 
-    for (locale, item, model_only) in [
-        (Locale::Zh, "选择条目", "选择模型或思考深度"),
-        (Locale::En, "Selectitem", "Selectamodelorthinkingdepth"),
+    for (locale, item, model_only, details) in [
+        (
+            Locale::Zh,
+            "选择条目",
+            "本页操作·选择模型",
+            "Ctrl+O查看详情",
+        ),
+        (
+            Locale::En,
+            "Selectitem",
+            "Pageactions·Selectmodel",
+            "Ctrl+OViewdetails",
+        ),
     ] {
         set_locale(locale);
         let cases = [
@@ -606,10 +616,13 @@ fn scoped_help_selection_copy_is_localized_and_model_specific() {
                 "{locale:?} {event}: {page}"
             );
             assert_eq!(
-                page.replace(['\n', '│'], "").contains(model_only),
+                page.contains(model_only),
                 event == "model_picker",
                 "{event}: {page}"
             );
+            if event == "model_picker" {
+                assert!(page.contains(details) && !page.contains("Ctrl+L"), "{page}");
+            }
             assert_eq!(
                 page.contains(item),
                 !matches!(event, "model_picker" | "usage"),
@@ -626,10 +639,11 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
         "sessionId":"parent", "generation":1, "revision":1, "initial":false,
         "subagents":[{"id":"member-7","kind":"child","mode":"continuable","label":"Member"}],
         "jobs":[
-            {"id":"job-12","kind":"bash","label":"Active command","status":"running","detail":"Active detail witness"},
-            {"id":"job-13","kind":"bash","label":"Finished command","status":"completed","detail":"Finished detail witness"}
+            {"id":"job-12","kind":"bash","label":"Active command","owner":"parent","scope":"current","status":"running","detail":"Active detail witness"},
+            {"id":"job-13","kind":"bash","label":"Finished command","owner":"parent","scope":"record","status":"completed","detail":"Finished detail witness"}
         ],
-        "team":{"available":true,"enabled":true,"saving":false,"tasks":[
+        "team":{"available":true,"enabled":true,"saving":false,
+                "mode":{"revision":1,"profile":"demo","access":"available","stage":"idle"},"tasks":[
             {"id":"task-1","subject":"Task with owner","description":"Task detail witness",
              "status":"pending","ready":true,"blockedBy":[],"ownerId":"member-7","writeScopeWarnings":[]},
             {"id":"task-2","subject":"Task without owner","description":"Other detail",
@@ -683,7 +697,7 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
     press(&mut model, &mut textarea, key(KeyCode::Tab));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Enter详情") && text.contains("Ctrl+X终止作业"),
+        text.contains("Enter详情") && text.contains("Ctrl+X按ID中断"),
         "{text}"
     );
     press(&mut model, &mut textarea, key(KeyCode::Enter));
@@ -697,14 +711,14 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
     press(&mut model, &mut textarea, key(KeyCode::Down));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Esc返回上一层") && text.contains("Activedetailwitness"),
+        text.contains("Esc返回") && text.contains("Activedetailwitness"),
         "{text}"
     );
     press(&mut model, &mut textarea, key(KeyCode::Esc));
     press(&mut model, &mut textarea, key(KeyCode::Down));
     let text = frame(&mut model, 120, 40).join("\n");
     assert!(
-        text.contains("Enter详情") && !text.contains("Ctrl+X终止作业"),
+        text.contains("Enter详情") && !text.contains("Ctrl+X按ID中断"),
         "{text}"
     );
     assert!(press(&mut model, &mut textarea, ctrl('x')).is_empty());
@@ -720,7 +734,7 @@ fn team_help_footer_and_keyboard_agree_with_the_selected_row() {
 fn team_history_headers_do_not_consume_member_navigation_steps() {
     let mut model = TimelineModel::new();
     let members: Vec<_> = (1..=12).map(|i| json!({
-        "id":format!("child-{i}"),"kind":"child","mode":"continuable","label":format!("Member-{i:02}"),
+        "id":format!("child-{i}"),"kind":"child","mode":"continuable","canSend":true,"label":format!("Member-{i:02}"),
         "residency":if i <= 2 {"resident"} else {"exited"},
         "turn":if i == 1 {"output"} else {"idle"}
     })).collect();
@@ -764,7 +778,7 @@ fn team_history_headers_do_not_consume_member_navigation_steps() {
     assert!(
         selected_clean.contains("▎")
             && selected_clean.contains("Member-01")
-            && selected_clean.ends_with("输出中│"),
+            && selected_clean.ends_with("输出中·可续聊│"),
         "{selected}"
     );
     assert!(!selected_clean.contains("[驻留"), "{selected}");
@@ -809,7 +823,7 @@ fn team_history_headers_do_not_consume_member_navigation_steps() {
             && tiny.contains("free6")
             && tiny.contains("Resident(2)")
             && tiny.contains("Streaming")
-            && tiny.contains("EnterViewrecord")
+            && tiny.contains("EnterChat")
             && tiny.contains("hHide")
             && tiny.contains("Escclose")
             && tiny.contains("Tab")
@@ -868,15 +882,14 @@ fn team_capacity_is_independent_of_residency_and_selection() {
             rows.iter().any(|r| {
                 let line = r.replace(' ', "");
                 line.contains("▎×很长")
-                    && line.contains("…│")
-                    && !line.contains("可继续")
-                    && !line.contains("一次性")
+                    && line.contains("…一次性·只读│")
+                    && !line.contains("可续聊")
                     && !line.contains("空闲")
                     && !line.contains("运行中")
             }),
             "{text}"
         );
-        for banned in ["[已退出]", "一次性", "可继续", "[未确认]", "仅会话活动"] {
+        for banned in ["[已退出]", "可继续", "[未确认]", "仅会话活动"] {
             assert!(!text.contains(banned), "{banned}: {text}");
         }
         if revision == 1 {
@@ -1093,7 +1106,8 @@ fn team_focus_off_and_help_fit_the_smallest_panel() {
         let mut editor = TextArea::new();
         model.apply(&control("work_surface_snapshot",json!({
             "sessionId":"parent","generation":1,"revision":1,"initial":false,"jobs":[],"subagents":[],
-            "team":{"available":true,"enabled":false,"saving":false,"tasks":[]}
+            "team":{"available":true,"enabled":false,"saving":false,"tasks":[],
+                    "mode": {"revision": 1, "profile": "demo", "access": "available", "stage": "idle"},}
         })));
         press(
             &mut model,
@@ -1154,8 +1168,9 @@ fn team_visible_help_consumes_the_key_that_dismisses_it_during_save() {
                 json!({
                     "sessionId":"parent","generation":1,"revision":revision,"initial":false,"jobs":[],
                     "subagents":[{"id":"c1","kind":"child","label":"M01","mode":"continuable",
-                    "activity":"running","residency":"resident","turn":"output"}],
-                    "team":{"available":true,"enabled":true,"saving":saving,"tasks":[]}
+                    "activity":"running","residency":"resident","turn":"output","canSend":true,"canStop":true}],
+                    "team":{"available":true,"enabled":true,"saving":saving,"tasks":[],
+                            "mode": {"revision": revision, "profile": "demo", "access": "available", "stage": "idle"},}
                 }),
             )
         };
@@ -1166,6 +1181,7 @@ fn team_visible_help_consumes_the_key_that_dismisses_it_during_save() {
             press(&mut model, &mut editor, key(KeyCode::Enter)),
             ["team-mode"]
         );
+        press(&mut model, &mut editor, key(KeyCode::Esc));
         press(&mut model, &mut editor, key(KeyCode::Char('?')));
         model.apply(&snapshot(2, true));
         let pending = frame(&mut model, 44, 12).join("\n");
@@ -1176,7 +1192,8 @@ fn team_visible_help_consumes_the_key_that_dismisses_it_during_save() {
         let actions = press(&mut model, &mut editor, input);
         assert!(actions.is_empty(), "{actions:?}");
         let list = frame(&mut model, 44, 12).join("\n");
-        assert!(list.contains("M01") && !list.contains("Ctrl+X"), "{list}");
+        // The live member retains its stop shortcut after the help overlay closes.
+        assert!(list.contains("M01") && list.contains("Ctrl+X"), "{list}");
         assert_eq!(press(&mut model, &mut editor, input), [expected]);
     }
 }
@@ -1235,5 +1252,47 @@ fn team_member_text_keeps_contrast_on_both_sides_of_the_selection() {
             }
         }
         press(&mut model, &mut editor, key(KeyCode::Down));
+    }
+}
+
+#[test]
+fn balance_row_help_and_action_follow_the_current_capability() {
+    for mode in ["fullscreen", "minimal"] {
+        let mut model = TimelineModel::new();
+        model.apply(&control("screen_mode", json!({"mode":mode})));
+        model.open_usage();
+        let mut input = TextArea::new();
+        for (revision, available) in [(1, false), (2, true), (3, false)] {
+            let mut values = json!({"turns":0,"steps":0});
+            if available {
+                values["deepseekBalanceState"] = json!("available");
+                values["deepseekBalanceDetail"] = json!(["Wallet: CNY 12.34"]);
+                values["tokPerSec"] = json!(42.8);
+                values["steps"] = json!(1);
+                values["turns"] = json!(1);
+            }
+            model.apply(&control(
+                "status_snapshot",
+                json!({"revision":revision,"values":values}),
+            ));
+            let screen = frame(&mut model, 96, 38).join("\n");
+            assert_eq!(screen.contains("账号余额"), available, "{screen}");
+            assert_eq!(screen.contains("刷新余额"), available, "{screen}");
+            assert_eq!(screen.contains("42.8tok/s"), available, "{screen}");
+            assert!(!screen.contains("0tok/s"), "{screen}");
+            let actions = press(&mut model, &mut input, key(KeyCode::Char('r')));
+            assert_eq!(
+                actions,
+                if available {
+                    vec!["account-balance-refresh"]
+                } else {
+                    vec![]
+                }
+            );
+            press(&mut model, &mut input, key(KeyCode::Char('?')));
+            let help = frame(&mut model, 96, 38).join("\n");
+            assert_eq!(help.contains("刷新余额"), available, "{help}");
+            press(&mut model, &mut input, key(KeyCode::Esc));
+        }
     }
 }

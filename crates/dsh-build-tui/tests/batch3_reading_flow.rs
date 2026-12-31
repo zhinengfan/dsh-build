@@ -348,19 +348,206 @@ fn wheel_step_is_three_lines_per_tick() {
 
 
 #[test]
-fn fork_apply_constructor_defaults_to_unstamped_identity_and_revision() {
-    // fork picker 浮层已删；`pply` 动作由 Timeline
-    // contextual `f` 承接。裸 constructor 只初始化 action shape；surface
-    // identity 与 projection revision 必须由构造点 stamp 再写入。
-    let whole = dsh_build_tui::dto::TuiAction::fork_apply(None);
-    assert_eq!(whole.r#type, "fork-apply");
-    assert_eq!(whole.boundary, None);
-    assert_eq!(whole.text, None);
-    assert_eq!(whole.session_id, None);
-    assert_eq!(whole.generation, None);
-    assert_eq!(whole.projection_revision, None);
-
-    let turn = dsh_build_tui::dto::TuiAction::fork_apply(Some(5));
+fn fork_apply_requires_a_timeline_cut_before_the_window_stamps_it() {
+    let turn = dsh_build_tui::dto::TuiAction::fork_apply(5);
     assert_eq!(turn.r#type, "fork-apply");
+    assert_eq!(turn.scope.as_deref(), Some("timeline"));
     assert_eq!(turn.boundary, Some(5));
+    assert_eq!(turn.session_id, None);
+    assert_eq!(turn.generation, None);
+    assert_eq!(turn.projection_revision, None);
+    assert_eq!(turn.origin, None);
+}
+
+fn bind(model: &mut TimelineModel, session: &str, generation: usize) {
+    model.apply(&control(
+        "session_reset",
+        json!({"sessionId":session,"generation":generation}),
+    ));
+}
+
+fn document(label: &str) -> PresentationEvent {
+    let code = (0..80)
+        .map(|n| format!("{label}-{n:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    ev(
+        52,
+        "assistant_message",
+        json!({ "content": format!("```txt\n{code}\n```") }),
+    )
+}
+
+fn read_middle(model: &mut TimelineModel) -> String {
+    model.fullscreen_mut().viewport(78, 12);
+    model.fullscreen_mut().scroll_lines(-34);
+    let view = model.fullscreen_mut().viewport(78, 12);
+    let first = view.rows[0].to_string().trim().to_owned();
+    assert!(
+        first.contains("record-"),
+        "expected an interior row, got {first:?}"
+    );
+    assert!(!model.fullscreen().follow());
+    first
+}
+
+#[test]
+fn reading_tracks_the_record_and_relative_row_across_growth_prepend_resize_and_switchback() {
+    for warm in [false, true] {
+        let mut model = TimelineModel::new();
+        bind(&mut model, "A", 1);
+        model.apply(&document("record"));
+        let first = read_middle(&mut model);
+        let original_node = model.fullscreen().anchor().unwrap().node_id;
+        model.apply(&ev(
+            53,
+            "step",
+            json!({"boundary":"start","turn":1,"step":2}),
+        ));
+        if !warm {
+            model.apply(
+                &ev(53, "assistant_chunk", json!({"text":"appending"})).with_transient(true),
+            );
+        }
+        let resized = model.fullscreen_mut().viewport(34, 10);
+        assert_eq!(resized.rows[0].to_string().trim(), first);
+        model.apply(&ev(54, "assistant_message", json!({"content":"tail"})));
+        model.fullscreen_mut().viewport(34, 10);
+        assert_eq!(model.is_stashable(), warm);
+        let history = warm.then(|| model.take_pure_history());
+        bind(&mut model, "B", 2);
+        model.apply(&document("another-session"));
+        model.fullscreen_mut().viewport(34, 10);
+        assert!(model.fullscreen().follow());
+        assert_eq!(model.fullscreen().anchor(), None);
+        let speculative = ev(60, "assistant_message", json!({"content":"temporary tail"}))
+            .with_session_address("A");
+        model.apply(&control("session_preview", json!({
+            "sessionId":"A","generation":3,"fromSeq":60,"throughSeq":60,"events":[speculative]
+        })).with_session_address("A"));
+        assert!(
+            model
+                .fullscreen_mut()
+                .viewport(52, 10)
+                .rows
+                .iter()
+                .any(|line| line.to_string().contains("temporary tail"))
+        );
+        bind(&mut model, "A", 3);
+        let newer = ev(60, "assistant_message", json!({"content":"newest"}));
+        if let Some(prefix) = history {
+            model.restore_pure_history(prefix);
+            model.apply_history_delta(
+                &[
+                    ev(59, "step", json!({"boundary":"start","turn":1,"step":3})),
+                    newer,
+                ],
+                54,
+            );
+        } else {
+            model.begin_history_batch_fold();
+            for n in 1..52 {
+                model.apply(&ev(
+                    n,
+                    "user_message",
+                    json!({"content":format!("older {n}")}),
+                ));
+            }
+            model.apply(&document("record"));
+            model.apply(&ev(
+                53,
+                "step",
+                json!({"boundary":"start","turn":1,"step":2}),
+            ));
+            model.apply(&ev(54, "assistant_message", json!({"content":"tail"})));
+            model.apply(&ev(
+                59,
+                "step",
+                json!({"boundary":"start","turn":1,"step":3}),
+            ));
+            model.apply(&newer);
+            model.end_history_batch_fold();
+        }
+        let restored = model.fullscreen_mut().viewport(51, 11);
+        assert_eq!(restored.rows[0].to_string().trim(), first, "warm={warm}");
+        assert!(!model.fullscreen().follow());
+        if !warm {
+            assert_ne!(model.fullscreen().anchor().unwrap().node_id, original_node);
+        }
+        model.apply(&ev(
+            61,
+            "step",
+            json!({"boundary":"start","turn":1,"step":4}),
+        ));
+        model.apply(
+            &ev(61, "assistant_chunk", json!({"text":"still growing"})).with_transient(true),
+        );
+        let tall = model.fullscreen_mut().viewport(62, 14);
+        if !warm {
+            assert!(tall.rows[0].to_string().contains("older 51"));
+        }
+        assert_eq!(tall.rows[usize::from(!warm)].to_string().trim(), first);
+        assert_eq!(
+            model.fullscreen_mut().viewport(34, 10).rows[0]
+                .to_string()
+                .trim(),
+            first
+        );
+        model.fullscreen_mut().set_focus(FullscreenFocus::Timeline);
+        handle_key(
+            &key(KeyCode::Char('G')),
+            &SharedState::new(),
+            &mut TextArea::new(),
+            &mut model,
+        );
+        model.apply(
+            &ev(
+                62,
+                "assistant_chunk",
+                json!({"text":"still growing follow me"}),
+            )
+            .with_transient(true),
+        );
+        let bottom = model.fullscreen_mut().viewport(62, 14);
+        assert!(model.fullscreen().follow());
+        assert!(
+            bottom
+                .rows
+                .iter()
+                .any(|line| line.to_string().contains("follow me"))
+        );
+    }
+}
+
+#[test]
+fn same_session_replay_keeps_a_matching_position_but_rewrites_and_follow_discard_it() {
+    let mut model = TimelineModel::new();
+    bind(&mut model, "A", 1);
+    model.apply(&document("record"));
+    let first = read_middle(&mut model);
+    bind(&mut model, "A", 1);
+    model.apply(&ev(
+        1,
+        "user_message",
+        json!({"content":"newly loaded history"}),
+    ));
+    model.apply(&document("record"));
+    let frame = model.fullscreen_mut().viewport(78, 12);
+    assert!(
+        frame
+            .rows
+            .iter()
+            .take(2)
+            .any(|row| row.to_string().contains(&first))
+    );
+    assert!(!model.fullscreen().follow());
+    bind(&mut model, "A", 2);
+    model.apply(&document("rewritten"));
+    model.fullscreen_mut().viewport(78, 12);
+    assert!(model.fullscreen().follow());
+    bind(&mut model, "B", 3);
+    bind(&mut model, "A", 4);
+    model.apply(&document("record"));
+    model.fullscreen_mut().viewport(78, 12);
+    assert!(model.fullscreen().follow());
 }

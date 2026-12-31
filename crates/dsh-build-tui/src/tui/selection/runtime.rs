@@ -45,7 +45,7 @@ impl Workspace<'_> {
     fn quote_pane(&mut self, side: bool) -> Option<Workspace<'_>> {
         if self.root.input_lock_alive()
             || self.root.preview_window.is_some()
-            || self.root.resume_pending
+            || self.root.resume_wait.active()
         {
             return None;
         }
@@ -70,7 +70,7 @@ fn identity(m: &TimelineModel) -> PaneId {
 }
 
 fn surface(m: &TimelineModel, host: bool) -> Option<(Surface, u64)> {
-    if m.resume_pending || m.sheet.runtime.composer_needs_release {
+    if m.resume_wait.active() || m.sheet.runtime.composer_needs_release {
         return None;
     }
     if !host {
@@ -281,7 +281,7 @@ impl Published {
     }
 
     fn current(&self, ws: &mut Workspace) -> bool {
-        if ws.root.screen_mode != ScreenMode::Fullscreen || ws.root.resume_pending {
+        if ws.root.screen_mode != ScreenMode::Fullscreen || ws.root.resume_wait.active() {
             return false;
         }
         let mut path = vec![identity(ws.root)];
@@ -363,7 +363,7 @@ impl ReadingRuntime {
             target.draft_point(editor).ok().map(|_| key.clone())
         });
         let root = &ws.root;
-        self.root = (root.screen_mode == ScreenMode::Fullscreen && !root.resume_pending)
+        self.root = (root.screen_mode == ScreenMode::Fullscreen && !root.resume_wait.active())
             .then(|| identity(root));
         self.staged.clear();
     }
@@ -799,6 +799,7 @@ fn side_window(ws: &mut Workspace, side: bool) -> Option<SideWindow> {
     Some(SideWindow {
         parent: parent.session_id,
         generation: parent.generation,
+        opening: ws.root.side_chat.opening(),
         child: ws.root.side_chat.reading_parts()?.0.session_id.clone(),
     })
 }

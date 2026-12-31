@@ -52,6 +52,9 @@ pub(crate) fn dispatch_chat_key(
         return Consumed;
     }
     if let UiSurface::Sheet(sheet) = surface {
+        if model.keyboard_sheet() != Some(sheet) {
+            return Consumed;
+        }
         if model.handle_sheet_help_key(sheet, key) {
             return Consumed;
         }
@@ -64,6 +67,29 @@ pub(crate) fn dispatch_chat_key(
             _ => ownership::handle_sheet_key(sheet, key, shared, textarea, model).is_consumed(),
         };
         return if handled { Consumed } else { Pass };
+    }
+    if surface == UiSurface::Workspace && model.handle_input_actions(key, shared, textarea) {
+        return Consumed;
+    }
+    if let Some(notice) = model.released_notice() {
+        if key.kind == KeyEventKind::Press
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('r' | 'n'))
+        {
+            let command = if key.code == KeyCode::Char('r') {
+                "/resume"
+            } else {
+                "/new"
+            };
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .push(TuiAction::command_submit(command));
+        } else {
+            model.set_transient_notice(notice.to_owned());
+        }
+        return Consumed;
     }
     if surface == UiSurface::Reader && model.reader_hidden_by_card() {
         return Consumed;
@@ -165,21 +191,6 @@ pub(crate) fn dispatch_chat_key(
         return Consumed;
     }
     if surfaces::handle_parked_return_chord(key, model).is_consumed() {
-        return Consumed;
-    }
-    if model.blocking_parked
-        && model.questions.is_empty()
-        && model
-            .approvals
-            .front()
-            .is_some_and(|a| a.tool_name == "apply_patch")
-        && key.code == KeyCode::Enter
-        && key.modifiers.is_empty()
-        && textarea.text().is_empty()
-        && model.image_chips().is_empty()
-    {
-        model.unpark_blocking_card();
-        model.dirty = true;
         return Consumed;
     }
     if surfaces::handoff_tab_to_visible_queue(key, model).is_consumed() {

@@ -52,9 +52,11 @@ impl Default for SheetFrameSpec {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SheetFrameLayout {
+    pub(crate) inline: bool,
     pub(crate) backdrop: Rect,
     pub(crate) panel: Rect,
     pub(crate) header: Rect,
+    pub(crate) summary: Rect,
     pub(crate) tabs: Vec<Rect>,
     pub(crate) search: Option<Rect>,
     pub(crate) body: Rect,
@@ -64,6 +66,140 @@ pub(crate) struct SheetFrameLayout {
 }
 
 impl SheetFrameLayout {
+    /// A page keeps the header, footer and hit regions fixed across list changes.
+    pub(crate) fn page(area: Rect, mode: crate::fullscreen::ScreenMode) -> Self {
+        let inline = mode == crate::fullscreen::ScreenMode::Minimal;
+        let w = area.width.min(80);
+        let h = area.height.min(24);
+        let panel = Rect::new(
+            area.x + (area.width - w) / 2,
+            if inline {
+                area.bottom() - h
+            } else {
+                area.y + (area.height - h) / 2
+            },
+            w,
+            h,
+        );
+        let inset = if inline { 1 } else { 2 };
+        let x = panel.x + inset;
+        let width = w.saturating_sub(inset * 2);
+        let footer_y = panel.bottom().saturating_sub(if inline { 1 } else { 2 });
+        let top = panel.y + 1;
+        let body = Rect::new(
+            x,
+            top,
+            width,
+            footer_y.saturating_sub(top + u16::from(h >= 9)),
+        );
+        Self {
+            inline,
+            backdrop: area,
+            panel,
+            header: Rect::new(x, panel.y, width, 1),
+            body,
+            footer: Some(Rect::new(x, footer_y, width, 1)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn take_top(&mut self, rows: u16) -> Rect {
+        let height = rows.min(self.body.height);
+        let top = Rect::new(self.body.x, self.body.y, self.body.width, height);
+        self.body.y += height;
+        self.body.height -= height;
+        top
+    }
+
+    /// Returns whether the complete right-hand label fits beside the title.
+    pub(crate) fn paint_page(
+        &mut self,
+        frame: &mut crate::terminal::Frame<'_>,
+        title: &str,
+        right: &str,
+        footer: &str,
+        danger: bool,
+    ) -> bool {
+        use crate::{selection::shorten_middle, theme};
+        if self.panel.is_empty() {
+            return false;
+        }
+        self.paint_surface(frame);
+        let border = if danger {
+            theme::destructive_styles().0
+        } else if self.inline {
+            theme::panel_border()
+        } else {
+            theme::page_border()
+        };
+        let heading = if danger {
+            border
+        } else {
+            theme::primary_text()
+        }
+        .add_modifier(Modifier::BOLD);
+        let unicode = crate::terminal_env::TerminalEnv::current().unicode;
+        let mut block = Block::default()
+            .borders(if self.inline {
+                Borders::TOP
+            } else {
+                Borders::ALL
+            })
+            .border_set(if unicode {
+                symbols::border::PLAIN
+            } else {
+                ascii_border()
+            })
+            .border_style(border);
+        let width = usize::from(self.header.width);
+        let title = shorten_middle(title, width);
+        self.header.width = UnicodeWidthStr::width(title.as_str()) as u16;
+        let room = width.saturating_sub(usize::from(self.header.width) + 3);
+        let left = if self.inline { "" } else { " " };
+        block = block.title(Span::styled(format!("{left}{title} "), heading));
+        if !right.is_empty() && room >= 4 {
+            let caption = shorten_middle(right, room);
+            block = block.title(
+                Line::styled(format!(" {caption} "), theme::panel_caption()).right_aligned(),
+            );
+        }
+        frame.render_widget(block, self.panel);
+        if let Some(rect) = self.footer {
+            if self.panel.height >= 9 {
+                let n = self.panel.width as usize;
+                let rule = if !unicode {
+                    "-".repeat(n)
+                } else if self.inline || n < 2 {
+                    "─".repeat(n)
+                } else {
+                    format!("├{}┤", "─".repeat(n - 2))
+                };
+                let separator = if danger {
+                    border
+                } else {
+                    theme::panel_border()
+                };
+                frame
+                    .buffer_mut()
+                    .set_string(self.panel.x, rect.y - 1, rule, separator);
+            }
+            frame.render_widget(Paragraph::new(footer).style(theme::panel_caption()), rect);
+        }
+        right.is_empty() || (room >= 4 && UnicodeWidthStr::width(right) <= room)
+    }
+
+    fn paint_surface(&self, frame: &mut crate::terminal::Frame<'_>) {
+        if !self.inline {
+            render_sheet_backdrop(frame, self.backdrop, self.panel);
+        }
+        clear_overlay_wide_head(frame, self.panel);
+        frame.render_widget(PanelClear, self.panel);
+        frame.render_widget(
+            Block::default().style(crate::theme::panel_surface()),
+            self.panel,
+        );
+    }
+
     pub(crate) fn reserve_body_tail(&mut self, requested: u16, rows: usize) -> Rect {
         let height = requested.min(self.body.height.saturating_sub(1));
         self.body.height -= height;
@@ -83,6 +219,15 @@ impl SheetFrameLayout {
     }
 
     pub(crate) fn compute(area: Rect, spec: &SheetFrameSpec) -> Self {
+        Self::for_mode(area, spec, crate::fullscreen::ScreenMode::Fullscreen)
+    }
+
+    pub(crate) fn for_mode(
+        area: Rect,
+        spec: &SheetFrameSpec,
+        mode: crate::fullscreen::ScreenMode,
+    ) -> Self {
+        let inline = mode == crate::fullscreen::ScreenMode::Minimal;
         let backdrop = area;
         if area.width < 12 || area.height < 4 {
             return Self {
@@ -115,11 +260,12 @@ impl SheetFrameLayout {
             .clamp(min_w, max_w)
             .min(area.width);
 
+        let panel_w = if inline { area.width.min(110) } else { panel_w };
         let has_tabs = !compact && spec.tabs.len() > 1 && tabs_width + 6 <= usize::from(panel_w);
         let has_compact_tabs = compact && area.height > 9 && spec.tabs.len() > 1;
         let has_search = spec.search.is_some();
         let has_footer = spec.footer.is_some();
-        let vpad = u16::from(area.height >= 13);
+        let vpad = u16::from(area.height >= 13 && (!inline || area.height >= 20));
         let chrome_rows = 2
             + vpad * 2
             + u16::from(has_tabs || has_compact_tabs)
@@ -129,7 +275,9 @@ impl SheetFrameLayout {
         let height_limit = spec
             .max_height_limit
             .map_or(area.height, |lim| area.height.min(lim));
-        let max_panel_h = if area.height >= 13 {
+        let max_panel_h = if inline {
+            height_limit.saturating_sub(if area.height >= 16 { 3 } else { 0 })
+        } else if area.height >= 13 {
             height_limit.saturating_sub(2)
         } else {
             height_limit
@@ -143,7 +291,12 @@ impl SheetFrameLayout {
         let panel_h = desired_h.clamp(4, max_panel_h).min(area.height);
 
         let x = area.x + area.width.saturating_sub(panel_w) / 2;
-        let y = area.y + area.height.saturating_sub(panel_h) / 2;
+        let y = if inline {
+            area.bottom()
+                .saturating_sub(panel_h + if area.height >= 16 { 3 } else { 0 })
+        } else {
+            area.y + area.height.saturating_sub(panel_h) / 2
+        };
         let panel = Rect::new(x, y, panel_w, panel_h);
 
         let badge_width = (!has_tabs)
@@ -226,9 +379,11 @@ impl SheetFrameLayout {
             .collect();
 
         Self {
+            inline,
             backdrop,
             panel,
             header,
+            summary: Rect::default(),
             tabs: tabs_rects,
             search,
             body,
@@ -239,7 +394,20 @@ impl SheetFrameLayout {
     }
 }
 
-/// Dim everything outside `panel` using `Modifier::DIM` (works in both TrueColor and `NO_COLOR`).
+fn ascii_border() -> symbols::border::Set<'static> {
+    symbols::border::Set {
+        top_left: "+",
+        top_right: "+",
+        bottom_left: "+",
+        bottom_right: "+",
+        vertical_left: "|",
+        vertical_right: "|",
+        horizontal_top: "-",
+        horizontal_bottom: "-",
+    }
+}
+
+/// The panel must stay legible even when the terminal ignores DIM.
 pub(crate) fn render_sheet_backdrop(
     frame: &mut crate::terminal::Frame<'_>,
     backdrop: Rect,
@@ -258,19 +426,19 @@ pub(crate) fn paint_sheet_frame(
     if layout.panel.is_empty() {
         return;
     }
-    render_sheet_backdrop(frame, layout.backdrop, layout.panel);
-
-    // Clear & fill panel surface.
-    clear_overlay_wide_head(frame, layout.panel);
-    frame.render_widget(PanelClear, layout.panel);
-    frame.render_widget(
-        Block::default().style(crate::theme::panel_surface()),
-        layout.panel,
-    );
-
+    layout.paint_surface(frame);
+    let border = if crate::terminal_env::TerminalEnv::current().unicode {
+        symbols::border::ROUNDED
+    } else {
+        ascii_border()
+    };
     let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_set(symbols::border::ROUNDED)
+        .borders(if layout.inline {
+            Borders::TOP
+        } else {
+            Borders::ALL
+        })
+        .border_set(border)
         .border_style(crate::theme::panel_border());
 
     if !spec.title.trim().is_empty() {
@@ -301,9 +469,13 @@ pub(crate) fn paint_sheet_frame(
             let style = if *active {
                 crate::theme::active_tab_style()
             } else {
-                ratatui::style::Style::default().fg(crate::theme::palette().tool_object)
+                crate::theme::panel_caption()
             };
-            let text = format!("  {label}  ");
+            let text = if *active {
+                format!(" [{label}] ")
+            } else {
+                format!("  {label}  ")
+            };
             let clipped = crate::selection::truncate(&text, rect.width as usize);
             frame
                 .buffer_mut()
@@ -311,11 +483,13 @@ pub(crate) fn paint_sheet_frame(
         }
         if let Some(last) = layout.tabs.iter().rev().find(|r| !r.is_empty()) {
             let content_right = layout.body.right();
-            if last.right() + 4 <= content_right {
+            let hint = crate::i18n::tr(crate::i18n::k::SHEET_TAB_SWITCH);
+            let width = UnicodeWidthStr::width(hint) as u16;
+            if last.right().saturating_add(width) < content_right {
                 frame.buffer_mut().set_string(
-                    content_right - 3,
+                    content_right - width,
                     last.y,
-                    "Tab",
+                    hint,
                     crate::theme::muted(),
                 );
             }
@@ -325,7 +499,7 @@ pub(crate) fn paint_sheet_frame(
             let y = layout
                 .search
                 .map_or(layout.body.y, |s| s.y)
-                .saturating_sub(1);
+                .saturating_sub(1 + layout.summary.height);
             if y > layout.panel.y && layout.body.width >= 8 {
                 let clipped = crate::selection::truncate(
                     active_label,

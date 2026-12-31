@@ -36,15 +36,9 @@
   disabled: true
 - id: tool-subagent-fork
   disabled: true
-- id: workflow-ptc
-  disabled: true
-- id: tool-workflow
-  disabled: true
 - id: tool-todo
   disabled: true
 - id: tool-web
-  disabled: true
-- id: tool-agent-team
   disabled: true
 - id: agent-preset-registry
   disabled: false
@@ -68,6 +62,8 @@
             name: cordis:group
             group: true
             config:
+              - id: progress-updates
+                name: '@deepseek-ai/dsh-progress-updates'
               - id: agent-instructions
                 name: '@deepseek-ai/dsh-agent-instructions'
                 config:
@@ -88,13 +84,8 @@
                   sampleOverCapGlobResults: false
               - id: tool-jobs
                 name: '@deepseek-ai/dsh-tool-jobs'
-              - id: skill-filesystem
-                name: '@deepseek-ai/dsh-skill-filesystem'
-                config:
-                  customSkillDirs:
-                    - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
-              - id: tool-skill
-                name: '@deepseek-ai/dsh-tool-skill'
+              - id: tool-schedule
+                name: '@deepseek-ai/dsh-tool-schedule'
               - id: command-goal
                 name: '@deepseek-ai/dsh-command-goal'
               - id: tool-goal
@@ -137,34 +128,24 @@
                       thresholdChars: 8192
                       headChars: 4096
                       tailChars: 1024
-              - id: delegation
-                name: cordis:group
-                group: true
-                isolate:
-                  workflowEngine: true
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
                 config:
-                  - id: tool-subagent-control
-                    name: '@deepseek-ai/dsh-tool-subagent-control'
-                    config:
-                      interrupt: false
-                  - id: tool-subagent
-                    name: '@deepseek-ai/dsh-tool-subagent'
-                    config:
-                      provider: spawn
-                      toolName: subagent
-                      modelSelection: true
-                      modelDiscovery: true
-                  - id: tool-subagent-fork
-                    name: '@deepseek-ai/dsh-tool-subagent'
-                    config:
-                      provider: fork
-                      toolName: subagent_fork
-                  - id: workflow-ptc
-                    name: '@deepseek-ai/dsh-workflow-ptc'
-                    config:
-                      provider: spawn
-                  - id: tool-workflow
-                    name: '@deepseek-ai/dsh-tool-workflow'
+                  interrupt: false
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelection: true
+                  modelDiscovery: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: tool-ask-user
+                name: '@deepseek-ai/dsh-tool-ask-user'
               - id: tool-todo
                 name: '@deepseek-ai/dsh-tool-todo'
                 config:
@@ -174,31 +155,51 @@
                 config:
                   fetch: true
                   searchTimeoutMs: 60000
-              - id: tool-agent-team
-                name: '@deepseek-ai/dsh-tool-agent-team'
-    - id: preset-cordis
+          - &skills
+            id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - &tool-skill
+            id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - &inspect
+            id: tool-cordis
+            name: '@deepseek-ai/dsh-tool-cordis'
+          - &present
+            id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - &document
+            id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
+          - &manager
+            id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+    - id: preset-ptc
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: cordis
-        order: 2
+        id: ptc
+        order: 3
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: >-
-                You are a coding agent powered by the {{model}} model.
-                You help the user customize DeepSeek Harness itself.
+              prefix: You are a coding agent powered by the {{model}} model.
           - *coding-tools
-          - id: tool-cordis
-            name: '@deepseek-ai/dsh-tool-cordis'
-          - id: tool-plugin-manager
-            name: '@deepseek-ai/dsh-plugin-manager/tools'
-            disabled: !!js "!ctx.get('profileContext')"
+          - *skills
+          - *tool-skill
+          - id: tool-registry-ptc
+            name: '@deepseek-ai/dsh-tool-registry-ptc'
+          - *present
+          - *document
+          - *manager
     - id: preset-minimal
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: minimal
-        order: 3
+        order: 4
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
@@ -268,16 +269,24 @@
                     * Use native Windows paths (C:\...) and $env:NAME variables; this is PowerShell, not bash.
                     * Please avoid commands that may produce a very large amount of output.
                     * Please run long lived commands in the background, e.g. 'Start-Job' or start a server with Start-Process.
-    - id: preset-ptc
+    - id: preset-cordis
       name: '@deepseek-ai/dsh-agent-preset'
       config:
-        id: ptc
-        order: 4
+        id: cordis
+        order: 5
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent powered by the {{model}} model.
+              prefix: >-
+                You are a coding agent powered by the {{model}} model.
+                You help the user customize DeepSeek Harness itself.
           - *coding-tools
-          - id: tool-registry-ptc
-            name: '@deepseek-ai/dsh-tool-registry-ptc'
+          - *inspect
+          - *skills
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+            config:
+              excludedSkills: [official-plugins, personalized-pages]
+          - *present
+          - *manager

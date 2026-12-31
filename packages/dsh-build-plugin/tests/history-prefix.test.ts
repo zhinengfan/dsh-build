@@ -70,9 +70,9 @@ test('the digest is stable, order-sensitive, and version-gated', () => {
     prefixDigest([events[1]!, events[0]!], 2),
     'frame order is part of the canonical form',
   );
-  assert.equal(HISTORY_PROJECTION_VERSION, 5, 'the turn payload change must invalidate old proofs');
+  assert.equal(HISTORY_PROJECTION_VERSION, 7, 'old tool presentation proofs must miss');
   assert.notEqual(
-    prefixDigest(events, 2, 4),
+    prefixDigest(events, 2, 6),
     prefixDigest(events, 2, HISTORY_PROJECTION_VERSION),
     'a digest computed under the old projection version can never match the new one',
   );

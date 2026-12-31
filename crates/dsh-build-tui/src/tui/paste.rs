@@ -47,8 +47,10 @@ pub(super) fn handle_routed_paste(
 
 fn apply_composer_paste(text: &str, textarea: &mut TextArea, model: &mut TimelineModel) -> bool {
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
-    if model.resume_pending {
+    if model.input_actions_open() {
+        return model.input_action_paste(text);
+    }
+    if model.resume_wait.active() {
         return false;
     }
     if model.pending_ownership_alive() {
@@ -73,16 +75,30 @@ fn apply_sheet_paste(
     text: &str,
 ) -> bool {
     use super::modal_sheet::ModalLayer;
-    if model.sheet.help == Some(layer) || model.selection_modal_hidden() {
+    if model.sheet_to_render() != Some(layer)
+        || model.sheet.help == Some(layer)
+        || model.sheet.action_row == Some(layer)
+        || model.selection_modal_hidden()
+    {
         return false;
     }
     match layer {
         ModalLayer::Settings => model
             .settings_picker_mut()
             .is_some_and(|p| p.handle_paste(text)),
+        ModalLayer::Workspace => model
+            .sheet
+            .workspace
+            .as_mut()
+            .is_some_and(|panel| panel.paste(text)),
         ModalLayer::Model => model
             .model_picker_mut()
             .is_some_and(|p| p.handle_paste(text)),
+        ModalLayer::Auxiliary => model
+            .sheet
+            .auxiliary
+            .as_mut()
+            .is_some_and(|panel| panel.paste(text)),
         ModalLayer::Login => model.login_mut().is_some_and(|p| p.handle_paste(text)),
         ModalLayer::Resume => {
             let applied = model
@@ -291,14 +307,12 @@ pub(crate) fn insert_image_chip(
 pub(crate) enum ImageReject {
     Unsupported(String),
     Cap(usize),
-    SizeUnknown,
-    TooSmall { width: u32, height: u32 },
     TooLarge { limit: usize },
 }
 
 impl ImageReject {
     /// Detailed, user-visible reason for the Ctrl+V chord (existing copy).
-    fn notice(&self) -> String {
+    pub(super) fn notice(&self) -> String {
         match self {
             Self::Unsupported(media_type) => {
                 tw!(k::PASTE_IMAGE_UNSUPPORTED, "t" => media_type.clone())
@@ -306,13 +320,6 @@ impl ImageReject {
             Self::Cap(max) => crate::i18n::format_tr(
                 crate::i18n::tr_count(k::PASTE_MAX_IMAGES_ONE, k::PASTE_MAX_IMAGES_OTHER, *max),
                 &[("n", max.to_string())],
-            ),
-            Self::SizeUnknown => tr(k::PASTE_SIZE_UNKNOWN).to_string(),
-            Self::TooSmall { width, height } => tw!(
-                k::PASTE_TOO_SMALL,
-                "w" => *width,
-                "h" => *height,
-                "min" => MIN_IMAGE_SIDE_PX
             ),
             Self::TooLarge { limit } => tw!(
                 k::PASTE_TOO_LARGE,
@@ -322,27 +329,20 @@ impl ImageReject {
     }
 }
 
-/// The single preflight definition (grok min-side + DSH runtime
-/// `imageLimits`). Never stricter than the host gate: absent/malformed DTO
-/// limits fall back to the store defaults.
+/// Host admission validates the image bytes, dimensions and aggregate budget.
 pub(crate) fn preflight_image(
     model: &TimelineModel,
     media_type: &str,
     data: &[u8],
 ) -> Result<(), ImageReject> {
-    let Some(dimensions) = probe_image_dimensions(data) else {
-        return Err(ImageReject::SizeUnknown);
-    };
-    preflight_image_shape(model, media_type, data.len(), dimensions)
+    preflight_image_at_count(model, media_type, data, model.image_chips.len())
 }
 
-/// Preflight with dimensions already parsed (the path batch rejects corrupt
-/// images during classification, so it must not parse the header twice).
-pub(crate) fn preflight_image_shape(
+pub(super) fn preflight_image_at_count(
     model: &TimelineModel,
     media_type: &str,
-    byte_len: usize,
-    (width, height): (u32, u32),
+    data: &[u8],
+    count: usize,
 ) -> Result<(), ImageReject> {
     // host `imageLimits.mediaTypes`: png/jpeg/webp/gif (BMP/TIFF are not
     // attachment formats; the clipboard probe may still hand us TIFF).
@@ -353,13 +353,10 @@ pub(crate) fn preflight_image_shape(
         return Err(ImageReject::Unsupported(media_type.to_string()));
     }
     let limits = model.image_limits;
-    if model.image_chips.len() >= limits.max_count {
+    if count >= limits.max_count {
         return Err(ImageReject::Cap(limits.max_count));
     }
-    if width < MIN_IMAGE_SIDE_PX || height < MIN_IMAGE_SIDE_PX {
-        return Err(ImageReject::TooSmall { width, height });
-    }
-    if byte_len > limits.max_bytes {
+    if data.len() > limits.max_bytes {
         return Err(ImageReject::TooLarge {
             limit: limits.max_bytes,
         });
@@ -393,7 +390,8 @@ pub(crate) fn insert_image_chip_preflighted(
         display_number,
         token_ordinal: None,
         media_type: media_type.to_string(),
-        data_b64,
+        data_b64: data_b64.into(),
+        preview: None,
         name: None,
     });
     model.sync_composer_after_edit(textarea);

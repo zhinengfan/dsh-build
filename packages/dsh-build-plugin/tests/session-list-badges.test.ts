@@ -380,7 +380,7 @@ function badgeIntegrationHarness(options: BadgeHarnessOptions = {}) {
           liveSessions: new Map(
             options.pending.map((p) => [
               p.sessionId,
-              {
+              bindTestWindow({} as RuntimeState, {
                 sessionId: p.sessionId,
                 ...(p.agentStatus === undefined
                   ? {}
@@ -391,7 +391,7 @@ function badgeIntegrationHarness(options: BadgeHarnessOptions = {}) {
                 ...(p.questions === undefined
                   ? {}
                   : { questionBridge: { pendingRequestIds: () => p.questions } }),
-              },
+              }),
             ]),
           ),
         }),

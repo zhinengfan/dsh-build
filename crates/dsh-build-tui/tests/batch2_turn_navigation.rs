@@ -57,7 +57,7 @@ fn multi_turn_model() -> TimelineModel {
         model.apply(&ev(
             seq,
             kind::TURN,
-            json!({ "turn": turn, "reason": { "kind": "completed" } }),
+            json!({ "turn": turn, "reason": { "kind": "completed" }, "hasFinalAssistantText": true }),
         ));
         seq += 1;
     }
@@ -102,6 +102,12 @@ fn top_text(model: &mut TimelineModel, width: u16, height: u16) -> String {
 #[test]
 fn visible_turn_headers_are_gone_but_anchors_and_completion_markers_remain() {
     let mut model = multi_turn_model();
+    model.apply(&control(
+        "status_snapshot",
+        json!({
+            "revision": 1, "values": {"forkAllowed": true}
+        }),
+    ));
     let rows = model.fullscreen_mut().viewport(80, 40).rows;
     assert!(
         !rows.iter().any(|line| line.to_string().contains("回合 2")),
@@ -457,7 +463,7 @@ fn live_tasks_render_the_persistent_running_row_and_cheatsheet_keeps_the_worksur
         kind::WORK_SURFACE_SNAPSHOT,
         json!({
             "sessionId": "parent", "generation": 1, "revision": 1, "initial": false,
-            "jobs": [{ "id": "job-1", "kind": "bash", "label": "sleep", "status": "running", "origin": "background" }],
+            "jobs": [{ "id": "job-1", "kind": "bash", "label": "sleep", "status": "running", "origin": "tool", "owner": "parent", "scope": "current" }],
             "subagents": [], "team": {"available":true,"enabled":true,"saving":false,"tasks":[]},
         }),
     ));

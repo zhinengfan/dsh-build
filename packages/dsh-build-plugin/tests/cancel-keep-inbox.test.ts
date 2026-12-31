@@ -1,315 +1,200 @@
-/**
- * （`keepInbox:true`）：裸 Esc / Ctrl+C 取消模型回合时
- * 保留队列（Grok 语义：只取消当前回合，队首继续；单条删除由队列面板 `x`
- * 负责）。本套件钉住 TS 侧的「队首继续」闭合：
- *
- * 1. cancel 携带 `{ keepInbox: true }` —— 宿主不再静默清空用户排好的队列；
- * 2. 回合 settle（idle）后，滞留的队首经官方 seam 组合
- *    （全部摘下 → followup(head) 唤醒 driver → 余量按原序 inbox.append）重新
- *    派发 —— 宿主 cancel 保留 Inbox 但不会自行 re-kick（wakeRequested 仅
- *    maintenance/abort-wake 路径置位），队首继续由插件驱动；
- * 3. 派发有界：队列空 → 零动作；agent 已不在绑定面（切换/过渡）→ 零动作；
- *    followup 是尾追加 —— 全摘重装保证 [B,C] 不倒序成 [C,B]。
- * 4. ：settle 臂的每个出口都有
- *    稳定 diag 令牌 —— 队列空（队首已被取消回合领用/本就为空）= info 显式
- *    解释，其余守卫出口 = debug；全部零突变。时间轴据此可区分「合法
- *    零动作」与「守卫哑火」。
- */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-import { setUiLocale } from '../src/i18n.js';
-setUiLocale('zh');
-
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
-
-import { handleAction } from '../src/index.js';
-import type { RuntimeState } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
+import { handleAction, type RuntimeState } from '../src/index.js';
+import { setUiLocale } from '../src/i18n.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
-import type { NativeBinding, TuiAction } from '../src/types.js';
-import { adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
+import { sessionWaitingSessionIds } from '../src/runtime/session-badges.js';
+import type { PresentationEvent, TuiAction } from '../src/types.js';
+import { bindTestWindow, windowOf } from './helpers/window.js';
 
-interface InboxStub {
-  nextTurn: Array<Record<string, unknown>>;
-  nextStep: Array<Record<string, unknown>>;
-  removed: string[];
-  appended: Array<[string, unknown]>;
-  remove(id: string): boolean;
-  append(target: string, message: unknown): void;
-}
+setUiLocale('zh');
+const row = (id: string, kind = 'user') => ({ id, source: { kind }, content: [{ type: 'text', text: id }] });
+const resume = { type: 'queue-resume-unclaimed', sessionId: 'session-1', generation: 0 } as const;
 
-interface FakeAgent {
-  id: string;
-  status: string;
-  inbox: InboxStub;
-  cancelled: number;
-  followups: unknown[];
-  idleResolvers: Array<() => void>;
-  cancel(_cause: unknown, _opts?: unknown): void;
-  followup(message: unknown): void;
-  whenIdle(): Promise<void>;
-}
-
-/** Capturing logger: diag-contract assertions read these arrays. */
-function makeRecordingLogger(): Logger & { infoLines: string[]; debugLines: string[]; errorLines: string[] } {
-  const infoLines: string[] = [];
-  const debugLines: string[] = [];
-  const errorLines: string[] = [];
-  return {
-    infoLines,
-    debugLines,
-    errorLines,
-    info: (message: string) => infoLines.push(message),
-    warn: () => {},
-    debug: (message: string) => debugLines.push(message),
-    error: (message: string) => errorLines.push(message),
-  } as unknown as Logger & { infoLines: string[]; debugLines: string[]; errorLines: string[] };
-}
-
-function makeFakeAgent(inboxNextTurn: Array<Record<string, unknown>>): FakeAgent {
-  const agent: FakeAgent = {
-    id: 'agent-1',
-    status: 'running',
+function harness(nextTurn = [row('B'), row('C')], nextStep: ReturnType<typeof row>[] = []) {
+  const calls: unknown[] = [];
+  const events: PresentationEvent[] = [];
+  const session = { id: resume.sessionId, header: { id: resume.sessionId }, seq: 1, snapshotEvents: () => [] };
+  const agent = {
+    id: session.id, session, status: 'running',
     inbox: {
-      nextTurn: inboxNextTurn,
-      nextStep: [],
-      removed: [],
-      appended: [],
-      remove(id: string) {
-        this.removed.push(id);
-        this.nextTurn = this.nextTurn.filter((message) => message['id'] !== id);
-        return true;
-      },
-      append(target: string, message: unknown) {
-        this.appended.push([target, message]);
-        (this.nextTurn as unknown[]).push(message as Record<string, unknown>);
-      },
+      nextStep, nextTurn,
+      remove: () => calls.push('remove'), splice: () => calls.push('splice'), append: () => calls.push('append'),
     },
-    cancelled: 0,
-    followups: [],
-    idleResolvers: [],
-    cancel(_cause: unknown, _opts?: unknown) {
-      this.cancelled += 1;
-    },
-    followup(message: unknown) {
-      this.followups.push(message);
-    },
-    whenIdle() {
-      return new Promise<void>((resolve) => {
-        this.idleResolvers.push(resolve);
-      });
-    },
+    cancel: (...args: unknown[]) => calls.push(['cancel', ...args]),
+    followup: () => calls.push('followup'), steer: () => calls.push('steer'), send: () => calls.push('send'),
+    whenIdle: async () => { calls.push('wait'); },
+    wake: () => { calls.push('wake'); agent.status = 'running'; },
   };
-  return agent;
-}
-
-function makeHarness(
-  agent: FakeAgent,
-  logger: Logger = makeRecordingLogger(),
-): { state: RuntimeState; ctx: Context; config: Parameters<typeof handleAction>[1]; logger: Logger } {
   const state = {
-    disposed: false,
-    inputStopped: false,
-    resyncRequested: false,
-    sessions: {},
-    session: { id: 'session-1', header: { id: 'session-1' }, seq: 3, snapshotEvents: () => [] },
-    handle: { agent } as unknown as AgentHandle,
-    native: {
-      pushEvents: () => {},
-    } as unknown as NativeBinding,
-    tuiReady: true,
-    lastSeq: 0,
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
+    disposed: false, inputStopped: false, sessions: {}, tuiReady: true, restartBusy: false,
     transitionCoordinator: new AgentTransitionCoordinator(),
-    restartBusy: false,
-    inputLockRequestId: null,
-    deliveredWindow: null,
-    durableTurnLoadWatermark: 0,
+    deliveredWindow: { sessionId: session.id, generation: 0 },
+    native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
   } as unknown as RuntimeState;
-  adoptLegacyWindow(state);
-  const ctx = { get: () => undefined, on: () => () => false } as unknown as Context;
-  const config = {} as Parameters<typeof handleAction>[1];
-  return { state, ctx, config, logger };
+  bindTestWindow(state, { handle: { agent } as unknown as AgentHandle });
+  const ctx = { get: () => undefined } as unknown as Context;
+  const logger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
+  const act = (action: TuiAction) => handleAction(ctx, {} as Parameters<typeof handleAction>[1], state, logger, action);
+  return { state, agent, calls, events, act };
 }
 
-function cancelAction(): TuiAction {
-  return { type: 'cancel' } as TuiAction;
-}
-
-test('keepInbox：cancel 携带 keepInbox:true；settle 后队首经 followup 重派、余量按原序回装', async () => {
-  const b = { id: 'msg-b', content: [] };
-  const c = { id: 'msg-c', content: [] };
-  const agent = makeFakeAgent([b, c]);
-  const { state, ctx, config, logger } = makeHarness(agent);
-
-  handleAction(ctx, config, state, logger, cancelAction());
-  assert.equal(agent.cancelled, 1, 'agent.cancel ran once');
-  // 派发被 whenIdle 门控：settle 前零动作。
-  assert.equal(agent.followups.length, 0, 'no dispatch before whenIdle settles');
-  assert.deepEqual(agent.inbox.removed, [], 'nothing removed before settle');
-
-  // 回合 settle：keepInbox 续队在这里发生。
+test('停止只取消本轮，未自动继续或改写混排队列，用户请求继续只唤醒一次', async () => {
+  const rows = [row('context', 'context'), row('B'), row('C'), row('shell', 'dsh-build')];
+  const { agent, act, calls, events } = harness([...rows]);
+  act({ type: 'cancel', sessionId: agent.id });
   agent.status = 'idle';
-  for (const resolve of agent.idleResolvers.splice(0)) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.deepEqual(agent.inbox.removed, ['msg-b', 'msg-c'], 'both pending entries were lifted');
-  assert.equal(agent.followups.length, 1, 'head re-dispatched via followup');
-  assert.equal(agent.followups[0], b, 'the HEAD (B) continues first');
-  assert.deepEqual(
-    agent.inbox.appended.map(([target, message]) => [target, message]),
-    [['next-turn', c]],
-    'the remainder re-attaches in order (no [B,C] → [C,B] inversion)',
-  );
-  // diag contract：派发出口在 info 落稳定令牌，时间轴可 grep。
-  assert.ok(
-    (logger as ReturnType<typeof makeRecordingLogger>).infoLines.some((line) =>
-      line.includes('cancel: queue head re-dispatched (keepInbox continuation)'),
-    ),
-    'the dispatch exit logs its stable info token',
-  );
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['cancel', { kind: 'user' }, { keepInbox: true }]]);
+  act(resume);
+  act(resume);
+  assert.deepEqual(calls.slice(1), ['wake']);
+  assert.equal(agent.inbox.nextTurn.length, rows.length);
+  rows.forEach((item, i) => assert.strictEqual(agent.inbox.nextTurn[i], item));
+  assert.ok(events.some(e => e.kind === 'submission_queue' && (e.payload as { wake?: string }).wake === 'requested'));
 });
 
-test('keepInbox：队列为空 → settle 后零动作（Esc 取消空队列不派发任何东西）', async () => {
-  const agent = makeFakeAgent([]);
-  const { state, ctx, config, logger } = makeHarness(agent);
-
-  handleAction(ctx, config, state, logger, cancelAction());
-  agent.status = 'idle';
-  for (const resolve of agent.idleResolvers.splice(0)) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(agent.followups.length, 0, 'nothing dispatched');
-  assert.deepEqual(agent.inbox.removed, []);
-});
-
-test('keepInbox：settle 时 agent 已不在绑定面（会话切换）→ 零动作（条目属旧会话）', async () => {
-  const b = { id: 'msg-b', content: [] };
-  const agent = makeFakeAgent([b]);
-  const { state, ctx, config, logger } = makeHarness(agent);
-
-  handleAction(ctx, config, state, logger, cancelAction());
-  // 模拟切换后旧 handle 被换掉。
-  bindTestWindow(state, { handle: { agent: { id: 'agent-2' } } as unknown as AgentHandle });
-  agent.status = 'idle';
-  for (const resolve of agent.idleResolvers.splice(0)) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(agent.followups.length, 0, 'no dispatch after an identity change');
-  assert.deepEqual(agent.inbox.removed, []);
-});
-
-test('keepInbox：settle 时仍在过渡/冻结（transition 窗口）→ 零动作（quiesce 的 cancel 不派发）', async () => {
-  const b = { id: 'msg-b', content: [] };
-  const agent = makeFakeAgent([b]);
-  const logger = makeRecordingLogger();
-  const { state, ctx, config } = makeHarness(agent, logger);
-
-  handleAction(ctx, config, state, logger, cancelAction());
-  // 过渡窗口先到：freeze 在 settle 之前置位。
-  state.inputStopped = true;
-  agent.status = 'idle';
-  for (const resolve of agent.idleResolvers.splice(0)) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(agent.followups.length, 0, 'the transition quiesce path never dispatches');
-  assert.deepEqual(agent.inbox.removed, []);
-});
-
-// settle 臂零动作必须有痕
-
-test('D-F1：settle 时队列已空（队首被取消回合领用）→ info 显式解释 + 零突变', async () => {
-  // GE-D 场景重演：宿主自然续队已把队首领用进被取消的回合，settle 时
-  // nextTurn 为空 —— keepInbox 的合法零动作，但 diag 必须留下可判因的痕迹。
-  const agent = makeFakeAgent([]);
-  const logger = makeRecordingLogger();
-  const { state, ctx, config } = makeHarness(agent, logger);
-
-  handleAction(ctx, config, state, logger, cancelAction());
-  agent.status = 'idle';
-  for (const resolve of agent.idleResolvers.splice(0)) resolve();
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(agent.followups.length, 0, 'nothing dispatched — the queue is empty');
-  assert.deepEqual(agent.inbox.removed, [], 'zero inbox mutations');
-  assert.ok(
-    logger.infoLines.some((line) => line.includes('queue empty at settle')),
-    'the empty-queue exit logs its explicit info token (distinguishes legal zero-action from a wedged guard)',
-  );
-});
-
-test('D-F1：守卫矩阵每个出口都落稳定 diag 令牌且零突变', async () => {
-  const exits: Array<{
-    name: string;
-    token: string;
-    arm: (state: RuntimeState, agent: FakeAgent) => void;
-  }> = [
-    {
-      name: 'disposed',
-      token: 'skipped (disposed or input frozen)',
-      arm: (state) => {
-        state.disposed = true;
-      },
-    },
-    {
-      name: 'inputStopped',
-      token: 'skipped (disposed or input frozen)',
-      arm: (state) => {
-        state.inputStopped = true;
-      },
-    },
-    {
-      name: 'transition inProgress',
-      token: 'skipped (session transition owns the settle)',
-      arm: (state) => {
-        (state.transitionCoordinator as unknown as { running: boolean }).running = true;
-      },
-    },
-    {
-      name: 'restartBusy',
-      token: 'skipped (session transition owns the settle)',
-      arm: (state) => {
-        state.restartBusy = true;
-      },
-    },
-    {
-      name: 'identity drift',
-      token: 'skipped (session switched',
-      arm: (state) => {
-        bindTestWindow(state, { handle: { agent: { id: 'agent-2' } } as unknown as AgentHandle });
-      },
-    },
-    {
-      name: 'not idle',
-      token: 'skipped (new work started — natural queue continuation)',
-      arm: (_state, agent) => {
-        // status 保持 'running'：新工作已启动，自然续队。
-      },
-    },
-  ];
-
-  for (const exit of exits) {
-    const b = { id: `msg-${exit.name}`, content: [] };
-    const agent = makeFakeAgent([b]);
-    const logger = makeRecordingLogger();
-    const { state, ctx, config } = makeHarness(agent, logger);
-
-    handleAction(ctx, config, state, logger, cancelAction());
-    exit.arm(state, agent);
-    if (exit.name !== 'not idle') agent.status = 'idle';
-    for (const resolve of agent.idleResolvers.splice(0)) resolve();
-    await new Promise((resolve) => setImmediate(resolve));
-
-    assert.equal(agent.followups.length, 0, `[${exit.name}] zero dispatch`);
-    assert.deepEqual(agent.inbox.removed, [], `[${exit.name}] zero inbox mutations`);
-    const allLines = [...logger.debugLines, ...logger.infoLines];
-    assert.ok(
-      allLines.some((line) => line.includes('cancel continuation:') && line.includes(exit.token)),
-      `[${exit.name}] the exit logs its stable diag token`,
-    );
+test('仅有下一步输入仍可继续，空队、只有上下文或未结束的回合不唤醒', () => {
+  for (const nextStep of [[], [row('context', 'dsh-build')], [row('steer')]]) {
+    const { agent, act, calls } = harness([], nextStep);
+    act(resume);
+    assert.deepEqual(calls, []);
+    agent.status = 'idle';
+    act(resume);
+    assert.deepEqual(calls, nextStep[0]?.id === 'steer' ? ['wake'] : []);
   }
+});
+
+test('准备慢项时合并继续请求，交接前重查实例、停止代次、窗口、真实队列', async () => {
+  for (const change of ['none', 'agent', 'generation', 'empty', 'stop', 'disposed'] as const) {
+    const { agent, state, act, calls, events } = harness();
+    agent.status = 'idle';
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    windowOf(state)!.submitLane.enqueue(() => true, () => gate, error => assert.fail(String(error)), undefined, { id: 'file' });
+    act(resume);
+    act(resume);
+    assert.deepEqual(calls, []);
+    if (change === 'agent') bindTestWindow(state, { handle: { agent: { ...agent } } as unknown as AgentHandle });
+    if (change === 'generation') state.deliveredWindow = { sessionId: agent.id, instance: windowOf(state)!.instance, generation: 1 };
+    if (change === 'empty') agent.inbox.nextTurn.length = 0;
+    if (change === 'stop') act({ type: 'cancel' });
+    if (change === 'disposed') state.disposed = true;
+    release();
+    await windowOf(state)!.submitLane.whenIdle();
+    assert.equal(calls.filter(call => call === 'wake').length, change === 'none' ? 1 : 0, change);
+    if (change === 'stop' || change === 'generation') {
+      const expected = change === 'stop' ? '已再次停止，按 r 可继续' : '队列操作来自旧窗口，已忽略';
+      assert.ok(events.some(event => event.kind === 'command_result'
+        && (event.payload as { text: string }).text === expected), change);
+    }
+  }
+});
+
+test('切走时已接收的继续请求只唤醒原会话，已释放的原实例不会被唤醒', async () => {
+  for (const released of [false, true]) {
+    const { state, agent, act, calls, events } = harness();
+    const entry = windowOf(state)!;
+    agent.status = 'idle';
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    entry.submitLane.enqueue(() => true, () => gate, error => assert.fail(String(error)), undefined, { id: 'file' });
+    act(resume);
+    act(resume);
+    const next = bindTestWindow(state, { sessionId: 'B', handle: {
+      agent: { ...agent, id: 'B', inbox: { nextStep: [], nextTurn: [] }, wake: () => assert.fail('wrong driver') },
+    } })!;
+    state.deliveredWindow = { sessionId: 'B', instance: next.instance, generation: 1 };
+    events.length = 0;
+    assert.deepEqual([...sessionWaitingSessionIds(state)], [entry.sessionId]);
+    if (released) state.liveSessions!.delete(entry.sessionId);
+    release();
+    await entry.submitLane.whenIdle();
+    assert.deepEqual(calls, released ? [] : ['wake']);
+    assert.deepEqual(events, []);
+    agent.inbox.nextTurn.length = 0;
+    assert.deepEqual([...sessionWaitingSessionIds(state)], []);
+  }
+});
+
+test('wake 在维护期返回后仍锁定，同一请求不重复唤醒', () => {
+  const { agent, calls, act, events } = harness();
+  agent.status = 'idle';
+  agent.wake = () => { calls.push('wake'); };
+  act(resume);
+  act(resume);
+  assert.deepEqual(calls, ['wake']);
+  const queues = events.filter(event => event.kind === 'submission_queue');
+  assert.equal((queues.at(-1)?.payload as { wake?: string })?.wake, 'requested');
+});
+
+test('停止收尾中只记一次明确请求，复核前恢复工作或再次停止均不补唤醒', async () => {
+  for (const change of ['none', 'empty', 'new stop', 'invalid window', 'external turn'] as const) {
+    const { state, agent, calls, act, events } = harness();
+    let resolve!: () => void;
+    const idle = new Promise<void>(finish => { resolve = finish; });
+    agent.whenIdle = () => idle;
+    act({ type: 'cancel' });
+    act(resume);
+    act(resume);
+    assert.equal(calls.includes('wake'), false);
+    assert.ok(events.some(event => event.kind === 'submission_queue'
+      && (event.payload as { activity?: string }).activity === 'stopping'));
+    if (change === 'empty') agent.inbox.nextTurn.length = 0;
+    if (change === 'new stop') act({ type: 'cancel' });
+    if (change === 'invalid window') state.deliveredWindow = null;
+    if (change === 'external turn') windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
+    agent.status = 'idle';
+    resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(call => call === 'wake').length, change === 'none' ? 1 : 0, change);
+  }
+});
+
+test('stop aborts the inline shell owned by this agent only and simultaneous wake errors do not retry', () => {
+  const { state, agent, act, calls, events } = harness();
+  const shell = new AbortController();
+  const other = new AbortController();
+  state.inlineShells = new Map([
+    ['current', { sessionId: agent.id, controller: shell }],
+    ['other', { sessionId: 'other', controller: other }],
+  ]) as NonNullable<RuntimeState['inlineShells']>;
+  act({ type: 'cancel', sessionId: 'other' });
+  assert.equal(calls.length, 0);
+  act({ type: 'cancel', sessionId: agent.id });
+  assert.deepEqual(calls.slice(), [['cancel', { kind: 'user' }, { keepInbox: true }]]);
+  assert.ok(shell.signal.aborted && !other.signal.aborted);
+  agent.status = 'idle';
+  agent.wake = () => { calls.push('wake'); throw new Error('notification failed'); };
+  act(resume);
+  act(resume);
+  assert.equal(calls.filter(c => c === 'wake').length, 1);
+  assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
+    { activity: 'stopped', wake: 'unknown' });
+  agent.status = 'running';
+  windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
+  agent.status = 'idle';
+  act(resume);
+  assert.equal(calls.filter(c => c === 'wake').length, 2, 'a new turn releases the previous request');
+});
+
+test('synchronous turn start acknowledges the wake on the queue and an idle transition releases it', () => {
+  const { state, agent, act, events, calls } = harness();
+  agent.status = 'idle';
+  agent.wake = () => {
+    calls.push('wake');
+    agent.status = 'running';
+    windowOf(state)!.submitLane.turnStarted(windowOf(state)!.handle.agent);
+  };
+  act(resume);
+  act(resume);
+  assert.deepEqual(calls.slice(), ['wake']);
+  assert.partialDeepStrictEqual(events.filter(e => e.kind === 'submission_queue').at(-1)?.payload,
+    { activity: 'running', wake: 'requested' });
+  assert.equal(events.filter(e => e.kind === 'command_result').length, 0);
+  agent.status = 'idle';
+  act(resume);
+  assert.deepEqual(calls, ['wake', 'wake']);
 });

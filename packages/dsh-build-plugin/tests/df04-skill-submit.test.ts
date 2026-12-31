@@ -16,8 +16,6 @@ import { testSession } from './helpers/session.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig, PresentationEvent } from '../src/types.js';
 import { handleAction } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import { CommandBridge } from '../src/commands.js';
@@ -46,14 +44,14 @@ async function harness(options: { skillFound: boolean; lookupFails?: boolean }) 
   const ctx = new Context();
   const session = await testSession(ctx, `df04-${options.skillFound ? 'skill' : options.lookupFails === true ? 'unavailable' : 'unknown'}`);
   const events: PresentationEvent[] = [];
-  const messages: Array<{ content: unknown[] }> = [];
+  const messages: Array<{ id: string; content: unknown[] }> = [];
   const agent = {
     id: 'agent-1',
     ctx,
     session,
     status: 'idle',
-    followup: (message: { content: unknown[] }) => messages.push(message),
-    steer: (message: { content: unknown[] }) => messages.push(message),
+    followup: (message: { id: string; content: unknown[] }) => messages.push(message),
+    steer: (message: { id: string; content: unknown[] }) => messages.push(message),
   } as unknown as Agent;
   const registered = new Map<string, { name: string; description: string }>();
   const commands: CommandRuntimeLike = {
@@ -84,8 +82,6 @@ async function harness(options: { skillFound: boolean; lookupFails?: boolean }) 
     handle: { agent },
     tuiReady: true,
     native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     modelSelectionRef: { current: { provider: 'p', model: 'm' } },
     callbacks: {},
@@ -149,11 +145,11 @@ test('head skill with an image chip reuses ordinary admission + SubmitLane', asy
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-1',
+        attempt: 1, submissionId: 'cmd-img-1',
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
 
     assert.equal(h.messages.length, 1, 'exactly one ordinary user message');
     const content = h.messages[0]!.content;
@@ -173,6 +169,11 @@ test('head skill with an image chip reuses ordinary admission + SubmitLane', asy
         && (event.payload as { submissionId?: string }).submissionId === 'cmd-img-1',
     );
     assert.equal(accepted.length, 1, 'existing image receipt flow is reused');
+    const payload = accepted[0]!.payload;
+    assert.ok(payload && typeof payload === 'object' && !Array.isArray(payload));
+    assert.equal(payload.recipient, h.agent.session.id);
+    assert.ok(h.messages[0]!.id);
+    assert.equal(payload.messageId, h.messages[0]!.id);
   } finally {
     await h.close();
   }
@@ -187,10 +188,10 @@ test('a thrown skill lookup keeps the text draft and never calls the model', asy
       {} as PluginConfig,
       h.state,
       logger,
-      { type: 'command-submit', line: '/demo-skill', submissionId: 'cmd-text-1' },
+      { type: 'command-submit', line: '/demo-skill', attempt: 1, submissionId: 'cmd-text-1' },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0, 'lookup failure is not a model message');
     const receipt = h.events.find(
       (event) => event.kind === 'submission-receipt'
@@ -224,11 +225,11 @@ test('a thrown skill lookup keeps image chips recoverable', async () => {
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-3',
+        attempt: 1, submissionId: 'cmd-img-3',
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0);
     const rejected = h.events.find(
       (event) => event.kind === 'image-submit-rejected'
@@ -253,11 +254,11 @@ test('unknown head slash with images is rejected back, never sent as text', asyn
         type: 'command-submit',
         line: '/not-a-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-img-2',
+        attempt: 1, submissionId: 'cmd-img-2',
       },
     );
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0, 'unknown never becomes a model message');
     const rejected = h.events.filter(
       (event) => event.kind === 'image-submit-rejected'

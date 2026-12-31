@@ -5,8 +5,15 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { uiLocale } from '../i18n.js';
 const executingSubmission = new AsyncLocalStorage();
-export function withCommandSubmission(session, submissionId, execute) {
-    return submissionId === undefined ? execute() : executingSubmission.run({ session, submissionId }, execute);
+export function currentCommand(session) {
+    const execution = executingSubmission.getStore();
+    return execution?.session === session ? execution : undefined;
+}
+export function commandExitDrafts(session) {
+    return currentCommand(session)?.drafts;
+}
+export function withCommandSubmission(session, submissionId, execute, drafts) {
+    return executingSubmission.run({ session, submissionId, drafts }, execute);
 }
 export class CommandFileReceipts {
     receipts = new Map();
@@ -71,7 +78,16 @@ export function trackCommandAdmission(entry) {
     }
     const batch = pending;
     batch.add(controller);
-    return { signal: controller.signal, dispose: () => { batch.delete(controller); } };
+    return {
+        signal: controller.signal,
+        cancel: () => {
+            if (controller.signal.aborted || !batch.has(controller))
+                return false;
+            controller.abort(attachmentError('已取消准备', 'Preparation cancelled.'));
+            return true;
+        },
+        dispose: () => { batch.delete(controller); },
+    };
 }
 export function cancelCommandAdmissions(entry) {
     const pending = pendingCommands.get(entry);

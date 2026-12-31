@@ -17,7 +17,7 @@ fn control(m: &mut TimelineModel, kind: &str, value: Value) {
 fn catalog(query: &str) -> Value {
     let entries = ["src/a.rs", "src/job.rs", "binary"].map(|path| {
         json!({
-            "path":path, "display":path, "source":"session", "status":"M",
+            "path":path, "display":path, "source":"git", "status":"M",
             "added":10, "deleted":2, "previewable":path!="binary",
             "staged":false, "binary":path=="binary", "oversized":false
         })
@@ -72,7 +72,7 @@ fn picker_search_navigation_and_staged_actions() {
     let mut m = TimelineModel::new();
     control(&mut m, "diff_picker", catalog("job"));
     let screen = paint(&mut m);
-    for needle in ["src/job.rs", "repo (main)", "session +10 -2"] {
+    for needle in ["src/job.rs", "repo (main)", "git +10 -2"] {
         assert!(screen.contains(needle), "{needle}");
     }
     assert!(!screen.contains("src/a.rs"));
@@ -306,7 +306,7 @@ fn tail_with_changes(
         "assistant_message",
         json!({"content":"done"}),
     ));
-    let mut end = json!({"turn":1,"boundary":"end","reason":{"kind":"completed"}});
+    let mut end = json!({"turn":1,"boundary":"end","reason":{"kind":"completed"},"hasFinalAssistantText":true});
     if delivery {
         end["deliverables"] = json!([{"path":"raw/a.rs","description":"Label"}]);
     } else {
@@ -500,6 +500,11 @@ fn minimal_delivery_tree_uses_the_same_print_once_block_live_and_after_replay() 
 fn orca_keys_preserve_preview_and_fork() {
     for delivery in [false, true] {
         let mut m = tail(true, delivery);
+        control(
+            &mut m,
+            "status_snapshot",
+            json!({"revision":1, "values":{"forkAllowed":true}}),
+        );
         file(&press(&mut m, Enter), "raw/a.rs", "diff", None);
         file(&press(&mut m, Char('o')), "raw/a.rs", "open", None);
         assert!(press(&mut m, Right).is_empty());
@@ -573,14 +578,15 @@ fn plugin_payloads_drive_doctor_picker_preview_and_turn_actions() {
     control(&mut m, "diff_preview", events["diff_preview"].take());
     assert!(paint(&mut m).contains("+new"));
 
-    let mut timeline = tail_with_changes(
-        true,
-        false,
-        Some(events["changes"].take()),
-        Some("raw/a.rs"),
-    );
+    let captured = events["changes"]["files"][0]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(std::path::Path::new(&captured).is_absolute() && captured.ends_with("/raw/a.rs"));
+    let mut timeline =
+        tail_with_changes(true, false, Some(events["changes"].take()), Some(&captured));
     control(&mut timeline, "command_result", toast);
-    file(&press(&mut timeline, Char('o')), "raw/a.rs", "open", None);
+    file(&press(&mut timeline, Char('o')), &captured, "open", None);
 }
 
 #[test]
@@ -754,5 +760,93 @@ fn file_shortcuts_follow_orca_selection_in_card_and_footer() {
                     .contains("Diff")
             );
         }
+    }
+}
+
+#[test]
+fn current_git_preview_distinguishes_limits_from_missing_comparisons() {
+    use dsh_build_tui::i18n::{Locale, k, set_locale, tr};
+    set_locale(Locale::En);
+    for (reason, label) in [
+        ("restricted", k::CHANGE_RESTRICTED),
+        ("oversized", k::CHANGE_OVERSIZED),
+        ("binary", k::CHANGE_BINARY),
+        ("no-text", k::CHANGE_NO_TEXT),
+        ("no-git", k::CHANGE_NO_GIT),
+        ("incomplete", k::CHANGE_INCOMPLETE),
+    ] {
+        for lazy in [false, true] {
+            let mut m = TimelineModel::new();
+            let mut data = catalog("job");
+            if !lazy {
+                data["entries"][1]["previewable"] = json!(false);
+                data["entries"][1]["unavailable"] = json!(reason);
+            }
+            control(&mut m, "diff_picker", data);
+            assert!(paint(&mut m).contains(tr(k::DIFF_TITLE)));
+            let actions = press(&mut m, Right);
+            if lazy {
+                control(
+                    &mut m,
+                    "diff_preview",
+                    json!({
+                        "requestId":actions[0].request_id, "path":"src/job.rs", "staged":false,
+                        "lines":[], "unavailable":reason
+                    }),
+                );
+            } else {
+                assert!(actions.is_empty());
+            }
+            for height in [10, 30] {
+                let frame = paint_height(&mut m, height);
+                assert!(frame.contains(tr(label)), "{reason} · {height} · {frame}");
+            }
+        }
+    }
+}
+
+#[test]
+fn historical_change_unavailability_keeps_the_turn_and_never_supplies_a_git_preview() {
+    use dsh_build_tui::i18n::{k, tr};
+    for (reason, key) in [
+        ("released", k::CHANGE_RELEASED),
+        ("incomplete", k::CHANGE_INCOMPLETE),
+    ] {
+        let mut m = TimelineModel::new();
+        m.apply(&PresentationEvent::new(
+            1,
+            "turn",
+            json!({"turn":1,"boundary":"start"}),
+        ));
+        m.apply(&PresentationEvent::new(
+            3,
+            "turn",
+            json!({
+                "turn":1,"boundary":"end","reason":{"kind":"completed"},
+                "changes":{"turn":1,"seq":2,"unavailable":reason}
+            }),
+        ));
+        let notice = m
+            .fullscreen()
+            .nodes()
+            .iter()
+            .find(|n| n.title.contains(tr(k::CHANGE_HISTORY)))
+            .unwrap();
+        assert!(notice.title.contains(tr(key)));
+        assert!(notice.body.contains("/diff"));
+        assert!(m.fullscreen().selected_actionable_file().is_none());
+    }
+    for (reason, key) in [
+        ("restricted", k::CHANGE_RESTRICTED),
+        ("oversized", k::CHANGE_OVERSIZED),
+        ("binary", k::CHANGE_BINARY),
+    ] {
+        let data = json!({"turn":1,"seq":2,"token":"live","snapshot":true,"total":1,"added":1,"deleted":0,
+            "files":[{"path":"/original/a","display":"Label","added":1,"deleted":0,"presented":false,
+                "previewable":false,"unavailable":reason,"binary":reason=="binary","oversized":reason=="oversized"}]
+        });
+        let mut m = tail_with_changes(true, false, Some(data), Some("/original/a"));
+        assert!(press(&mut m, Right).is_empty());
+        assert_eq!(selected(&m).body, tr(key));
     }
 }

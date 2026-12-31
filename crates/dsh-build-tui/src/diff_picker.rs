@@ -10,6 +10,19 @@ use crate::list_input::{ListViewport, QueryEditor, fit_hint_line, step_selection
 use crate::render::sheet::{ListSheetColumnRow, ListSheetRow, ListSheetSource, SheetSearchSpec};
 use crate::tui::sheet_controller::{FormSheetAction as Op, FormSheetController};
 
+pub(crate) fn unavailable_text(reason: Option<&str>) -> &'static str {
+    tr(match reason {
+        Some("binary") => k::CHANGE_BINARY,
+        Some("oversized") => k::CHANGE_OVERSIZED,
+        Some("restricted") => k::CHANGE_RESTRICTED,
+        Some("released") => k::CHANGE_RELEASED,
+        Some("incomplete") => k::CHANGE_INCOMPLETE,
+        Some("no-git") => k::CHANGE_NO_GIT,
+        Some("no-text") => k::CHANGE_NO_TEXT,
+        _ => k::CHANGE_NO_DIFF,
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct Entry {
     path: String,
@@ -24,6 +37,7 @@ struct Entry {
     binary: bool,
     #[serde(default)]
     oversized: bool,
+    unavailable: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -44,7 +58,7 @@ enum Preview {
     #[default]
     Closed,
     Pending(String),
-    Unavailable,
+    Unavailable(&'static str),
     Ready(String),
 }
 
@@ -173,7 +187,7 @@ impl DiffPickerSheet {
             .take(12)
             .collect::<Vec<_>>();
         self.preview = if lines.is_empty() {
-            Preview::Unavailable
+            Preview::Unavailable(unavailable_text(payload["unavailable"].as_str()))
         } else {
             Preview::Ready(lines.join("\n"))
         };
@@ -192,7 +206,7 @@ impl DiffPickerSheet {
         let mut actions = self.collapse();
         if let Some(&idx) = self.visible.get(self.cursor) {
             let row = &self.catalog.entries[idx];
-            if row.previewable && !row.binary && !row.oversized {
+            if row.previewable && !row.binary && !row.oversized && row.unavailable.is_none() {
                 let id = format!("dp-{}", NEXT.fetch_add(1, Ordering::Relaxed));
                 actions.push(TuiAction::diff_picker_preview(
                     id.clone(),
@@ -201,7 +215,13 @@ impl DiffPickerSheet {
                 ));
                 self.preview = Preview::Pending(id);
             } else {
-                self.preview = Preview::Unavailable;
+                self.preview = Preview::Unavailable(if row.binary {
+                    tr(k::CHANGE_BINARY)
+                } else if row.oversized {
+                    tr(k::CHANGE_OVERSIZED)
+                } else {
+                    unavailable_text(row.unavailable.as_deref())
+                });
             }
         }
         actions
@@ -406,7 +426,7 @@ impl ListSheetSource for DiffPickerSheet {
             Preview::Closed => (!self.catalog.notice.is_empty() && !self.visible.is_empty())
                 .then_some(self.catalog.notice.as_str()),
             Preview::Pending(_) => Some(tr(k::DIFF_LOADING)),
-            Preview::Unavailable => Some(tr(k::DIFF_UNAVAILABLE)),
+            Preview::Unavailable(message) => Some(message),
             Preview::Ready(_) => None,
         }
     }

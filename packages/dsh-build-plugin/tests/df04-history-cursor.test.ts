@@ -13,8 +13,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PluginConfig, PresentationEvent } from '../src/types.js';
 import { submitOrdinaryUserMessage } from '../src/actions/composer.js';
 import { handleAction } from '../src/index.js';
-import { SubmitLane } from '../src/runtime/submit-lane.js';
-import { SubmissionQueueProjection } from '../src/runtime/submission-queue.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { RuntimeState } from '../src/runtime/state.js';
 import { CommandBridge } from '../src/commands.js';
@@ -95,8 +93,6 @@ async function harness(options: {
     handle: { agent },
     tuiReady: true,
     native: { pushEvents: (batch: PresentationEvent[]) => events.push(...batch) },
-    submitLane: new SubmitLane(),
-    queueProjection: new SubmissionQueueProjection(),
     transitionCoordinator: new AgentTransitionCoordinator(),
     modelSelectionRef: { current: { provider: 'p', model: 'm' } },
     callbacks: {},
@@ -163,7 +159,7 @@ test('direct side image submission waits for rejection and restores the source d
   try {
     const image = { mediaType: 'image/png', data: 'AA==' };
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
-      type: 'command-submit', line: '/btw image question', submissionId: 'side-image', images: [image],
+      type: 'command-submit', line: '/btw image question', attempt: 1, submissionId: 'side-image', images: [image],
     });
     await settle();
     assert.ok(submitted, 'question reaches the side submission path');
@@ -190,9 +186,9 @@ test('cancelling a staged direct question restores only its source composer', as
       const id = images.length ? 'cmd-image' : 'cmd-text';
       submitOrdinaryUserMessage(child.ctx, child.state, logger, child.agent, 'question', images, id, 'queue', [],
         { state: parent.state, agent: parent.agent, current: () => true });
-      const [item] = child.state.submitLane.snapshot();
-      assert.ok(item && child.state.submitLane.cancel(item.id));
-      await child.state.submitLane.whenIdle();
+      const [item] = windowOf(child.state)!.submitLane.snapshot();
+      assert.ok(item && windowOf(child.state)!.submitLane.cancel(item.id));
+      await windowOf(child.state)!.submitLane.whenIdle();
       const kind = images.length ? 'image-submit-rejected' : 'submission-receipt';
       const [result] = receipts(parent.events, kind, id);
       assert.ok(result);
@@ -212,7 +208,7 @@ test('command errors retain the original editable draft', async () => {
   const h = await harness({ skillFound: false, register: 'rename', commandError: true });
   try {
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
-      type: 'command-submit', line: '/rename test', submissionId: 'cmd-error',
+      type: 'command-submit', line: '/rename test', attempt: 1, submissionId: 'cmd-error',
     });
     await settle();
     const found = receipts(h.events, 'submission-receipt', 'cmd-error');
@@ -238,10 +234,10 @@ test('accepted native skill text submit emits exactly one submission receipt', a
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
       type: 'command-submit',
       line: '/demo-skill',
-      submissionId: 'cmd-skill-text',
+      attempt: 1, submissionId: 'cmd-skill-text',
     });
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 1, 'one ordinary user message');
     const found = receipts(h.events, 'submission-receipt', 'cmd-skill-text');
     assert.equal(found.length, 1, 'one receipt');
@@ -259,10 +255,10 @@ test('true unknown restores its draft; registered commands settle without a mess
       handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
         type: 'command-submit',
         line: '/not-a-skill 复核这段草稿',
-        submissionId: 'cmd-unknown',
+        attempt: 1, submissionId: 'cmd-unknown',
       });
       await settle();
-      await h.state.submitLane.whenIdle();
+      await windowOf(h.state)!.submitLane.whenIdle();
       assert.equal(h.messages.length, 0, 'unknown is never a model message');
       const found = receipts(h.events, 'submission-receipt', 'cmd-unknown');
       assert.equal(found.length, 1);
@@ -278,10 +274,10 @@ test('true unknown restores its draft; registered commands settle without a mess
       handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
         type: 'command-submit',
         line: '/demo-skill',
-        submissionId: 'cmd-registered',
+        attempt: 1, submissionId: 'cmd-registered',
       });
       await settle();
-      await h.state.submitLane.whenIdle();
+      await windowOf(h.state)!.submitLane.whenIdle();
       assert.deepEqual(h.executed, ['/demo-skill'], 'current registered command wins');
       assert.equal(h.messages.length, 0, 'registered command never reaches the model');
       const found = receipts(h.events, 'submission-receipt', 'cmd-registered');
@@ -300,10 +296,10 @@ test('lookup failure marks the recoverable text receipt', async () => {
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
       type: 'command-submit',
       line: '/demo-skill',
-      submissionId: 'cmd-lookup-text',
+      attempt: 1, submissionId: 'cmd-lookup-text',
     });
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     assert.equal(h.messages.length, 0, 'lookup failure never calls the model');
     const found = receipts(h.events, 'submission-receipt', 'cmd-lookup-text');
     assert.equal(found.length, 1);
@@ -324,10 +320,10 @@ test('skill image receipts use matching ids and identify accepted messages', asy
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-skill-image-ok',
+        attempt: 1, submissionId: 'cmd-skill-image-ok',
       });
       await settle();
-      await h.state.submitLane.whenIdle();
+      await windowOf(h.state)!.submitLane.whenIdle();
       assert.equal(h.messages.length, 1);
       const found = receipts(h.events, 'image-submit-accepted', 'cmd-skill-image-ok');
       assert.equal(found.length, 1);
@@ -343,10 +339,10 @@ test('skill image receipts use matching ids and identify accepted messages', asy
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-skill-image-fail',
+        attempt: 1, submissionId: 'cmd-skill-image-fail',
       });
       await settle();
-      await h.state.submitLane.whenIdle();
+      await windowOf(h.state)!.submitLane.whenIdle();
       assert.equal(h.messages.length, 0);
       const found = receipts(h.events, 'image-submit-rejected', 'cmd-skill-image-fail');
       assert.equal(found.length, 1);
@@ -364,10 +360,10 @@ test('planted /login parameter never enters retained history or event payloads',
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
       type: 'command-submit',
       line: `/login ${secret}`,
-      submissionId: 'cmd-login-fail',
+      attempt: 1, submissionId: 'cmd-login-fail',
     });
     await settle();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
     const found = receipts(h.events, 'submission-receipt', 'cmd-login-fail');
     assert.equal(found.length, 1);
     assert.equal((found[0]!.payload as { submitted?: boolean }).submitted, undefined);
@@ -386,7 +382,7 @@ test('residual command action during an input freeze settles text and image pend
       handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
         type: 'command-submit',
         line: '/demo-skill',
-        submissionId: 'cmd-frozen-text',
+        attempt: 1, submissionId: 'cmd-frozen-text',
       });
       const found = receipts(h.events, 'submission-receipt', 'cmd-frozen-text');
       assert.equal(found.length, 1, 'text pending is settled by id');
@@ -404,7 +400,7 @@ test('residual command action during an input freeze settles text and image pend
         type: 'command-submit',
         line: '/demo-skill',
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-frozen-image',
+        attempt: 1, submissionId: 'cmd-frozen-image',
       });
       const found = receipts(h.events, 'image-submit-rejected', 'cmd-frozen-image');
       assert.equal(found.length, 1, 'image pending is settled and restorable by id');
@@ -425,7 +421,7 @@ test('frozen secret-bearing action settles redacted pending copies without the p
         type: 'command-submit',
         line: `/login ${secret}`,
         images: [{ mediaType: 'image/png', data: 'aGk=' }],
-        submissionId: 'cmd-frozen-login-image',
+        attempt: 1, submissionId: 'cmd-frozen-login-image',
       });
       const found = receipts(h.events, 'image-submit-rejected', 'cmd-frozen-login-image');
       assert.equal(found.length, 1, 'image pending settled by id');
@@ -442,7 +438,7 @@ test('frozen secret-bearing action settles redacted pending copies without the p
       handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
         type: 'command-submit',
         line: `/logout ${secret}`,
-        submissionId: 'cmd-frozen-logout-text',
+        attempt: 1, submissionId: 'cmd-frozen-logout-text',
       });
       const found = receipts(h.events, 'submission-receipt', 'cmd-frozen-logout-text');
       assert.equal(found.length, 1, 'text pending settled by id');
@@ -514,20 +510,20 @@ test('a queued skill image dropped by an input freeze is not submitted', async (
   try {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    h.state.submitLane.enqueue(() => true, () => held, () => assert.fail('no error expected'));
+    windowOf(h.state)!.submitLane.enqueue(() => true, () => held, () => assert.fail('no error expected'));
 
     handleAction(h.ctx, {} as PluginConfig, h.state, logger, {
       type: 'command-submit',
       line: '/demo-skill',
       images: [{ mediaType: 'image/png', data: 'aGk=' }],
-      submissionId: 'cmd-skill-image-frozen-queued',
+      attempt: 1, submissionId: 'cmd-skill-image-frozen-queued',
     });
     // Let the host resolve the skill and queue the image submission behind the
     // held lane slot; the freeze then happens with the image still queued.
     await settle();
     h.state.inputStopped = true;
     release();
-    await h.state.submitLane.whenIdle();
+    await windowOf(h.state)!.submitLane.whenIdle();
 
     assert.equal(h.messages.length, 0, 'the dropped skill image never reaches the model');
     const found = receipts(h.events, 'image-submit-rejected', 'cmd-skill-image-frozen-queued');
@@ -536,7 +532,7 @@ test('a queued skill image dropped by an input freeze is not submitted', async (
     assert.equal(payload.submitted, undefined);
     assert.ok((payload.reason ?? '').length > 0, 'the reject carries a visible reason');
     assert.equal(found[0]!.sessionId, h.state.session?.id, 'the receipt is addressed to its source session');
-    assert.deepEqual(h.state.submitLane.snapshot(), [], 'tracking drains after the receipt');
+    assert.deepEqual(windowOf(h.state)!.submitLane.snapshot(), [], 'tracking drains after the receipt');
   } finally {
     await h.close();
   }

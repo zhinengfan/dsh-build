@@ -10,7 +10,8 @@ import { test } from 'node:test';
 
 import type { PresentationEvent } from '../src/types.js';
 
-import { loadAddon } from './helpers/native.js';
+import { BRIDGE_PROTOCOL_VERSION, connectNative } from '../src/native.js';
+import { loadAddon, loadRawAddon } from './helpers/native.js';
 
 function frame(seq: number, sessionId: string): PresentationEvent {
   return {
@@ -27,7 +28,7 @@ function reset(sessionId: string, generation: number): PresentationEvent {
     kind: 'session_reset',
     control: true,
     sessionId,
-    payload: { sessionId, generation },
+    payload: { sessionId, instance: `instance-${sessionId}`, generation },
   } as PresentationEvent;
 }
 
@@ -37,7 +38,7 @@ function chatStart(sessionId: string, generation: number): PresentationEvent {
     kind: 'chat_start',
     control: true,
     sessionId,
-    payload: { sessionId, generation, cwd: '/tmp/history-batch-contract' },
+    payload: { sessionId, instance: `instance-${sessionId}`, generation, cwd: '/tmp/history-batch-contract' },
   } as PresentationEvent;
 }
 
@@ -95,4 +96,50 @@ test('a chat_start generation change cancels the mismatched open batch', async (
     native.dispose();
   }
   await Promise.resolve();
+});
+
+test('version is mandatory before startup; a rejected frame cannot consume a number or mutate ingress', () => {
+  const raw = loadRawAddon();
+  const initialEvents = [chatStart('a', 1)];
+  const options = { initialEvents, onAction() {}, protocolVersion: BRIDGE_PROTOCOL_VERSION };
+  const target = { sessionId: 'a', generation: 1, instance: 'instance-a' };
+  const frame = { target, frameNo: 1, protocolVersion: BRIDGE_PROTOCOL_VERSION };
+  assert.equal(raw.bridgeProtocolVersion(), BRIDGE_PROTOCOL_VERSION);
+  assert.throws(() => connectNative({ ...raw, bridgeProtocolVersion: undefined }, 'fixture'), { code: 'E_NATIVE_PROTOCOL' });
+  assert.throws(() => connectNative({ ...raw, bridgeProtocolVersion: () => 2 }, 'fixture'), { code: 'E_NATIVE_PROTOCOL' });
+  assert.throws(() => Reflect.apply(raw.startTui, raw, [{ initialEvents, onAction() {} }]), /protocol mismatch/);
+  assert.throws(() => raw.startTui({ ...options, protocolVersion: 2 }), /protocol mismatch/);
+  assert.throws(() => raw.startTui({ ...options, initialEvents: [{ ...initialEvents[0]!,
+    payload: { sessionId: 'a', generation: 1 } }] }), /target missing/);
+  assert.equal(raw.debugStats!().tuiAlive, false);
+  raw.startTui(options);
+  try {
+    const seen = () => raw.debugStats!().eventsSeen;
+    const before = seen();
+    const control: PresentationEvent = { seq: 4_294_967_295, kind: 'commands', payload: {}, control: true, sessionId: 'a' };
+    assert.throws(() => raw.pushEvents([control], { ...frame, protocolVersion: 2 }), /protocol mismatch/);
+    assert.throws(() => raw.pushEvents([control], { ...frame, frameNo: 2 }), /out of order/);
+    for (const wrong of [{ sessionId: 'b' }, { instance: 'old' }, { generation: 0 }]) {
+      assert.throws(() => raw.pushEvents([control], { ...frame, target: { ...target, ...wrong } }), /target mismatch/);
+      assert.throws(() => raw.pushEvents([{ ...control, kind: 'resync', payload: { ...target, ...wrong } }], frame),
+        /resync target mismatch/);
+    }
+    assert.throws(() => raw.pushEvents([control, { ...control, sessionId: 'b' }], frame), /event target mismatch/);
+    assert.throws(() => raw.pushEvents([reset('a', 0)], frame), /stale bind/);
+    assert.throws(() => raw.pushEvents([reset('b', 2), chatStart('c', 2)], frame), /stale bind/);
+    assert.equal(seen(), before);
+    raw.pushEvents([control], frame);
+    assert.equal(seen(), before + 1);
+    assert.throws(() => raw.pushEvents([control], frame), /out of order/);
+    const next = { ...target, instance: 'reopened', generation: 2 };
+    raw.pushEvents([{ ...reset('a', 2), payload: next }], { ...frame, target: next, frameNo: 2 });
+    assert.throws(() => raw.pushEvents([control], { ...frame, frameNo: 3 }), /target mismatch/);
+    raw.pushEvents([control], { ...frame, target: next, frameNo: 3 });
+    assert.equal(raw.beginHistoryBatch!(next, 0), 'begun');
+    assert.equal(raw.pushHistoryChunk!(next, [reset('a', 1)]), 'foreign-frame', 'control cannot bypass frame checking');
+    assert.equal(raw.pushHistoryChunk!(next, [{ ...control, kind: 'resync', control: false }]), 'foreign-frame');
+    assert.equal(raw.cancelHistoryBatch!(), true);
+  } finally {
+    raw.dispose();
+  }
 });

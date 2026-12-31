@@ -1,3 +1,5 @@
+import { runWorkspaceAction } from '../runtime/workspace-panel.js';
+import { runSessionDelete } from '../runtime/session-delete.js';
 import { switchIntoSession, transitionToFork } from '../runtime/session-transition.js';
 import { buildRewindPickerControlEvent } from '../pickers.js';
 import { pushCommandResult } from '../lifecycle.js';
@@ -5,13 +7,11 @@ import {
   mutateSessionFromPicker,
   liveResumeSnapshot,
   noteResumePickerHover,
-  resumePickerLifeRegistered,
-  pushResumeSearchResults,
   releaseResumeSnapshot,
   requestResumePickerLoadAll,
   runResumeSearch,
 } from '../runtime/resume-picker-runtime.js';
-import { pushControlNew } from '../runtime/window-control.js';
+import { acceptsNativeAction, pushControlNew } from '../runtime/window-control.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { RESYNC_CONTROL_SEQ, type PluginConfig, type TuiAction } from '../types.js';
 import { activeSessionOf, type RuntimeState } from '../runtime/state.js';
@@ -20,13 +20,16 @@ import { t } from '../i18n.js';
 export function handleForkAction(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction): boolean {
   switch (action.type) {
     case 'fork-apply': {
-      // /fork 默认取最近的 turn/end，结束原因不限。时间线 f 只为成功回合
-      // 提供显式截点。切换前重新校验会话、窗口代次和截点。
       if (state.disposed) return true;
       if (state.inputStopped || activeSessionOf(state) === null || state.sessions === null) {
         if (state.inputStopped) {
           pushCommandResult(state, t('fork.switch_in_progress'), 'error');
         }
+        return true;
+      }
+      if (action.scope !== 'timeline' || !Number.isSafeInteger(action.boundary)
+        || action.origin?.pane !== 'main' || !acceptsNativeAction(state, action)) {
+        pushCommandResult(state, t('fork.stale_identity'), 'error');
         return true;
       }
       void transitionToFork(ctx, config, state, logger, action.boundary, { identity: action }).catch((error) => {
@@ -45,6 +48,15 @@ export function handleForkAction(ctx: Context, config: PluginConfig, state: Runt
 
 export function handleResumeOrRewindAction(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, action: TuiAction): boolean {
   switch (action.type) {
+    case 'resume-delete':
+      void runSessionDelete(ctx, state, logger, action).catch(error =>
+        logger.error(`[dsh-build-tui] delete response failed: ${String(error)}`));
+      return true;
+    case 'resume-workspace':
+    case 'workspace':
+      void runWorkspaceAction(ctx, config, state, logger, action).catch(error =>
+        logger.error(`[dsh-build-tui] workspace request failed: ${String(error)}`));
+      break;
     case 'rewind-open': {
       // 用户打开 rewind picker（/rewind、/undo 命令或 Esc Esc）。
       // 守卫：未 disposed 且 session 存在时推送 rewind_picker 控制事件。
@@ -62,6 +74,11 @@ export function handleResumeOrRewindAction(ctx: Context, config: PluginConfig, s
         }
         return true;
       }
+      if (!Number.isSafeInteger(action.boundary)
+        || action.origin?.pane !== 'main' || !acceptsNativeAction(state, action)) {
+        pushCommandResult(state, t('fork.stale_identity'), 'error');
+        return true;
+      }
       void transitionToFork(ctx, config, state, logger, action.boundary, { identity: action, entry: 'rewind' }).catch((error) => {
         logger.error(`[dsh-build-tui] rewind transition crashed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
         if (!state.disposed && state.inputStopped) {
@@ -71,79 +88,44 @@ export function handleResumeOrRewindAction(ctx: Context, config: PluginConfig, s
       break;
     }
     case 'resume-apply': {
-      // Always acknowledge the Rust modal admission latch, including rejected
-      // targets and pre-transition failures. The reset alone does not unlock
-      // input: its draft must be installed before the next key is consumed.
-      if (state.restartBusy) return true;
-      // apply 结束该次打开寿命 —— Enter 已关模态，提交与拒绝都
-      // 走到这里释放（in-flight 搜索随之 abort，迟到回推自此被拒）。
       releaseResumeSnapshot(state);
-      const targetSessionId = action.sessionId;
-      // （四）: the picker has no "new session" row any
-      // more, so a missing/empty id is a malformed (or stale-binary) payload.
-      // It is REJECTED — never re-interpreted as "create a session", which is
-      // how an old action could still conjure an artifact behind the UI's back.
-      if (typeof targetSessionId !== 'string' || targetSessionId.length === 0) {
-        logger.warn(
-          '[dsh-build-tui] resume-apply without a sessionId rejected (the new-session row is retired; /new owns session creation)',
-        );
-        pushCommandResult(state, t('resume.missing_id'), 'error');
-        pushControlNew(state, {
-          seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', payload: {}, control: true,
-        });
+      const { requestId, origin, sessionId } = action;
+      const reject = () => pushControlNew(state, {
+        seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', control: true,
+        sessionId: origin?.sessionId,
+        payload: {
+          requestId, rejected: true,
+          ...(origin && { sourceInstance: origin.instance, sourceGeneration: origin.generation }),
+        },
+      });
+      if (state.restartBusy || state.inputStopped) {
+        pushCommandResult(state, t('fork.switch_in_progress'), 'warning');
+        reject();
         return true;
       }
-      void switchIntoSession(ctx, config, state, logger, targetSessionId)
+      if (typeof sessionId !== 'string' || !sessionId) {
+        logger.warn('[dsh-build-tui] resume-apply without a sessionId rejected');
+        pushCommandResult(state, t('resume.missing_id'), 'error');
+        reject();
+        return true;
+      }
+      void switchIntoSession(ctx, config, state, logger, sessionId, undefined, action.values, { entry: 'resume', requestId })
         .catch((error) => logger.error(`[dsh-build-tui] resume switch crashed: ${String(error)}`))
-        .then((receipt) => pushControlNew(state, {
-          seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete',
-          payload: receipt === undefined ? {} : {
-            sessionId: receipt.targetSessionId, generation: receipt.generation,
-          },
-          control: true,
-        }));
+        .then((receipt) => {
+          const window = state.deliveredWindow;
+          if (!receipt || !window || window.sessionId !== receipt.targetSessionId
+            || window.generation !== receipt.generation) return reject();
+          pushControlNew(state, {
+            seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', sessionId: window.sessionId, control: true,
+            payload: { requestId, ...window },
+          });
+        });
       break;
     }
 
-    case 'resume-search': {
-      // `/resume` 的全文搜索。Rust 每次提交查询都会
-      // 发本动作；宿主先回一帧 `building`（首次搜索要建索引，面板必须显示
-      // loading），再用官方 `ctx.sessionQuery.searchSessions` 的结果回推。
-      // 取消：abort 上一查询 + (query, revision) 双条件丢弃旧结果。
-      const query = typeof action.query === 'string' ? action.query.trim() : '';
-      // （optional 迁移，处理端半边）：revision 是必填同源 token ——
-      // 缺失不再默认成当前值（那会让无 token 的请求永远命中），过期即丢。
-      // 生成端的必填化随 dto.rs 切片同批落地。
-      const revision = typeof action.revision === 'number' ? action.revision : Number.NaN;
-      // 判据是**最后一个已落地帧**的动作/搜索令牌（Rust 当前持有的也是它），
-      // 不是动作构建开始时预留的 `state.resumePickerRevision`：动作重推的全量
-      // gather 在飞、或该构建异常失败时，面板仍停在上一个有效 revision，搜索
-      // 必须继续可用（预留号只服务构建自己的 `myRevision`）。
-      const live = liveResumeSnapshot(state);
-      if (live === undefined && resumePickerLifeRegistered(state)) {
-        // 寿命已 close/apply/reset：迟到的搜索不得在没有面板时再起一趟。
-        logger.info('[dsh-build-tui] resume search dropped: the picker life has closed');
-        return true;
-      }
-      const appliedRevision = live?.revision ?? state.resumePickerRevision;
-      if (revision !== appliedRevision) {
-        logger.info(`[dsh-build-tui] resume search dropped: stale or missing revision ${String(action.revision)}`);
-        return true;
-      }
-      state.resumeSearch?.controller.abort();
-      state.resumeSearch = null;
-      if (query.length === 0) {
-        // 清空查询 = 回到全量行表（零搜索调用）。
-        pushResumeSearchResults(state, { query: '', revision, items: [] });
-        return true;
-      }
-      const controller = new AbortController();
-      state.resumeSearch = { query, revision, controller };
-      // 立刻回一帧 building（首击建索引/检索中都有反馈，不装作卡死）。
-      pushResumeSearchResults(state, { query, revision, items: [], building: true });
-      void runResumeSearch(ctx, state, logger, query, revision, controller.signal);
+    case 'resume-search':
+      void runResumeSearch(ctx, state, action);
       return true;
-    }
 
     case 'resume-archive':
     case 'resume-unarchive':

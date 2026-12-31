@@ -12,6 +12,150 @@ struct PendingGap {
     deferred: Vec<PresentationEvent>,
 }
 
+/// An exit command still goes through the host registry. Keep the terminal
+/// recoverable even when the JS thread cannot dispatch that command.
+struct QuitWait {
+    started: Instant,
+    origin: Option<crate::dto::ActionOrigin>,
+    command: Option<String>,
+}
+
+impl QuitWait {
+    fn start(action: &TuiAction) -> Option<Self> {
+        if action.side_window.is_some()
+            || action
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.pane != crate::dto::Pane::Main)
+        {
+            return None;
+        }
+        let command = match action.r#type.as_str() {
+            "quit" => None,
+            "command-submit" => {
+                let token = action
+                    .line
+                    .as_deref()?
+                    .split([' ', '\t', '\r', '\n'])
+                    .next()?;
+                if !matches!(token, "/quit" | "/exit") {
+                    return None;
+                }
+                action.submission_id.clone()
+            }
+            _ => return None,
+        };
+        Some(Self {
+            started: Instant::now(),
+            origin: action.origin.clone(),
+            command,
+        })
+    }
+
+    fn cancelled(&self, event: &PresentationEvent) -> bool {
+        event.is_control()
+            && match event.kind.as_str() {
+                kind::COMMAND_RESULT => event.payload["quitCancelled"] == true,
+                kind::SESSION_RESET => true,
+                kind::SESSION_RELEASED => self.origin.as_ref().is_some_and(|origin| {
+                    event.payload["sessionId"] == origin.session_id
+                        && event.payload["instance"] == origin.instance
+                        && event.payload.get("parent").is_none()
+                        && event
+                            .payload
+                            .get("generation")
+                            .is_none_or(|generation| generation.as_i64() == Some(origin.generation))
+                }),
+                kind::SUBMISSION_STATUS if event.payload["acceptance"] == "pending" => false,
+                // Refused commands (e.g. unsupported attachments) never call the
+                // exit handler. A successful exit stops ingress before settlement.
+                kind::SUBMISSION_RECEIPT
+                | kind::SUBMISSION_STATUS
+                | kind::IMAGE_SUBMIT_REJECTED
+                | kind::IMAGE_SUBMIT_ACCEPTED => self
+                    .command
+                    .as_deref()
+                    .is_some_and(|id| event.payload["submissionId"] == id),
+                _ => false,
+            }
+    }
+}
+
+#[test]
+fn only_the_released_exit_window_disarms_the_host_timeout() {
+    for mut action in [TuiAction::quit(), TuiAction::command_submit("/exit")] {
+        action.origin = Some(crate::dto::ActionOrigin {
+            session_id: "root".into(),
+            instance: "writer".into(),
+            generation: 3,
+            pane: crate::dto::Pane::Main,
+        });
+        let wait = QuitWait::start(&action).unwrap();
+        let release = |id: &str, instance: &str, generation: i64| {
+            PresentationEvent::new(
+                u32::MAX,
+                kind::SESSION_RELEASED,
+                serde_json::json!({"sessionId":id, "instance":instance, "generation":generation}),
+            )
+            .with_control(true)
+        };
+        assert!(!wait.cancelled(&release("other", "writer", 3)));
+        assert!(!wait.cancelled(&release("root", "old", 3)));
+        assert!(!wait.cancelled(&release("root", "writer", 2)));
+        assert!(wait.cancelled(&release("root", "writer", 3)));
+    }
+}
+
+#[test]
+fn only_root_exit_actions_arm_the_host_timeout() {
+    for line in ["/quit", "/exit ", "/exit\targument"] {
+        let action = TuiAction::command_submit(line);
+        let wait = QuitWait::start(&action).unwrap();
+        let receipt = |id| {
+            PresentationEvent::new(
+                u32::MAX,
+                kind::SUBMISSION_RECEIPT,
+                serde_json::json!({"submissionId": id}),
+            )
+            .with_control(true)
+        };
+        assert!(!wait.cancelled(&receipt("other")));
+        let mut pending = receipt(action.submission_id.as_deref().unwrap());
+        pending.kind = kind::SUBMISSION_STATUS.into();
+        pending.payload["acceptance"] = "pending".into();
+        assert!(!wait.cancelled(&pending));
+        assert!(wait.cancelled(&receipt(action.submission_id.as_deref().unwrap())));
+    }
+    let wait = QuitWait::start(&TuiAction::quit()).unwrap();
+    assert!(
+        wait.cancelled(
+            &PresentationEvent::new(
+                u32::MAX,
+                kind::COMMAND_RESULT,
+                serde_json::json!({"quitCancelled":true}),
+            )
+            .with_control(true)
+        )
+    );
+    for line in [
+        "/quit-later",
+        "/exit/path",
+        "/shell /quit",
+        "!/quit",
+        "/exit\u{a0}",
+    ] {
+        assert!(QuitWait::start(&TuiAction::command_submit(line)).is_none());
+    }
+    let mut side = TuiAction::command_submit("/exit");
+    side.origin = Some(crate::dto::ActionOrigin {
+        session_id: "parent".into(),
+        instance: "one".into(),
+        generation: 1,
+        pane: crate::dto::Pane::Side,
+    });
+    assert!(QuitWait::start(&side).is_none());
+}
+
 /// The boundary anchor of the newest durable event in `events` that belongs to
 /// `session`. Controls (`seq == u32::MAX`), transient stream frames and foreign
 /// sessions never advance a durable watermark and never name its boundary.
@@ -273,6 +417,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
     }
 
     let mut terminal_copy = super::terminal_copy::TerminalCopy::new(headless);
+    let mut quit_wait: Option<QuitWait> = None;
 
     // Startup phase: picker first when candidate sessions were
     // supplied; the chat phase starts on the `chat_start` control event.
@@ -359,7 +504,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // 等待 notice，composer 清空后再按原顺序恢复。失败不丢 pending：
         // apply 已把 reason 写入 paste_notice（可见）。
         if let TuiMode::Chat(model) = &mut mode {
-            reconcile_editor(model, &mut textarea, shared);
+            reconcile_editor(model, &mut textarea);
         }
 
         // 1. Drain JS → Rust ingress (control → durable → delta order)
@@ -392,6 +537,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let mut ordinary = Vec::new();
         let mut controls = Vec::new();
         for ev in events {
+            if quit_wait.as_ref().is_some_and(|wait| wait.cancelled(&ev)) {
+                quit_wait = None;
+            }
             match ev.kind.as_str() {
                 kind::TERMINAL_COPY if ev.control == Some(true) => {
                     if let Some(result) = terminal_copy.start(
@@ -499,7 +647,19 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
         if let TuiMode::Chat(model) = &mut mode {
             for ev in controls {
-                if let Some(receipt) = ev.selection_receipt() {
+                // A branch has no resume picker to capture the editor. Stash
+                // only when the reset actually arrives, before it clears chips
+                // and references. A refused fork leaves the editor untouched.
+                if ev.kind == kind::SESSION_RESET
+                    && ev.payload["sessionSwitch"] == true
+                    && ev.payload["resumeRequestId"].as_str().is_none()
+                    && !model.resume_wait.active()
+                {
+                    model.capture_session_draft(&textarea);
+                }
+                if ev.kind == kind::SESSION_RELEASED {
+                    model.release_window(&ev, &mut textarea, &mut team);
+                } else if let Some(receipt) = ev.selection_receipt() {
                     reading.receipt(
                         &mut super::selection::Workspace {
                             root: model,
@@ -543,6 +703,12 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             }
         }
         if let TuiMode::Chat(model) = &mut mode {
+            shared.sink.lock().unwrap().bind(
+                model.session_id.as_deref(),
+                model.instance.as_deref(),
+                model.generation,
+            );
+            team.sync_job_reader(model, shared);
             flush_control_actions(model, &mut textarea, shared);
         }
         // 1.5 Fold any SEALED dedicated history batch. `drain_work()` above
@@ -802,6 +968,16 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // clears itself if the session changes first.
         if let TuiMode::Chat(model) = &mut mode {
             model.flush_branch_notice();
+            if model.resume_wait.overdue() && model.transient_notice_text().is_none() {
+                model.set_transient_notice(tr(k::RESUME_WAIT_UNKNOWN));
+            }
+            if replay_batch || snapshot_cutoff.is_some() {
+                model.check_pending_submissions(shared);
+                team.check_pending_submissions(model, shared);
+                if let Some(id) = model.session_id() {
+                    model.side_chat.check_pending_submissions(id);
+                }
+            }
             flush_picker_actions(model, shared);
             if let (Some(parent), Some(generation)) = (model.session_id.clone(), model.generation) {
                 model.side_chat.tick(&parent, generation, shared);
@@ -869,15 +1045,33 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         ) {
             shared.sink.lock().unwrap().push(result);
         }
-        let actions = shared.sink.lock().unwrap().drain();
-        let mut remaining = actions.into_iter();
-        while let Some(mut action) = remaining.next() {
-            if action.side_window.is_none()
-                && action.r#type == "subagent-transcript-open"
-                && let TuiMode::Chat(model) = &mode
-            {
-                team.note_opening(&mut action, model);
+        let actions = shared.sink.lock().unwrap().drain_prepared(|action| {
+            if let TuiMode::Chat(model) = &mut mode {
+                model.attach_model_drafts(action);
+                if action.side_window.is_some() {
+                    return;
+                }
+                model.note_submission_attempt(action);
+                match action.r#type.as_str() {
+                    "subagent-transcript-open" => team.note_opening(action, model),
+                    "quit" | "command-submit" | "resume-apply" | "resume-archive"
+                    | "resume-unarchive" | "fork-apply" | "rewind-apply" | "agent-preset-apply"
+                    | "workspace" | "resume-delete" => {
+                        let probe = shared.paste_probe_rx.lock().unwrap();
+                        let probing = probe
+                            .as_ref()
+                            .and_then(|probe| probe.session_id.as_deref().or(model.session_id()));
+                        model.attach_leave_drafts(&textarea, &team, action, probing);
+                    }
+                    _ => {}
+                }
             }
+        });
+        if quit_wait.is_none() {
+            quit_wait = actions.iter().find_map(QuitWait::start);
+        }
+        let mut remaining = actions.into_iter();
+        while let Some(action) = remaining.next() {
             if !forwarder.forward(action.clone()) {
                 // TSFN queue-full: retain the failed action AND every action
                 // after it. Requeue in reverse because requeue inserts at the
@@ -890,6 +1084,12 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 }
                 break;
             }
+            if forwarder.disconnected() && !shared.quit_requested.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "action bridge closed",
+                ));
+            }
         }
 
         if shared.quit_requested.load(Ordering::SeqCst) && shared.sink.lock().unwrap().is_empty() {
@@ -897,6 +1097,18 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
             // accepted by the TSFN; a QueueFull requeue keeps the loop alive
             // so the retained action is retried next iteration.
             break;
+        }
+
+        // A stalled JS thread cannot call dispose. Returning drops the terminal
+        // guard before the worker attempts to notify the host of the failure.
+        if quit_wait
+            .as_ref()
+            .is_some_and(|wait| wait.started.elapsed() >= Duration::from_secs(15))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "quit timed out waiting for the host",
+            ));
         }
 
         // 3.5: drain a completed clipboard probe (Ctrl+V) and apply it
@@ -1036,7 +1248,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         }
 
         // 5. Input. Headless mode has no tty to read — pace the loop instead.
-        if headless {
+        // Leave keystrokes in the terminal until the host has either refused
+        // the exit or disposed the window. The assessed drafts stay unchanged.
+        if headless || quit_wait.is_some() {
             std::thread::sleep(POLL_INTERVAL);
             continue;
         }
@@ -1061,7 +1275,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 // Alacritty ≤0.14 文档里记录的正是这类双击）。
                 Event::Key(key) => match &mut mode {
                     TuiMode::Chat(model) => {
-                        model.sheet.runtime.last_question_click = None;
+                        model.sheet.runtime.last_card_click = None;
                         if let Some(q) = model.questions.last_mut() {
                             q.press = None;
                         }
@@ -1083,6 +1297,15 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                     {
                         paste::handle_routed_paste(surface, &text, &mut textarea, model);
                         finish_routed_paste(shared, &textarea, model);
+                    }
+                }
+                Event::FocusLost => {
+                    if let TuiMode::Chat(model) = &mut mode {
+                        model.sheet.runtime.transition_key = None;
+                        model.side_chat.focus_lost();
+                        if let Some((member, _, _)) = team.render_parts() {
+                            member.sheet.runtime.transition_key = None;
+                        }
                     }
                 }
                 Event::Resize(cols, rows) => {
@@ -1138,7 +1361,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                             }
                             continue;
                         }
-                        if model.resume_pending || team.mouse(&mouse, model, shared) {
+                        if model.resume_wait.active() || team.mouse(&mouse, model, shared) {
                             continue;
                         }
                         dispatch_chat_mouse(model, mouse, &mut textarea, &textarea_state, shared);
@@ -1171,11 +1394,6 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let _ = terminal.flush();
     }
     drop(_guard);
-    // 退出时归还终端默认 caret 形态（bar 是进程级
-    // DECSCUSR 写入，guard 的 cursor::Show 只管可见性）。
-    if !headless {
-        let _ = execute!(io::stdout(), cursor::SetCursorStyle::DefaultUserShape);
-    }
     if let Some(text) = exit_summary {
         let _ = writeln!(io::stdout(), "{text}");
     }
@@ -1235,13 +1453,13 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
             .iter()
             .find(|(rect, _)| rect.contains(point.into()))
             .map(|(_, target)| *target)
-    } else if composer && !model.blocking_parked {
+    } else if composer && !q.parked {
         Some(Park)
     } else {
         None
     };
     let press = q.press.take();
-    if layout.item != q.current_index || layout.parked != model.blocking_parked {
+    if layout.item != q.current_index || layout.parked != q.parked {
         return None;
     }
     match mouse.kind {
@@ -1259,7 +1477,7 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
             return None;
         }
         Moved => {
-            if !model.blocking_parked
+            if !q.parked
                 && let Some(Option(i)) = target
             {
                 q.option_cursor = i;
@@ -1276,13 +1494,13 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
     }
     let target = target?;
     let click = (mouse.column, mouse.row, Instant::now());
-    if model.blocking_parked {
+    if q.parked {
         match target {
             Option(i) => q.option_cursor = i,
             Custom => q.option_cursor = q.current_item()?.options.len(),
             _ => {}
         }
-        model.sheet.runtime.last_question_click = Some(click);
+        model.sheet.runtime.last_card_click = Some(click);
         model.unpark_blocking_card();
         return None;
     }
@@ -1290,41 +1508,39 @@ fn question_mouse(model: &mut TimelineModel, mouse: MouseEvent) -> Option<TuiAct
     let item = q.current_item()?;
     let multi = item.multi_select;
     let count = item.options.len();
-    let action = match target {
-        Option(i) => {
+    let preview = q.preview;
+    match target {
+        Submit => {
+            let action = q.submit_preview()?;
+            model.sheet.runtime.last_card_click = Some(click);
+            return Some(action);
+        }
+        Edit => q.edit_preview(),
+        Option(i) if q.editing() => {
             q.option_cursor = i;
             if multi {
                 q.toggle_cursor();
-                None
             } else {
-                q.select_option(index, i)
+                q.select_option(i);
             }
         }
-        Custom => {
+        Custom if q.editing() => {
             q.option_cursor = count;
             q.reveal_cursor();
-            None
         }
         Confirm if q.show_confirm() => q.confirm_selection(),
-        Confirm => None,
-        Skip => q.skip(index),
+        Skip => q.skip(),
         Park => {
-            model.sheet.runtime.last_question_click = Some(click);
-            model.park_blocking_card();
+            model.sheet.runtime.last_card_click = Some(click);
+            model.close_or_park_question();
             return None;
         }
-        Restore => None,
-        Previous | Next => {
-            q.nav_question(target == Next);
-            None
-        }
-    };
-    model.sheet.runtime.last_question_click = (q.current_index != index).then_some(click);
-    if action.is_some() {
-        model.questions.retain(|q| !q.is_answered());
-        model.release_frontier_if_unblocked();
+        Previous | Next if q.editing() => q.nav_question(target == Next),
+        _ => {}
     }
-    action
+    model.sheet.runtime.last_card_click =
+        (q.current_index != index || q.preview != preview).then_some(click);
+    None
 }
 
 fn dispatch_workspace_mouse(
@@ -1334,6 +1550,9 @@ fn dispatch_workspace_mouse(
     textarea_state: &TextAreaState,
 ) -> Option<TuiAction> {
     use super::ui_runtime::UiSurface;
+    if model.input_actions_open() && model.sheet.runtime.surface == UiSurface::Workspace {
+        return None;
+    }
     let question = model.screen_mode == ScreenMode::Fullscreen
         && matches!(
             model.sheet.runtime.surface,
@@ -1344,6 +1563,7 @@ fn dispatch_workspace_mouse(
         && model.menu.is_none()
         && model.shell_menu.is_none()
         && !model.file_reference_open()
+        && model.question_focused()
         && model
             .questions
             .last()
@@ -1354,7 +1574,7 @@ fn dispatch_workspace_mouse(
     ) && model
         .sheet
         .runtime
-        .last_question_click
+        .last_card_click
         .is_some_and(|(x, y, time)| {
             (mouse.column, mouse.row) == (x, y) && time.elapsed() < Duration::from_millis(300)
         })
@@ -1362,7 +1582,7 @@ fn dispatch_workspace_mouse(
         return None;
     }
     if question
-        && (!model.blocking_parked
+        && (!model.blocking_parked()
             || model.questions.last().is_some_and(|q| {
                 q.layout.area.contains((mouse.column, mouse.row).into()) || q.press.is_some()
             })
@@ -1394,12 +1614,17 @@ pub(super) fn dispatch_workspace_intent(
         UiIntent::Queue(target) => model.handle_queue_pointer(mouse.kind, Some(target))?.action,
         UiIntent::OpenPreset => model.open_preset_action(),
         UiIntent::Approval(id, key)
-            if model.approvals.front().is_some_and(|card| card.key == id) =>
+            if model
+                .approvals
+                .get(model.approval_focus)
+                .is_some_and(|card| card.binding.request_id == id) =>
         {
             model.dirty = true;
+            model.sheet.runtime.last_card_click = Some((mouse.column, mouse.row, Instant::now()));
             handle_approval_key(&key, model)
         }
-        UiIntent::RestoreParkedCard => {
+        UiIntent::RestoreParkedCard if model.approval_parked && !model.question_focused() => {
+            model.sheet.runtime.last_card_click = Some((mouse.column, mouse.row, Instant::now()));
             model.unpark_blocking_card();
             model.dirty = true;
             return None;
@@ -1512,13 +1737,13 @@ pub(crate) fn composer_owns_text_input(model: &TimelineModel) -> bool {
     if model.side_chat.is_open()
         || model.user_terminal.is_open()
         || model.presentation().viewer().is_some()
-        || model.resume_pending
+        || model.resume_wait.active()
         || model.keyboard_sheet().is_some()
     {
         return false;
     }
     if model.has_pending_approval() || !model.questions.is_empty() {
-        return model.blocking_parked;
+        return model.blocking_parked();
     }
     model.screen_mode() != ScreenMode::Fullscreen
         || (model.fullscreen_focus() == FullscreenFocus::Composer
@@ -1543,7 +1768,7 @@ pub(crate) fn composer_error_shortcut_available(
 pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
     !model.side_chat.is_open()
         && !model.user_terminal.is_open()
-        && !model.resume_pending
+        && !model.resume_wait.active()
         && model.keyboard_sheet().is_none()
         && model.screen_mode() == ScreenMode::Fullscreen
         && model.fullscreen_focus() == FullscreenFocus::Timeline
@@ -1554,7 +1779,7 @@ pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
         && !model.transcript_open()
         && !model.todo_focused()
         && !model.queue_has_keyboard()
-        && !model.blocking_parked
+        && !model.blocking_parked()
         && model.menu.is_none()
         && model.shell_menu.is_none()
         && !model.file_reference_open()
@@ -1565,13 +1790,12 @@ pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
 /// 支持面保持终端默认 caret。形态只在变化时写（进程内 LAST 缓存），
 /// 无周期重绘；headless 驱动不写。
 pub(crate) fn sync_cursor_shape(composer_focused: bool, headless: bool) {
-    static LAST: AtomicU8 = AtomicU8::new(0); // 0=默认/隐藏，1=bar
-    let want =
-        u8::from(composer_focused && crate::terminal_env::TerminalEnv::current().cursor_shape);
-    if LAST.swap(want, Ordering::SeqCst) == want {
+    if headless {
         return;
     }
-    if headless {
+    let want =
+        u8::from(composer_focused && crate::terminal_env::TerminalEnv::current().cursor_shape);
+    if crate::terminal::kitty::CURSOR_SHAPE.swap(want, Ordering::SeqCst) == want {
         return;
     }
     let style = if want == 1 {
@@ -1603,16 +1827,11 @@ pub(crate) fn clipboard_backend_label() -> String {
     }
 }
 
-pub(super) fn reconcile_editor(
-    model: &mut TimelineModel,
-    textarea: &mut TextArea,
-    shared: &SharedState,
-) {
+pub(super) fn reconcile_editor(model: &mut TimelineModel, textarea: &mut TextArea) {
     // 会话内切换的草稿换装（session_reset(sessionSwitch)
     // 落地）最先消费 —— 权威覆盖（含清空），先于一切恢复路径。
     model.consume_switch_draft_restore(textarea);
-    model.consume_text_submit_restore(textarea);
-    model.consume_draft_restore(textarea);
+    model.consume_host_restore(textarea);
     // 队列行级编辑回装/消失退出（textarea 只在
     // run loop 可达；apply 落 pending，此处消费）。
     // re-: consume the queue load BEFORE any pending input-
@@ -1629,12 +1848,6 @@ pub(super) fn reconcile_editor(
     // 在换装**之后**消费 —— `/new` 窗口期键入的文本要落进切换后新
     // 会话的 composer，不得被换装清场吞掉。
     model.consume_pending_input_ownership(textarea);
-    // queue live edit: the composer change happened in the
-    // previous key/paste dispatch; write it back to the same real queue
-    // row before this iteration's action drain. Empty text is skipped.
-    if let Some(action) = model.take_queue_edit_sync(textarea) {
-        shared.sink.lock().unwrap().push(action);
-    }
 }
 
 pub(super) fn flush_control_actions(
@@ -1645,6 +1858,12 @@ pub(super) fn flush_control_actions(
     model.consume_switch_draft_restore(textarea);
     model.consume_pending_input_ownership(textarea);
     model.consume_pending_draft_prefill(textarea);
+    if let Some(action) = model.take_workspace_action() {
+        if action.scope.as_deref() == Some("create") {
+            model.capture_session_draft_for_switch(textarea);
+        }
+        shared.sink.lock().unwrap().push(action);
+    }
     for action in model.fullscreen_mut().change_actions.drain(..) {
         shared.sink.lock().unwrap().push(action);
     }
@@ -1660,6 +1879,9 @@ pub(super) fn flush_control_actions(
 }
 
 pub(super) fn flush_picker_actions(model: &mut TimelineModel, shared: &SharedState) {
+    if let Some(action) = model.take_delete_action() {
+        shared.sink.lock().unwrap().push(action);
+    }
     let replay_search = model
         .take_pending_picker_query()
         .and_then(|_| model.resume_picker().map(ResumePicker::search_request));

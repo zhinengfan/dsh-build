@@ -703,13 +703,13 @@ export class CommandBridge {
             }
             return { kind: 'executed', text: t('login.unsupported') };
         }
-        if (parsed.name === 'steer' && this.options?.steerText !== undefined) {
+        if (parsed.name === 'steer' && this.options?.canSteer && ctx.submitSteer) {
             const text = parsed.rawInput.trim();
             if (text.length === 0) {
                 return { kind: 'executed', text: t('cmd.steer.usage'), outcome: 'error' };
             }
-            this.options.steerText(text);
-            return { kind: 'executed', text: t('cmd.steer.done'), outcome: 'success' };
+            ctx.submitSteer(text);
+            return { kind: 'submitted' };
         }
         // rework: `/timeline` forwards one mode-guarded control request. The
         // Rust model checks the ACTUAL current screen mode (Minimal: hint, zero

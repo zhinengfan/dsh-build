@@ -1,6 +1,6 @@
 # dsh-build 文档
 
-首次使用时，先核对[支持环境](../README.md#支持环境)，再[通过 npm 安装 `@dsh-build/tui@0.2.0-alpha.0` 并启动](../README.md#通过-npm-安装并启动)。输入 `/display` 打开**消息显示**（**Message display**）面板，确认插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
+首次使用时，先核对[支持环境](../README.md#支持环境)。运行 `npm view "@dsh-build/tui@<插件版本>" peerDependencies --json`，确认 `@deepseek-ai/dsh` 精确匹配 `0.4.0-rc.2`，再[安装插件并启动](../README.md#安装插件并启动)。如果 npm 上还没有匹配版本，请按[试装步骤](development.md#安装与卸载)安装对应的候选包。输入 `/display` 打开**消息显示**（**Message display**）面板，确认插件已加载。按 `Esc` 返回，输入 `/quit` 退出。
 
 ## 日常操作
 

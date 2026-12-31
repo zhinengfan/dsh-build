@@ -5,7 +5,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, renameSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Context, Logger } from '@deepseek-ai/cordis';
-import type { AgentHandle } from '@deepseek-ai/dsh-agent';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence';
+import type { AgentHandle, AgentRegistry } from '@deepseek-ai/dsh-agent';
 
 import {
   claimOrCreateAgent,
@@ -177,12 +179,14 @@ test('resolveStartupSessionAtBoot：user 层来自 resolved 配置，project 层
 
 test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.update(dsh-build, expectedRevision)', async () => {
   const updates: Array<{ ns: string; patch: object; expectedRevision?: number }> = [];
-  // （②）：describe 现读条目 revision 作 expectedRevision 传入
-  // （宿主邀请的守卫面）；条目缺失时 update 不带 expected。
-  let hostRevision = 4;
+  // 每次提交都要拿到对应条目的 revision。
+  let hostRevision: number | undefined = 4;
   const ctx = {
     settings: {
-      describe: () => [{ ns: 'dsh-build', revision: hostRevision }],
+      describe: (options: unknown) => {
+        assert.deepEqual(options, { redactSecrets: true });
+        return hostRevision === undefined ? [] : [{ ns: 'dsh-build', revision: hostRevision }];
+      },
       update: async (ns: string, patch: object, expectedRevision?: number) => {
         updates.push({ ns, patch, expectedRevision });
       },
@@ -221,71 +225,125 @@ test('UserSettingsLayer：读走 volatile ref 现读，写走 ctx.settings.updat
     [{ ns: 'dsh-build', patch: { sessionStartup: 'new' }, expectedRevision: 4 }],
     'update() 寻址 dsh-build profile 条目并携带 describe 的 revision（M4-②）',
   );
+  hostRevision = undefined;
+  await assert.rejects(layer.update({ sessionStartup: 'claim' }), /revision is unavailable/);
+  assert.equal(updates.length, 1);
 });
 
 function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn' | 'unknown'
-    | 'next-step' | 'next-turn' | 'checkpoint' | 'restore-failed' | (() => void)) {
+    | 'next-step' | 'next-turn' | 'checkpoint' | 'restore-failed' | 'binding' | 'unavailable' | 'late'
+    | 'claimed' | 'incomplete' | 'open' | 'busy' | 'preset' | 'archive-after-setup' | 'flat-rewind'
+    | 'shell' | 'migration' | 'unbound' | 'no-registry' | 'unverified' | (() => void),
+    draft: { cwd?: string; acquire?: () => Promise<void>; registry?: object } = {}) {
   const calls: string[] = [];
   const leases: string[] = [];
-  const cwd = '/repo';
+  const cwd = draft.cwd ?? '/repo';
   const draftHeader = {
     version: 3,
     id: 'session-draft',
+    ...(change === 'flat-rewind' ? { origin: 'rewind' } : {}),
     createdAt: 1000,
     isSeeded: false,
     cwd,
   };
-  const handle = { agent: { id: 'agent-draft' } } as unknown as AgentHandle;
+  const log = change === 'shell' ? [{
+    seq: 0, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [{
+      id: 'shell', role: 'user', source: { kind: 'dsh-build' }, meta: {
+        'dsh-build/shell': { version: 1, command: 'pwd', cwd, executionId: 'done', submissionId: 's', state: 'success' },
+      },
+    }] },
+  }] : change === 'checkpoint'
+    ? [{ seq: 0, type: 'plugin:dsh-build/pending-shell', ignorable: true, data: ['pending'] }]
+    : change === 'claimed'
+      ? [{ seq: 0, type: 'agent/inbox/spliced', data: { removedCount: 1, inserted: [] } }]
+      : [];
+  const session = {
+    id: draftHeader.id,
+    header: change === 'cwd' ? { ...draftHeader, cwd: '/other' } : draftHeader,
+    inheritedEventCount: 0, seq: log.length + Number(change === 'incomplete'),
+    readEvents: async () => log,
+    readonlyView: () => session,
+  };
+  const agent = {
+    session, id: session.id, ctx: { on() {} },
+    inbox: { nextStep: change === 'next-step' ? [{}] : [], nextTurn: change === 'next-turn' ? [{}] : [] },
+  };
+  const handle = { agent } as unknown as AgentHandle;
+  let prepared = false;
   const ctx = {
     get(name: string): unknown {
+      if (name === 'agentPresets') return {
+        defaultId: 'ptc',
+        presetForSession: () => change === 'preset' ? 'chat' : null,
+        async mount(_ctx: Context, id: string) {
+          if (id === 'chat') throw new Error('Unknown agent preset: chat');
+          assert.equal(id, 'ptc');
+        },
+      };
       if (name === 'agents') {
         return {
-          createFromData: async (data: { header: { id: string }; close(): Promise<void> }, options: { mode: string }) => {
-            if (change === 'restore-failed') {
-              await data.close();
-              throw new Error('restore failed');
+          turnBoundaryOf: () => ({ openTurnStartSeq: change === 'open' ? 0 : null, lastTurn: 0, lastStepBoundary: null }),
+          resume: async (options: Parameters<AgentRegistry['resume']>[0]) => {
+            assert.equal(options.resumeSessionId, draftHeader.id);
+            assert.ok(options.signal && options.setup);
+            if (change === 'busy') throw new SessionAlreadyOwnedError(SessionId(draftHeader.id));
+            await draft.acquire?.();
+            leases.push('open');
+            try {
+              if (change === 'restore-failed') throw new Error('restore failed');
+              const commit = await options.setup(handle.agent.ctx, handle.agent);
+              prepared = true;
+              if (typeof change === 'function') change();
+              if (change === 'late') session.seq++;
+              assert.ok(commit);
+              commit.commit();
+              calls.push(`resume:${options.resumeSessionId}`);
+              return handle;
+            } catch (error) {
+              leases.push('close');
+              throw error;
             }
-            calls.push(`${options.mode}:${data.header.id}`);
-            return handle;
           },
-          create: async (options: { sessionId: string }) => {
-            calls.push(`create:${options.sessionId}`);
-            return { agent: { id: 'agent-new' } } as unknown as AgentHandle;
+          create: async ({ sessionId, meta }: { sessionId: string; meta: { cwd: string } }) => {
+            calls.push(`create:${sessionId}`);
+            assert.equal(meta.cwd, cwd);
+            return {
+              agent: { id: sessionId, session: { id: sessionId, header: { id: sessionId, cwd: meta.cwd } } },
+              dispose: async () => { calls.push('dispose'); },
+            } as unknown as AgentHandle;
           },
         };
       }
       if (name === 'sessions') {
-        return { get: () => change === 'owner' && leases.length ? {} : undefined, list: () => [] };
+        return { get: () => !leases.length ? undefined : change === 'owner' ? {} : session, list: () => [] };
       }
       if (name === 'sessionPersistence') {
-        const record = { header: draftHeader, revision: 'r', sizeBytes: 3 };
-        return { list: async () => [record], stat: async () => change === 'revision' ? { ...record, revision: 'new' } : record };
+        const record = { header: draftHeader, revision: 'r', sizeBytes: 3,
+          ...(change === 'migration' ? { formatStatus: 'migration-required' } : {}) };
+        const listed = change === 'flat-rewind' ? { ...draftHeader, revision: 'r', sizeBytes: 3 } : record;
+        return { list: async () => [listed], stat: async () => change === 'revision' ? { ...record, revision: 'new' } : record };
       }
       if (name === 'workspaceRegistry') {
-        return { archivedSessionIds: change === 'archive' && leases.length ? [draftHeader.id] : [] };
+        if (change === 'no-registry') return;
+        if (draft.registry) return draft.registry;
+        return {
+          get archivedSessionIds() {
+            return (change === 'archive' && leases.length) || (change === 'archive-after-setup' && prepared)
+              ? [draftHeader.id] : [];
+          },
+          resolveBySession() {
+            if (change === 'unbound') return;
+            if (change === 'unverified') throw new Error('unverified');
+            if (change === 'unavailable' && prepared) throw new Error('registry unavailable');
+            return { id: change === 'binding' && prepared ? 'other' : 'initial' };
+          },
+        };
       }
       if (name === 'sessionProjections') return pickerProjections;
-      if (name === 'sessionData') return {
-        open: async () => {
-          leases.push('open');
-          return {
-            header: change === 'cwd' ? { ...draftHeader, cwd: '/other' } : draftHeader,
-            blank: change === 'unknown' ? undefined : change !== 'turn',
-            inheritedEventCount: 0,
-            nextStep: change === 'next-step' ? [{}] : [],
-            nextTurn: change === 'next-turn' ? [{}] : [],
-            readEvents: async () => {
-              if (typeof change === 'function') change();
-              return change === 'checkpoint'
-                ? [{ type: 'plugin:dsh-build/pending-shell', ignorable: true, data: ['pending'] }]
-                : [];
-            },
-            close: async () => { leases.push('close'); },
-          };
-        },
-      };
+      if (name === 'sessionData') return { open: () => assert.fail('write lease belongs to agents.resume') };
       if (name === 'sessionQuery') {
         return {
+          getListMetadata: () => ({ blank: change === 'unknown' ? undefined : change !== 'turn' }),
           observeSession: async () => pickerObservation([{ type: 'permission/preset', seq: 0, time: 1000 }], true),
         };
       }
@@ -295,16 +353,24 @@ function claimHarness(change?: 'revision' | 'archive' | 'owner' | 'cwd' | 'turn'
   return { ctx, calls, handle, cwd, leases };
 }
 
+test('claimOrCreateAgent：扁平记录中带 origin 的草稿不会取得写租约', async () => {
+  const { ctx, calls, cwd, leases } = claimHarness('flat-rewind');
+  await claimOrCreateAgent(ctx, config, stateStub(), loggerStub().logger, cwd, 'claim');
+  assert.deepEqual(leases, []);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /^create:/);
+});
+
 test('claimOrCreateAgent：claim 认领最久未用的空草稿（不新建）', async () => {
   const { ctx, calls, handle, cwd } = claimHarness();
   const { logger } = loggerStub();
   const created = await claimOrCreateAgent(ctx, config, stateStub(), logger, cwd, 'claim');
   assert.equal(created, handle, '返回被认领草稿的 handle');
-  assert.deepEqual(calls, ['restore:session-draft'], '用同一份带租约的数据恢复，零新建');
+  assert.deepEqual(calls, ['resume:session-draft'], '用同一份带租约的数据恢复，零新建');
 });
 
 for (const change of ['revision', 'archive', 'owner', 'cwd', 'turn', 'unknown', 'next-step', 'next-turn',
-  'checkpoint', 'restore-failed'] as const) {
+  'checkpoint', 'restore-failed', 'binding', 'unavailable', 'late', 'claimed', 'incomplete', 'open', 'preset', 'archive-after-setup', 'shell'] as const) {
   test(`claimOrCreateAgent：候选在接手时发生变化（${change}），释放租约并且只新建一次`, async () => {
     const { ctx, calls, cwd, leases } = claimHarness(change);
     const state = stateStub();
@@ -313,6 +379,64 @@ for (const change of ['revision', 'archive', 'owner', 'cwd', 'turn', 'unknown', 
     assert.equal(calls.length, 1);
     assert.match(calls[0]!, /^create:session-/);
     assert.equal(state.claimController, undefined);
+  });
+}
+
+test('two windows see the same draft and only the host lease winner can commit it', async () => {
+  let attempts = 0;
+  let release!: () => void;
+  const both = new Promise<void>(resolve => { release = resolve; });
+  const acquire = async () => {
+    if (++attempts === 1) return both;
+    release();
+    throw new SessionAlreadyOwnedError(SessionId('session-draft'));
+  };
+  const windows = [claimHarness(undefined, { acquire }), claimHarness(undefined, { acquire })];
+  const opened = await Promise.all(windows.map(w => claimOrCreateAgent(
+    w.ctx, config, stateStub(), loggerStub().logger, w.cwd, 'claim',
+  )));
+  assert.equal(attempts, 2);
+  assert.equal(opened.filter(h => h.agent.id === 'session-draft').length, 1);
+  assert.equal(windows.flatMap(w => w.calls).filter(c => c.startsWith('create:')).length, 1);
+  assert.deepEqual(windows.flatMap(w => w.leases), ['open']);
+});
+
+for (const change of ['unbound', 'no-registry', 'unverified', 'migration'] as const) {
+  test(`automatic claim without a workspace target handles ${change} before the lease`, async () => {
+    const h = claimHarness(change);
+    await claimOrCreateAgent(h.ctx, config, stateStub(), loggerStub().logger, h.cwd, 'claim');
+    assert.equal(h.calls.length, 1);
+    if (change === 'unbound') assert.deepEqual(h.calls, ['resume:session-draft']);
+    else {
+      assert.match(h.calls[0]!, /^create:/);
+      assert.deepEqual(h.leases, []);
+    }
+  });
+}
+
+for (const match of [false, true]) {
+  test(`a startup workspace requires its direct ID even with identical names and directories (match=${match})`, async () => {
+    const cwd = process.cwd();
+    const attached: string[] = [];
+    const target = {
+      id: 'selected', title: 'same', defaultEnvironmentId: 'e',
+      sessionIds: match ? ['session-draft'] : [] as string[],
+      async attachSession(id: string) { attached.push(id); this.sessionIds.push(id); },
+    };
+    const other = { ...target, id: 'other', sessionIds: match ? [] : ['session-draft'] };
+    const registry = {
+      get: (key: string) => key === target.id ? target : other,
+      environments: { get: () => ({ id: 'e', updatedAt: 'now', resources: [{ kind: 'dir', path: cwd }] }), setResources() {} },
+      archivedSessionIds: [],
+      resolveBySession: (id: string) => [other, target].find(w => w.sessionIds.includes(id)),
+    };
+    const h = claimHarness(undefined, { registry, cwd });
+    const opened = await claimOrCreateAgent(h.ctx, { ...config, workspaceId: target.id }, stateStub(),
+      loggerStub().logger, '/unrelated', 'claim');
+    assert.equal(registry.resolveBySession(opened.agent.id), target);
+    assert.equal(registry.resolveBySession('session-draft'), match ? target : other);
+    assert.deepEqual(h.leases, match ? ['open'] : []);
+    assert.deepEqual(attached, match ? [] : [opened.agent.id]);
   });
 }
 
@@ -334,22 +458,18 @@ test('claimOrCreateAgent：设置成 new 时即使有草稿也新建（用户显
 });
 
 test('claimOrCreateAgent：草稿被占用 → 新建（认领不阻塞启动）', async () => {
-  const { ctx, cwd } = claimHarness();
-  const busy = {
-    get(name: string): unknown {
-      if (name === 'sessionData') {
-        return { open: async () => { throw new Error('SessionAlreadyOwnedError'); } };
-      }
-      return (ctx as unknown as { get(n: string): unknown }).get(name);
-    },
-  } as unknown as Context;
+  const { ctx, cwd, calls } = claimHarness('busy');
   const { logger, warnings } = loggerStub();
-  const handle = await claimOrCreateAgent(busy, config, stateStub(), logger, cwd, 'claim');
-  assert.equal((handle.agent as { id: string }).id, 'agent-new', '全部候选不可用 → 新建，UI 照常起来');
-  assert.ok(
-    warnings.some((line) => line.includes('SessionAlreadyOwnedError')),
-    '失败原因进日志（可归因）',
-  );
+  await claimOrCreateAgent(ctx, config, stateStub(), logger, cwd, 'claim');
+  assert.match(calls[0]!, /^create:session-/);
+  assert.deepEqual(warnings, []);
+});
+
+test('a setup failure keeps the actual error distinct from a busy writer', async () => {
+  const { ctx, cwd } = claimHarness('preset');
+  const { logger, warnings } = loggerStub();
+  await claimOrCreateAgent(ctx, config, stateStub(), logger, cwd, 'claim');
+  assert.match(warnings.join(' '), /Unknown agent preset: chat/);
 });
 
 // 先把该设置落在现有设置面（`/display` 的枚举行）， 随 language /

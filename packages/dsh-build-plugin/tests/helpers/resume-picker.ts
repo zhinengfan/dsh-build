@@ -16,16 +16,16 @@ export async function waitForResumePicker(
 }
 
 export const pickerProjections = {
-  getProjections(data: { blank?: boolean; nextStep?: unknown[]; nextTurn?: unknown[] }) {
+  getProjections(data: { seq: number; blank?: boolean; nextStep?: unknown[]; nextTurn?: unknown[] }) {
     return projectionRead({
       sessionListMetadata: { blank: data.blank },
       inbox: { 'next-step': data.nextStep ?? [], 'next-turn': data.nextTurn ?? [] },
-    });
+    }, data.seq - 1);
   },
 };
 
 export function pickerObservation(events: readonly unknown[], blank: boolean | undefined) {
-  return { data: { blank, inheritedEventCount: 0, readEvents: async () => events }, [Symbol.dispose]() {} };
+  return { data: { blank, seq: events.length, inheritedEventCount: 0, readEvents: async () => events }, [Symbol.dispose]() {} };
 }
 
 export async function gatherRows(options: PickerGatherOptions) {

@@ -59,7 +59,8 @@ fn draft_chips_from_payload(
             display_number,
             token_ordinal,
             media_type: media_type.to_string(),
-            data_b64: data_b64.to_string(),
+            data_b64: data_b64.into(),
+            preview: None,
             name,
         });
     }
@@ -256,7 +257,6 @@ fn parse_draft_restore(
         ));
     }
     let restore = DraftRestore {
-        references: Vec::new(),
         text,
         chips,
         session_id,

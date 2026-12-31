@@ -78,6 +78,7 @@ pub(crate) enum ApprovalWait {
 /// 节点，未配对时整体为 None（卡片诚实降级、不伪造参数）。
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ApprovalCallDetail {
+    pub(crate) node_id: u64,
     pub(crate) patch_targets: Vec<String>,
     pub(crate) preview: Vec<String>,
     pub(crate) arguments: Option<String>,
@@ -329,6 +330,14 @@ pub(crate) struct ExecutionTrack {
     pub finished_at: Option<f64>,
 }
 
+/// Copied history retains the original owner. The raw id alone cannot
+/// address an execution once multiple sessions' logs share a timeline.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct JobKey {
+    owner: Option<String>,
+    id: String,
+}
+
 /// one linked job's effective presentation facts (durable fact wins, an
 /// observer-carried settlement covers a job whose durable registration failed).
 /// Derived per refresh; never a second authoritative job store.
@@ -353,6 +362,7 @@ pub(crate) struct JobSnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LiveJobState {
     pub status: String,
+    pub description: Option<String>,
     pub label: Option<String>,
     pub started_at: Option<f64>,
 }
@@ -1152,6 +1162,18 @@ pub struct StableAnchor {
     pub viewport_offset: usize,
 }
 
+/// A transient reading location, independent of replay-local node IDs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadingPosition {
+    seq: u32,
+    ordinal: usize,
+    kind: FullscreenNodeKind,
+    time: Option<f64>,
+    fingerprint: u64,
+    row: usize,
+    viewport_row: usize,
+}
+
 /// Defensive `error` flag extraction for `tool/result` payloads.
 ///
 /// DSH types the field as `error?: { name; code }` — an object, not a boolean
@@ -1256,6 +1278,9 @@ pub enum PresentationMutation {
         text: Option<String>,
         thinking: Option<String>,
     },
+    AssistantAttempt {
+        title: Option<String>,
+    },
     AssistantMessage {
         text: Option<String>,
         thinking: Option<String>,
@@ -1305,19 +1330,8 @@ pub enum PresentationMutation {
         /// Real per-turn decode `(ms, output_tokens)` from `turn/end`.
         decode_stats: Option<(u64, u64)>,
     },
-    ApprovalRequest {
-        request_id: Option<String>,
-        tool_name: String,
-        /// Echoed back to the host; callId when the approval carried one.
-        key: String,
-        /// The approval's own callId. `None` means the host did not supply an
-        /// identity: preview/arguments must NOT fall back to a tool-name or
-        /// last-node guess (identity discipline).
-        call_id: Option<String>,
-        reason: Option<String>,
-    },
+    ApprovalRequest,
     ApprovalDecided {
-        request_id: Option<String>,
         outcome: String,
     },
     Retry {
@@ -1500,6 +1514,19 @@ impl AppliedPresentation {
                 // `◆` row, or an empty Thinking row. Real text/thinking keeps
                 // its exact bytes; the step's usage remains in the turn
                 // aggregate. The Session Log is untouched.
+                kind::ASSISTANT_CHUNK if event.payload["abandoned"] == true => {
+                    PresentationMutation::AssistantAttempt { title: None }
+                }
+                kind::ASSISTANT_ATTEMPT => {
+                    let key = match event.payload["finish"]["kind"].as_str() {
+                        Some("max-tokens") => k::FS_ATTEMPT_LIMIT,
+                        Some("error") => k::FS_ATTEMPT_FAILURE,
+                        _ => k::FS_ATTEMPT,
+                    };
+                    PresentationMutation::AssistantAttempt {
+                        title: Some(tw!(key, "seq" => event.seq)),
+                    }
+                }
                 kind::ASSISTANT_CHUNK => PresentationMutation::AssistantChunk {
                     text: payload_text(&event.payload).filter(|text| !text.trim().is_empty()),
                     thinking: payload_thinking(&event.payload)
@@ -1525,7 +1552,10 @@ impl AppliedPresentation {
                     call_id: payload_str(&event.payload, "callId").unwrap_or_default(),
                     turn: payload_u64(&event.payload, "turn"),
                     step: payload_u64(&event.payload, "step"),
-                    view: event.payload.get("view").cloned(),
+                    view: event.payload.get("view").cloned().map(|mut view| {
+                        crate::work_surfaces::output::clean_presenter(&mut view);
+                        view
+                    }),
                     // DSH `tool/result` carries `error?: { name, code }` (an
                     // object; unchanged rc.7 → 0.1.5-rc.1, Reference/08 §5.2); the presenter path normalizes it
                     // to `error: true`. Any non-null/absent-error shape must be
@@ -1536,7 +1566,8 @@ impl AppliedPresentation {
                     // host-facts: the raw user-facing deny reason, present
                     // only when the projection forwarded one (deny paths; the
                     // synthetic failure shapes never carry it).
-                    reason: payload_str(&event.payload, "reason"),
+                    reason: payload_str(&event.payload, "reason")
+                        .map(|s| crate::work_surfaces::output::plain(&s)),
                     // complete durable result facts (raw content/meta,
                     // boolean isError, event-level error name/code, paired raw
                     // arguments). Absent fields stay absent.
@@ -1560,24 +1591,8 @@ impl AppliedPresentation {
                     usage: payload_turn_usage(&event.payload),
                     decode_stats: payload_turn_decode_stats(&event.payload),
                 },
-                kind::APPROVAL_REQUEST => {
-                    let tool_name = payload_str(&event.payload, "toolName")
-                        .or_else(|| payload_str(&event.payload, "name"))
-                        .unwrap_or_else(|| "tool".into());
-                    let call_id = payload_str(&event.payload, "callId").filter(|id| !id.is_empty());
-                    let key = call_id.clone().unwrap_or_else(|| tool_name.clone());
-                    PresentationMutation::ApprovalRequest {
-                        request_id: payload_str(&event.payload, "id")
-                            .filter(|id| !id.trim().is_empty()),
-                        tool_name,
-                        key,
-                        call_id,
-                        reason: payload_str(&event.payload, "reason"),
-                    }
-                }
+                kind::APPROVAL_REQUEST => PresentationMutation::ApprovalRequest,
                 kind::APPROVAL_DECIDED => PresentationMutation::ApprovalDecided {
-                    request_id: payload_str(&event.payload, "id")
-                        .filter(|id| !id.trim().is_empty()),
                     outcome: payload_str(&event.payload, "outcome")
                         .unwrap_or_else(|| "decided".into()),
                 },
@@ -1886,6 +1901,7 @@ pub struct PresentationModel {
     follow: bool,
     scroll_top: usize,
     anchor: Option<StableAnchor>,
+    pub(crate) pending_reading: Option<ReadingPosition>,
     pub(crate) reading_selection: bool,
     viewer: Option<BlockViewer>,
     viewer_cache_rebuilds: usize,
@@ -1947,12 +1963,10 @@ pub struct PresentationModel {
     /// lifecycle. The following official user_message is folded into the
     /// existing Shell node instead of being misattributed as a human bubble.
     shell_notice_message_ids: HashSet<String>,
-    /// Turn header node id → turn number for turns
-    /// that completed successfully (reason.kind == "completed"). Used by
-    /// `fork_selected_turn` to arm the contextual fork ONLY for completed
-    /// turns and by the hint bar to show the live landing turn (`f 从第 N
-    /// 回合分支`); any node belonging to such a turn arms the fork.
-    completed_turn_numbers: HashMap<u64, u64>,
+    /// Access belongs to this window, never to a cached history prefix.
+    pub(crate) fork_allowed: bool,
+    /// Turn scope → durable closing facts, including the rows emitted by the end itself.
+    turn_ends: HashMap<u64, TurnEnd>,
     /// 回合导航：全部回合的组头锚（turn/start 侧，事件序）。轮跳
     /// （⇧H/⇧L）、/jump、rail tick、当前回合指示共用这一份锚表；会话重置随
     /// `PresentationModel::new()` 归零。
@@ -2011,29 +2025,29 @@ pub struct PresentationModel {
     /// Evidenced working directory for the active session (from runtime-context
     /// `working-directory:current` or event payload `cwd`).
     session_cwd: Option<String>,
-    /// durable job facts by REAL jobId (`job/registered` + `job/settled`).
+    /// Durable job facts by original owner and jobId (`job/registered` + `job/settled`).
     /// This index is derived from the Session Log only; it is never a second
     /// authoritative message store.
-    job_facts: HashMap<String, crate::work_surfaces::JobFact>,
+    job_facts: HashMap<JobKey, crate::work_surfaces::JobFact>,
     /// the execution node folded by the CURRENT presentation event. Used
     /// only by the caller that just applied the event (Minimal binds its
     /// printed commit to this occurrence); never a durable index and never a
     /// cross-event relationship guess.
     last_folded_execution: Option<u64>,
-    /// real jobId → its ONE primary presentation node (tool node when the
+    /// Original owner and jobId → one primary presentation node (tool node when the
     /// exact occurrence matched, manual-shell node when the shell record
     /// carried the jobId, otherwise the honest unknown-relation task node).
     /// Joins are recomputed from `job_facts` intervals; there is no
     /// callId-keyed index and no hidden batch buffer.
-    job_nodes: HashMap<String, u64>,
+    job_nodes: HashMap<JobKey, u64>,
     /// terminal facts carried by a settlement `job_output` batch for a job
     /// whose durable registration append failed. Presentation fact only, used
     /// when no durable `job/settled` exists; a durable fact supersedes it.
-    observed_settlements: HashMap<String, crate::work_surfaces::JobSettledDto>,
-    /// accepted process-live job state by REAL jobId (`running` /
+    observed_settlements: HashMap<JobKey, crate::work_surfaces::JobSettledDto>,
+    /// Accepted process-live state by original owner and jobId (`running` /
     /// `stopping` only). Replaced wholesale from each accepted
     /// `work_surface_snapshot`.
-    live_job_states: HashMap<String, LiveJobState>,
+    live_job_states: HashMap<JobKey, LiveJobState>,
     // NOTE: `job_facts`, `job_nodes`, `observed_settlements` and
     // `live_job_states` are
     // DERIVED presentation indexes rebuilt from the durable Session Log fold.
@@ -2063,10 +2077,22 @@ fn turn_usage_cache_hit_pct(usage: &TurnTokenUsage) -> Option<u32> {
     Some(pct)
 }
 
+fn turn_cache_details(usage: &TurnTokenUsage, format: fn(u64) -> String) -> [String; 2] {
+    let bucket = |value: Option<u64>| {
+        value
+            .map(format)
+            .unwrap_or_else(|| tr(k::USAGE_NO_DATA).to_owned())
+    };
+    [
+        tw!(k::HOVER_USAGE_CACHE_READ, "n" => bucket(usage.cache_read_tokens)),
+        tw!(k::HOVER_USAGE_CACHE_WRITE, "n" => bucket(usage.cache_write_tokens)),
+    ]
+}
+
 /// The short detail appended to the completion row while the pointer rests on
 /// its total-usage segment: cache hit rate (only when exact), uncached input,
-/// cache read and output, plus cache write/reasoning when the provider
-/// reported them. Moving away restores the plain row.
+/// cache read/write and output, plus reasoning when reported. Missing cache
+/// buckets are labelled separately. Moving away restores the plain row.
 fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
     let mut segments = Vec::new();
     if let Some(pct) = turn_usage_cache_hit_pct(usage) {
@@ -2076,18 +2102,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
         k::HOVER_USAGE_UNCACHED_INPUT,
         "n" => crate::tui::format_tokens_total(usage.uncached_input_tokens)
     ));
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_total(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_total(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_total));
     segments.push(tw!(
         k::HOVER_USAGE_OUTPUT,
         "n" => crate::tui::format_tokens_total(usage.output_tokens)
@@ -2103,7 +2118,7 @@ fn turn_usage_hover_detail(usage: &TurnTokenUsage) -> Option<String> {
 
 /// Full per-turn detail opened by `e` on the completion marker: the official
 /// total, every available bucket, a reportable cache-hit rate, the durable
-/// elapsed, local end time and contributing routes. Missing fields are omitted.
+/// elapsed, local end time and contributing routes.
 fn turn_usage_expanded_detail(
     usage: &TurnTokenUsage,
     elapsed: Option<&str>,
@@ -2134,9 +2149,8 @@ fn turn_usage_expanded_detail(
 }
 
 /// The turn-aggregate detail line used by the existing Error-block Viewer:
-/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」. Optional
-/// buckets appear only when the official aggregate carried them; no zero is
-/// fabricated. Built from the same `turnUsage` facts the completed marker uses.
+/// 「↑ 输入 · ↓ 输出 · 缓存读 … · 缓存写 … · 推理 … · 耗时 …」.
+/// Built from the same `turnUsage` facts the completed marker uses.
 fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<String> {
     let mut segments = vec![
         format!(
@@ -2145,18 +2159,7 @@ fn turn_usage_detail(usage: &TurnTokenUsage, elapsed_ms: Option<u64>) -> Option<
         ),
         format!("↓ {}", crate::tui::format_tokens_short(usage.output_tokens)),
     ];
-    if let Some(cache_read) = usage.cache_read_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_READ,
-            "n" => crate::tui::format_tokens_short(cache_read)
-        ));
-    }
-    if let Some(cache_write) = usage.cache_write_tokens {
-        segments.push(tw!(
-            k::HOVER_USAGE_CACHE_WRITE,
-            "n" => crate::tui::format_tokens_short(cache_write)
-        ));
-    }
+    segments.extend(turn_cache_details(usage, crate::tui::format_tokens_short));
     if let Some(reasoning) = usage.reasoning_tokens {
         segments.push(tw!(
             k::HOVER_USAGE_REASONING,
@@ -2208,6 +2211,35 @@ pub(crate) struct TurnEndBoundary {
     pub(crate) seq: u32,
     pub(crate) turn: Option<u64>,
     pub(crate) unfinished_call: Option<u64>,
+}
+
+/// The enclosing view owns the source instance and projection revision.
+/// Only durable facts may move with a cached history prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnd {
+    pub turn: u64,
+    pub boundary: u32,
+    pub reason: String,
+    pub has_final_assistant_text: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchUnavailable {
+    Interrupted,
+    NoAssistantText,
+    IncompleteProjection,
+}
+
+impl TurnEnd {
+    /// Eligibility of the content only. Host access is checked at action time.
+    pub fn timeline_branch(&self) -> Result<u32, BranchUnavailable> {
+        match (self.reason.as_str(), self.has_final_assistant_text) {
+            ("interrupted", _) => Err(BranchUnavailable::Interrupted),
+            (_, None) => Err(BranchUnavailable::IncompleteProjection),
+            (_, Some(false)) => Err(BranchUnavailable::NoAssistantText),
+            (_, Some(true)) => Ok(self.boundary),
+        }
+    }
 }
 
 /// 回合结束态（rail tick 着色 + /jump 行前缀）。官方 TurnEndReason 词
@@ -2351,7 +2383,7 @@ pub struct PureHistory {
     pub(crate) pending_group_hooks: HashSet<(String, String)>,
     pub(crate) shell_nodes: HashMap<String, u64>,
     pub(crate) shell_notice_message_ids: HashSet<String>,
-    pub(crate) completed_turn_numbers: HashMap<u64, u64>,
+    pub(crate) turn_ends: HashMap<u64, TurnEnd>,
     pub(crate) turn_starts: Vec<TurnAnchor>,
     pub(crate) turn_outcomes: HashMap<u64, TurnOutcome>,
     pub(crate) pending_compaction_start: Option<PendingCompactionStart>,
@@ -2362,8 +2394,8 @@ pub struct PureHistory {
     pub(crate) turn_start_time: Option<f64>,
     pub(crate) session_id: Option<String>,
     pub(crate) session_cwd: Option<String>,
-    pub(crate) job_facts: HashMap<String, crate::work_surfaces::JobFact>,
-    pub(crate) job_nodes: HashMap<String, u64>,
+    pub(crate) job_facts: HashMap<JobKey, crate::work_surfaces::JobFact>,
+    pub(crate) job_nodes: HashMap<JobKey, u64>,
     /// the durable-derived ↑ prompt history of this session. Restored on
     /// a warm switch-back so the composer's history navigation works without a
     /// full replay.
@@ -2486,7 +2518,12 @@ impl PureHistory {
         total += self.turn_starts.capacity() * std::mem::size_of::<TurnAnchor>();
         total += self.turn_outcomes.capacity()
             * (std::mem::size_of::<u64>() + std::mem::size_of::<TurnOutcome>());
-        total += self.completed_turn_numbers.capacity() * std::mem::size_of::<(u64, u64)>();
+        total += self.turn_ends.capacity() * std::mem::size_of::<(u64, TurnEnd)>();
+        total += self
+            .turn_ends
+            .values()
+            .map(|end| end.reason.capacity())
+            .sum::<usize>();
         total += self
             .shell_nodes
             .iter()
@@ -2500,8 +2537,16 @@ impl PureHistory {
             .map(|key| key.len() + SMALL_STRING_OVERHEAD)
             .sum::<usize>();
         total += self.shell_notice_message_ids.capacity() * std::mem::size_of::<String>();
+        let key_bytes = |key: &JobKey| {
+            key.id.len()
+                + SMALL_STRING_OVERHEAD
+                + key
+                    .owner
+                    .as_ref()
+                    .map_or(0, |owner| owner.len() + SMALL_STRING_OVERHEAD)
+        };
         for (key, fact) in &self.job_facts {
-            total += key.len() + SMALL_STRING_OVERHEAD;
+            total += key_bytes(key);
             total += fact.label.len();
             total += fact.kind.len();
             total += fact.job_id.len();
@@ -2513,15 +2558,11 @@ impl PureHistory {
             total += fact.root_call_id.as_deref().map_or(0, str::len);
         }
         total += self.job_facts.capacity()
-            * (std::mem::size_of::<String>()
+            * (std::mem::size_of::<JobKey>()
                 + std::mem::size_of::<crate::work_surfaces::JobFact>());
-        total += self
-            .job_nodes
-            .keys()
-            .map(|key| key.len() + SMALL_STRING_OVERHEAD)
-            .sum::<usize>();
+        total += self.job_nodes.keys().map(key_bytes).sum::<usize>();
         total += self.job_nodes.capacity()
-            * (std::mem::size_of::<String>() + std::mem::size_of::<u64>());
+            * (std::mem::size_of::<JobKey>() + std::mem::size_of::<u64>());
         // the todo fold carries the WHOLE item list — todo/write replaces
         // it with an arbitrary-length array without producing display nodes, so
         // its content strings and the retained vector capacity must count or a
@@ -2682,6 +2723,28 @@ pub(crate) fn missing_image_rows(
     rows
 }
 
+/// IDs belong to a single request. The provider can report either one alone.
+fn model_diagnostics(facts: &serde_json::Value) -> String {
+    let mut rows = Vec::new();
+    if let Some(code) = facts["code"].as_str().filter(|s| !s.is_empty()) {
+        rows.push(code.to_owned());
+    }
+    if let Some(status) = facts["status"].as_u64() {
+        rows.push(format!("HTTP {status}"));
+    }
+    if facts["kind"] == "max-tokens"
+        && let Some(cap) = facts["maxTokens"].as_u64().filter(|n| *n > 0)
+    {
+        rows.push(tw!(k::FS_LOWERED_LIMIT, "n" => cap));
+    }
+    for key in ["requestId", "traceId"] {
+        if let Some(id) = facts[key].as_str().filter(|s| !s.is_empty()) {
+            rows.push(format!("{key}  {id}"));
+        }
+    }
+    rows.join("\n")
+}
+
 pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> {
     // A missing `kind` must NOT be mistaken for a successful completion (red
     // line 3: unknown outcomes stay visible). Fall back to a generic outcome.
@@ -2692,7 +2755,8 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
     let glyph = outcome_glyph(turn_outcome(reason));
     let recover = tr(k::FS_TURN_ERROR_RECOVER).to_string();
     match kind {
-        "completed" => None,
+        // RC.2 seals a fork seed's open turn without a failure or a completed result.
+        "completed" | "forked" => None,
         "error" => {
             // host-facts: IMAGE_OFFLOAD_REQUIRED is a turn-level terminal
             // failure (`reason.error` carries `code` + `offloadImages` — how
@@ -2754,7 +2818,11 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
                 code: code.map(str::to_owned),
                 glyph,
                 head: tr(k::FS_TURN_ERROR_MODEL_HEAD).to_string(),
-                detail: tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message),
+                detail: if matches!(code, Some("MISSING_CREDENTIAL" | "INVALID_CREDENTIAL")) {
+                    tr(k::FS_CREDENTIAL_HINT).to_owned()
+                } else {
+                    tw!(k::FS_TURN_ERROR_MODEL_DETAIL, "msg" => message)
+                },
             })
         }
         "aborted" => Some(FailureBlock {
@@ -2767,7 +2835,7 @@ pub(crate) fn failure_block(reason: &serde_json::Value) -> Option<FailureBlock> 
             code: None,
             glyph,
             head: tr(k::FS_TURN_ERROR_MAX_TOKENS_HEAD).to_string(),
-            detail: recover,
+            detail: tr(k::FS_LIMIT_HINT).to_string(),
         }),
         "interrupted" => Some(FailureBlock {
             code: None,
@@ -3252,6 +3320,12 @@ fn turn_completion_layout(
     }
     let mut timing_row = None;
     let mut usage_span = None;
+    if show_turn_usage_footer && turn_usage.is_none() {
+        if segs.is_empty() {
+            segs.push(format!("● {title}"));
+        }
+        segs.push(tr(k::TL_TURN_USAGE_UNAVAILABLE).to_owned());
+    }
     if show_turn_usage_footer && let Some(usage) = turn_usage {
         if separate_usage && !segs.is_empty() {
             timing_row = Some(segs.join("    "));
@@ -3315,7 +3389,7 @@ fn render_user_block(
     let bar = standard
         .then(crate::theme::timeline_rail)
         .flatten()
-        .unwrap_or_else(|| crate::theme::glyph(|g| &g.selection_bar));
+        .unwrap_or_else(|| crate::theme::single_cell(|g| &g.question_accent));
     let mut wrapped = Vec::new();
     let content_width = prompt_content_width(width, reserve, standard);
     // Only pair single backticks within a line. Fenced, escaped and
@@ -4579,31 +4653,57 @@ fn render_node_inner(
     } else {
         format!("{icon} {}", node.title)
     };
-    let mut rows = wrap_plain(
-        &title_text,
-        title_budget,
-        Style::default().fg(color).add_modifier(emphasis),
-    );
+    let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
+    let badge = "[ERROR] ";
+    let show_badge = node.kind == FullscreenNodeKind::Error
+        && node.failed
+        && (!missing_image || title_text.width() + badge.len() <= title_budget)
+        && crate::theme::color_support() == crate::theme::ColorSupport::Mono;
+    let style = Style::default().fg(color).add_modifier(emphasis);
+    let mut rows = if show_badge {
+        wrap_plain(&format!("{badge}{title_text}"), title_budget, style)
+    } else {
+        wrap_plain(&title_text, title_budget, style)
+    };
+    // Count the badge in wrapping, but exclude its bytes from selection and copy.
+    let mut prefixes = Vec::new();
+    if show_badge {
+        let mut remaining = badge.len();
+        for row in &mut rows {
+            let text = row.spans[0].content.to_mut();
+            let count = remaining.min(text.len());
+            prefixes.push(text.drain(..count).collect::<String>());
+            remaining -= count;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
     read.record(0, &title_text, &rows, None);
-    if !icon.is_empty() {
-        read.skip_prefix(0, icon.len() + 1);
+    for (i, prefix) in prefixes.into_iter().enumerate() {
+        read.prefix(i, prefix.len());
+        rows[i]
+            .spans
+            .insert(0, Span::styled(prefix, crate::theme::error_badge_style()));
+    }
+    // Failure titles already contain the glyph. The badge may span entire
+    // rows before the first glyph byte, and its separator can wrap too.
+    let marker = if show_badge {
+        outcome_glyph(node.outcome)
+    } else {
+        icon
+    };
+    if !marker.is_empty()
+        && title_text
+            .strip_prefix(marker)
+            .is_some_and(|tail| tail.starts_with(' '))
+    {
+        read.skip_prefix(marker.len() + 1);
     }
     if let Some(tint) = icon_tint {
         let spans = &mut rows[0].spans;
         spans[0].content.to_mut().drain(..icon.len());
         spans.insert(0, Span::styled(icon, Style::default().fg(tint)));
-    }
-    let missing_image = node.kind == FullscreenNodeKind::Error && missing_image(error_code);
-    if node.kind == FullscreenNodeKind::Error
-        && (!missing_image || title_text.width() + "[ERROR] ".width() <= width)
-        && crate::theme::color_support() == crate::theme::ColorSupport::Mono
-        && let Some(first) = rows.first_mut()
-    {
-        read.prefix(0, "[ERROR] ".len());
-        first.spans.insert(
-            0,
-            Span::styled("[ERROR] ", crate::theme::error_badge_style()),
-        );
     }
     if let (Some(ts), Some(first)) = (&timestamp, rows.first_mut()) {
         let dim = crate::theme::muted();
@@ -4652,6 +4752,7 @@ fn render_node_inner(
             );
         }
     }
+    let body_start = rows.len();
     if missing_image {
         rows.extend(missing_image_rows(width, ScreenMode::Fullscreen, true));
     } else if !node.collapsed && !body.is_empty() {
@@ -4664,7 +4765,11 @@ fn render_node_inner(
             width,
             node.failed,
             node.outcome,
-            2,
+            if node.kind == FullscreenNodeKind::Error {
+                4
+            } else {
+                2
+            },
         );
         if node.kind != FullscreenNodeKind::Tool
             && node.foldable
@@ -4698,30 +4803,23 @@ fn render_node_inner(
     }
     if node.kind == FullscreenNodeKind::Error && !missing_image {
         let detail_hint = tr(k::FS_ERROR_DETAIL_HINT);
-        if !body.is_empty() && rows.len() > 1 {
-            if let Some(first_body) = rows.get_mut(1) {
-                let prefix = Span::styled("  └ ", crate::theme::chevron());
-                if let Some(lead) = first_body.spans.first_mut()
-                    && lead.content == "  "
-                {
-                    read.prefix(1, prefix.content.len() - lead.content.len());
-                    *lead = prefix;
-                } else {
-                    read.prefix(1, prefix.content.len());
-                    first_body.spans.insert(0, prefix);
-                }
-            }
-            if let Some(last) = rows.last_mut() {
-                last.spans.push(Span::styled(
-                    format!(" · {detail_hint}"),
-                    crate::theme::muted(),
-                ));
-            }
+        if rows.len() > body_start
+            && let Some(last) = rows.last_mut()
+            && last.width() + 3 + detail_hint.width() <= width
+        {
+            last.spans.push(Span::styled(
+                format!(" · {detail_hint}"),
+                crate::theme::muted(),
+            ));
         } else {
-            rows.push(Line::from(vec![
-                Span::styled("  └ ", crate::theme::chevron()),
-                Span::styled(detail_hint.to_string(), crate::theme::muted()),
-            ]));
+            let start = rows.len();
+            let prefix = if start == body_start { "  └ " } else { "  " };
+            rows.extend(wrap_plain(
+                &format!("{prefix}{detail_hint}"),
+                width,
+                crate::theme::muted(),
+            ));
+            read.omit(start..rows.len());
         }
     }
     // per-step usage/timing metadata as ONE dim row under the body
@@ -4769,13 +4867,19 @@ fn render_body(
         } else {
             body
         };
-        let mut base = body.len() - body.trim_start().len();
-        let mut exact = true;
+        let offset = body.len() - body.trim_start_matches(['\r', '\n']).len();
+        let offset = if kind == FullscreenNodeKind::Assistant {
+            offset
+        } else {
+            0
+        };
+        let starts = reader::source_line_starts(markdown);
+        let mut previous = None;
         let (renderer, table_fences) = markdown_with_width(markdown, theme(), content_width);
         let view = renderer.view();
         let code = reader::code_lines(renderer.source(), view.line_source_map, &table_fences);
         let mut out = Vec::new();
-        for (line, code) in view.lines.iter().zip(code) {
+        for ((line, code), &source_line) in view.lines.iter().zip(code).zip(view.line_source_map) {
             for mut line in split_line_breaks(vec![line.clone()]) {
                 let logical = line.to_string();
                 if kind == FullscreenNodeKind::Thinking {
@@ -4790,16 +4894,10 @@ fn render_body(
                     if code { content_width } else { width.max(1) },
                     code,
                 );
-                exact &= body
-                    .get(base..)
-                    .is_some_and(|tail| tail.starts_with(&logical));
-                read.record(out.len(), &logical, &rows, exact.then_some(base));
-                base += logical.len();
-                if body.get(base..).is_some_and(|tail| tail.starts_with('\n')) {
-                    base += 1;
-                } else {
-                    exact = false;
-                }
+                let source = read::original_offset(markdown, &starts, source_line, &logical);
+                read.record(out.len(), &logical, &rows, source.map(|b| offset + b));
+                read.original_break(out.len(), read::original_gap(markdown, previous, source));
+                previous = source.map(|start| start + logical.len());
                 out.extend(rows);
             }
         }
@@ -4820,8 +4918,13 @@ fn render_body(
         let rows = wrap_plain(line, content_width, style);
         read.record(out.len(), line, &rows, None);
         for mut row in rows {
-            read.prefix(out.len(), 2);
-            row.spans.insert(0, Span::raw("  "));
+            let prefix = if kind == FullscreenNodeKind::Error && out.is_empty() {
+                Span::styled("  └ ", crate::theme::chevron())
+            } else {
+                Span::raw("  ")
+            };
+            read.prefix(out.len(), prefix.content.len());
+            row.spans.insert(0, prefix);
             out.push(row);
         }
     }

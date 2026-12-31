@@ -58,10 +58,56 @@ export function findNativeArtifact(dir, target = currentTarget()) {
         throw new NativeLoadError('E_NATIVE_UNSAFE', target, 'Expected a regular file and directory without symlinks');
     return file;
 }
+export const BRIDGE_PROTOCOL_VERSION = 1;
 function checkExports(binding, target) {
     const missing = ['startTui', 'pushEvents', 'dispose'].filter(fn => binding === null || typeof binding !== 'object' || typeof Reflect.get(binding, fn) !== 'function');
     if (missing.length)
         throw new NativeLoadError('E_NATIVE_EXPORTS', target, `Missing functions: ${missing.join(', ')}`);
+    if (!binding || typeof binding !== 'object' || !('bridgeProtocolVersion' in binding)
+        || typeof binding.bridgeProtocolVersion !== 'function' || binding.bridgeProtocolVersion() !== BRIDGE_PROTOCOL_VERSION) {
+        throw new NativeLoadError('E_NATIVE_PROTOCOL', target, 'Bridge protocol mismatch');
+    }
+}
+function announcedWindow(events) {
+    const event = events[0];
+    if (event?.kind !== 'session_reset' && event?.kind !== 'chat_start')
+        return;
+    const value = event.payload;
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || typeof value.sessionId !== 'string' || !value.sessionId || event.sessionId !== value.sessionId
+        || typeof value.instance !== 'string' || !value.instance
+        || typeof value.generation !== 'number' || !Number.isSafeInteger(value.generation) || value.generation < 0) {
+        throw new Error('Invalid bridge target');
+    }
+    return { sessionId: value.sessionId, instance: value.instance, generation: value.generation };
+}
+/** Validate the addon before boot opens any host session. Advance the local
+ * cursor only after the native side has accepted the whole frame. */
+export function connectNative(binding, target) {
+    checkExports(binding, target);
+    let current;
+    let frameNo = 0;
+    return {
+        ...binding,
+        startTui(options) {
+            const initial = announcedWindow(options.initialEvents);
+            binding.startTui({ ...options, protocolVersion: BRIDGE_PROTOCOL_VERSION });
+            current = initial;
+            frameNo = 0;
+        },
+        pushEvents(events) {
+            const next = announcedWindow(events) ?? current;
+            if (!next)
+                throw new Error('Missing bridge target');
+            binding.pushEvents(events, { protocolVersion: BRIDGE_PROTOCOL_VERSION, frameNo: frameNo + 1, target: next });
+            current = next;
+            frameNo++;
+        },
+        dispose() {
+            current = undefined;
+            binding.dispose();
+        },
+    };
 }
 export function loadNativeBinding(logger) {
     const target = currentTarget();
@@ -77,8 +123,8 @@ export function loadNativeBinding(logger) {
     catch {
         throw new NativeLoadError('E_NATIVE_DLOPEN', target, 'Cannot load native binding. Check architecture and signature');
     }
-    checkExports(binding, target);
+    const native = connectNative(binding, target);
     logger.info(`[dsh-build-tui] Loaded ${label}`);
-    return binding;
+    return native;
 }
 //# sourceMappingURL=native.js.map

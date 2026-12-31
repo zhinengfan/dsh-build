@@ -588,3 +588,60 @@ test('A1② 新绑定名=答案的 8 字后缀：后缀同样不出现在任何�
   const warnLine = world.logger.lines.find((line) => line.includes('target changed during prompt'));
   assert.ok(warnLine !== undefined && warnLine.includes(MARKER), '日志过闸且保留事实');
 });
+
+test('启动凭据错误识别 cause，不打印凭据或尚未加载的交互操作', async () => {
+  const { startupDiagnostic, diagnosticText } = await import('../src/runtime/model-diagnostics.js');
+  const { isSensitivePreviewLine } = await import('../src/runtime/change-safety.js');
+  const error = Object.assign(new Error('no API key for provider route "x"; export DEEPSEEK_API_KEY; token=fixture-private'), {
+    code: 'MISSING_CREDENTIAL',
+  });
+  const line = startupDiagnostic(new Error('cannot start', { cause: error }), 'demo');
+  assert.match(line, /demo.*DEEPSEEK_API_KEY/);
+  const required = startupDiagnostic(new Error('startup failed: credentials (required) fixture-private'));
+  assert.match(required, /凭据服务|credentials service/);
+  assert.doesNotMatch(required, /fixture-private|\/login/u);
+  assert.match(line, /凭据服务|credentials service/);
+  assert.doesNotMatch(line, /fixture-private|\/login|\/model|dsh login|清空|删除/u);
+  const sample = 'fixture-private';
+  const url = new URL('https://example.invalid');
+  url.username = 'name';
+  url.password = sample;
+  const cookie = `session=${sample}`;
+  for (const message of [
+    `Authorization: Bearer ${sample}`, `https://example.invalid/?key=${sample}`,
+    url.href, JSON.stringify({ api_key: sample }),
+    `sk-${sample}`, `Cookie: ${cookie}`, `--api-key ${sample}`,
+    'sk_' + sample, 'AKIA' + 'X'.repeat(16), 'ASIA' + '0'.repeat(16),
+    'eyJ' + ['fixture', 'payload', 'signature'].join('.'),
+    'credential: <sample>', 'credentials: <sample>', 'signature: <sample>',
+    'Authorization: Digest <sample>', 'Authorization: Token <sample>',
+    'https://example.invalid/?token=<sample>',
+  ]) {
+    assert.match(diagnosticText(message), /已隐藏|Diagnostic hidden/);
+    assert.ok(isSensitivePreviewLine(message));
+  }
+  assert.equal(isSensitivePreviewLine('ordinary revised line'), false);
+  assert.equal(diagnosticText('\u001b[31mHTTP 429\u001b[0m'), 'HTTP 429');
+});
+
+test('diagnostics and previews reject ambiguous escapes, hidden separators and over-budget text as a whole', async () => {
+  const { diagnosticText, diagnosticLimit } = await import('../src/runtime/model-diagnostics.js');
+  const { previewAllowed, previewIssue } = await import('../src/runtime/change-safety.js');
+  for (const path of ['nested/.env/private', '/.ssh/key', '/a/b/id_rsa', '/a/secret.pem']) {
+    assert.equal(previewIssue({ path }), 'restricted');
+  }
+  for (const value of [
+    'a'.repeat(30000), '?'.repeat(30000), 'eyJ'.repeat(15000), '-----BEGIN '.repeat(10000),
+    'api\x1b[0m_key: secret123456', 'api\u200b_key: sk1234567890', 'ap\u2060i\x9b31m_key=fixture',
+    'private\x1b]incomplete', 'b'.repeat(diagnosticLimit) + ' token=fixture',
+    ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' '), 'x?foo?=value', 'x??=value',
+  ]) {
+    assert.match(diagnosticText(value), /已隐藏|Diagnostic hidden/);
+    assert.equal(previewAllowed([{ lines: ['ok', value] }]), false);
+  }
+  for (const value of ['can retry later', 'HTTP 429', 'a'.repeat(diagnosticLimit), 'eyJ'.repeat(4000)]) {
+    assert.equal(diagnosticText(value), value.length > 2048 ? value.slice(0, 2048) + '…' : value);
+    assert.equal(previewAllowed([{ lines: [value] }]), true);
+  }
+  assert.equal(previewAllowed([{ lines: ['first'] }, { lines: Array(65536).fill('') }]), false);
+});

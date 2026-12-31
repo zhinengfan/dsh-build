@@ -1,3 +1,26 @@
+/**
+ * dsh-build — `/resume` 位置滤镜与会话详情的位置数据层（细化）。
+ *
+ * 三档位置：**当前项目** / **当前工作树** / **全部**（不按位置过滤）。本模块
+ * 只做纯投影，Git 探测在 `repo-identity.ts`（缓存/并发/soft deadline 都在那里）：
+ *
+ * - **当前项目**：行 cwd 与当前会话 cwd 属于同一项目。Git 项目 = 同一个
+ *   **common dir**（同一 clone 的所有 worktree 同属一个项目；不同 clone 即使
+ *   remote 相同也不合并）；非 Git 项目 = 当前目录本身（canonical 相等）。
+ * - **当前工作树**：行 cwd 落在**同一个 worktree 根**（根自身或子目录）。Git
+ *   用「行自己的 worktree 根 === 当前 worktree 根」判定（同 clone 的兄弟
+ *   worktree 因此不匹配）；非 Git 没有工作树概念 → 该档不可用并给出原因。
+ * - **会话详情**：行上的 `worktreePath` / `gitBranch` / `gitStatus` 等来自
+ *   **该行自己的 cwd**（不是当前会话的）。`gitStatus` 判别位每个会话都给值
+ *   （ok / not-git / detached / unknown）；非 Git 没有 worktree 路径与分支，
+ *   已删除路径与超时无法判定，detached HEAD 没有分支名 —— 一律如实表示，绝不
+ *   补默认值。
+ *
+ * 诚实边界：无法判定 ≠ 不属于。`inCurrentProject` / `inCurrentWorktree` 为
+ * `undefined` 时表示「不知道」，调用方只能把它放进「全部」；绝不把未知行
+ * 静默归入或静默排除。
+ */
+import { SessionId } from '@deepseek-ai/dsh-session';
 /** 目录路径的字面归一化（去掉尾部分隔符；根保持 `/`）。 */
 function normalizeDirLiteral(path) {
     const trimmed = path.replace(/[\\/]+$/, '');
@@ -107,7 +130,7 @@ export function resumeGitFacts(row) {
 export async function resolveResumeScopes(options) {
     const currentRaw = options.currentCwd?.trim();
     const rowRaws = options.rows.map((row) => row.cwd?.trim() ?? '');
-    const identities = await options.resolver.resolveMany([...rowRaws.filter((raw) => raw.length > 0), ...(currentRaw ? [currentRaw] : [])], options.deadlineMs, options.phase);
+    const identities = await options.resolver.resolveMany([...rowRaws.filter((raw) => raw.length > 0), ...(currentRaw ? [currentRaw] : [])], options.deadlineMs, options.phase, options.signal);
     const current = currentRaw !== undefined && currentRaw.length > 0 ? identities.get(currentRaw) : undefined;
     const scope = currentScopeOf(currentRaw, current);
     const locations = options.rows.map((_row, index) => {
@@ -170,5 +193,10 @@ export function projectTreeIds(rows) {
             project.add(neighbor);
     }
     return project;
+}
+/** Intersect the pre-query filter with the rows actually published by this picker. */
+export function searchSessionIds(rows, requested) {
+    const allowed = new Set(requested);
+    return rows.filter(row => allowed.delete(row.sessionId)).map(row => SessionId(row.sessionId));
 }
 //# sourceMappingURL=resume-scope.js.map

@@ -24,8 +24,8 @@
  * written by an older build can ever match.
  */
 import { createHash } from 'node:crypto';
-/** Bump when the projector's prefix-frame shape OR the digest encoding changes. */
-export const HISTORY_PROJECTION_VERSION = 5;
+// Shared by warm history and disk previews of the same presentation frames.
+export const HISTORY_PROJECTION_VERSION = 7;
 /**
  * The complete canonical form of one prefix frame: every field that can change
  * what the fold renders. `JSON.stringify` gives a deterministic encoding of the

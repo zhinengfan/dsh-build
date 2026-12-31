@@ -139,19 +139,40 @@ pub fn apply_captured_events(
 /// pending-question key handling. Returns the actions to emit.
 pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
     let mut actions = Vec::new();
-    if model.blocking_parked {
+    if model.blocking_parked()
+        || !model.question_focused()
+        || model.has_plan_review()
+        || key.kind == KeyEventKind::Release
+    {
+        return actions;
+    }
+    let question = model.questions.last_mut().unwrap();
+    if !question.editing() && key.code != KeyCode::Esc {
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                    actions.extend(question.submit_preview());
+                }
+                KeyCode::Left | KeyCode::Backspace => question.edit_preview(),
+                KeyCode::Up => question.scroll_offset = question.scroll_offset.saturating_sub(1),
+                KeyCode::Down => {
+                    question.scroll_offset = (question.scroll_offset + 1).min(question.scroll_max)
+                }
+                KeyCode::Home => question.scroll_offset = 0,
+                KeyCode::End => question.scroll_offset = question.scroll_max,
+                _ => {}
+            }
+        }
+        model.dirty = true;
         return actions;
     }
     match *key {
-        // (grok Esc ladder): first clears the current item's selection,
-        // with nothing left to clear it parks the keyboard back at the
-        // composer (the card stays pending; Tab hands it back).
         KeyEvent {
             code: KeyCode::Esc,
             modifiers,
             ..
         } if modifiers.is_empty() => {
-            model.park_blocking_card();
+            model.close_or_park_question();
         }
         KeyEvent {
             code: code @ (KeyCode::Left | KeyCode::Right),
@@ -227,8 +248,7 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
                 });
             }
         }
-        // Digits `1`..`9` (grok `option_index_for_key`) are direct answers:
-        // select the numbered option and advance, submitting on the last item.
+        // Digits select the numbered option and advance to the next item or preview.
         KeyEvent {
             code: KeyCode::Char(c),
             modifiers,
@@ -258,10 +278,8 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
                 model.dirty = true;
                 return actions;
             }
-            if let Some(action) = question.select_option(item_index, option_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.select_option(option_index);
             }
         }
         KeyEvent {
@@ -293,6 +311,7 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
         KeyEvent {
             code: KeyCode::Char(' '),
             modifiers,
+            kind: KeyEventKind::Press,
             ..
         } if modifiers.is_empty() => {
             // Space toggles the cursored option for single- and multi-select
@@ -316,19 +335,14 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
             let Some(question) = model.questions.last_mut() else {
                 return actions;
             };
-            let item_index = question.current_index;
-            // Enter selects the cursored option (grok `select_option`) and
-            // advances or submits; for an option-bearing question it never
-            // confirms an empty set. An unseen focus is revealed first.
+            // A focused option must be visible before Enter can select it.
             if !question.cursor_on_custom() && !question.cursor_visible() {
                 question.reveal_cursor();
                 model.dirty = true;
                 return actions;
             }
-            if let Some(action) = question.confirm(item_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.confirm();
             }
         }
         KeyEvent {
@@ -344,11 +358,8 @@ pub fn handle_question_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<Tui
             let Some(question) = model.questions.last_mut() else {
                 return actions;
             };
-            let item_index = question.current_index;
-            if let Some(action) = question.skip(item_index) {
-                actions.push(action);
-                model.questions.retain(|q| !q.is_answered());
-                model.release_frontier_if_unblocked();
+            if key.kind == KeyEventKind::Press {
+                question.skip();
             }
         }
         _ => {}
@@ -496,6 +507,15 @@ pub fn handle_rewind_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel)
 /// 会话：Esc 关闭 emit 恰一次 `resume-close`， —— 关闭臂之后浮层
 /// 已被移除，寿命就此终止）。
 pub fn handle_resume_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
+    if key.kind == KeyEventKind::Press
+        && key.code == KeyCode::Char('d')
+        && key.modifiers.is_empty()
+        && model
+            .resume_picker()
+            .is_some_and(|picker| picker.details.is_some())
+    {
+        return model.prepare_session_delete().into_iter().collect();
+    }
     let mut actions = Vec::new();
     let confirmed = {
         let Some(picker) = model.resume_picker_mut() else {
@@ -505,6 +525,15 @@ pub fn handle_resume_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Ve
     };
     finish_resume_input(model);
     if let Some(action) = confirmed {
+        // A held Enter can outlive both the load-more button and the picker.
+        if key.code == KeyCode::Enter
+            && matches!(
+                action.r#type.as_str(),
+                "resume-search" | "resume-apply" | "resume-close"
+            )
+        {
+            model.sheet.runtime.guard_transition(key.code);
+        }
         actions.push(action);
     }
     actions
@@ -622,6 +651,10 @@ pub fn handle_resume_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel)
         UiIntent::Search => model
             .resume_picker_mut()
             .and_then(|picker| picker.handle_click(Some(ResumeHitRow::Search))),
+        UiIntent::ResumeMore(stamp) => model
+            .resume_picker_mut()
+            .filter(|picker| picker.search_stamp() == stamp)
+            .and_then(|picker| picker.handle_click(Some(ResumeHitRow::More))),
         UiIntent::ResumeRow(id) => model
             .resume_picker_mut()
             .and_then(|picker| picker.click_session(&id)),
@@ -650,10 +683,21 @@ pub(crate) fn emit_resume_actions(
     shared: &SharedState,
 ) {
     let mut sink = shared.sink.lock().unwrap();
-    for action in actions {
+    for mut action in actions {
         if action.r#type == "resume-apply" {
+            if model.resume_wait.active() {
+                continue;
+            }
             model.capture_session_draft_for_switch(textarea);
-            model.resume_pending = true;
+            let op_id = format!("resume-{}", super::composer_references::next_instance());
+            model.resume_wait = ResumeWait::AwaitingAck {
+                op_id: op_id.clone(),
+                source_instance: model.instance.clone(),
+                generation: model.generation,
+                target_id: action.session_id.clone().unwrap_or_default(),
+                since: Instant::now(),
+            };
+            action.request_id = Some(op_id);
         }
         sink.push(action);
     }
@@ -779,10 +823,6 @@ pub fn handle_jump_picker_key(key: &KeyEvent, model: &mut TimelineModel) {
     }
 }
 
-/// `/model` 扁平 picker 打开时的按键处理（键盘优先路由到 picker；与
-/// config picker 同层、相邻臂）。返回要 emit 的 action（`model-pick-model`
-/// —— TS 决定链入 effort 子阶段或直接应用 / `model-apply`）；Esc 关闭不
-/// emit。
 pub(crate) fn handle_preset_picker_key(
     key: &KeyEvent,
     model: &mut TimelineModel,
@@ -873,6 +913,17 @@ pub(crate) fn handle_preset_picker_mouse(
     action.and_then(|action| confirm_preset_choice(model, action))
 }
 
+/// Closing a live picker also cancels its host lookups. A standalone image prompt owns no catalog.
+fn dismiss_model_picker(model: &mut TimelineModel) -> Option<TuiAction> {
+    let snapshot_id = model.model_picker().and_then(|p| p.snapshot_id);
+    model.close_model_picker();
+    Some(TuiAction {
+        r#type: "model-close".into(),
+        snapshot_id: Some(snapshot_id?),
+        ..TuiAction::cancel()
+    })
+}
+
 pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec<TuiAction> {
     let mut actions = Vec::new();
     let confirmed = {
@@ -886,8 +937,12 @@ pub fn handle_model_picker_key(key: &KeyEvent, model: &mut TimelineModel) -> Vec
         }
         action
     };
-    if model.model_picker().is_some_and(|picker| picker.closed) {
-        model.close_model_picker();
+    let closed = model.model_picker().is_some_and(|picker| picker.closed);
+    if closed {
+        actions.extend(dismiss_model_picker(model));
+    }
+    if closed || confirmed.is_some() {
+        model.sheet.runtime.guard_transition(key.code);
     }
     if let Some(action) = confirmed {
         actions.push(action);
@@ -903,18 +958,23 @@ pub fn handle_model_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel) 
     let Some(intent) = model.sheet_pointer(mouse, Model) else {
         return Vec::new();
     };
-    let help = model.sheet.help == Some(Model);
+    if !matches!(intent, UiIntent::Help) {
+        model.sheet.action_row = None;
+    }
     let action = match intent {
         UiIntent::Help => {
-            model.toggle_sheet_help(Model);
+            model.toggle_page_actions(Model);
             None
         }
-        UiIntent::Scroll(delta) if help => {
-            model.sheet.scroll_help(delta);
-            None
-        }
-        UiIntent::Dismiss if !help => {
-            model.close_model_picker();
+        UiIntent::Dismiss => dismiss_model_picker(model),
+        UiIntent::ModelImageChoice(other) => {
+            if let Some(choice) = model.model_picker_mut().and_then(|p| p.conflict.as_mut()) {
+                choice.choose_images = other;
+                return handle_model_picker_key(
+                    &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    model,
+                );
+            }
             None
         }
         UiIntent::ScopeTab(index) => {
@@ -937,10 +997,12 @@ pub fn handle_model_picker_mouse(mouse: &MouseEvent, model: &mut TimelineModel) 
             .and_then(|picker| picker.click_identity(id)),
         _ => None,
     };
+    let mut actions = Vec::new();
     if model.model_picker().is_some_and(|picker| picker.closed) {
-        model.close_model_picker();
+        actions.extend(dismiss_model_picker(model));
     }
-    action.into_iter().collect()
+    actions.extend(action);
+    actions
 }
 
 /// `/permission` picker 打开时的按键处理（键盘优先路由到 picker；与
@@ -1000,6 +1062,9 @@ pub fn composer_submit_action(
     textarea: &mut TextArea,
     model: &mut TimelineModel,
 ) -> Option<TuiAction> {
+    if model.released_notice().is_some() {
+        return None;
+    }
     if model.input_lock_alive() {
         model.set_input_lock_hint();
         return None;
@@ -1010,8 +1075,7 @@ pub fn composer_submit_action(
     if model.queue_editing().is_some() {
         return None;
     }
-    let references = model.capture_references(textarea);
-    let raw = textarea.text().to_string();
+    let raw = textarea.text();
     // A `session_reset` can leave the textarea's atomic image elements alive
     // while a genuine identity change has already cleared the model's chip
     // metadata. Never submit those dead elements as literal `[Image #N]`
@@ -1029,7 +1093,7 @@ pub fn composer_submit_action(
         return None;
     }
     if raw.starts_with('!') || raw.trim() == "/shell" {
-        if !references.is_empty() {
+        if !model.capture_references(textarea).is_empty() {
             model.set_paste_notice(tr(k::REFERENCE_SHELL));
             return None;
         }
@@ -1053,10 +1117,7 @@ pub fn composer_submit_action(
         if command.trim().is_empty() {
             command.clear();
         }
-        static NEXT_SHELL_SUBMISSION: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let sequence = NEXT_SHELL_SUBMISSION.fetch_add(1, Ordering::Relaxed);
-        let submission_id = format!("shell-{}-{sequence}", std::process::id());
+        let submission_id = crate::dto::next_submission_id("shell");
         let session_id = model.session_id.clone();
         // Keep the exact source draft for a rejected submission. Image chips
         // stay in the composer and never travel to the terminal.
@@ -1065,23 +1126,18 @@ pub fn composer_submit_action(
             let action = model
                 .user_terminal
                 .open_action(session_id.as_deref(), submission_id.clone());
-            model.note_user_terminal_submit(submission_id, raw, command, chips_to_preserve.clone());
+            model.remember_shell_submission(textarea, submission_id, command, true);
             action
         } else {
             let mut action = TuiAction::shell_execute(submission_id.clone(), command.clone());
             action.session_id = session_id;
-            model.note_shell_submit(
-                submission_id,
-                raw,
-                command,
-                chips_to_preserve.clone(),
-                false,
-            );
+            model.remember_shell_submission(textarea, submission_id, command, false);
             action
         };
         // Clear the composer text.
         model.note_composer_edit();
         textarea.set_text("");
+        textarea.clear_history();
         model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
         // Re-create the chip elements in the now-empty textarea.
         if !chips_to_preserve.is_empty() {
@@ -1099,21 +1155,33 @@ pub fn composer_submit_action(
         }
         return Some(action);
     }
-    let (outgoing, files) = super::composer_references::submitted_references(&raw, &references);
-    if outgoing.trim().is_empty() && files.is_empty() {
-        return None;
+    let draft = model.capture_editor_draft(textarea);
+    // Model commands act on the current draft. Leave its real anchors, text,
+    // cursor and undo history intact until the user chooses what to do.
+    if !draft.chips.is_empty()
+        && draft.references.is_empty()
+        && matches!(head_command_token(raw), Some("model" | "effort"))
+    {
+        let mut line = draft.text.clone();
+        for element in textarea
+            .elements()
+            .iter()
+            .rev()
+            .filter(|entry| entry.kind == KIND_IMAGE)
+        {
+            line.replace_range(element.range.clone(), " ");
+        }
+        let line = line.trim();
+        model.menu = None;
+        model.command_hint = None;
+        model.arm_pending_input_ownership_if_takes_over(line);
+        let mut action = TuiAction::command_submit(line);
+        action.session_id = model.session_id.clone();
+        return Some(action);
     }
-    // （安全/误耗修复）：命令形草稿（`/` 开头且首 token
-    // 非空，与 的 command_shaped 判定同门）绝不走普通 submit 路径 ——
-    // slash 菜单被 Esc 关闭（或任何菜单不在屏的态）后按 Enter，`/jump` 这类
-    // 输入此前会作为字面 prompt 入 inbox（真实 host 上即真实模型回合）。
-    // Rust 不持任何本地命令子集，本臂只把命令形输入转发
-    // `command-submit` 交 host 裁决（未知命令 → ✗ 未知命令，永不进模型）。
-    // 图片 chip 随动作携带；host 解析为原生技能时走普通提交，否则
-    // accepted/rejected 回执按 submissionId 清理或恢复草稿。
-    let command_shaped = head_command_token(&raw).is_some();
+    let command_shaped = head_command_token(raw).is_some();
     if command_shaped {
-        if let Some(token) = head_command_token(&raw)
+        if let Some(token) = head_command_token(raw)
             && raw[token.len() + 1..].trim().is_empty()
             && let Some(hint) = model
                 .commands
@@ -1129,72 +1197,43 @@ pub fn composer_submit_action(
             model.dirty = true;
             return None;
         }
-        return submit_composer_command(
-            textarea,
-            model,
-            outgoing.trim().to_owned(),
-            references,
-            files,
-        );
-    }
-    // The first side submission creates its agent. The host checks that child's
-    // selected model before admitting any images.
-    let unbound_side = model.is_side_pane && model.session_id().is_none();
-    if !model.image_chips().is_empty() && !unbound_side && model.model_capability() != "supported" {
+        if matches!(head_command_token(raw), Some("quit" | "exit"))
+            && model.quit_blocked_by_surface()
+        {
+            model.command_hint = Some(CommandHint::new(
+                tr(k::NOTICE_QUIT_CLOSE_SURFACE),
+                HintOutcome::Warning,
+            ));
+            model.dirty = true;
+            return None;
+        }
+    } else if !draft.chips.is_empty()
+        && !(model.is_side_pane && model.session_id().is_none())
+        && model.model_capability() != "supported"
+    {
         model.set_paste_notice(tr(k::PASTE_IMAGE_GATE));
         return None;
     }
-    // 在 drain 之前快照 chips 副本（drain 会消费 element_id 与 base64）。
-    let chips_snapshot: Vec<ImageChip> = model.image_chips().to_vec();
-    let images = model.drain_submit_images(textarea);
+    let action = draft.action(command_shaped, model.session_id(), None)?;
     model.note_composer_edit();
+    model.remember_submission(&action, draft);
     textarea.set_text("");
+    textarea.clear_history();
     model.clear_image_chips();
     model.reference_chips.clear();
     model.update_command_menu_at_cursor(textarea.text(), textarea.cursor());
-    if images.is_empty() && files.is_empty() {
-        static SUBMISSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let sequence = SUBMISSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let submission_id = format!("text-{}-{sequence}", std::process::id());
-        model.note_text_submit(submission_id.clone(), raw);
-        model.attach_pending_references(&submission_id, references);
-        let mut action = TuiAction::submit(outgoing);
-        action.submission_id = Some(submission_id);
-        action.session_id = model.session_id().map(str::to_owned);
-        return Some(action);
+    if let Some(line) = &action.line {
+        model.menu = None;
+        model.command_hint = None;
+        if let Some(name) = head_command_token(line) {
+            model.record_command_mru(name);
+        }
+        model.arm_pending_input_ownership_if_takes_over(line);
     }
-    // 握手 pending 副本。submissionId 在 DSH 回执里回显，TUI 用它识别
-    // 「这条 ack/reject 是给我这条 pending 的」。
-    let submission_id = format!(
-        "img-{}-{}",
-        model.image_counter,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0)
-    );
-    model.note_image_submit(submission_id.clone(), raw, chips_snapshot);
-    model.attach_pending_references(&submission_id, references);
-    let mut action = TuiAction::submit_with_images(outgoing, images, Some(submission_id));
-    action.files = (!files.is_empty()).then_some(files);
-    action.session_id = model.session_id().map(str::to_owned);
     Some(action)
 }
 
-/// command submission identity. Kept on the input side: the recovery
-/// domain records the pending copy under the id this adapter generates.
-fn command_submission_id() -> String {
-    format!(
-        "cmd-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    )
-}
-
-fn head_command_token(line: &str) -> Option<&str> {
+pub(super) fn head_command_token(line: &str) -> Option<&str> {
     let token = line.strip_prefix('/')?.split_whitespace().next()?;
     (!token.contains(['/', ':', '\\']) && line[1..].starts_with(token)).then_some(token)
 }
@@ -1273,44 +1312,4 @@ pub fn command_menu_enter(textarea: &mut TextArea, model: &mut TimelineModel) ->
         return None;
     }
     composer_submit_action(textarea, model)
-}
-
-fn submit_composer_command(
-    textarea: &mut TextArea,
-    model: &mut TimelineModel,
-    line: String,
-    references: super::composer_references::SavedReferences,
-    files: Vec<crate::dto::SelectedFile>,
-) -> Option<TuiAction> {
-    let command = line
-        .strip_prefix('/')
-        .and_then(|text| text.split_whitespace().next());
-    if matches!(command, Some("quit" | "exit")) && model.quit_blocked_by_surface() {
-        model.command_hint = Some(CommandHint::new(
-            tr(k::NOTICE_QUIT_CLOSE_SURFACE),
-            HintOutcome::Warning,
-        ));
-        model.dirty = true;
-        return None;
-    }
-    let raw = textarea.text().to_string();
-    model.note_composer_edit();
-    let submission_id = command_submission_id();
-    let images =
-        model.note_command_submission(&raw, submission_id.clone(), textarea, !files.is_empty());
-    model.attach_pending_references(&submission_id, references);
-    textarea.set_text("");
-    model.reference_chips.clear();
-    model.menu = None;
-    model.command_hint = None;
-    if let Some(name) = command {
-        model.record_command_mru(name);
-    }
-    model.arm_pending_input_ownership_if_takes_over(&line);
-    let mut action = TuiAction::command_submit(line);
-    action.images = images.filter(|images| !images.is_empty());
-    action.files = (!files.is_empty()).then_some(files);
-    action.submission_id = Some(submission_id);
-    action.session_id = model.session_id().map(str::to_owned);
-    Some(action)
 }

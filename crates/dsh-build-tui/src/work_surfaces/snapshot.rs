@@ -6,6 +6,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::JsonValue;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobScope {
+    Current,
+    #[default]
+    Record,
+    Unowned,
+    Copied,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobCoordinates {
+    pub earliest: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSnapshot {
@@ -13,35 +30,57 @@ pub struct JobSnapshot {
     pub kind: String,
     pub label: String,
     pub status: String,
-    /// B plan three-state origin from the plugin's exact-callId correlation:
-    /// `"background" | "foreground" | "unknown"`. Missing/unknown means the
-    /// producer left no witness that it ran in the background.
+    pub description: Option<String>,
+    pub owner: Option<String>,
+    pub row_key: Option<String>,
     #[serde(default)]
+    pub scope: JobScope,
+    /// Producer evidence from the session log, independent of attachment.
     pub origin: Option<String>,
-    #[serde(default)]
-    pub started_at: Option<JsonValue>,
-    #[serde(default)]
-    pub reported: bool,
-    #[serde(default)]
-    pub output_limit_bytes: Option<u64>,
-    #[serde(default)]
-    pub owner_session: Option<String>,
-    #[serde(default)]
+    pub progress: Option<String>,
+    pub started_at: Option<f64>,
+    pub finished_at: Option<f64>,
+    pub stop_requested_at: Option<f64>,
+    pub exit_code: Option<i64>,
     pub detail: Option<String>,
-    #[serde(default)]
-    pub finished_at: Option<JsonValue>,
-    /// Retains any unknown fields the JS side forwards, so a future official
-    /// `JobSnapshot` field is neither lost nor mis-typed end-to-end. Without
-    /// this flatten an unknown field would be silently dropped on
-    /// deserialization, violating the "unknown / plugin events are never lost"
-    /// rule.
+    pub output: Option<JobCoordinates>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, JsonValue>,
+}
+
+impl JobSnapshot {
+    pub(crate) fn active_for(&self, session: &str) -> bool {
+        self.scope == JobScope::Current
+            && self.owner.as_deref() == Some(session)
+            && matches!(self.status.as_str(), "running" | "stopping")
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        self.description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.label)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberResult {
+    pub stop_reason: String,
+    pub has_output: Option<bool>,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentSnapshot {
+    pub provider: Option<String>,
+    pub result: Option<MemberResult>,
+    #[serde(default)]
+    pub can_send: bool,
+    #[serde(default)]
+    pub can_stop: bool,
     pub kind: String,
     pub id: String,
     /// Child 条目携带官方 `activity`（running|inactive）；diagnostic 条目在
@@ -147,11 +186,33 @@ pub struct JobChunkDto {
     pub gap_before: bool,
 }
 
+/// A non-consuming read for one particular opening of a job detail.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct JobDetailOutput {
+    pub session_id: String,
+    pub generation: u64,
+    pub job_id: String,
+    pub row_key: String,
+    pub request_id: String,
+    pub from_total: u64,
+    pub to_total: u64,
+    #[serde(default)]
+    pub earliest: u64,
+    #[serde(default)]
+    pub chunks: Vec<JobChunkDto>,
+    #[serde(default)]
+    pub lossy: bool,
+    #[serde(default)]
+    pub failed: bool,
+}
+
 /// terminal facts riding the settlement flush (`payload.settled`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobSettledDto {
     pub status: String,
+    pub exit_code: Option<i64>,
     #[serde(default)]
     pub detail: Option<String>,
     pub cause: String,
@@ -249,7 +310,14 @@ pub fn parse_error(payload: &JsonValue) -> Option<WorkSurfaceError> {
 /// parse a `job_output` control payload (real host JobChunk shapes ride
 /// verbatim inside `chunks`).
 pub fn parse_job_output(payload: &JsonValue) -> Option<JobOutputBatch> {
-    serde_json::from_value(payload.clone()).ok()
+    let mut batch: JobOutputBatch = serde_json::from_value(payload.clone()).ok()?;
+    batch.job_label = super::output::plain(&batch.job_label);
+    if let Some(paths) = &mut batch.spill_paths {
+        for path in paths {
+            *path = super::output::plain(path);
+        }
+    }
+    Some(batch)
 }
 
 /// one durable job identity fact, parsed from the host's
@@ -371,7 +439,9 @@ pub fn parse_job_fact(payload: &JsonValue, settled: bool) -> Option<JobFact> {
         job_id,
         owner: json_string_field(payload, "owner"),
         kind: json_string_field(payload, "kind").unwrap_or_default(),
-        label: json_string_field(payload, "label").unwrap_or_default(),
+        label: json_string_field(payload, "label")
+            .map(|s| super::output::plain(&s))
+            .unwrap_or_default(),
         started_at: json_f64_field(payload, "startedAt"),
         call_id,
         root_call_id,
@@ -380,7 +450,7 @@ pub fn parse_job_fact(payload: &JsonValue, settled: bool) -> Option<JobFact> {
     if settled {
         fact.status = json_string_field(payload, "status");
         fact.cause = json_string_field(payload, "cause");
-        fact.detail = json_string_field(payload, "detail");
+        fact.detail = json_string_field(payload, "detail").map(|s| super::output::plain(&s));
         fact.producer_reported = payload.get("producerReported").and_then(JsonValue::as_bool);
         fact.finished_at = json_f64_field(payload, "finishedAt");
     }

@@ -35,6 +35,7 @@ impl PresentationModel {
             follow: true,
             scroll_top: 0,
             anchor: None,
+            pending_reading: None,
             reading_selection: false,
             viewer: None,
             viewer_cache_rebuilds: 0,
@@ -69,7 +70,8 @@ impl PresentationModel {
             scrollbar_drag: false,
             shell_nodes: HashMap::new(),
             shell_notice_message_ids: HashSet::new(),
-            completed_turn_numbers: HashMap::new(),
+            fork_allowed: false,
+            turn_ends: HashMap::new(),
             turn_starts: Vec::new(),
             turn_outcomes: HashMap::new(),
             last_rail: None,
@@ -236,7 +238,7 @@ impl PresentationModel {
             pending_group_hooks: std::mem::take(&mut self.pending_group_hooks),
             shell_nodes: std::mem::take(&mut self.shell_nodes),
             shell_notice_message_ids: std::mem::take(&mut self.shell_notice_message_ids),
-            completed_turn_numbers: std::mem::take(&mut self.completed_turn_numbers),
+            turn_ends: std::mem::take(&mut self.turn_ends),
             turn_starts: std::mem::take(&mut self.turn_starts),
             turn_outcomes: std::mem::take(&mut self.turn_outcomes),
             pending_compaction_start: self.pending_compaction_start.take(),
@@ -317,7 +319,7 @@ impl PresentationModel {
         self.pending_group_hooks = history.pending_group_hooks;
         self.shell_nodes = history.shell_nodes;
         self.shell_notice_message_ids = history.shell_notice_message_ids;
-        self.completed_turn_numbers = history.completed_turn_numbers;
+        self.turn_ends = history.turn_ends;
         self.turn_starts = history.turn_starts;
         self.turn_outcomes = history.turn_outcomes;
         self.pending_compaction_start = history.pending_compaction_start;
@@ -664,50 +666,35 @@ impl PresentationModel {
         self.tz_offset_minutes
     }
 
-    /// contextual fork, armed: the
-    /// selected node only has to BELONG to a completed turn — it no longer
-    /// has to be the `Turn` group header itself. Returns the owning turn's
-    /// boundary node (the `Turn` header whose `seq` is the authoritative
-    /// inclusive `pply` boundary), or `None` when the focus is not
-    /// Timeline, nothing is selected, or the owning turn has not completed.
-    /// An un-armed `f` is NOT intercepted — it reflows into the composer as
-    /// an ordinary letter (§6.5 规则①).
-    ///
-    /// Membership: a turn envelope pushes a `Turn` header at start AND at
-    /// end (the end header carries the completed reason and the inclusive
-    /// boundary seq), so the nodes between two headers belong to the turn
-    /// CLOSED by the nearest header at or after them. A selected completed
-    /// header arms directly. 回合导航：start 侧组头变为可见可选 —— 它
-    /// 属于它自己的回合，闭合头是它的 end 头；选中 start 头时跳过它本身向
-    /// 前找闭合头（`turn_closed` 区分两侧）。
-    pub(crate) fn armed_fork_turn_node(&self) -> Option<&FullscreenNode> {
-        if self.focus != FullscreenFocus::Timeline {
+    /// The selected tool group, answer and failure row all belong to the
+    /// same turn scope. A later open turn cannot borrow the previous tail.
+    pub(crate) fn selected_branch(&self) -> Option<Result<&TurnEnd, BranchUnavailable>> {
+        if !self.fork_allowed || self.focus != FullscreenFocus::Timeline || self.viewer.is_some() {
             return None;
         }
-        let id = self.selected_id?;
-        let index = self.nodes.iter().position(|node| node.id == id)?;
-        let closing = self.nodes[index..].iter().find(|node| {
-            node.kind == FullscreenNodeKind::Turn && (node.id != id || node.turn_closed)
-        })?;
-        if !self.completed_turn_numbers.contains_key(&closing.id) {
+        let node = self.source_node(source_id_for_selection(self.selected_id?))?;
+        // File rows are separate actions attached after the turn's closing
+        // header. Their shortcuts never take over ordinary text input.
+        if node.change.is_some() {
             return None;
         }
-        Some(closing)
+        let end = self.turn_ends.get(&node.turn_scope)?;
+        Some(end.timeline_branch().map(|_| end))
     }
 
-    /// if the currently selected node belongs to a completed turn and
-    /// the focus is on Timeline, return that turn's boundary seq (the
-    /// authoritative boundary for `pply`). Returns `None` otherwise.
     pub fn fork_selected_turn(&self) -> Option<u32> {
-        self.armed_fork_turn_node().map(|node| node.seq)
+        Some(self.selected_branch()?.ok()?.boundary)
     }
 
-    /// ④: the armed fork target's turn number for the hint
-    /// bar's live landing point (「f 从第 N 回合分支」); `None` = un-armed,
-    /// the bar shows no `f` entry at all.
     pub fn fork_selected_turn_number(&self) -> Option<u64> {
-        let node = self.armed_fork_turn_node()?;
-        self.completed_turn_numbers.get(&node.id).copied()
+        Some(self.selected_branch()?.ok()?.turn)
+    }
+
+    pub fn turn_end(&self, closing_node_id: u64) -> Option<&TurnEnd> {
+        let node = self.source_node(closing_node_id)?;
+        self.turn_ends
+            .get(&node.turn_scope)
+            .filter(|end| node.turn_closed && node.seq == end.boundary)
     }
 
     pub(crate) fn minimal_live_snapshot(&self) -> MinimalLiveSnapshot {
@@ -865,6 +852,16 @@ impl PresentationModel {
                         content: node.body.clone(),
                     });
                 }
+                FullscreenNodeKind::Marker if !respect_visibility && node.foldable => {
+                    let body = match &node.summary {
+                        SummaryDocument::Text(text) => text,
+                        _ => &node.body,
+                    };
+                    push(MinimalReplayBlock::Generic {
+                        title: node.title.to_string(),
+                        body: Some(body.clone()),
+                    });
+                }
                 FullscreenNodeKind::Marker => {
                     // 「压缩中…」是 in-flight 生命周期行，不是历史（live 路径
                     // 同样不打印 pending 行）；其余标记（压缩完成/失败/中断）
@@ -920,10 +917,15 @@ impl PresentationModel {
                     // body is the detail. Replay composes the same one-line
                     // form Minimal printed live.
                     let missing_image = missing_image(node.error_code.as_deref());
-                    let text = if node.body.is_empty() || (respect_visibility && missing_image) {
+                    let detail = if respect_visibility {
+                        node.failure_reason.as_ref().unwrap_or(&node.body)
+                    } else {
+                        &node.body
+                    };
+                    let text = if detail.is_empty() || (respect_visibility && missing_image) {
                         node.title.to_string()
                     } else {
-                        format!("{} · {}", node.title, node.body)
+                        format!("{} · {}", node.title, detail)
                     };
                     push(MinimalReplayBlock::Error {
                         missing_image,
@@ -1064,30 +1066,13 @@ impl PresentationModel {
         }
     }
 
-    pub(crate) fn stop_approval_activity(&mut self, candidates: &[u64]) {
-        for &id in candidates {
-            if let Some(track) = self
-                .node_mut(id)
-                .and_then(|node| node.execution.as_deref_mut())
-            {
-                track.approval_stopped = true;
-            }
+    pub(crate) fn stop_approval_activity(&mut self, id: u64) {
+        if let Some(track) = self
+            .node_mut(id)
+            .and_then(|node| node.execution.as_deref_mut())
+        {
+            track.approval_stopped = true;
         }
-    }
-
-    pub(crate) fn approval_candidates(&self, call_id: Option<&str>, tool: &str) -> Vec<u64> {
-        self.unsettled_tools
-            .iter()
-            .copied()
-            .filter(|&id| {
-                self.source_node(id).is_some_and(|node| {
-                    node.settled_tool_name.as_deref() == Some(tool)
-                        && call_id.is_none_or(|call| node.call_id.as_deref() == Some(call))
-                        && !node.shadowed
-                        && !node.settled
-                })
-            })
-            .collect()
     }
 
     /// 审批参数预览配对——按 callId 找同 callId 的
@@ -1100,7 +1085,11 @@ impl PresentationModel {
     /// 同 callId 的工具节点才算配对；空 callId、缺 callId 或重复 callId
     /// 一律返回 None——审批卡诚实降级为无预览、无展开入口，绝不把另一个
     /// 调用的参数展示给当前审批。
-    pub(crate) fn approval_call_detail(&self, call_id: &str) -> Option<ApprovalCallDetail> {
+    pub(crate) fn approval_call_detail(
+        &self,
+        call_id: &str,
+        tool: &str,
+    ) -> Option<ApprovalCallDetail> {
         if call_id.trim().is_empty() {
             return None;
         }
@@ -1108,10 +1097,14 @@ impl PresentationModel {
             node.kind == FullscreenNodeKind::Tool && node.call_id.as_deref() == Some(call_id)
         });
         let node = matches.next()?;
-        if matches.next().is_some() {
+        if matches.next().is_some()
+            || node.settled
+            || node.shadowed
+            || node.settled_tool_name.as_deref() != Some(tool)
+        {
             return None;
         }
-        if node.settled_tool_name.as_deref() == Some("apply_patch")
+        if tool == "apply_patch"
             && let Some(plan) = node
                 .view
                 .as_ref()
@@ -1178,12 +1171,19 @@ impl PresentationModel {
                 raw.push_str(&serde_json::to_string_pretty(object).ok()?);
             }
             return Some(ApprovalCallDetail {
+                node_id: node.id,
                 preview,
                 patch_targets: targets,
                 arguments: Some(raw),
             });
         }
-        let mut preview = vec![node.title.to_string()];
+        let command = node
+            .raw_arguments
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|args| args["command"].as_str().map(str::to_owned))
+            .filter(|value| !value.trim().is_empty());
+        let mut preview = vec![command.unwrap_or_else(|| node.title.to_string())];
         if let Some(description) = node
             .view
             .as_ref()
@@ -1194,6 +1194,7 @@ impl PresentationModel {
             preview.push(description.to_string());
         }
         Some(ApprovalCallDetail {
+            node_id: node.id,
             preview,
             patch_targets: Vec::new(),
             arguments: node

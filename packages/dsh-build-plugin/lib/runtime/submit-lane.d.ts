@@ -1,44 +1,40 @@
-/**
- * dsh-build — serialized submit lane.
- *
- * The Rust TUI emits `submit` actions; image submits must first run official
- * DSH admission (`admitEncodedImages`), which is asynchronous. DSH queues
- * followups in CALL order, so a detached image admission lets a later text
- * submit call `agent.followup` first — the later prompt precedes the image
- * prompt, and multiple image submits can likewise reorder by admission
- * completion. This lane funnels EVERY user-message submit through one FIFO:
- * each task starts only after the previous one fully settled (for image
- * submits: admission completed AND the message content handed to
- * `agent.followup`), so followup call order is exactly action order.
- */
-/** The agent face a queued task submits through (duck-typed for tests). */
-export interface SubmitAgentLike {
-    followup(message: unknown): void;
-}
+import type { Agent } from '@deepseek-ai/dsh-agent';
 export type SubmitLaneState = 'queued' | 'running';
+interface AdmissionState {
+    stopEpoch: number;
+    turn: number;
+    stop?: 'stopping' | 'stopped';
+    wake?: {
+        phase: 'pending' | 'requested' | 'unknown';
+        started?: boolean;
+    };
+}
 export interface SubmitLaneTrackedItem {
     id: string;
+    hasImages?: boolean;
     state: SubmitLaneState;
+    cancellable?: boolean;
     /** Mutable text of a not-yet-delivered prompt submission. */
     text?: string;
 }
 export interface SubmitLaneTracking {
     /** Stable UI identity. Empty ids are intentionally treated as untracked. */
     id: string;
+    hasImages?: boolean;
+    /** A running attachment preparation is cancellable until the synchronous handoff. */
+    cancelPreparation?: () => boolean;
     /** Synchronous projection hook after every state change. */
     onChange?: () => void;
     /** Called once after run/drop/error cleanup, after the item leaves snapshot. */
     onSettled?: () => void;
     /**
-     * Mutable text of a staged prompt. Queue-row live editing updates this value
+     * The staged prompt occupies a fixed slot. Saving a queue edit updates it
      * in place: the staged task reads it when its lane turn arrives, so the row
      * and the delivered message cannot diverge and the FIFO position is kept.
      */
     text?: string;
     /**
-     * Receives every in-place text update. The owner uses it to update the task
-     * closure AND refresh the queue snapshot, so a text edit produces exactly one
-     * presentation refresh (no separate `onChange` churn per keystroke).
+     * Keep the pending payload and its presentation in sync.
      */
     onTextEdit?: (text: string) => void;
 }
@@ -49,6 +45,18 @@ export interface SubmitLaneTracking {
  */
 export declare class SubmitLane {
     private tail;
+    private readonly admissions;
+    /** Stop and wake intent belong to one live driver, never to a session ID. */
+    admission(agent: Agent): AdmissionState;
+    stamp(agent: Agent): {
+        stopEpoch: number;
+        turn: number;
+    };
+    stopEpoch(agent: Agent): number;
+    markStopped(agent: Agent): void;
+    /** A subsequent turn may start without an intermediate idle notification. */
+    turnStarted(agent: Agent): void;
+    canSteer(agent: Agent): boolean;
     private readonly tracked;
     /**
      * Schedule `task` after every previously-enqueued task settled.
@@ -57,7 +65,7 @@ export declare class SubmitLane {
      *   session that is now disposed / stopped / replaced is DROPPED instead of
      *   firing against a stale agent (teardown or a session switch in flight).
      * - `task` may be async; the lane waits for it (an image submit must not
-     *   release the slot before `followup` was called).
+     *   release the slot before admission and delivery finish).
      * - `onError` receives task failures (logged by the caller; never surfaces
      *   to the TUI or the terminal streams).
      * `onDrop` (optional): called exactly once when the task is dropped
@@ -70,7 +78,8 @@ export declare class SubmitLane {
      * the FIFO so a caller can be sure every enqueued task completed.
      */
     whenIdle(): Promise<void>;
-    /** Cancel one not-yet-started tracked task. Running tasks are immutable here. */
+    /** Disarm local cancellation immediately before giving a message to the host. */
+    handingOff(id: string): void;
     cancel(id: string): boolean;
     /**
      * Replace the text of one still-queued staged prompt IN PLACE. Returns false
@@ -84,3 +93,4 @@ export declare class SubmitLane {
     /** Read-only live staging projection. DSH Inbox owns work after handoff. */
     snapshot(): SubmitLaneTrackedItem[];
 }
+export {};

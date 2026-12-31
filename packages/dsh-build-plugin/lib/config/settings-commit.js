@@ -1,4 +1,5 @@
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { currentLiveEntryOf, liveTableOf } from '../runtime/state.js';
@@ -109,7 +110,8 @@ function requireUnchanged(patch, before, after) {
 }
 export function isSettingsConflict(error) {
     return typeof error === 'object' && error !== null
-        && 'code' in error && error.code === 'SETTINGS_CONFLICT';
+        && (('code' in error && error.code === 'SETTINGS_CONFLICT')
+            || ('name' in error && error.name === 'SettingsConflictError'));
 }
 export function settingsSurfaceToken(state, address) {
     const token = deliveryToken(state);
@@ -322,7 +324,7 @@ export function commitSettings(state, intent, token, report, waitMs = 5000) {
                 entry.recomputeConfigs?.();
             }
             catch (error) {
-                failure = new Error(t('settings.apply_failed', { reason: String(error) }));
+                failure = new Error(t('settings.apply_failed', { reason: diagnosticText(String(error)) }));
             }
         }
         notify({ saved: accepted, unconfirmed: false, ...(failure !== undefined && { error: failure }) });
@@ -467,7 +469,7 @@ export function commitSettings(state, intent, token, report, waitMs = 5000) {
                 }
             }
             catch (error) {
-                result.error = new Error(t('settings.apply_failed', { reason: String(error) }));
+                result.error = new Error(t('settings.apply_failed', { reason: diagnosticText(String(error)) }));
             }
         }
         notify(result);

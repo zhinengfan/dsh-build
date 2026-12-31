@@ -1,4 +1,5 @@
 import { t } from '../i18n.js';
+import { diagnosticText } from '../runtime/model-diagnostics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { deliveryAllowed, deliveryToken } from '../runtime/session-transition.js';
 import { currentLiveEntryOf, liveTableOf, type RuntimeState } from '../runtime/state.js';
@@ -154,7 +155,8 @@ function requireUnchanged(patch: SettingsPatch, before: Record<string, unknown> 
 
 export function isSettingsConflict(error: unknown): boolean {
   return typeof error === 'object' && error !== null
-    && 'code' in error && error.code === 'SETTINGS_CONFLICT';
+    && (('code' in error && error.code === 'SETTINGS_CONFLICT')
+      || ('name' in error && error.name === 'SettingsConflictError'));
 }
 
 export function settingsSurfaceToken(
@@ -368,7 +370,7 @@ export function commitSettings(
     apply(accepted, scope);
     if (currentLiveEntryOf(state) === entry) {
       try { entry.recomputeConfigs?.(); }
-      catch (error) { failure = new Error(t('settings.apply_failed', { reason: String(error) })); }
+      catch (error) { failure = new Error(t('settings.apply_failed', { reason: diagnosticText(String(error)) })); }
     }
     notify({ saved: accepted, unconfirmed: false, ...(failure !== undefined && { error: failure }) });
     return;
@@ -499,7 +501,7 @@ export function commitSettings(
           (state.sideParent ?? state).sideChats?.refreshSharedSettings(state);
         }
       } catch (error) {
-        result.error = new Error(t('settings.apply_failed', { reason: String(error) }));
+        result.error = new Error(t('settings.apply_failed', { reason: diagnosticText(String(error)) }));
       }
     }
     notify(result);

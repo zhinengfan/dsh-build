@@ -173,6 +173,50 @@ fn replay_and_display_switch_keep_the_wrapped_error_rows() {
 }
 
 #[test]
+fn fullscreen_wraps_the_error_badge_with_the_title_without_overflow() {
+    use dsh_build_tui::theme::{ColorSupport, color_support};
+    let message = "Connection failed during streaming. 请检查代理设置并重试。".repeat(3);
+    for width in [16, 37, 60] {
+        let mut model = TimelineModel::new();
+        model.apply(&ev(1, "turn", json!({ "turn": 1 })));
+        model.apply(&ev(
+            3,
+            "turn",
+            json!({
+                "turn": 1, "reason": { "kind": "error", "error": {
+                    "code":"IMAGE_OFFLOAD_REQUIRED", "offloadImages": 42, "message":message
+                } }
+            }),
+        ));
+        let viewport = model.fullscreen_mut().viewport(width, 80);
+        for line in &viewport.rows {
+            assert!(
+                line.width() <= width as usize,
+                "{width}: {line} ({})",
+                line.width()
+            );
+        }
+        let text = viewport
+            .rows
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert_eq!(
+            text.matches("[ERROR] ").count(),
+            usize::from(color_support() == ColorSupport::Mono),
+            "{text}"
+        );
+        let plain = text.split_whitespace().collect::<String>();
+        assert_eq!(plain.matches("请检查代理设置并重试").count(), 3, "{text}");
+        assert!(
+            plain.contains("图片超出请求预算·自动卸载后仍不足（还需42张）└请减小"),
+            "{text}"
+        );
+        assert!(plain.ends_with("Ctrl+E查看详情"), "{text}");
+    }
+}
+
+#[test]
 fn the_fullscreen_error_node_has_one_glyph_and_a_reader() {
     let mut model = TimelineModel::new();
     model.apply(&ev(1, "turn", json!({ "turn": 1 })));
@@ -358,4 +402,56 @@ fn minimal_alt_r_still_prefers_a_newer_assistant_reply() {
         .join("\n");
     assert!(text.contains("later reply body"), "{text}");
     assert!(!text.contains("✗ 模型错误"), "{text}");
+}
+
+#[test]
+fn processor_ids_and_lowered_limit_only_appear_in_the_matching_error_reader() {
+    for (reason, present, absent) in [
+        (
+            json!({"kind":"max-tokens","finish":{"kind":"max-tokens","maxTokens":8192,"traceId":"T-37"}}),
+            vec!["8192", "T-37"],
+            vec!["requestId"],
+        ),
+        (
+            json!({"kind":"max-tokens","finish":{"kind":"max-tokens","requestId":"R-85"}}),
+            vec!["R-85"],
+            vec!["traceId", "8192", "下调"],
+        ),
+        (
+            json!({"kind":"error","error":{"code":"RATE_LIMIT","message":"Busy","requestId":"R-22","status":429,"maxTokens":444}}),
+            vec!["R-22", "429"],
+            vec!["traceId", "444"],
+        ),
+    ] {
+        let mut model = minimal();
+        model.apply(&ev(1, "turn", json!({"turn":1})));
+        model.apply(&ev(2, "turn", json!({"turn":1,"reason":reason})));
+        let rows = take_error_rows(&mut model, 37);
+        assert!(
+            rows.iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(line.as_str()) <= 37),
+            "{rows:?}"
+        );
+        assert!(!rows.join("").contains("Id"));
+        handle_key(
+            &KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &SharedState::new(),
+            &mut TextArea::new(),
+            &mut model,
+        );
+        let detail = model
+            .fullscreen()
+            .viewer()
+            .unwrap()
+            .full_document_text()
+            .unwrap();
+        assert!(
+            present.iter().all(|value| detail.contains(value)),
+            "{detail}"
+        );
+        assert!(
+            absent.iter().all(|value| !detail.contains(value)),
+            "{detail}"
+        );
+    }
 }

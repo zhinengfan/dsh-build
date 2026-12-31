@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "sessionId": "s-body",
+      "field": "response",
+      "seq": 42,
+      "time": 1700000000000,
+      "segments": [
+        { "text": "实测 " },
+        { "text": "迁移脚本 🚀", "highlight": true },
+        { "text": " 后遇 " },
+        { "text": "timeout", "highlight": true },
+        { "text": "，请检查。" }
+      ]
+    }
+  ],
+  "complete": false,
+  "hasMore": true,
+  "error": "索引未齐 · 建立中",
+  "retryAfterMs": 400,
+  "counts": { "indexed": 3, "total": 8 }
+}

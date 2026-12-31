@@ -138,6 +138,15 @@ pub(super) fn handle_work_surfaces_and_queue(
                 model.dirty = true;
                 return KeyDisposition::Consumed;
             }
+            if key.kind != KeyEventKind::Press
+                && matches!(
+                    (key.code, key.modifiers),
+                    (KeyCode::Char('r'), KeyModifiers::NONE)
+                        | (KeyCode::Char('x'), KeyModifiers::CONTROL)
+                )
+            {
+                return KeyDisposition::Consumed;
+            }
             let action = model.queue_mut().handle_key(key);
             if let Some((title, body)) = model.queue_mut().take_view_request() {
                 model.presentation_mut().open_text_viewer(title, body);
@@ -146,9 +155,9 @@ pub(super) fn handle_work_surfaces_and_queue(
             // returns to the chat composer while the pane stays visible, so
             // the ordinary composer draft (text + chips) is immediately
             // usable again. A refusal/claimed receipt changes nothing here.
-            let dispatched = action
-                .as_ref()
-                .is_some_and(|action| action.r#type == "queue-send-now");
+            let dispatched = action.as_ref().is_some_and(|action| {
+                matches!(action.r#type.as_str(), "queue-send-now" | "queue-steer")
+            });
             if let Some(mut action) = action {
                 // The two paused-queue operations act on the WHOLE remaining
                 // queue, so they carry the producing window's exact
@@ -163,7 +172,7 @@ pub(super) fn handle_work_surfaces_and_queue(
                 shared.sink.lock().unwrap().push(action);
             }
             if dispatched {
-                model.queue_blur();
+                model.return_from_queue_dispatch();
             }
             model.dirty = true;
         }
@@ -210,17 +219,8 @@ pub(super) fn handle_parked_return_chord(
             modifiers,
             ..
         } if (modifiers.is_empty() || modifiers == KeyModifiers::SHIFT)
-            && model.blocking_parked =>
+            && model.blocking_parked() =>
         {
-            model.unpark_blocking_card();
-            model.dirty = true;
-        }
-        KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::CONTROL,
-            kind: KeyEventKind::Press,
-            ..
-        } if model.blocking_parked && model.has_pending_approval() => {
             model.unpark_blocking_card();
             model.dirty = true;
         }
@@ -261,13 +261,13 @@ pub(super) fn handoff_tab_to_visible_queue(
         || model.menu.is_some()
         || model.shell_menu.is_some()
         || model.file_reference_open()
-        || model.blocking_parked
+        || model.blocking_parked()
         || model.has_pending_approval()
         || !model.questions.is_empty()
     {
         return KeyDisposition::Pass;
     }
-    if !model.queue_open() || model.queue().items().is_empty() {
+    if !model.queue_open() || model.queue().active_len() == 0 {
         return KeyDisposition::Pass;
     }
     model.open_queue();

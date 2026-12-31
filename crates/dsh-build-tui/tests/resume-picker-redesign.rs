@@ -162,11 +162,20 @@ fn archived_rows_live_on_the_archived_view() {
         Some(dsh_build_tui::theme::selection_secondary_fg()),
         "archived identity uses the readable selected secondary"
     );
-    assert_ne!(
-        tag.style.fg,
-        Some(dsh_build_tui::theme::selection_row_bg()),
-        "archived identity never collapses into the focus band"
-    );
+    if dsh_build_tui::theme::color_support() == dsh_build_tui::theme::ColorSupport::Mono {
+        use ratatui::style::Modifier;
+        // Both colors are Reset. Only the row content should be in inverse video.
+        let effective =
+            |span: &ratatui::text::Span<'_>| archived_line.style.patch(span.style).add_modifier;
+        assert!(effective(tag).contains(Modifier::REVERSED));
+        assert!(!effective(&archived_line.spans[0]).contains(Modifier::REVERSED));
+    } else {
+        assert_ne!(
+            tag.style.fg,
+            Some(dsh_build_tui::theme::selection_row_bg()),
+            "archived identity never collapses into the focus band"
+        );
+    }
 
     // BackTab returns to All, which excludes archived rows.
     handle_resume_picker_key(&key(KeyCode::BackTab), &mut model);
@@ -770,6 +779,35 @@ fn rows_payload(count: usize) -> serde_json::Value {
     json!({ "sessions": sessions, "revision": 1, "frameRevision": 1 })
 }
 
+fn settle_empty_search(model: &mut TimelineModel, base: Rect) {
+    // The pending status takes one row out of the body, without moving the frame.
+    let pending = render_panel_inner(model, 80, 24);
+    assert_eq!(
+        pending,
+        Rect {
+            height: base.height - 1,
+            ..base
+        }
+    );
+    let text = lines_text(&model.resume_picker().unwrap().render_lines());
+    assert!(!text.contains("没有匹配"));
+    let picker = model.resume_picker_mut().unwrap();
+    let request = picker.search_request();
+    let scope = request.search_scope.unwrap();
+    assert!(picker.apply_search_results(&json!({
+        "query": request.query,
+        "revision": request.revision,
+        "snapshotId": request.snapshot_id,
+        "queryRevision": scope.query_revision,
+        "scopeRevision": scope.scope_revision,
+        "sourceFrameRevision": scope.source_frame_revision,
+        "resultFrameRevision": 1,
+        "complete": true,
+        "hasMore": false,
+        "items": []
+    })));
+}
+
 #[test]
 fn panel_geometry_stays_fixed_across_filters_and_adapts_to_new_catalogs() {
     let mut model = open_model(rows_payload(6));
@@ -784,6 +822,7 @@ fn panel_geometry_stays_fixed_across_filters_and_adapts_to_new_catalogs() {
         &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
         &mut model,
     );
+    settle_empty_search(&mut model, base);
     assert_eq!(
         render_panel_inner(&mut model, 80, 24),
         base,
@@ -797,13 +836,14 @@ fn panel_geometry_stays_fixed_across_filters_and_adapts_to_new_catalogs() {
             &mut model,
         );
     }
+    settle_empty_search(&mut model, base);
     assert_eq!(
         render_panel_inner(&mut model, 80, 24),
         base,
         "空结果不改变面板几何"
     );
     let text = lines_text(&model.resume_picker().unwrap().render_lines());
-    assert!(text.contains("没有匹配"), "空结果有说明: {text}");
+    assert!(text.contains("当前条件无匹配"), "空结果有说明: {text}");
 
     // 清空搜索；后台重推成 40 行（同一动作 revision、更高 frameRevision）。
     for _ in 0..3 {
@@ -1001,9 +1041,21 @@ fn capsule(model: &mut TimelineModel, width: u16, height: u16, label: &str) -> (
 fn click_capsule(model: &mut TimelineModel, width: u16, height: u16, label: &str) {
     let (x, y) = capsule(model, width, height, label);
     let mut click = mouse_click(x, y);
-    assert!(handle_resume_picker_mouse(&click, model).is_empty());
+    let actions = handle_resume_picker_mouse(&click, model);
     click.kind = MouseEventKind::Up(MouseButton::Left);
     assert!(handle_resume_picker_mouse(&click, model).is_empty());
+    let picker = model.resume_picker().unwrap();
+    if picker.query.is_empty() {
+        assert!(actions.is_empty());
+    } else {
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].r#type, "resume-search");
+        assert_eq!(actions[0].query.as_deref(), Some(picker.query.text()));
+        assert_eq!(
+            actions[0].search_scope,
+            picker.search_request().search_scope
+        );
+    }
 }
 
 fn ids(model: &TimelineModel) -> Vec<&str> {

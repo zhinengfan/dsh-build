@@ -1,22 +1,5 @@
-/**
- * fork 接受面（死代码清理后重写）。
- *
- * 历史： 时代本套件钉住 `/fork` picker 浮层与 `applyFork` host 执行；
- * supersede 后 picker 路径 live 不可达（`/fork` 恒走 `forkNow` 原地分支），
- * 按审计建议删除残留 —— picker 控制事件与 `applyFork` 不复存在，
- * contextual `f`（Timeline 选中完成回合）是唯一逐回合 fork 入口，
- * `transitionToFork`（src/index.ts）承接执行。现存合同：
- *
- * `/fork` 经 ctx.commands 动态注册；forkNow 缺失 = 服务不可用
- *   错误文案（不静默）；
- * 带参 `/fork <directive>`：directive 经 forkNow 透传，子会话
- *   composer 以可编辑 ghost 预填（不自动发送 —— Grok 形态为
- *   pending_first_prompt 自动发送，dsh 零 provider 默认的 deliberate
- *   deviation，记录在所属）；
- * - turn → boundary 映射（buildForkPickerPayload：仅已结束回合，
- *   boundary = turn/end 的 inclusive seq，label 为该 turn 用户消息摘要；
- *   rewind picker 控制事件与 fork boundary 推导共用）；
- * - 分支子会话进入会话列表，缺少血缘时按活动时间排序。
+/** Command registration, editable fork drafts, rewind labels and lineage.
+ * Timeline authorization and the shared seed checks live in session-fork.test.ts.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

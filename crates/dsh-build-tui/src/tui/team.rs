@@ -1,28 +1,126 @@
 use super::pickers::transcript_model_label;
 use super::*;
 
+#[cfg(test)]
+mod jobs_tests;
 mod panel;
 pub(crate) use panel::TeamPanel;
 use panel::{Navigation, label, member_path};
 pub(crate) use panel::{member_mode_label, transcript_activity_label};
+
+/// The parent entry owns member operations even while another view is mounted.
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct MemberKey {
+    parent: Option<String>,
+    instance: Option<String>,
+    child: String,
+}
+
+impl MemberKey {
+    fn new(root: &TimelineModel, child: String) -> Self {
+        Self {
+            parent: root.session_id.clone(),
+            instance: root.instance.clone(),
+            child,
+        }
+    }
+}
 
 struct MemberView {
     model: TimelineModel,
     textarea: TextArea,
     textarea_state: TextAreaState,
     pending: Option<String>,
+    pending_attempt: u32,
     submitted_draft: Option<DraftStash>,
     revision: u64,
 }
 
+impl MemberView {
+    fn note_pending(&mut self, id: String, attempt: u32, draft: Option<DraftStash>) {
+        if self.pending.as_ref() == Some(&id) {
+            self.pending_attempt = self.pending_attempt.max(attempt);
+        } else {
+            self.pending = Some(id);
+            self.pending_attempt = attempt;
+            self.submitted_draft = draft;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TeamWorkspace {
-    members: HashMap<String, MemberView>,
-    active: Option<String>,
+    members: HashMap<MemberKey, MemberView>,
+    active: Option<MemberKey>,
+    job_reader: Option<String>,
     opening: Option<(String, Option<super::composer_references::DraftKey>)>,
 }
 
 impl TeamWorkspace {
+    pub(super) fn retire(
+        &mut self,
+        expired: impl Fn(Option<&str>) -> bool,
+    ) -> Vec<(String, DraftStash)> {
+        let mut copies = Vec::new();
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|key| expired(key.instance.as_deref()))
+        {
+            self.active = None;
+        }
+        self.members.retain(|key, view| {
+            if !expired(key.instance.as_deref()) {
+                return true;
+            }
+            let instance = view.model.instance.clone();
+            for draft in view
+                .model
+                .take_local_copies(&key.child, instance.as_deref(), Some(&view.textarea))
+                .into_iter()
+                .chain(view.submitted_draft.take())
+            {
+                copies.push((key.child.clone(), draft));
+            }
+            false
+        });
+        copies
+    }
+
+    pub(super) fn check_pending_submissions(&self, root: &TimelineModel, shared: &SharedState) {
+        for (key, view) in &self.members {
+            if key.parent == root.session_id
+                && key.instance == root.instance
+                && let Some(id) = &view.pending
+            {
+                shared
+                    .sink
+                    .lock()
+                    .unwrap()
+                    .push(submission_recovery::submission_query(
+                        id,
+                        view.pending_attempt,
+                        false,
+                    ));
+            }
+        }
+    }
+
+    pub(super) fn collect_leave_drafts(&self, drafts: &mut submission_recovery::LeaveDrafts) {
+        for (key, view) in &self.members {
+            let id = &key.child;
+            drafts.related(key.parent.as_deref(), |drafts| {
+                drafts.collect(&view.model, &view.textarea, Some(id), None);
+                if let Some(backup) = &view.submitted_draft {
+                    drafts.add(
+                        id,
+                        ("member", &view.pending, view.pending_attempt, &backup.text),
+                    );
+                }
+            });
+        }
+    }
+
     pub(crate) fn draft_for<'a>(
         &'a mut self,
         root: &'a mut TimelineModel,
@@ -31,7 +129,7 @@ impl TeamWorkspace {
     ) -> Option<(&'a mut TimelineModel, &'a mut TextArea)> {
         if self.opening.is_some()
             || root.input_lock_alive()
-            || root.resume_pending
+            || root.resume_wait.active()
             || root.preview_window.is_some()
         {
             return None;
@@ -43,10 +141,11 @@ impl TeamWorkspace {
         if root.draft_key().as_ref() == Some(key) {
             return self.active.is_none().then_some((root, editor));
         }
-        if !transcript && self.active.as_ref() != Some(&key.window.session_id) {
+        let target = MemberKey::new(root, key.window.session_id.clone());
+        if !transcript && self.active.as_ref() != Some(&target) {
             return None;
         }
-        let member = self.members.get_mut(&key.window.session_id)?;
+        let member = self.members.get_mut(&target)?;
         if member.pending.is_some() || member.model.draft_key().as_ref() != Some(key) {
             return None;
         }
@@ -56,6 +155,35 @@ impl TeamWorkspace {
     pub(crate) fn current(&mut self) -> Option<(&mut TimelineModel, &mut TextArea)> {
         let view = self.members.get_mut(self.active.as_ref()?)?;
         Some((&mut view.model, &mut view.textarea))
+    }
+
+    /// Reconcile after input and snapshot changes. A click, tab switch, hidden
+    /// panel or removed row must release exactly the reader that was visible.
+    pub(super) fn sync_job_reader(&mut self, root: &mut TimelineModel, shared: &SharedState) {
+        let Some(panel) = self
+            .active
+            .as_ref()
+            .and_then(|id| self.members.get(id))
+            .map_or(&*root, |view| &view.model)
+            .team_panel
+            .as_ref()
+        else {
+            return;
+        };
+        let next = panel.job_reader();
+        if self.job_reader.as_deref() == next.map(|(_, _, request)| request) {
+            return;
+        }
+        let (job, request) = match next {
+            Some((id, key, request)) => (Some((id, key)), request.to_owned()),
+            None => (None, self.job_reader.take().expect("reader was open")),
+        };
+        self.job_reader = job.map(|_| request.clone());
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .push(panel.stamp(TuiAction::job_follow(job, request)));
     }
 
     pub(crate) fn render_parts(
@@ -94,7 +222,7 @@ impl TeamWorkspace {
                     .opening
                     .take()
                     .map(|(id, _)| id)
-                    .or_else(|| self.active.clone())
+                    .or_else(|| self.active.as_ref().map(|key| key.child.clone()))
                 {
                     shared
                         .sink
@@ -118,6 +246,23 @@ impl TeamWorkspace {
         }
     }
 
+    fn sync_stop(model: &mut TimelineModel, allowed: bool) {
+        let exists = model.commands.iter().any(|command| command.name == "stop");
+        if allowed && !exists {
+            model.commands.push(CommandDesc {
+                name: "stop".into(),
+                description: label("Stop this member's current turn", "停止当前成员本轮").into(),
+                input_hint: None,
+                submit_bare: true,
+                requires_input: false,
+                aliases: Vec::new(),
+                takes_over_input: false,
+            });
+        } else if !allowed && exists {
+            model.commands.retain(|command| command.name != "stop");
+        }
+    }
+
     fn update_model_label(model: &mut TimelineModel, events: &[PresentationEvent]) {
         if let Some(label) = transcript_model_label(events) {
             let snapshot = model.status_snapshot.get_or_insert_with(|| StatusSnapshot {
@@ -134,14 +279,31 @@ impl TeamWorkspace {
     pub(crate) fn apply(&mut self, ev: &PresentationEvent, root: &mut TimelineModel) -> bool {
         match ev.kind.as_str() {
             kind::SESSION_RESET => {
+                // Only the host can prove an older parent has disappeared.
+                // A background parent is still entitled to its member receipts.
+                if let Some(live) = ev.payload["liveInstances"].as_array()
+                    && live.contains(&ev.payload["instance"])
+                {
+                    for (owner, draft) in
+                        self.retire(|instance| !live.iter().any(|id| id.as_str() == instance))
+                    {
+                        root.keep_local_copy(&owner, draft);
+                    }
+                }
+                self.job_reader = None;
                 self.active = None;
                 self.opening = None;
-                for view in self.members.values_mut() {
-                    view.pending = None;
-                    view.submitted_draft = None;
-                }
                 root.team_panel = None;
                 root.team_open_requested = false;
+            }
+            kind::JOB_DETAIL_OUTPUT => {
+                if let Some((model, _)) = self.current() {
+                    if let Some(panel) = &mut model.team_panel {
+                        model.dirty |= panel.apply_job_output(&ev.payload);
+                        root.dirty |= model.dirty;
+                    }
+                    return true;
+                }
             }
             kind::WORK_SURFACE_SNAPSHOT => {
                 root.apply(ev);
@@ -149,9 +311,20 @@ impl TeamWorkspace {
                     .team_panel
                     .as_ref()
                     .map(|panel| Arc::clone(&panel.board))
-                    && let Some((model, _)) = self.current()
+                    && let Some(key) = &self.active
                 {
-                    TeamPanel::sync(model, board);
+                    if let Some(member) = board.interactive(&key.child) {
+                        if let Some((model, _)) = self.current() {
+                            Self::sync_stop(model, member.can_stop);
+                            TeamPanel::sync(model, board);
+                        }
+                    } else {
+                        // Keep the draft with its parent instance, but revoke the editor immediately.
+                        self.active = None;
+                        if let Some(panel) = &mut root.team_panel {
+                            panel.open();
+                        }
+                    }
                 }
                 return true;
             }
@@ -170,12 +343,14 @@ impl TeamWorkspace {
                 }
                 let (_, opener) = self.opening.take().unwrap();
                 panel.open = false;
-                if ev
-                    .payload
-                    .get("interactive")
-                    .and_then(|value| value.as_bool())
-                    != Some(true)
-                {
+                let member = panel
+                    .board
+                    .interactive(&snapshot.child_session_id)
+                    .filter(|_| {
+                        snapshot.mode == "continuable"
+                            && ev.payload.get("interactive").and_then(|v| v.as_bool()) == Some(true)
+                    });
+                let Some(member) = member else {
                     self.active = None;
                     let previous = root.transcript.as_ref().map(|t| t.opening);
                     root.apply(ev);
@@ -185,20 +360,23 @@ impl TeamWorkspace {
                         transcript.opener = opener;
                     }
                     return true;
-                }
+                };
+                let can_stop = member.can_stop;
                 let id = snapshot.child_session_id;
+                let board = panel.board.clone();
+                let key = MemberKey::new(root, id.clone());
                 let view = self
                     .members
-                    .entry(id.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| MemberView {
                         model: TimelineModel::new(),
                         textarea: TextArea::new(),
                         textarea_state: TextAreaState::default(),
                         pending: None,
+                        pending_attempt: crate::dto::INITIAL_ATTEMPT,
                         submitted_draft: None,
                         revision: 0,
                     });
-                let board = panel.board.clone();
                 let child_model = &mut view.model;
                 let anchor = child_model.presentation.anchor();
                 let follow = child_model.presentation.follow();
@@ -224,16 +402,7 @@ impl TeamWorkspace {
                     .filter(|command| matches!(command.name.as_str(), "rename" | "team"))
                     .cloned()
                     .collect();
-                child_model.commands.push(CommandDesc {
-                    name: "stop".into(),
-                    description: label("Stop this member's current turn", "停止当前成员本轮")
-                        .into(),
-                    input_hint: None,
-                    submit_bare: true,
-                    requires_input: false,
-                    aliases: Vec::new(),
-                    takes_over_input: false,
-                });
+                Self::sync_stop(child_model, can_stop);
                 child_model.apply_resync_snapshot(&snapshot.events);
                 if let Some(theme) = snapshot
                     .theme
@@ -253,7 +422,7 @@ impl TeamWorkspace {
                     panel.member_path = member_path(&board, &id);
                 }
                 view.revision = snapshot.revision;
-                self.active = Some(id);
+                self.active = Some(key);
                 root.dirty = true;
                 return true;
             }
@@ -267,8 +436,9 @@ impl TeamWorkspace {
                 if let Some(update) = parse_transcript_update(&ev.payload)
                     && root.session_id() == Some(&update.parent_session_id)
                     && root.generation == Some(update.generation)
-                    && self.active.as_deref() == Some(&update.child_session_id)
-                    && let Some(view) = self.members.get_mut(&update.child_session_id)
+                    && let Some(key) = &self.active
+                    && key.child == update.child_session_id
+                    && let Some(view) = self.members.get_mut(key)
                     && update.revision > view.revision
                 {
                     Self::update_model_label(&mut view.model, &update.events);
@@ -293,7 +463,7 @@ impl TeamWorkspace {
                             .payload
                             .get("generation")
                             .and_then(|value| value.as_u64())
-                    && self.active.as_deref()
+                    && self.active.as_ref().map(|key| key.child.as_str())
                         == payload_str(&ev.payload, "childSessionId").as_deref()
                     && let Some((model, _)) = self.current()
                 {
@@ -303,32 +473,82 @@ impl TeamWorkspace {
                 }
                 return true;
             }
-            "member_receipt" => {
-                if let Some(id) = payload_str(&ev.payload, "childSessionId")
-                    && let Some(view) = self.members.get_mut(&id)
-                    && view.pending.as_deref()
-                        == payload_str(&ev.payload, "submissionId").as_deref()
-                    && view.pending.is_some()
-                    && view.model.generation
-                        == ev
-                            .payload
-                            .get("generation")
-                            .and_then(|value| value.as_u64())
+            "member_receipt" | kind::SUBMISSION_STATUS => {
+                let direct = ev.kind == "member_receipt";
+                let (parent, child) = if direct {
+                    (
+                        ev.payload["sessionId"].as_str(),
+                        ev.payload["childSessionId"].as_str(),
+                    )
+                } else {
+                    (ev.session_id.as_deref(), ev.payload["recipient"].as_str())
+                };
+                let Some(id) = ev.payload["submissionId"].as_str() else {
+                    return direct;
+                };
+                let Some((key, view)) = self.members.iter_mut().find(|(key, view)| {
+                    key.parent == root.session_id
+                        && key.instance == root.instance
+                        && view.pending.as_deref() == Some(id)
+                }) else {
+                    return direct;
+                };
+                let status = ev.payload["acceptance"].as_str();
+                let unknown = status == Some("unknown");
+                if parent != root.session_id()
+                    || (child != Some(&key.child) && (child.is_some() || direct || !unknown))
+                    || !submission_recovery::matches_receipt(
+                        root.instance.as_deref(),
+                        view.pending_attempt,
+                        &ev.payload,
+                    )
                 {
-                    view.pending = None;
-                    let backup = view.submitted_draft.take();
-                    if ev.payload.get("accepted").and_then(|value| value.as_bool()) != Some(true) {
-                        if let Some(backup) = backup {
-                            view.model.apply_draft_stash(&mut view.textarea, backup);
-                        }
+                    return true;
+                }
+                let accepted = if direct {
+                    ev.payload["accepted"].as_bool()
+                } else {
+                    match status {
+                        Some("accepted") => Some(true),
+                        Some("not-accepted") => Some(false),
+                        _ => None,
+                    }
+                };
+                if !unknown && accepted.is_none() {
+                    return true;
+                }
+                view.pending = None;
+                if let Some(backup) = view.submitted_draft.take() {
+                    if unknown {
+                        root.keep_unknown_member(
+                            key.child.clone(),
+                            id.to_owned(),
+                            view.pending_attempt,
+                            backup,
+                            &ev.payload,
+                        );
+                        view.model
+                            .set_paste_notice(tr(k::SUBMIT_ACCEPTANCE_UNKNOWN));
+                    } else if accepted == Some(false) {
+                        view.model.apply_draft_stash(&mut view.textarea, backup);
                         view.model.set_paste_notice(
                             payload_str(&ev.payload, "reason")
                                 .unwrap_or_else(|| label("Input rejected", "输入被拒绝").into()),
                         );
                     }
-                    view.model.dirty = true;
                 }
+                view.model.dirty = true;
                 return true;
+            }
+            // Job snapshots already carry the request clock and actual outcome.
+            // A sticky Team notice would outlive settlement on returning to the list.
+            "work_surface_notice" if ev.payload.get("jobId").is_some() => return true,
+            kind::WORK_SURFACE_ERROR if ev.payload.get("jobId").is_some() => {
+                let model = self.current().map_or(&mut *root, |(model, _)| model);
+                if let Some(panel) = &mut model.team_panel {
+                    model.dirty |= panel.apply_job_error(&ev.payload);
+                }
+                root.dirty = true;
             }
             "work_surface_notice" => {
                 if let Some(message) = payload_str(&ev.payload, "message") {
@@ -369,8 +589,9 @@ impl TeamWorkspace {
         if self.active.is_none() {
             return false;
         }
-        let id = self.active.clone().expect("active member id");
-        let view = self.members.get_mut(&id).expect("active member view");
+        let member = self.active.as_ref().expect("active member id");
+        let id = member.child.clone();
+        let view = self.members.get_mut(member).expect("active member view");
         let model = &mut view.model;
         if super::forward_terminal_key(key, shared, model) {
             return true;
@@ -421,11 +642,17 @@ impl TeamWorkspace {
         let actions = shared.sink.lock().unwrap().take_durable_since(count);
         let panel = model.team_panel.as_mut().expect("member Team panel");
         let leave = std::mem::take(&mut panel.leave_requested);
+        let mut pending = None;
         for mut action in actions {
             let command = action.line.as_deref().unwrap_or_default().trim();
             match (action.r#type.as_str(), command) {
                 ("submit", _) => action.r#type = "member-submit".into(),
-                ("command-submit", "/stop") | ("cancel", _) => {
+                ("command-submit", "/stop") | ("cancel", _)
+                    if panel
+                        .board
+                        .interactive(&id)
+                        .is_some_and(|member| member.can_stop) =>
+                {
                     let mut cancel = TuiAction::subagent_interrupt(&id);
                     cancel.r#type = "member-cancel".into();
                     shared.sink.lock().unwrap().push(panel.stamp(cancel));
@@ -454,19 +681,24 @@ impl TeamWorkspace {
                     break;
                 }
             }
-            let submission_id = action.submission_id.clone().unwrap_or_else(|| {
-                static MEMBER_SUBMISSION: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let seq = MEMBER_SUBMISSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("member-{}-{seq}", std::process::id())
-            });
+            let Some(submission_id) = action.submission_id.as_ref() else {
+                if let Some(backup) = backup {
+                    model.apply_draft_stash(&mut view.textarea, backup);
+                }
+                break;
+            };
             action.child_session_id = Some(id.clone());
-            action.submission_id = Some(submission_id.clone());
-            view.pending = Some(submission_id);
-            view.submitted_draft = backup.clone();
+            pending = Some((
+                submission_id.clone(),
+                action.attempt.unwrap_or(crate::dto::INITIAL_ATTEMPT),
+                backup.clone(),
+            ));
             shared.sink.lock().unwrap().push(panel.stamp(action));
         }
         model.dirty = true;
+        if let Some((id, attempt, draft)) = pending {
+            view.note_pending(id, attempt, draft);
+        }
         if leave {
             self.navigate(Navigation::Root, root, shared);
         }
@@ -492,10 +724,11 @@ impl TeamWorkspace {
         probe: &PendingPasteProbe,
         outcome: PasteProbeOutcome,
     ) -> Option<PasteProbeOutcome> {
-        if let Some(view) = probe
-            .session_id
+        if let Some(view) = self
+            .active
             .as_ref()
-            .and_then(|id| self.members.get_mut(id))
+            .filter(|key| Some(&key.child) == probe.session_id.as_ref())
+            .and_then(|key| self.members.get_mut(key))
             && view.model.generation == probe.generation
         {
             if view.pending.is_none() {
@@ -621,7 +854,8 @@ mod tests {
                 "sessionId": "root", "generation": 3, "revision": 1, "initial": false, "jobs": [],
                 "subagents": [{
                     "kind":"child","id":"member","parentId":"root","depth":1,
-                    "label":"Scoped member","mode":mode,"activity":status
+                    "label":"Scoped member","mode":mode,"activity":status,
+                    "canSend":mode == "continuable", "canStop":mode == "continuable" && status == "running"
                 }],
                 "team":{"enabled":true,"available":true,"saving":false,"tasks":[]}
             }),
@@ -651,7 +885,8 @@ mod tests {
         let projected = if mode == "external" {
             json!({
                 "seq":0,"kind":"user_message","payload":{"content":"receipt body"},
-                "display":{"item":"user","label":"receipt summary","body":"receipt body"}
+                "display":{"item":"user","label":"receipt summary","body":"receipt body",
+                    "raw":{"source":{"kind":"subagent-settled","stopReason":"completed","senderSessionId":"member"}}}
             })
         } else {
             json!({"seq":0,"kind":"user_message","payload":{"content":"historical message"}})
@@ -718,6 +953,86 @@ mod tests {
             assert_eq!(actions[0].r#type, "subagent-transcript-close");
             assert_eq!(editor.text(), "root draft");
         }
+    }
+
+    #[test]
+    fn active_editor_and_stop_follow_the_current_member_authority() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        root.session_id = Some("root".into());
+        root.generation = Some(3);
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        let stop_count = |workspace: &mut TeamWorkspace| {
+            workspace
+                .current()
+                .unwrap()
+                .0
+                .commands
+                .iter()
+                .filter(|cmd| cmd.name == "stop")
+                .count()
+        };
+        assert_eq!(stop_count(&mut workspace), 0);
+        let mut running = member_board("continuable", "running");
+        for revision in [2, 3] {
+            running.payload["revision"] = json!(revision);
+            workspace.apply(&running, &mut root);
+            assert_eq!(stop_count(&mut workspace), 1);
+        }
+        let mut idle = member_board("continuable", "idle");
+        idle.payload["revision"] = json!(4);
+        workspace.apply(&idle, &mut root);
+        assert_eq!(stop_count(&mut workspace), 0);
+        let key = workspace.active.clone().unwrap();
+        workspace
+            .current()
+            .unwrap()
+            .1
+            .set_text("retain member draft");
+        idle.payload["revision"] = json!(5);
+        idle.payload["subagents"][0]["canSend"] = json!(false);
+        workspace.apply(&idle, &mut root);
+        assert!(workspace.current().is_none());
+        assert!(root.team_panel.as_ref().unwrap().is_open());
+        assert_eq!(
+            workspace.members[&key].textarea.text(),
+            "retain member draft"
+        );
+        assert!(shared.sink.lock().unwrap().is_empty());
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        assert!(
+            workspace.current().is_none(),
+            "stale transcript cannot restore permission"
+        );
+        assert!(root.transcript_open());
+    }
+
+    #[test]
+    fn fork_seed_closes_the_inherited_turn_without_a_failure_or_success_notice() {
+        let reason = json!({"kind":"forked"});
+        assert_eq!(
+            crate::fullscreen::turn_outcome(&reason),
+            crate::fullscreen::TurnOutcome::Neutral
+        );
+        assert!(crate::fullscreen::failure_block(&reason).is_none());
+        assert!(crate::fullscreen::failure_block(&json!({"kind":"future-unknown"})).is_some());
     }
 
     #[test]
@@ -791,6 +1106,162 @@ mod tests {
     }
 
     #[test]
+    fn member_result_belongs_to_the_parent_entry_even_after_rebinding() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        let reset = |instance, generation| {
+            control(
+                kind::SESSION_RESET,
+                json!({"sessionId":"root","instance":instance,"generation":generation}),
+            )
+        };
+        root.apply(&reset("source", 3));
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .bind(Some("root"), Some("source"), Some(3));
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        render_for_mouse(workspace.current().unwrap().0, 100, 30);
+        workspace.current().unwrap().1.set_text("member draft");
+        workspace.key(
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut root,
+            &shared,
+        );
+        let action = shared.sink.lock().unwrap().drain().pop().unwrap();
+        assert_eq!(action.r#type, "member-submit");
+        assert_eq!(action.origin.unwrap().pane, crate::dto::Pane::Member);
+        let pending = MemberKey::new(&root, "member".into());
+        let receipt = |instance, attempt| {
+            control(
+                "member_receipt",
+                json!({
+                    "sessionId":"root", "childSessionId":"member", "generation":3,
+                    "submissionId":action.submission_id, "instance":instance, "attempt":attempt,
+                    "accepted":true
+                }),
+            )
+        };
+        let other = reset("other", 4);
+        workspace.apply(&other, &mut root);
+        root.apply(&other);
+        workspace.check_pending_submissions(&root, &shared);
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
+        workspace.apply(&receipt("source", 1), &mut root);
+        workspace.apply(&receipt("other", 1), &mut root);
+        assert!(workspace.members[&pending].pending.is_some());
+        let back = reset("source", 5);
+        workspace.apply(&back, &mut root);
+        root.apply(&back);
+        shared
+            .sink
+            .lock()
+            .unwrap()
+            .bind(Some("root"), Some("source"), Some(5));
+        workspace.check_pending_submissions(&root, &shared);
+        let queries = shared.sink.lock().unwrap().drain();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].r#type, "submission-check");
+        assert_eq!(queries[0].submission_id, action.submission_id);
+        let status = |recipient, acceptance| {
+            let mut event = control(
+                kind::SUBMISSION_STATUS,
+                json!({"recipient":recipient,"acceptance":acceptance,"instance":"source",
+                    "submissionId":action.submission_id,"attempt":1}),
+            );
+            event.session_id = Some("root".into());
+            event
+        };
+        workspace.apply(&status("other-child", "accepted"), &mut root);
+        workspace.apply(&status("member", "pending"), &mut root);
+        workspace.apply(&receipt("source", 2), &mut root);
+        assert!(workspace.members[&pending].pending.is_some());
+        workspace.apply(&status("member", "accepted"), &mut root);
+        assert!(workspace.members[&pending].pending.is_none());
+        let view = workspace.members.get_mut(&pending).unwrap();
+        for attempt in [1, 2, 1] {
+            view.note_pending(action.submission_id.clone().unwrap(), attempt, None);
+        }
+        assert_eq!(view.pending_attempt, 2);
+        for attempt in [0, 1, 3] {
+            workspace.apply(&receipt("source", attempt), &mut root);
+            assert!(workspace.members[&pending].pending.is_some());
+        }
+        workspace.apply(&receipt("source", 2), &mut root);
+        assert!(workspace.members[&pending].pending.is_none());
+        let mut quit = TuiAction::quit();
+        root.attach_leave_drafts(&editor, &workspace, &mut quit, None);
+        assert!(
+            quit.values.is_none(),
+            "no duplicate pending copy in the member composer"
+        );
+        workspace
+            .members
+            .get_mut(&pending)
+            .unwrap()
+            .textarea
+            .set_text("unsubmitted");
+        let mut other = reset("replacement", 6);
+        other.payload["liveInstances"] = json!(["source", "replacement"]);
+        workspace.apply(&other, &mut root);
+        assert!(workspace.members.contains_key(&pending));
+        other.payload["liveInstances"] = json!(["replacement"]);
+        workspace.apply(&other, &mut root);
+        assert!(workspace.members.is_empty());
+        root.attach_leave_drafts(&editor, &workspace, &mut quit, None);
+        assert_eq!(json!(quit.values)["draftSessions"], json!(["member"]));
+    }
+
+    #[test]
+    fn hidden_member_draft_edits_invalidate_quit_confirmation() {
+        let mut workspace = TeamWorkspace::default();
+        let mut root = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        workspace.apply(&member_board("continuable", "idle"), &mut root);
+        open_reader(
+            &mut workspace,
+            &mut root,
+            &mut editor,
+            &shared,
+            "continuable",
+            true,
+        );
+        let (_, member) = workspace.current().unwrap();
+        member.set_text("private message");
+        workspace.active = None;
+        let quit = |team: &TeamWorkspace| {
+            let mut action = TuiAction::quit();
+            root.attach_leave_drafts(&editor, team, &mut action, None);
+            json!(action.values)
+        };
+        let before = quit(&workspace);
+        assert_eq!(before["draftSessions"], json!(["member"]));
+        assert_eq!(before, quit(&workspace));
+        let view = workspace
+            .members
+            .get_mut(&MemberKey::new(&root, "member".into()))
+            .unwrap();
+        view.textarea.set_text("private revision");
+        view.model.sync_composer_after_edit(&view.textarea);
+        let after = quit(&workspace);
+        assert_ne!(after, before);
+        assert_eq!(after["draftSessions"], before["draftSessions"]);
+        assert!(!after.to_string().contains("private"));
+    }
+
+    #[test]
     fn editing_the_root_queue_is_independent_of_the_member_composer() {
         let mut workspace = TeamWorkspace::default();
         let mut root = TimelineModel::new();
@@ -814,8 +1285,11 @@ mod tests {
         let root_key = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
         super::super::handle_key(&root_key, &shared, &mut editor, &mut root);
         let revised_row = editor.text().to_owned();
-        let live_edit = root.take_queue_edit_sync(&editor).unwrap();
-        assert_eq!(live_edit.text.as_deref(), Some(revised_row.as_str()));
+        super::super::runtime::reconcile_editor(&mut root, &mut editor);
+        assert!(
+            shared.sink.lock().unwrap().drain().is_empty(),
+            "uncommitted edits stay local"
+        );
 
         open_reader(
             &mut workspace,
@@ -940,7 +1414,7 @@ mod tests {
                 .map(|i| {
                     json!({
                         "id": format!("j{i}"), "kind": "bash", "label": format!("CMD_j{i}"),
-                        "status": "running", "origin": "background",
+                        "status": "running", "origin": "tool", "owner": "root", "scope": "current",
                         "detail": format!("DETAIL_j{i}")
                     })
                 })
@@ -1014,7 +1488,7 @@ mod tests {
             let id = id.unwrap();
             vec![json!({
                 "id": id, "kind": "bash", "label": format!("CMD_{id}"),
-                "status": "running", "origin": "background", "detail": format!("DETAIL_{id}")
+                "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": format!("DETAIL_{id}")
             })]
         };
         let tasks: Vec<_> = if !is_task || id.is_none() {
@@ -1046,8 +1520,8 @@ mod tests {
             json!({
                 "sessionId": "root", "generation": 3, "revision": 1, "initial": false,
                 "jobs": [
-                    {"id": "jA", "kind": "bash", "label": "CMD_A", "status": "running", "origin": "background", "detail": "DETAIL_A"},
-                    {"id": "jB", "kind": "bash", "label": "CMD_B", "status": "running", "origin": "background", "detail": "DETAIL_B"}
+                    {"id": "jA", "kind": "bash", "label": "CMD_A", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_A"},
+                    {"id": "jB", "kind": "bash", "label": "CMD_B", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_B"}
                 ],
                 "subagents": [],
                 "team": {"enabled": true, "available": true, "saving": false, "capacity": {"running": 2, "limit": 8}, "tasks": [
@@ -1064,7 +1538,7 @@ mod tests {
             json!({
                 "sessionId": "root", "generation": 3, "revision": 2, "initial": false,
                 "jobs": [
-                    {"id": "jC", "kind": "bash", "label": "CMD_C", "status": "running", "origin": "background", "detail": "DETAIL_C"}
+                    {"id": "jC", "kind": "bash", "label": "CMD_C", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "DETAIL_C"}
                 ],
                 "subagents": [],
                 "team": {"enabled": true, "available": true, "saving": false, "capacity": {"running": 1, "limit": 8}, "tasks": [
@@ -1108,7 +1582,7 @@ mod tests {
                 let panel = root.team_panel.as_ref().unwrap();
                 assert_eq!(panel.selection(), 0, "header click must not select");
                 assert!(
-                    panel.detail_text().is_none(),
+                    panel.detail_text(80).is_none(),
                     "header click must not open detail"
                 );
                 // Clicking the second row once selects it; a second click opens
@@ -1116,13 +1590,13 @@ mod tests {
                 let row = rects[1];
                 click_at(&mut workspace, &mut root, row.x + 2, row.y);
                 assert_eq!(root.team_panel.as_ref().unwrap().selection(), 1);
-                assert!(root.team_panel.as_ref().unwrap().detail_text().is_none());
+                assert!(root.team_panel.as_ref().unwrap().detail_text(80).is_none());
                 click_at(&mut workspace, &mut root, row.x + 2, row.y);
                 let detail = root
                     .team_panel
                     .as_ref()
                     .unwrap()
-                    .detail_text()
+                    .detail_text(80)
                     .expect("second click opens selected row detail");
                 if tab == 2 {
                     assert!(
@@ -1141,7 +1615,7 @@ mod tests {
                     let ws = &mut workspace;
                     root.apply(&mouse_board_replaced());
                     let panel = root.team_panel.as_ref().unwrap();
-                    assert!(panel.detail_text().is_none(), "stale detail closes");
+                    assert!(panel.detail_text(80).is_none(), "stale detail closes");
                     assert!(panel.hint_text().is_some(), "stale hint visible");
                     render_for_mouse(&mut root, 110, 26);
                     let rects = root.sheet.layout.row_rects.clone();
@@ -1150,7 +1624,10 @@ mod tests {
                     click_at(ws, &mut root, row.x + 2, row.y);
                     let panel = root.team_panel.as_ref().unwrap();
                     assert_eq!(panel.selection(), 0);
-                    assert!(panel.detail_text().is_none(), "first click only reselects");
+                    assert!(
+                        panel.detail_text(80).is_none(),
+                        "first click only reselects"
+                    );
                     assert!(
                         panel.hint_text().is_none(),
                         "explicit reselect clears stale"
@@ -1160,7 +1637,7 @@ mod tests {
                         .team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .expect("second click opens replacement detail");
                     if tab == 2 {
                         assert!(
@@ -1231,7 +1708,7 @@ mod tests {
                         root.team_panel
                             .as_ref()
                             .unwrap()
-                            .detail_text()
+                            .detail_text(80)
                             .is_some_and(|text| text.contains(first_detail)),
                         "opened first detail"
                     );
@@ -1241,7 +1718,7 @@ mod tests {
                     assert_eq!(panel.selection(), 5, "same ID moved to sixth row");
                     assert!(
                         panel
-                            .detail_text()
+                            .detail_text(80)
                             .is_some_and(|text| text.contains(first_detail)),
                         "detail follows the same reordered ID"
                     );
@@ -1253,7 +1730,7 @@ mod tests {
                             root.team_panel
                                 .as_ref()
                                 .unwrap()
-                                .detail_text()
+                                .detail_text(80)
                                 .is_some_and(|text| text.contains(first_detail)),
                             "detail stays open across shrink"
                         );
@@ -1267,7 +1744,7 @@ mod tests {
                     let rows = render_for_mouse_rows(&mut root, 44, 7);
                     let panel = root.team_panel.as_ref().unwrap();
                     assert!(
-                        panel.detail_text().is_none(),
+                        panel.detail_text(80).is_none(),
                         "one {close:?} closes detail ({initial_width}x{initial_height} -> shrink={shrink}, wheel={wheel})"
                     );
                     assert_eq!(panel.selection(), 5);
@@ -1300,7 +1777,7 @@ mod tests {
                         .team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .expect("Enter opens reordered detail in one press");
                     assert!(detail.contains(first_detail), "{detail}");
                 }
@@ -1336,12 +1813,12 @@ mod tests {
             );
             render_for_mouse(&mut root, 110, 26);
             let panel = root.team_panel.as_mut().unwrap();
-            assert!(panel.detail_text().is_some());
+            assert!(panel.detail_text(80).is_some());
             // TeamWorkspace::mouse ScopeTab calls this same shared entry.
             panel.select_tab(0);
             assert!(!panel.is_detail(), "mouse shared select_tab exits detail");
             assert!(
-                panel.detail_text().is_none(),
+                panel.detail_text(80).is_none(),
                 "empty target exposes no detail after shared select_tab"
             );
             render_for_mouse(&mut root, 110, 26);
@@ -1399,7 +1876,7 @@ mod tests {
         assert!(!panel.viewport.following());
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_j1"))
         );
         super::super::handle_key(
@@ -1425,7 +1902,7 @@ mod tests {
         assert_eq!(panel.viewport.anchor(), 0);
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_j1"))
         );
         set_locale(Locale::Zh);
@@ -1481,7 +1958,7 @@ mod tests {
         assert!(!panel.viewport.following());
         assert!(
             panel
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_t1"))
         );
         super::super::handle_key(
@@ -1498,7 +1975,7 @@ mod tests {
             root.team_panel
                 .as_ref()
                 .unwrap()
-                .detail_text()
+                .detail_text(80)
                 .is_some_and(|text| text.contains("DETAIL_t1"))
         );
         root.apply(&owned_task_reorder_board(3, true, "m2"));
@@ -1565,13 +2042,18 @@ mod tests {
             assert!(actions.is_empty(), "first press only reveals: {actions:?}");
             let panel = root.team_panel.as_ref().unwrap();
             assert!(panel.viewport.following());
-            assert!(panel.detail_text().is_none());
+            assert!(panel.detail_text(80).is_none());
             let rows = render_for_mouse_rows(&mut root, 44, 7);
             let selected = rows
                 .iter()
                 .find(|line| line.contains("CMD_j1"))
                 .expect("revealed first row");
             assert!(selected.contains('▎'), "{rows:?}");
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let tail = KeyEvent { kind, ..first_key };
+                super::super::handle_live_key(&tail, &shared, &mut editor, &mut root);
+            }
+            assert!(shared.sink.lock().unwrap().drain().is_empty());
             super::super::handle_key(&first_key, &shared, &mut editor, &mut root);
             if detail_with_enter {
                 render_for_mouse(&mut root, 44, 7);
@@ -1579,7 +2061,7 @@ mod tests {
                     root.team_panel
                         .as_ref()
                         .unwrap()
-                        .detail_text()
+                        .detail_text(80)
                         .is_some_and(|text| text.contains("DETAIL_j1"))
                 );
             } else {
@@ -1620,7 +2102,7 @@ mod tests {
                     &mut root,
                 );
                 render_for_mouse(&mut root, 110, 26);
-                assert!(root.team_panel.as_ref().unwrap().detail_text().is_some());
+                assert!(root.team_panel.as_ref().unwrap().detail_text(80).is_some());
                 root.apply(&stale_board(2, None, is_task));
                 render_for_mouse(&mut root, 110, 26);
                 let layout = root.sheet.layout.clone();
@@ -1639,7 +2121,7 @@ mod tests {
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(panel.is_open(), "blank click must not close Team");
                 assert!(panel.hint_text().is_some(), "empty clicks keep stale hint");
-                assert!(panel.detail_text().is_none());
+                assert!(panel.detail_text(80).is_none());
                 // Repeated empty snapshot + unique B still needs a real row click.
                 root.apply(&stale_board(3, Some("B"), is_task));
                 render_for_mouse(&mut root, 110, 26);
@@ -1669,7 +2151,7 @@ mod tests {
                 render_for_mouse(&mut root, 110, 26);
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(panel.hint_text().is_some(), "header/wheel keep stale hint");
-                assert!(panel.detail_text().is_none());
+                assert!(panel.detail_text(80).is_none());
                 super::super::handle_key(
                     &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                     &shared,
@@ -1686,7 +2168,7 @@ mod tests {
                 click_at(&mut workspace, &mut root, rects[0].x + 2, rects[0].y);
                 let panel = root.team_panel.as_ref().unwrap();
                 assert!(
-                    panel.hint_text().is_none() && panel.detail_text().is_none(),
+                    panel.hint_text().is_none() && panel.detail_text(80).is_none(),
                     "first real row click only explicitly reselects"
                 );
                 render_for_mouse(&mut root, 110, 26);
@@ -1695,7 +2177,7 @@ mod tests {
                     .team_panel
                     .as_ref()
                     .unwrap()
-                    .detail_text()
+                    .detail_text(80)
                     .expect("second row click opens B detail");
                 assert!(detail.contains("DETAIL_B"), "{detail}");
                 let close_key = KeyEvent::new(close, KeyModifiers::NONE);
@@ -1740,7 +2222,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 1, "initial": false,
-                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "background", "detail": long_desc}],
+                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": long_desc}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-1", "subject": "LONG_TASK", "description": long_desc, "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -1774,7 +2256,7 @@ mod tests {
                 .team_panel
                 .as_ref()
                 .unwrap()
-                .detail_text()
+                .detail_text(80)
                 .expect("detail open");
             let selection_before = root.team_panel.as_ref().unwrap().selection();
             assert_eq!(root.team_panel.as_ref().unwrap().detail_scroll(), 0);
@@ -1795,7 +2277,7 @@ mod tests {
                 selection_before,
                 "wheel never moves list selection"
             );
-            assert_eq!(scrolled.detail_text().as_deref(), Some(before.as_str()));
+            assert_eq!(scrolled.detail_text(80).as_deref(), Some(before.as_str()));
             // Resize larger reduces the max and clamps the stored offset.
             let old_max = root.team_panel.as_ref().unwrap().detail_max_scroll();
             let old_scroll = root.team_panel.as_ref().unwrap().detail_scroll();
@@ -1826,7 +2308,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 2, "initial": false,
-                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "background", "detail": "SHORT"}],
+                    "jobs": [{"id": "j1", "kind": "bash", "label": "LONG_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "SHORT"}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-1", "subject": "LONG_TASK", "description": "SHORT", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -1836,7 +2318,9 @@ mod tests {
             root.apply(&short_board);
             render_for_mouse(&mut root, 44, 7);
             let panel = root.team_panel.as_ref().unwrap();
-            let short_detail = panel.detail_text().expect("same object keeps detail open");
+            let short_detail = panel
+                .detail_text(80)
+                .expect("same object keeps detail open");
             assert!(short_detail.contains("SHORT"), "{short_detail}");
             assert!(panel.detail_scroll() <= panel.detail_max_scroll());
             assert!(
@@ -1861,7 +2345,7 @@ mod tests {
                 kind::WORK_SURFACE_SNAPSHOT,
                 json!({
                     "sessionId": "root", "generation": 3, "revision": 3, "initial": false,
-                    "jobs": [{"id": "jB", "kind": "bash", "label": "NEW_CMD", "status": "running", "origin": "background", "detail": "NEW"}],
+                    "jobs": [{"id": "jB", "kind": "bash", "label": "NEW_CMD", "status": "running", "origin": "tool", "owner": "root", "scope": "current", "detail": "NEW"}],
                     "subagents": [],
                     "team": {"enabled": true, "available": true, "saving": false, "tasks": [
                         {"id": "task-B", "subject": "NEW_TASK", "description": "NEW", "status": "pending", "ready": true, "blockedBy": [], "writeScopeWarnings": []}
@@ -1870,7 +2354,7 @@ mod tests {
             );
             root.apply(&replaced);
             let panel = root.team_panel.as_ref().unwrap();
-            assert!(panel.detail_text().is_none());
+            assert!(panel.detail_text(80).is_none());
             assert!(panel.hint_text().is_some());
             assert_eq!(panel.detail_scroll(), 0);
         }

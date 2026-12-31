@@ -5,14 +5,14 @@
 | 组件 | 工作树使用的版本 | 版本依据 |
 |---|---|---|
 | Node.js | `24.22.3` | [.nvmrc](../../.nvmrc) 和[插件清单](../../packages/dsh-build-plugin/package.json) |
-| DeepSeek Harness | `@deepseek-ai/dsh@0.3.0-rc.5` | [宿主清单](../../scripts/host/package.json)和 [npm 锁文件](../../scripts/host/package-lock.json) |
+| DeepSeek Harness | `@deepseek-ai/dsh@0.4.0-rc.2` | [宿主清单](../../scripts/host/package.json)和 [npm 锁文件](../../scripts/host/package-lock.json) |
 | pnpm | `12.21.0` | 与 DSH 共用 npm 锁文件 |
-| 本地文件引用 | `@deepseek-ai/dsh-file-reference-local@0.3.0-rc.5` | [插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)和 [bundle 配置](../../packages/dsh-build-plugin/cordis.patch.yml) |
+| 本地文件引用 | `@deepseek-ai/dsh-file-reference-local@0.4.0-rc.2` | [宿主锁文件](../../scripts/host/package-lock.json)和 [bundle 配置](../../packages/dsh-build-plugin/cordis.patch.yml) |
 | 原生模块 | `dsh_build_tui.<key>.node` | [插件清单](../../packages/dsh-build-plugin/package.json)的 `files` 字段决定随包分发的目标 |
 
 [宿主入口](../../scripts/host/run)用 mise 定位指定的 Node。首次使用或工具缺失、版本输入改变时，它用 Node 随附的 npm 在 `scripts/host/` 运行 `npm ci`。npm 12 由宿主清单的 `allowScripts` 精确放行 `pnpm@12.21.0` 的安装脚本，生成供 DSH 安装插件时直接执行的 pnpm。后续启动和构建复用同一工作树的安装。`scripts/host/run dsh --version` 显示该安装的版本。
 
-插件清单把宿主提供的包声明为可选 peer。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
+插件声明了 49 个可选 peer，包括与宿主同版的 47 个 DSH 包、`@deepseek-ai/cordis@4.3.0` 和 `@deepseek-ai/schemastery@3.21.0`。[插件锁文件](../../packages/dsh-build-plugin/pnpm-lock.yaml)单独锁定 `yaml` 和开发依赖。`pnpm link:host` 通过[宿主解析器](../../scripts/lib/host-install.mjs)定位 DSH。[链接脚本](../../packages/dsh-build-plugin/scripts/link-host-packages.mjs)逐项核对 peer 的精确版本。即使版本相同，Node 载入两份模块也可能让插件和宿主使用不同的服务实例。
 
 下列命令的工作目录为 `packages/dsh-build-plugin/`。
 
@@ -24,7 +24,7 @@
 
 两个带参数的模式都要求目标 `package.json` 与开发目录的清单文本一致。若目标的 `node_modules` 或其下的 `@deepseek-ai` 是符号链接，脚本拒绝操作。
 
-本地文件引用随插件 bundle 安装。`@deepseek-ai/dsh-workspace` 由宿主加载。DeepSeek 登录使用 `@deepseek-ai/dsh-host-webserver` 接收本机回环回调。
+本地文件引用和 `@deepseek-ai/dsh-workspace` 均由宿主提供，bundle 只负责装配。宿主兼容检查核对 CLI 与 DSH peer，链接脚本另核对 Cordis、Schemastery 和实际目录。DeepSeek 登录使用 `@deepseek-ai/dsh-host-webserver` 接收本机回环回调。
 
 ## 原生目标
 
@@ -41,12 +41,14 @@
 
 | 项目 | 版本和完整提交 | 用途 |
 |---|---|---|
-| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/42235f1263a2e7bd2e07617d27f498dcbb77a261) | `dsh-v0.3.0-rc.5` 对应 `42235f1263a2e7bd2e07617d27f498dcbb77a261` | 核对 Cordis、会话、工具、模型、权限与配置。 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd) | `dsh-v0.4.0-rc.2` 对应 `29eacede0b60be1d4943f53ab40854d55a207ffd` | 核对 Cordis、会话、工具、模型、权限与配置。 |
 | [Grok Build](https://github.com/xai-org/grok-build/tree/eb267feff13129e568df38fb6fdf0ceb65f735d6) | `eb267feff13129e568df38fb6fdf0ceb65f735d6` | 富输入、Markdown 源码和终端交互参考。 |
 
-当前固定在 `dsh-v0.3.0-rc.5`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
+当前固定在 `dsh-v0.4.0-rc.2`。源码比对以表中提交为准。实际启动使用锁定的 npm 包。Cargo 直接编译仓内的 Grok 源码。
 
-共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../../CONTRIBUTING.md#保护和恢复会话数据)。
+本仓 npm 锁实际解析到 `@earendil-works/pi-ai@1.12.0`。上游[源码锁](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/pnpm-lock.yaml)使用带补丁的 `1.11.0`。[上游补丁目录](https://github.com/deepseek-ai/deepseek-harness/tree/29eacede0b60be1d4943f53ab40854d55a207ffd/patches)中的 pi-ai 补丁在 OpenAI 兼容接口中读取并回放 Gemini 工具调用的 `extra_content.google.thought_signature`。本仓安装的 `1.12.0` 的 `dist/api/openai-completions.js` 中未见相同的字段读写。真实提供方的回放行为尚未验证。
+
+共享会话目录的旧 V4 读取器可能拒绝带继承投递记录的普通分支。数据兼容性见[上游普通分支说明](https://github.com/deepseek-ai/deepseek-harness/blob/29eacede0b60be1d4943f53ab40854d55a207ffd/docs/upgrade-guide/v0.2.1-rc.3/independent-session-forks/guide.zh.md)和[迁移前的数据保护](../../CONTRIBUTING.md#保护和恢复会话数据)。
 
 ## 历史来源与许可边界
 

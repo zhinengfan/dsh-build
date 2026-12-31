@@ -1826,7 +1826,7 @@ mod r6_work_surface_overlay_tests {
                     "sessionId": "parent", "generation": 1, "revision": 1, "initial": true,
                     "jobs": [{
                         "id": "job-1", "kind": "bash", "label": "sleep 5",
-                        "status": "running", "origin": "background"
+                        "status": "running", "origin": "tool", "owner": "parent", "scope": "current"
                     }],
                     "subagents": []
                 }),
@@ -2145,10 +2145,7 @@ mod batch1_visual_tests {
                 .style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            matches!(
-                ColorSupport::detect(),
-                ColorSupport::Ansi16 | ColorSupport::Mono
-            )
+            ColorSupport::detect() == ColorSupport::Ansi16
         );
         // Mono collapses every readable role to Gray, so adjacent body and
         // semantic spans may merge; only assert the distinct semantic color
@@ -2200,7 +2197,7 @@ mod batch1_visual_tests {
             code.style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            matches!(level, ColorSupport::Ansi16 | ColorSupport::Mono)
+            level == ColorSupport::Ansi16
         );
         assert!(code.style.add_modifier.contains(Modifier::BOLD));
         match level {
@@ -2249,11 +2246,11 @@ mod batch1_visual_tests {
             .find(|span| span.content.contains("transcript reasoning"))
             .expect("transcript thinking body");
         assert_eq!(span.style.fg, Some(p.thinking));
-        assert!(
+        assert_eq!(
             span.style
                 .add_modifier
                 .contains(ratatui::style::Modifier::DIM),
-            "transcript thinking is muted with SGR DIM"
+            ColorSupport::detect() != ColorSupport::Mono
         );
     }
 
@@ -3406,8 +3403,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "toolName": "bash", "callId": "c-long" }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-long" }),
+        ).with_control(true));
         model
     }
 
@@ -3441,8 +3438,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "toolName": "bash", "callId": "c-host", "reason": reason }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-host", "reason": reason }),
+        ).with_control(true));
         model
     }
 
@@ -3462,8 +3459,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({"toolName":"apply_patch","callId":"p"}),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1,"toolName":"apply_patch","callId":"p"}),
+        ).with_control(true));
         for h in [4, 8] {
             let frame = text_of(&model.bounded_blocking_lines(44, h, true));
             for token in [
@@ -3473,7 +3470,7 @@ mod approval_expansion_window_tests {
                 "old-theme",
                 "dark-mode",
                 "settings",
-                "▸2",
+                "▎2",
                 "^F",
                 "Esc",
             ] {
@@ -3514,8 +3511,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({"toolName":"apply_patch","callId":"p"}),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1,"toolName":"apply_patch","callId":"p"}),
+        ).with_control(true));
         let frame = text_of(&model.bounded_blocking_lines(44, 4, true));
         assert!(
             frame.contains("删…同名") && frame.contains(" …") && frame.contains("^F"),
@@ -3539,8 +3536,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({"toolName":"apply_patch","callId":"p"}),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1,"toolName":"apply_patch","callId":"p"}),
+        ).with_control(true));
         let card = text_of(&model.bounded_blocking_lines(44, 7, true));
         assert!(card.contains("删除 1 项") && card.contains("old"), "{card}");
         assert!(handle_approval_key(&ctrl_f(), &mut model).is_none());
@@ -3561,16 +3558,16 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             1,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "toolName": "bash", "reason": "runs a command" }),
-        ));
-        // Natural height of the short card (single-line body, no preview): the
-        // key hint is the real-space row, not a hardcoded minimum.
-        assert_eq!(model.blocking_row_count(80, true), 5);
-        let rows = model.bounded_blocking_lines(80, 5, true);
+            serde_json::json!({"requestId":"ap-test","revision":1, "toolName": "bash", "reason": "runs a command" }),
+        ).with_control(true));
+        // The card explicitly marks unverified arguments.
+        assert_eq!(model.blocking_row_count(80, true), 6);
+        let rows = model.bounded_blocking_lines(80, 6, true);
         let text = text_of(&rows);
         assert!(
-            text.contains("↑↓/Tab 移动")
-                && text.contains("Enter/数字选择")
+            text.contains("Tab 选择")
+                && text.contains("Enter 确认")
+                && text.contains("无法唯一核实参数")
                 && text.contains("Esc 暂放"),
             "the natural short card shows its own keys: {text}"
         );
@@ -3821,8 +3818,8 @@ mod approval_expansion_window_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "toolName": "bash", "callId": "c-verbatim" }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "toolName": "bash", "callId": "c-verbatim" }),
+        ).with_control(true));
         assert!(handle_approval_key(&ctrl_f(), &mut model).is_none());
         let text = text_of(&model.bounded_blocking_lines(60, 30, true));
         let z = text.find("\"z\"").expect("first z");
@@ -4855,6 +4852,54 @@ mod picker_panel_unification_tests {
     }
 
     #[test]
+    fn narrow_model_cards_scroll_and_click_as_one_entry() {
+        use crate::model_picker::ModelHitRow;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mut model = model_picker_model(30);
+        let area = base(44, 24);
+        let rows = draw_model(&mut model, area);
+        let hit = model.model_picker_hit().unwrap().clone();
+        let cards = &model.sheet.layout.row_rects;
+        for (index, card) in cards.iter().enumerate() {
+            let start = usize::from(card.y - hit.inner.y);
+            assert_eq!(card.height, 2);
+            assert_eq!(hit.rows[start..start + 2], [ModelHitRow::Row(index); 2]);
+            let row = &rows[usize::from(card.y)];
+            assert!(
+                row.ends_with("provider-a ▏│") || row.ends_with("provider-a  │"),
+                "{row}"
+            );
+        }
+        let second_line = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cards[2].x + 4,
+            row: cards[2].y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(handle_model_picker_mouse(&second_line, &mut model).is_empty());
+        assert_eq!(model.model_picker().unwrap().cursor.cursor(), 2);
+        let page = model
+            .model_picker()
+            .unwrap()
+            .viewport
+            .page_height()
+            .unwrap();
+        assert_eq!(page, model.sheet.layout.row_rects.len());
+        let key = KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE);
+        handle_model_picker_key(&key, &mut model);
+        draw_model(&mut model, area);
+        let cursor = model.model_picker().unwrap().cursor.cursor();
+        assert_eq!(cursor, 2 + page);
+        let hits = &model.model_picker_hit().unwrap().rows;
+        assert_eq!(
+            hits.iter()
+                .filter(|&&hit| hit == ModelHitRow::Row(cursor))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn model_effort_escape_restores_flat_view_and_closed_pick_ignores_results() {
         let mut model = model_picker_model(30);
         let area = base(60, 20);
@@ -4923,8 +4968,17 @@ mod picker_panel_unification_tests {
         };
 
         assert!(hit.scopes.iter().all(|area| !area.is_empty()));
-        assert_eq!(hit.rows[..2], [ModelHitRow::Filter, ModelHitRow::Row(0)]);
-        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom());
+        assert_eq!(
+            hit.rows[..5],
+            [
+                ModelHitRow::Filter,
+                ModelHitRow::None,
+                ModelHitRow::None,
+                ModelHitRow::None,
+                ModelHitRow::Row(0)
+            ]
+        );
+        assert_eq!(hit.body.y, model.sheet.layout.search.unwrap().bottom() + 3);
         assert_eq!(
             model.model_picker().unwrap().scope,
             Some(ModelPickerScope::Session)
@@ -4991,13 +5045,19 @@ mod picker_panel_unification_tests {
         );
         assert_eq!(model.model_picker().unwrap().filter.text(), "model");
 
-        // Refreshing an unchanged catalog keeps the current list geometry.
+        // Refreshes keep the editor, pending scope and list geometry across revisions.
+        let refreshed = |count, revision| {
+            let mut payload = model_payload(count);
+            payload["projection"] = json!(true);
+            payload["revision"] = json!(revision);
+            payload
+        };
         draw_model(&mut model, area);
         let hit = model.model_picker_hit().unwrap().clone();
         model.apply(&PresentationEvent::new(
             0xffff_ffff,
             kind::MODEL_PICKER,
-            model_payload(30),
+            refreshed(30, 4),
         ));
         draw_model(&mut model, area);
         let picker = model.model_picker().unwrap();
@@ -5010,14 +5070,14 @@ mod picker_panel_unification_tests {
         model.apply(&PresentationEvent::new(
             0xffff_ffff,
             kind::MODEL_PICKER,
-            model_payload(10),
+            refreshed(6, 5),
         ));
         draw_model(&mut model, area);
         let picker = model.model_picker().unwrap();
         assert_eq!(picker.filter.split_at_cursor(), ("mode", "l"));
         assert_eq!(picker.scope, Some(ModelPickerScope::Profile));
         let resized = model.model_picker_hit().unwrap();
-        assert_eq!(resized.body.height, 10);
+        assert_eq!(resized.body.height, 6);
         assert!(resized.inner.height < hit.inner.height);
         assert_eq!(model.sheet.search_cursor.unwrap().y, resized.inner.y);
     }
@@ -5868,7 +5928,7 @@ mod picker_panel_followup_tests {
         let mut editor = TextArea::new();
         let mut model = TimelineModel::new();
         model.model_picker = Some(ModelPicker::from_payload(&model_payload(6)).unwrap());
-        draw_model(&mut model, base(80, 24));
+        draw_model(&mut model, base(100, 32));
         let click = |x, y| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: x,
@@ -5877,7 +5937,7 @@ mod picker_panel_followup_tests {
         };
         let more = model.sheet.more;
         assert!(model.handle_sheet_mouse(&click(more.x, more.y)).is_some());
-        assert!(flat_text(&draw_model(&mut model, base(80, 24))).contains("Ctrl+O"));
+        assert!(flat_text(&draw_model(&mut model, base(100, 32))).contains("Ctrl+O"));
         handle_key(
             &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &shared,
@@ -6226,10 +6286,8 @@ mod usage_and_status_hover_tests {
 
     #[test]
     fn statusline_model_hover_omits_unreported_provider_and_effort() {
-        let mut model = model_with_status(
-            &["model"],
-            serde_json::json!({ "model": "demo-3.0-flash" }),
-        );
+        let mut model =
+            model_with_status(&["model"], serde_json::json!({ "model": "demo-3.0-flash" }));
         let screen = hover_text(&mut model, "demo-3.0-flash");
         assert!(
             !screen.contains("provider") && !screen.contains("推理"),
@@ -6472,8 +6530,8 @@ mod status_hover_render_lifecycle_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "callId": "call-parked", "toolName": "bash" }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "callId": "call-parked", "toolName": "bash" }),
+        ).with_control(true));
         model
     }
 
@@ -6994,8 +7052,8 @@ mod status_hover_render_lifecycle_tests {
         card.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "callId": "call-action", "toolName": "bash" }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "callId": "call-action", "toolName": "bash" }),
+        ).with_control(true));
         textarea.set_text("draft");
         let mut action_card_terminal =
             crate::terminal::Terminal::new(FrameBuf::new(80, 24)).unwrap();
@@ -7333,8 +7391,8 @@ mod status_hover_render_lifecycle_tests {
         model.apply(&PresentationEvent::new(
             2,
             kind::APPROVAL_REQUEST,
-            serde_json::json!({ "callId": "call-caret", "toolName": "bash" }),
-        ));
+            serde_json::json!({"requestId":"ap-test","revision":1, "callId": "call-caret", "toolName": "bash" }),
+        ).with_control(true));
         let mut textarea = TextArea::new();
         textarea.set_text("draft");
         let mut state = TextAreaState::default();
@@ -7964,7 +8022,7 @@ pub(super) mod transcript_mouse_recovery_tests {
 mod session_resume_drafts {
     use super::*;
     use crate::tui::paste::insert_image_chip_preflighted;
-    use crossterm::event::{MouseButton, MouseEventKind};
+    use crossterm::event::{KeyEventKind, MouseButton, MouseEventKind};
     use serde_json::json;
 
     fn control(kind: &str, payload: serde_json::Value) -> PresentationEvent {
@@ -7976,7 +8034,11 @@ mod session_resume_drafts {
             kind::SESSION_RESET,
             json!({
                 "sessionId": id, "generation": generation, "sessionSwitch": true,
-                "awaitResumeCommit": tentative
+                "instance": format!("writer-{id}"),
+                "resumeRequestId": match &model.resume_wait {
+                    ResumeWait::AwaitingAck { op_id, .. } if tentative => Some(op_id),
+                    _ => None,
+                }
             }),
         ));
     }
@@ -8059,6 +8121,73 @@ mod session_resume_drafts {
     }
 
     #[test]
+    fn model_commands_keep_editor_anchors_and_send_only_image_labels() {
+        for command in ["/model flash high", "/effort high", "/model [Image #1]"] {
+            let mut model = TimelineModel::new();
+            let mut editor = TextArea::new();
+            reset(&mut model, "source", 1, false);
+            model.consume_switch_draft_restore(&mut editor);
+            editor.insert_str(&format!("{command} "));
+            insert_image_chip_preflighted(&mut editor, &mut model, "image/png", b"private bytes");
+            let text = editor.text().to_owned();
+            let cursor = editor.cursor();
+            let anchor = editor.elements()[0].range.clone();
+            let mut action = super::input::composer_submit_action(&mut editor, &mut model).unwrap();
+            model.attach_model_drafts(&mut action);
+            assert_eq!(action.r#type, "command-submit");
+            assert_eq!(action.line.as_deref(), Some(command));
+            assert_eq!(action.values.unwrap()["imageDrafts"], json!(["[Image #1]"]));
+            assert!(action.images.is_none());
+            assert_eq!(editor.text(), text);
+            assert_eq!(editor.cursor(), cursor);
+            assert_eq!(editor.elements()[0].range, anchor);
+            assert_eq!(model.image_chips().len(), 1);
+        }
+    }
+
+    #[test]
+    fn model_apply_includes_only_its_own_stashed_or_pending_drafts() {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        reset(&mut model, "source", 1, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.insert_str("private draft");
+        insert_image_chip_preflighted(&mut editor, &mut model, "image/png", b"private bytes");
+        model.stash_draft(&editor);
+        model.apply(&control(
+            kind::MODEL_DETAIL,
+            json!({"capability":"supported"}),
+        ));
+        let pending = super::input::composer_submit_action(&mut editor, &mut model).unwrap();
+        assert!(editor.text().is_empty());
+        let apply = || TuiAction::model_apply("p", "text", None, 2);
+        let mut action = apply();
+        model.attach_model_drafts(&mut action);
+        let labels = action.values.unwrap()["imageDrafts"].clone();
+        assert_eq!(labels.as_array().unwrap().len(), 2);
+        assert!(
+            labels
+                .to_string()
+                .contains(pending.submission_id.as_deref().unwrap())
+        );
+        assert!(!labels.to_string().contains("private"));
+        let mut child = apply();
+        child.side_window = Some(crate::dto::SideWindow {
+            parent: "source".into(),
+            generation: 1,
+            child: Some("other".into()),
+            opening: None,
+        });
+        model.attach_model_drafts(&mut child);
+        assert!(child.values.is_none());
+        reset(&mut model, "other", 2, false);
+        model.consume_switch_draft_restore(&mut editor);
+        let mut other = apply();
+        model.attach_model_drafts(&mut other);
+        assert!(other.values.is_none());
+    }
+
+    #[test]
     fn key_and_mouse_capture_exact_chip_draft_and_restore_across_outcomes() {
         for mouse in [false, true] {
             let shared = SharedState::new();
@@ -8120,21 +8249,29 @@ mod session_resume_drafts {
                         emit_resume_actions(actions, model, textarea, &shared);
                     }
                 } else {
-                    handle_key(
-                        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-                        &shared,
-                        textarea,
-                        model,
-                    );
+                    for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                        handle_key(
+                            &KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, kind),
+                            &shared,
+                            textarea,
+                            model,
+                        );
+                    }
                 }
                 let actions = shared.sink.lock().unwrap().drain();
                 assert_eq!(actions.len(), 1);
                 assert_eq!(actions[0].r#type, "resume-apply");
                 assert_eq!(actions[0].session_id.as_deref(), Some("target"));
+                actions[0].request_id.clone().unwrap()
             };
 
-            confirm(&mut model, &mut textarea);
+            let refused = confirm(&mut model, &mut textarea);
             model.apply(&control(kind::RESUME_COMPLETE, json!({})));
+            assert!(model.resume_wait.active());
+            model.apply(&control(kind::RESUME_COMPLETE, json!({
+                "requestId": refused, "sourceInstance": "writer-source", "sourceGeneration": 1, "rejected": true
+            })));
+            assert!(!model.resume_wait.active());
             assert_eq!(textarea.text(), original_text);
             assert_eq!(model.image_chips()[0].data_b64, chip);
 
@@ -8153,12 +8290,23 @@ mod session_resume_drafts {
             assert_eq!(model.image_chips()[0].data_b64, chip);
             assert!(shared.sink.lock().unwrap().drain().is_empty());
 
-            confirm(&mut model, &mut textarea);
+            let opened = confirm(&mut model, &mut textarea);
             reset(&mut model, "target", 4, true);
+            assert!(model.resume_wait.installing());
+            for (request, generation, instance) in [
+                (&refused, 4, "writer-target"),
+                (&opened, 2, "writer-target"),
+                (&opened, 4, "writer-old"),
+            ] {
+                model.apply(&control(kind::RESUME_COMPLETE,
+                    json!({"requestId":request,"instance":instance,"sessionId":"target","generation":generation})));
+                assert!(model.resume_wait.installing());
+            }
             model.apply(&control(
                 kind::RESUME_COMPLETE,
-                json!({"sessionId":"target","generation":4}),
+                json!({"requestId":opened,"instance":"writer-target","sessionId":"target","generation":4}),
             ));
+            assert!(!model.resume_wait.active());
             assert!(model.consume_switch_draft_restore(&mut textarea));
             assert!(textarea.text().is_empty());
             assert!(model.image_chips().is_empty());
@@ -8167,6 +8315,97 @@ mod session_resume_drafts {
             assert_eq!(textarea.text(), original_text);
             assert_eq!(model.image_chips()[0].data_b64, chip);
         }
+    }
+
+    #[test]
+    fn resume_wait_retires_only_the_addressed_operation_and_restores_before_the_first_key() {
+        let shared = SharedState::new();
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        reset(&mut model, "target", 0, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.insert_str("target draft");
+        model.capture_session_draft(&editor);
+        reset(&mut model, "source", 1, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.set_text("original");
+        let start = |model: &mut TimelineModel, editor: &TextArea| {
+            emit_resume_actions(
+                vec![TuiAction::resume_apply(Some("target".into()))],
+                model,
+                editor,
+                &shared,
+            );
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .drain()
+                .pop()
+                .unwrap()
+                .request_id
+                .unwrap()
+        };
+        let first = start(&mut model, &editor);
+        let refuse = |op: &str, owner: &str, generation: u32| {
+            control(
+                kind::RESUME_COMPLETE,
+                json!({"requestId":op,"rejected":true,"sourceInstance":owner,"sourceGeneration":generation}),
+            )
+        };
+        model.apply(&refuse(&first, "writer-source", 1));
+        let next = start(&mut model, &editor);
+        assert_ne!(first, next);
+        for event in [
+            refuse(&first, "writer-source", 1),
+            refuse(&next, "writer-retired", 1),
+            refuse(&next, "writer-source", 0),
+            control(kind::RESUME_COMPLETE, json!({})),
+        ] {
+            model.apply(&event);
+            assert!(model.resume_wait.active());
+        }
+        let ResumeWait::AwaitingAck { since, .. } = &mut model.resume_wait else {
+            panic!()
+        };
+        *since -= Duration::from_secs(6);
+        assert!(model.resume_wait.overdue());
+        assert_eq!(editor.text(), "original");
+        reset(&mut model, "target", 2, true);
+        let key = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
+        handle_key(&key, &shared, &mut editor, &mut model);
+        assert!(editor.text().is_empty());
+        let ack = control(
+            kind::RESUME_COMPLETE,
+            json!({
+                "requestId":next,"sessionId":"target","generation":2,"instance":"writer-target"
+            }),
+        );
+        model.apply(&ack);
+        handle_key(&key, &shared, &mut editor, &mut model);
+        model.apply(&ack);
+        assert_eq!(editor.text(), "target draft!");
+        start(&mut model, &editor);
+        reset(&mut model, "source", 3, false);
+        assert!(!model.resume_wait.active());
+        model.consume_switch_draft_restore(&mut editor);
+        assert_eq!(editor.text(), "original");
+        start(&mut model, &editor);
+        let mut team = team::TeamWorkspace::default();
+        for generation in [1, 3] {
+            model.release_window(
+                &control(
+                    kind::SESSION_RELEASED,
+                    json!({
+                        "sessionId":"source","generation":generation,"instance":"writer-source"
+                    }),
+                ),
+                &mut editor,
+                &mut team,
+            );
+            assert_eq!(model.resume_wait.active(), generation != 3);
+        }
+        assert!(model.released_notice().is_some());
     }
 
     #[test]
@@ -8222,7 +8461,14 @@ mod plan_goal_fixtures {
     use serde_json::{Value, json};
 
     fn apply(model: &mut TimelineModel, event_kind: &str, payload: Value) {
-        model.apply(&PresentationEvent::new(u32::MAX, event_kind, payload).with_control(true));
+        let mut event = PresentationEvent::new(u32::MAX, event_kind, payload).with_control(true);
+        if matches!(event_kind, kind::QUESTION | kind::PLAN_REVIEW_SETTLED) {
+            event.session_id = model.session_id.clone();
+            if let Some(instance) = &model.instance {
+                event.payload["instance"] = json!(instance);
+            }
+        }
+        model.apply(&event);
     }
 
     fn review(model: &mut TimelineModel, request_id: &str) {
@@ -8230,7 +8476,7 @@ mod plan_goal_fixtures {
             model,
             kind::QUESTION,
             json!({
-                "requestId": request_id,
+                "revision":1,"phase":"blocking","callId":"exit-tool-42","requestId": request_id,
                 "questions": [{
                     "id": "plan-review", "question": "May I proceed?",
                     "detail": "# Fixture Plan\n\nCheck **bold facts**.\n\n1. Read the plan.\n\n```rust\nlet result = true;\n```",
@@ -8242,12 +8488,15 @@ mod plan_goal_fixtures {
     }
 
     fn key(model: &mut TimelineModel, editor: &mut TextArea, shared: &SharedState, code: KeyCode) {
-        handle_key(
-            &KeyEvent::new(code, KeyModifiers::NONE),
-            shared,
-            editor,
-            model,
-        );
+        use crossterm::event::KeyEventKind::{Press, Release};
+        for kind in [Press, Release] {
+            handle_key(
+                &KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind),
+                shared,
+                editor,
+                model,
+            );
+        }
     }
 
     #[test]
@@ -8256,7 +8505,7 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::QUESTION,
-            json!({"requestId":"r","questions":[{"id":"p","question":"Ready?", "detail":"short", "options":[{"label":"OK"}],"intent":{"kind":"plan-review","approve":"OK"}}]}),
+            json!({"revision":1,"phase":"blocking","requestId":"r","questions":[{"id":"p","question":"Ready?", "detail":"short", "options":[{"label":"OK"}],"intent":{"kind":"plan-review","approve":"OK"}}]}),
         );
         let height = model.blocking_row_count(100, true);
         assert_eq!(height, 4);
@@ -8277,7 +8526,7 @@ mod plan_goal_fixtures {
                 &mut model,
                 kind::QUESTION,
                 json!({
-                    "requestId":"r",
+                    "revision":1,"phase":"blocking","requestId":"r",
                     "questions":[{"id":"p","question":"Ready?", "detail":detail,
                         "options":[{"label":"OK"}],"intent":{"kind":"plan-review","approve":"OK"}}]
                 }),
@@ -8309,7 +8558,7 @@ mod plan_goal_fixtures {
                 apply(
                     &mut model,
                     kind::CHAT_START,
-                    json!({"sessionId": "source", "generation": 4}),
+                    json!({"sessionId": "source", "instance":"source-entry", "generation": 4}),
                 );
                 let mut editor = TextArea::new();
                 editor.set_text("original draft");
@@ -8320,7 +8569,7 @@ mod plan_goal_fixtures {
                     "{mode:?} {width}x{height}\n{screen}"
                 );
                 assert!(!screen.contains("# Fixture Plan"), "{screen}");
-                assert!(screen.contains("▎ Full view"), "{screen}");
+                assert!(screen.contains("▎ Read plan"), "{screen}");
                 if width == 80 {
                     assert!(screen.contains("Check bold facts."), "{screen}");
                     assert!(screen.contains("let result = true;"), "{screen}");
@@ -8329,11 +8578,10 @@ mod plan_goal_fixtures {
                 assert!(model.presentation().viewer().is_some());
                 key(&mut model, &mut editor, &shared, KeyCode::Esc);
                 assert!(model.presentation().viewer().is_none());
-                key(&mut model, &mut editor, &shared, KeyCode::Char('1'));
                 assert!(shared.sink.lock().unwrap().drain().is_empty());
                 key(&mut model, &mut editor, &shared, KeyCode::Tab);
                 let screen = frame(&mut model, &mut editor, width, height);
-                assert!(screen.contains("▎ Approve"), "{screen}");
+                assert!(screen.contains("▎ 1 Approve"), "{screen}");
                 key(&mut model, &mut editor, &shared, KeyCode::Enter);
                 let actions = shared.sink.lock().unwrap().drain();
                 assert_eq!(actions.len(), 1);
@@ -8356,7 +8604,7 @@ mod plan_goal_fixtures {
             apply(
                 &mut model,
                 kind::CHAT_START,
-                json!({"sessionId": "source", "generation": 1}),
+                json!({"sessionId": "source", "instance":"source-entry", "generation": 1}),
             );
             apply(
                 &mut model,
@@ -8384,18 +8632,18 @@ mod plan_goal_fixtures {
             key(&mut model, &mut editor, &shared, KeyCode::Esc);
             assert!(model.card_keyboard(), "first Esc leaves feedback input");
             key(&mut model, &mut editor, &shared, KeyCode::Esc);
-            assert!(model.blocking_parked, "second Esc parks the review");
+            assert!(model.blocking_parked(), "second Esc parks the review");
             editor.set_cursor(3);
             model.update_command_menu_at_cursor(editor.text(), editor.cursor());
             assert!(model.menu_open());
             key(&mut model, &mut editor, &shared, KeyCode::Tab);
             assert_eq!(&editor.text()[..5], "/goal");
-            assert!(model.blocking_parked);
+            assert!(model.blocking_parked());
             assert!(!model.menu_open());
             key(&mut model, &mut editor, &shared, KeyCode::Tab);
             assert!(model.card_keyboard());
             key(&mut model, &mut editor, &shared, KeyCode::Esc);
-            assert!(model.blocking_parked);
+            assert!(model.blocking_parked());
             let draft = editor.text().to_owned();
             handle_key(
                 &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -8431,7 +8679,7 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::CHAT_START,
-            json!({"sessionId": "source", "generation": 1}),
+            json!({"sessionId": "source", "instance":"source-entry", "generation": 1}),
         );
         let mut editor = TextArea::new();
         editor.set_text("original prompt draft");
@@ -8453,7 +8701,7 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::SESSION_RESET,
-            json!({"sessionId": "other", "generation": 2, "sessionSwitch": true}),
+            json!({"sessionId": "other", "instance":"other-entry", "generation": 2, "sessionSwitch": true}),
         );
         model.consume_switch_draft_restore(&mut editor);
         assert!(editor.text().is_empty());
@@ -8463,7 +8711,7 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::SESSION_RESET,
-            json!({"sessionId": "source", "generation": 3, "sessionSwitch": true}),
+            json!({"sessionId": "source", "instance":"source-entry", "generation": 3, "sessionSwitch": true}),
         );
         model.consume_switch_draft_restore(&mut editor);
         review(&mut model, "request-live");
@@ -8485,14 +8733,15 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::PLAN_REVIEW_SETTLED,
-            json!({"requestId": "previous-review"}),
+            json!({"requestId": "previous-review","callId":"exit-tool-42","revision":1,"outcome":"feedback"}),
         );
         assert!(
-            model.card_keyboard(),
-            "unrelated receipt cannot close active review"
+            model.blocking_parked() && model.has_plan_review(),
+            "unrelated receipt cannot change the parked review"
         );
 
         for code in [
+            KeyCode::Tab,
             KeyCode::Enter,
             KeyCode::Esc,
             KeyCode::Tab,
@@ -8509,6 +8758,11 @@ mod plan_goal_fixtures {
             "review restores with reading focus"
         );
         key(&mut model, &mut editor, &shared, KeyCode::Enter);
+        assert!(
+            shared.sink.lock().unwrap().drain().is_empty(),
+            "preview first"
+        );
+        key(&mut model, &mut editor, &shared, KeyCode::Enter);
         let actions = shared.sink.lock().unwrap().drain();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].value.as_deref(), Some("continue"));
@@ -8521,7 +8775,7 @@ mod plan_goal_fixtures {
         apply(
             &mut model,
             kind::PLAN_REVIEW_SETTLED,
-            json!({"requestId": "request-live"}),
+            json!({"requestId": "request-live","callId":"exit-tool-42","revision":1,"outcome":"feedback"}),
         );
         assert!(!model.has_pending_questions());
 
@@ -8637,6 +8891,8 @@ fn toast_expires_or_dismisses_without_consuming_a_key() {
 }
 
 mod live_input_contract {
+    mod pages;
+
     use super::*;
     use crossterm::event::{MouseButton, MouseEventKind};
     use serde_json::json;
@@ -8773,6 +9029,8 @@ mod live_input_contract {
         assert!(picker.details.is_none());
         assert_eq!(picker.filter.text(), "f");
         rendered_text(&mut model, &mut editor, 100, 30);
+        handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
+        assert!(model.model_picker().unwrap().filter.is_empty());
         handle_live_key(&press(KeyCode::Esc), &shared, &mut editor, &mut model);
         assert!(!model.is_model_picker_open());
         assert!(editor.text().is_empty());
@@ -9284,17 +9542,20 @@ mod unified_design_contract_tests {
     use serde_json::json;
 
     #[test]
-    fn approval_capsule_and_control_a_restore_the_card_before_editing_at_each_size() {
+    fn parked_approval_uses_tab_for_return_and_keeps_control_a_for_editing() {
         let _locale = crate::i18n::LocaleOverride::new(Some(crate::i18n::Locale::Zh));
         for (width, height) in [(100, 32), (80, 24), (60, 20), (44, 12), (44, 7)] {
             let mut model = TimelineModel::new();
-            model.apply(&PresentationEvent::new(
-                1,
-                "approval_request",
-                json!({
-                    "callId":"approval", "toolName":"bash", "reason":"waiting"
-                }),
-            ));
+            model.apply(
+                &PresentationEvent::new(
+                    1,
+                    "approval_request",
+                    json!({"requestId":"ap-test","revision":1,
+                        "callId":"approval", "toolName":"bash", "reason":"waiting"
+                    }),
+                )
+                .with_control(true),
+            );
             let mut input = TextArea::new();
             input.insert_str("draft");
             let shared = SharedState::new();
@@ -9332,10 +9593,17 @@ mod unified_design_contract_tests {
                 }),
                 Some(super::super::ui_runtime::UiIntent::RestoreParkedCard)
             ));
-            let cursor = input.cursor();
             handle_key(&control_a, &shared, &mut input, &mut model);
+            assert!(model.blocking_parked());
+            assert_eq!(input.cursor(), 0);
+            handle_key(
+                &KeyEvent::from(KeyCode::Tab),
+                &shared,
+                &mut input,
+                &mut model,
+            );
             assert!(model.card_keyboard());
-            assert_eq!(input.cursor(), cursor);
+            assert_eq!(input.text(), "draft");
             assert!(shared.sink.lock().unwrap().drain().is_empty());
         }
     }
@@ -9373,21 +9641,26 @@ mod unified_design_contract_tests {
         terminal
             .draw(|frame| {
                 frame.buffer_mut()[(0, 0)].set_symbol("X");
-                render_settings_picker_overlay(frame, &mut model, frame.area());
+                let area = frame.area();
+                render_settings_picker_overlay(frame, &mut model, area);
+                crate::theme::adapt_buffer(frame.buffer_mut(), area);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let row = model.sheet.layout.row_rects[0];
         assert!(buffer[(row.x, row.y)].modifier.contains(Modifier::REVERSED));
-        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::DIM));
         model.close_settings_picker();
-        model.apply(&PresentationEvent::new(
-            1,
-            "approval_request",
-            json!({
-                "callId":"staged", "toolName":"bash", "reason":"waiting"
-            }),
-        ));
+        model.apply(
+            &PresentationEvent::new(
+                1,
+                "approval_request",
+                json!({"requestId":"ap-test","revision":1,
+                    "callId":"staged", "toolName":"bash", "reason":"waiting"
+                }),
+            )
+            .with_control(true),
+        );
         assert!(model.blocking_lines().iter().any(|line| {
             line.spans.iter().any(|span| {
                 span.content.contains("[1]")
@@ -9395,6 +9668,59 @@ mod unified_design_contract_tests {
             })
         }));
     }
+}
+
+#[test]
+fn a_double_click_cannot_decide_the_next_patch_approval() {
+    use crossterm::event::{MouseButton::Left, MouseEventKind::*};
+    let mut model = TimelineModel::new();
+    let mut editor = TextArea::new();
+    let shared = SharedState::new();
+    let control =
+        |kind: &str, data| PresentationEvent::new(u32::MAX, kind, data).with_control(true);
+    model.apply(&control(
+        "screen_mode",
+        serde_json::json!({"mode":"fullscreen"}),
+    ));
+    for id in ["first", "second"] {
+        model.apply(&control(
+            "approval_request",
+            serde_json::json!({
+                "requestId":id,"revision":1,"toolName":"apply_patch","reason":"check changes"
+            }),
+        ));
+    }
+    rendered_text(&mut model, &mut editor, 44, 24);
+    let target = model.approvals.front().unwrap().buttons[0].0;
+    let click = |model: &mut TimelineModel, editor: &mut TextArea| {
+        for kind in [Down(Left), Up(Left)] {
+            runtime::dispatch_chat_mouse(
+                model,
+                MouseEvent {
+                    kind,
+                    row: target.y,
+                    column: target.x,
+                    modifiers: KeyModifiers::NONE,
+                },
+                editor,
+                &TextAreaState::default(),
+                &shared,
+            );
+        }
+    };
+    click(&mut model, &mut editor);
+    let actions = shared.sink.lock().unwrap().drain();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].request_id.as_deref(), Some("first"));
+    model.apply(&control(
+        "approval_decided",
+        serde_json::json!({"requestId":"first","revision":1,"outcome":"allowed-once"}),
+    ));
+    rendered_text(&mut model, &mut editor, 44, 24);
+    assert_eq!(target, model.approvals.front().unwrap().buttons[0].0);
+    click(&mut model, &mut editor);
+    assert!(shared.sink.lock().unwrap().drain().is_empty());
+    assert!(!model.approvals.front().unwrap().sent);
 }
 
 #[test]
@@ -9411,7 +9737,7 @@ fn question_release_requires_the_original_visible_option() {
         )
         .with_control(true),
     );
-    model.apply(&PresentationEvent::new(u32::MAX,"question",serde_json::json!({"requestId":"ask","questions":[{"id":"file","question":"Choose","options":[{"label":"first"},{"label":"second"}]}]})).with_control(true));
+    model.apply(&PresentationEvent::new(u32::MAX,"question",serde_json::json!({"revision":1,"phase":"blocking","requestId":"ask","questions":[{"id":"file","question":"Choose","options":[{"label":"first"},{"label":"second"}]}]})).with_control(true));
     let screen = rendered_text(&mut model, &mut editor, 80, 24);
     let row = screen.lines().position(|s| s.contains("second")).unwrap() as u16;
     let send = |model: &mut TimelineModel, editor: &mut TextArea, kind, row| {
@@ -9441,9 +9767,31 @@ fn question_release_requires_the_original_visible_option() {
     for kind in [Down(Left), Up(Left), Down(Left), Up(Left)] {
         send(&mut model, &mut editor, kind, row);
     }
+    assert!(
+        shared.sink.lock().unwrap().drain().is_empty(),
+        "selection only opens preview"
+    );
+    let preview = rendered_text(&mut model, &mut editor, 80, 24);
+    assert!(preview.replace(' ', "").contains("整组预览"), "{preview}");
+    handle_key(
+        &KeyEvent::from(KeyCode::Enter),
+        &shared,
+        &mut editor,
+        &mut model,
+    );
     let actions = shared.sink.lock().unwrap().drain();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].answers.as_ref().unwrap()[0].selected, ["second"]);
+    model.apply(
+        &PresentationEvent::new(
+            u32::MAX,
+            "question_settled",
+            serde_json::json!({
+                "requestId":actions[0].request_id,"revision":1,"outcome":"answered"
+            }),
+        )
+        .with_control(true),
+    );
     assert!(!model.has_pending_questions());
 }
 
@@ -9467,7 +9815,7 @@ fn question_multi_clicks_cancel_and_only_a_live_confirm_submits() {
             u32::MAX,
             "question",
             serde_json::json!({
-                "requestId":"ask","questions":[{"id":"file","question":"Choose","multiSelect":true,
+                "revision":1,"phase":"blocking","requestId":"ask","questions":[{"id":"file","question":"Choose","multiSelect":true,
                 "options":[{"label":"first"},{"label":"second"}]}]
             }),
         )
@@ -9515,9 +9863,35 @@ fn question_multi_clicks_cancel_and_only_a_live_confirm_submits() {
     click(&mut model, &mut editor, second);
     rendered_text(&mut model, &mut editor, 80, 24);
     click(&mut model, &mut editor, confirm);
+    assert!(
+        shared.sink.lock().unwrap().drain().is_empty(),
+        "selection only opens preview"
+    );
+    let preview = rendered_text(&mut model, &mut editor, 80, 24);
+    assert!(preview.replace(' ', "").contains("整组预览"), "{preview}");
+    let mut submit = hit(&model, QuestionTarget::Submit).unwrap();
+    if (submit.x, submit.y) == (confirm.x, confirm.y) {
+        click(&mut model, &mut editor, submit);
+        assert!(
+            shared.sink.lock().unwrap().drain().is_empty(),
+            "double-click must not submit"
+        );
+    }
+    submit.x += submit.width / 2;
+    click(&mut model, &mut editor, submit);
     let actions = shared.sink.lock().unwrap().drain();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].answers.as_ref().unwrap()[0].selected, ["second"]);
+    model.apply(
+        &PresentationEvent::new(
+            u32::MAX,
+            "question_settled",
+            serde_json::json!({
+                "requestId":actions[0].request_id,"revision":1,"outcome":"answered"
+            }),
+        )
+        .with_control(true),
+    );
 }
 
 #[test]
@@ -9530,7 +9904,7 @@ fn compact_question_keeps_hints_when_only_the_footer_overflows() {
         (
             "question",
             serde_json::json!({
-                "requestId":"ask","questions":[{"id":"note","question":"Only freeform"},{"id":"next","question":"Next"}]
+                "revision":1,"phase":"blocking","requestId":"ask","questions":[{"id":"note","question":"Only freeform"},{"id":"next","question":"Next"}]
             }),
         ),
     ] {
@@ -9574,7 +9948,7 @@ fn minimal_preserves_keyboard_actions_when_question_hints_wrap() {
             ("screen_mode", serde_json::json!({"mode":"minimal"})),
             (
                 "question",
-                serde_json::json!({"requestId":"ask","questions":[{
+                serde_json::json!({"revision":1,"phase":"blocking","requestId":"ask","questions":[{
                     "id":"pick","question":"Pick test","multiSelect":multi,
                     "options":[{"label":"alpha"},{"label":"beta"}]
                 }]}),
@@ -9625,7 +9999,7 @@ fn first_question_click_over_summary_answers_once_and_restores_search() {
     rendered_text(&mut model, &mut editor, 80, 24);
     let query = model.presentation().viewer_search_input_text();
     assert!(query.is_some());
-    model.apply(&PresentationEvent::new(u32::MAX,"question",json!({"requestId":"ask","questions":[{"id":"file","question":"Choose","options":[{"label":"Stay"},{"label":"Leave"}]}]})).with_control(true));
+    model.apply(&PresentationEvent::new(u32::MAX,"question",json!({"revision":1,"phase":"blocking","requestId":"ask","questions":[{"id":"file","question":"Choose","options":[{"label":"Stay"},{"label":"Leave"}]}]})).with_control(true));
     let screen = rendered_text(&mut model, &mut editor, 80, 24);
     let row = screen.lines().position(|l| l.contains("Leave")).unwrap() as u16;
     for kind in [Down(Left), Up(Left)] {
@@ -9642,9 +10016,31 @@ fn first_question_click_over_summary_answers_once_and_restores_search() {
             &shared,
         );
     }
+    assert!(
+        shared.sink.lock().unwrap().drain().is_empty(),
+        "selection only opens preview"
+    );
+    let preview = rendered_text(&mut model, &mut editor, 80, 24);
+    assert!(preview.replace(' ', "").contains("整组预览"), "{preview}");
+    handle_key(
+        &KeyEvent::from(KeyCode::Enter),
+        &shared,
+        &mut editor,
+        &mut model,
+    );
     let actions = shared.sink.lock().unwrap().drain();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].answers.as_ref().unwrap()[0].selected, ["Leave"]);
+    model.apply(
+        &PresentationEvent::new(
+            u32::MAX,
+            "question_settled",
+            serde_json::json!({
+                "requestId":actions[0].request_id,"revision":1,"outcome":"answered"
+            }),
+        )
+        .with_control(true),
+    );
     assert_eq!(model.presentation().viewer_search_input_text(), query);
     assert_eq!(
         model.presentation().selected_reader_block_text().as_deref(),
@@ -9665,12 +10061,12 @@ fn incoming_cards_hide_the_selected_patch_view_hint() {
         PresentationEvent::new(
             3,
             kind::APPROVAL_REQUEST,
-            json!({"toolName":"apply_patch","callId":"second","reason":"waiting"}),
-        ),
+            json!({"requestId":"ap-test","revision":1,"toolName":"apply_patch","callId":"second","reason":"waiting"}),
+        ).with_control(true),
         PresentationEvent::new(
             u32::MAX,
             kind::QUESTION,
-            json!({"requestId":"second","questions":[
+            json!({"revision":1,"phase":"blocking","requestId":"second","questions":[
                 {"id":"q","question":"Choose","options":[{"label":"Alpha"},{"label":"Beta"}]}
             ]}),
         )
@@ -9786,11 +10182,14 @@ fn hiding_missing_image_shortcuts_preserves_the_wrapped_title() {
         assert!(text.contains("Historicalimageattachmentmissing"), "{frame}");
         assert!(text.contains("/new") && !text.contains("Ctrl+E"), "{frame}");
     }
-    model.apply(&PresentationEvent::new(
-        3,
-        kind::APPROVAL_REQUEST,
-        json!({"toolName":"bash","reason":"waiting"}),
-    ));
+    model.apply(
+        &PresentationEvent::new(
+            3,
+            kind::APPROVAL_REQUEST,
+            json!({"requestId":"ap-test","revision":1,"toolName":"bash","reason":"waiting"}),
+        )
+        .with_control(true),
+    );
     let frame = rendered_text(&mut model, &mut editor, 32, 24);
     assert!(
         frame

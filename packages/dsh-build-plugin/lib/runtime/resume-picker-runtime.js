@@ -1,53 +1,62 @@
-import { liveBlank, observePickerSession, pickerReaders, readValidatedLog, storedBlank } from './resume-summary.js';
+import { liveBlank, observePickerSession, pickerReaders, storedBlank } from './resume-summary.js';
 import { catalogOf } from './session-catalog.js';
 import { ResumePrewarm } from './resume-prewarm.js';
-import { projectionFor } from './submission-queue.js';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RESYNC_CONTROL_SEQ, } from '../types.js';
 import { t } from '../i18n.js';
 import { assembleSessionListRowsWithOrder, freezeSessionListOrder, gatherPickerSnapshot, } from '../session-picker.js';
 import { RepoIdentityResolver } from './repo-identity.js';
-import { applyResumeLocation, projectTreeIds, resolveResumeScopes, resumeGitFacts } from './resume-scope.js';
-import { RUNNING_JOB_STATUSES } from './snapshot.js';
-import { durableTurnBlocksSwitch, evaluateResumeGuard } from './resume-guard.js';
-import { isCurrentResumeSearch, mergeShellSearchHits, toResumeSearchItems, shellSearchFactsOf, } from './resume-search.js';
+import { applyResumeLocation, searchSessionIds, projectTreeIds, resolveResumeScopes, resumeGitFacts } from './resume-scope.js';
+import { inspectLeave } from './leave.js';
+import { ResumeSearch } from './resume-search.js';
 import { currentLiveEntryOf, currentSessionCwdOf, currentSessionIdOf, } from './state.js';
 import { applySessionListBadges, archivedSessionIdsOf, perSessionLiveStatus, pinnedSessionIdsOf, pinnedSessionIdOrderOf, sessionRunningSessionIds, sessionWaitingSessionIds, } from './session-badges.js';
 import { pushControlNew } from './window-control.js';
-const RESUME_SEARCH_LIMIT = 50;
-/**
- * 自动翻页的总量上限：官方搜索按页返回（`nextCursor`），宿主替 Rust 把页翻完
- * —— 结果帧因此始终是**一帧完整结果**（stale 丢弃逻辑只有 (query, revision)
- * 一对坐标），上限只用来兜住「匹配上千条」的病态语料（250 条足够填满选择器，
- * 再多也无法一屏消费完）。
- */
-const RESUME_SEARCH_MAX_ITEMS = 250;
 /** 进程内仓库身份缓存（TTL 60s；按 cwd 去重、8 路并发、2s soft deadline）。 */
 const resumeRepoResolver = new RepoIdentityResolver();
 const resumeSnapshots = new WeakMap();
+// A read already in flight (including the deferred corpus) must not restore
+// a row the host just removed. A new open starts with a fresh inventory.
+const removedByOpen = new WeakMap();
+export function removeResumeSessions(state, ids) {
+    const removed = removedByOpen.get(state);
+    if (!removed)
+        return;
+    const size = removed.size;
+    for (const id of ids)
+        removed.add(id);
+    if (removed.size === size)
+        return;
+    const life = liveResumeSnapshot(state);
+    if (!life?.lastPayload || !(ids.some(id => life.records.has(id)) || life.lastCandidates.some(row => removed.has(row.sessionId))))
+        return;
+    const keep = (row) => !removed.has(row.sessionId);
+    life.lastRows = life.lastRows.filter(keep);
+    life.lastCandidates = life.lastCandidates.filter(keep);
+    life.records = new Map([...life.records].filter(([id]) => !removed.has(id)));
+    life.frameRevision = ++state.resumePickerFrameRevision;
+    life.lastPayload = {
+        ...life.lastPayload, frameRevision: life.frameRevision, sessions: life.lastRows,
+    };
+    pushControlNew(state, { seq: RESYNC_CONTROL_SEQ, kind: 'resume_picker', payload: life.lastPayload, control: true });
+    requestResumePickerRefresh(state, 'full');
+}
 /** The live (non-destroyed) snapshot for this state, if one is registered. */
 export function liveResumeSnapshot(state) {
     const snapshot = resumeSnapshots.get(state);
-    return snapshot !== undefined && !snapshot.destroyed ? snapshot : undefined;
-}
-/**
- * Whether this state ever registered a `/resume` life, including one already
- * closed/applied (destroyed). Callers that only have a revision token (e.g.
- * `resume-search`) use it to reject requests after close while keeping the
- * legacy "no registered life" path for old generators/tests.
- */
-export function resumePickerLifeRegistered(state) {
-    return resumeSnapshots.has(state);
+    return snapshot !== undefined && !snapshot.destroyed && snapshot.ownsView() ? snapshot : undefined;
 }
 /**
  * End one open life (close / apply / reset all destroy it): the
  * presentation snapshot is released, the in-flight search is aborted and its
- * receipt slot cleared (late `resume_search_results` then fail the
- * `(query, revision)` currency check), and every later re-push/late mutation
+ * receipt slot cleared, and every later re-push/late mutation
  * is refused by {@link pushResumePicker} / {@link mutateSessionFromPicker}.
  * Idempotent; no session, preference or host-entity state is touched.
  */
 export function releaseResumeSnapshot(state) {
+    removedByOpen.delete(state);
+    state.resumeFrameRead?.abort();
+    delete state.resumeFrameRead;
     const snapshot = resumeSnapshots.get(state);
     if (snapshot === undefined || snapshot.destroyed)
         return;
@@ -61,9 +70,14 @@ export function releaseResumeSnapshot(state) {
 }
 /** Build the initial Resume picker control event. */
 export async function buildResumePickerControlEvent(ctx, state, notice, logger) {
+    releaseResumeSnapshot(state);
+    removedByOpen.set(state, new Set());
     const event = await buildResumePickerFrame(ctx, state, notice, undefined, logger);
-    if (event === undefined) {
-        throw new Error('resume picker open returned no frame');
+    const snapshot = liveResumeSnapshot(state);
+    const payload = event?.payload;
+    if (!event || !snapshot || !payload || typeof payload !== 'object' || Array.isArray(payload)
+        || snapshot.snapshotId !== payload.snapshotId) {
+        throw new DOMException('resume picker open superseded', 'AbortError');
     }
     return event;
 }
@@ -83,6 +97,34 @@ export function recordsForFrame(prepared, enumerated) {
     return records;
 }
 async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepared) {
+    const life = refresh?.life;
+    if (state.disposed || (refresh && life !== liveResumeSnapshot(state))
+        || (life && !notice && life.actionBuilds > 0)
+        || (prepared && (!life?.remaining || life.remaining.signal.aborted)))
+        return;
+    state.resumeFrameRead?.abort();
+    const controller = new AbortController();
+    state.resumeFrameRead = controller;
+    const signal = prepared && life?.remaining
+        ? AbortSignal.any([controller.signal, life.remaining.signal]) : controller.signal;
+    try {
+        return await readResumePickerFrame(ctx, state, signal, notice, refresh, logger, prepared);
+    }
+    catch (error) {
+        if (!signal.aborted)
+            throw error;
+        return;
+    }
+    finally {
+        if (state.resumeFrameRead === controller)
+            delete state.resumeFrameRead;
+    }
+}
+async function readResumePickerFrame(ctx, state, signal, notice, refresh, logger, prepared) {
+    const entry = currentLiveEntryOf(state);
+    const window = state.deliveredWindow;
+    const ownsView = () => !state.disposed && window === state.deliveredWindow && entry === currentLiveEntryOf(state);
+    const active = () => ownsView() && !signal.aborted && (!refresh?.life || refresh.life.ownsView());
     // Snapshot of the open life at build start: the frame is dropped later if the
     // life ended or another push superseded it (token check in `pushResumePicker`),
     // so this read is the order we are allowed to carry forward.
@@ -123,10 +165,10 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         ?? (fresh || previous === undefined ? undefined : new Set(previous.archivedIds));
     const archivedNow = trustedArchivedIds === undefined ? [] : [...trustedArchivedIds].sort();
     const activitySeqBySession = prepared?.activity ?? new Map();
-    const shellSearchFacts = prepared?.shellFacts ?? new Map();
-    const pendingShellReads = prepared?.shellReads ?? new Set();
     const catalog = catalogOf(state);
     const opened = prepared?.snapshot ?? await catalog.openSnapshot(ctx.get('sessionPersistence'));
+    if (!active())
+        return undefined;
     const enumerated = opened.records;
     const sessionList = currentLiveEntryOf(state)?.configStore?.readSessionList() ?? {};
     const forkSources = new Map();
@@ -142,11 +184,12 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         : new ResumePrewarm(ctx);
     let scope = prepared?.scope;
     let gather = prepared?.gather ?? await gatherPickerSnapshot({
+        signal,
         foreground: async (rows) => {
             // Every distinct directory must be classified before claiming the project
             // is complete. Individual Git probes retain their timeout.
             const resolved = await resolveResumeScopes({
-                rows, currentCwd: currentSessionCwdOf(state), resolver: resumeRepoResolver, deadlineMs: null, phase: 'roots',
+                rows, currentCwd: currentSessionCwdOf(state), resolver: resumeRepoResolver, deadlineMs: null, phase: 'roots', signal,
             });
             scope = resolved;
             rows.forEach((row, i) => applyResumeLocation(row, resolved.locations[i]));
@@ -154,18 +197,17 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             return fresh && logger && scope.projectScopeAvailable ? projectTreeIds(rows) : undefined;
         },
         forkSources,
-        ...pickerReaders(ctx, catalog, opened, (id, summary, facts, record) => {
+        ...pickerReaders(ctx, catalog, opened, (id, summary) => {
             activitySeqBySession.set(id, summary.activitySeq);
-            if (facts?.length)
-                shellSearchFacts.set(id, facts);
-            else if (summary.hasShell && record)
-                pendingShellReads.add(id);
         }),
         ...(trustedArchivedIds === undefined ? {} : { archivedSessionIds: trustedArchivedIds }),
         ...(trustedPinnedIds === undefined ? {} : { pinnedSessionIds: trustedPinnedIds }),
     });
     if (!scope)
         throw new Error('Missing resume scope');
+    // A retained archive projection can still be shown, but cannot prove a
+    // negative search result when the current archive or inventory read failed.
+    const searchIncomplete = gather.degraded || opened.records === undefined || archivedSessionIds === undefined;
     const hasDeferredDetails = fresh && logger && scope.projectScopeAvailable && gather.sessions.some(row => row.worktreePath && !row.inCurrentProject && !row.inCurrentWorktree);
     if (hasDeferredDetails && !gather.remaining) {
         // Foreign relatives may already have been folded for their project's tree.
@@ -176,15 +218,19 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     const detailRows = gather.sessions.filter(row => row.worktreePath && row.cwd
         && (!gather.remaining || row.inCurrentProject || row.inCurrentWorktree));
     if (detailRows.length) {
-        const details = await resumeRepoResolver.resolveMany(detailRows.map(row => row.cwd.trim()), null, 'details', prepared ? previous?.remaining?.signal : undefined);
+        const details = await resumeRepoResolver.resolveMany(detailRows.map(row => row.cwd.trim()), null, 'details', signal);
         for (const row of detailRows)
             Object.assign(row, resumeGitFacts(details.get(row.cwd.trim())));
     }
     // Frame 1 (and every non-prepared re-push) persists what this pass computed.
     // The flush merges onto the whole catalog: entries of projects not visited
     // here are never dropped; only a complete full-corpus pass may prune.
+    if (!active())
+        return undefined;
     if (!prepared)
         await catalog.flush();
+    if (!active())
+        return undefined;
     let candidates = gather.sessions;
     if (prepared) {
         candidates = candidates.map(row => {
@@ -204,6 +250,9 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         if (retained.length > 0)
             candidates = [...candidates, ...retained.map((row) => ({ ...row }))];
     }
+    const removed = removedByOpen.get(state);
+    if (removed?.size)
+        candidates = candidates.filter(row => !removed.has(row.sessionId));
     // 近似清理（裁「时间戳近似」）：只在**完整**列表
     // 同步（persistence.list 成功）且宿主 pin/archive 两个读面都可用时触发 ——
     // 部分/失败同步会把仍然存在的条目读成「缺席」；pin 不可知就算不出 90 天窗口
@@ -290,7 +339,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         }
         updateLiveMetadata(ctx, assembled.rows);
     }
-    const rows = applySessionListBadges(assembled.rows, {
+    let rows = applySessionListBadges(assembled.rows, {
         activitySeq: mergedActivity,
         lastSeenSeq: seenCursors(state),
         ...(currentId === undefined ? {} : { currentSessionId: currentId }),
@@ -321,12 +370,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         if (initial.size)
             void seenStore.writeSessionSeenBatch(initial).catch(() => { });
     }
-    // 运行/待确认状态（`▶`/`!`；running 改定，waiting
-    // 补齐）：唯一计算 `perSessionLiveStatus` 的消费者① —— running
-    // 取宿主第一方 `workspace/session-activity` 家族（turn/job/subagent/
-    // schedule 合并瀑布）逐行查询合并结果**非空**；waiting 取
-    // 按会话待确认表（挂起审批/提问非空）。查询 seam 缺失/抛错 → 该行 running
-    // 缺。是否已有对话回合和后台活动是独立状态。
+    // 与状态行共用同一套判断。◆ 来自宿主活动，? 汇总本端会话和侧聊的待处理项。
     const liveStatus = perSessionLiveStatus(statusIds, runningIds, sessionWaitingSessionIds(state));
     for (const row of rows) {
         const status = liveStatus.get(row.sessionId);
@@ -340,7 +384,16 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     }
     // Gathering awaits host reads. A close/reset or a new command open can end
     // this refresh's life during that window: never register or push its frame.
-    if (refresh !== undefined && (state.disposed || !state.tuiReady || resumeSnapshots.get(state) !== refresh.life || previous?.destroyed === true))
+    if (!active())
+        return undefined;
+    // The final activity read can overlap a deletion or release notification.
+    if (removed?.size) {
+        for (const id of removed)
+            recordById.delete(id);
+        candidates = candidates.filter(row => !removed.has(row.sessionId));
+        rows = rows.filter(row => !removed.has(row.sessionId));
+    }
+    if (refresh !== undefined && (!state.tuiReady || resumeSnapshots.get(state) !== refresh.life || previous?.destroyed === true))
         return undefined;
     // 帧接受判定（A）：
     // - 已有开始更晚的帧落地（`life.frameRevision >= myFrame`）→ 本帧是旧内容；
@@ -362,7 +415,10 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             return undefined;
         previous?.remaining?.abort();
         previous?.actionReads.abort();
+        state.resumeSearch?.controller.abort();
+        state.resumeSearch = null;
         snapshot = {
+            ownsView,
             snapshotId: myRevision,
             revision: myRevision,
             actionReads: new AbortController(),
@@ -377,8 +433,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
             lastPayload: undefined,
             activitySeq: new Map(),
             lightSignature: undefined,
-            shellSearchFacts,
-            pendingShellReads,
+            searchIncomplete,
             prewarm,
             records: recordById,
             destroyed: false,
@@ -395,6 +450,8 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         snapshot.remaining?.abort();
         delete snapshot.remaining;
         delete snapshot.loadRemaining;
+        if (snapshot.revision !== myRevision)
+            state.resumeSearch?.controller.abort();
         snapshot.revision = myRevision;
         snapshot.frameRevision = myFrame;
         // 只在帧被接受后写：被丢弃的构建不得把它的新会话位置变成缓存。
@@ -402,8 +459,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
         snapshot.pinOrder = pinnedOrder;
         snapshot.archivedIds = archivedNow;
         snapshot.lastCandidates = candidates;
-        snapshot.shellSearchFacts = shellSearchFacts;
-        snapshot.pendingShellReads = pendingShellReads;
+        snapshot.searchIncomplete = searchIncomplete;
         snapshot.records = recordById;
     }
     // 打开寿命登记（snapshotId = 本次打开第一帧的 revision，重推
@@ -442,6 +498,13 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     if (scope.worktreeScopeReason !== undefined) {
         payload.worktreeScopeReason = scope.worktreeScopeReason;
     }
+    if (snapshot.searchIncomplete)
+        payload.searchIncomplete = true;
+    // Include unresolved locations outside the first, project-only inventory.
+    if (scope.locations.some(row => row.inCurrentProject === undefined))
+        payload.projectScopeIncomplete = true;
+    if (scope.locations.some(row => row.inCurrentWorktree === undefined))
+        payload.worktreeScopeIncomplete = true;
     if (gather.remaining && logger)
         payload.remainingState = 'loading';
     if (previous?.lastPayload?.remainingState && gather.degraded)
@@ -451,6 +514,7 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
     // 轻量刷新的一层呈现缓存：最后一次推送的行 + 静态载荷 + 活动 seq。只服务
     // 本次打开的 1s 轻量重推（标题/未读/运行），不写回、不构成第二份会话事实。
     snapshot.activitySeq = mergedActivity;
+    snapshot.inventory = gather.complete ? gather.sessionIds : undefined;
     snapshot.lastRows = rows;
     snapshot.lastPayload = { ...payload };
     delete snapshot.lastPayload.notice;
@@ -485,8 +549,6 @@ async function buildResumePickerFrame(ctx, state, notice, refresh, logger, prepa
                     gather: all,
                     scope: locations,
                     activity: activitySeqBySession,
-                    shellFacts: shellSearchFacts,
-                    shellReads: pendingShellReads,
                     snapshot: opened,
                     records: snapshot.records,
                 });
@@ -543,6 +605,7 @@ export async function requestResumePickerLoadAll(state, logger, action) {
     // Loading or already loaded: a repeated request changes nothing.
     if (snapshot.loadRemaining === undefined || snapshot.remaining !== undefined)
         return;
+    state.resumeSearch?.controller.abort();
     // A retry after a failed load: transition the visible state back to loading
     // (fresh frame token) so a second failure is visible and Rust leaves the
     // failed state.
@@ -861,7 +924,7 @@ export async function buildResumePickerLightEvent(ctx, state) {
     const signature = resumePickerLightSignature(badged);
     if (signature === snapshot.lightSignature)
         return undefined;
-    if (resumeSnapshots.get(state) !== snapshot || snapshot.destroyed)
+    if (liveResumeSnapshot(state) !== snapshot)
         return undefined;
     // An action re-push is in flight or started while we were patching: its
     // (host-truth) frame wins; drop this older projection.
@@ -931,88 +994,67 @@ function requestResumePickerRefresh(state, kind) {
             requestResumePickerRefresh(state, queued);
     });
 }
-/**
- * 回推一帧 `resume_search_results`（控制事件；只在 TUI 就绪且未销毁时发）。
- * `items` 只注解 Rust 已持有的行（未知 id 由 Rust 丢弃），`building`/`error`
- * 是两段状态位：前者渲染 loading，后者给一句中性说明并让本地标题过滤兜底。
- */
-export function pushResumeSearchResults(state, payload) {
-    if (state.disposed || !state.tuiReady)
-        return;
-    pushControlNew(state, {
-        seq: RESYNC_CONTROL_SEQ,
-        kind: 'resume_search_results',
-        payload: payload,
-        control: true,
-    });
-}
-/**
- * 官方全文搜索一趟。语义与降级：
- *
- * - `ctx.sessionQuery.searchSessions({ query, limit }, { signal })` 是官方
- *   opt-in 面（我们的 bundle patch 把它从 `openAt: never` 打开成
- *   `first-search` + durable path）；命中压成 `{ sessionId, snippet }`；
- * - 结果必须与当前 (query, revision) 同源，否则丢弃（面板已重推/查询已换）；
- * - 任何失败（服务缺失、搜索被禁用、后端报错、abort）→ 回一帧带 `error` 的
- *   空结果：Rust 继续用本地标题过滤，绝不因为搜索坏了让列表消失。
- */
-export async function runResumeSearch(ctx, state, logger, query, revision, signal, shellFacts = liveResumeSnapshot(state)?.shellSearchFacts) {
+export async function runResumeSearch(ctx, state, action) {
     const snapshot = liveResumeSnapshot(state);
-    const sourceFrameRevision = snapshot?.frameRevision;
-    const pending = snapshot?.pendingShellReads;
-    const target = snapshot?.shellSearchFacts;
-    const finish = (payload) => {
-        if (signal.aborted)
-            return;
-        if (!isCurrentResumeSearch(state.resumeSearch, { query, revision }))
-            return;
-        pushResumeSearchResults(state, { query, revision, sourceFrameRevision, ...payload });
-    };
-    const queryService = ctx.get('sessionQuery');
-    if (queryService === undefined || typeof queryService.searchSessions !== 'function') {
-        // 组合里没有搜索服务：本地标题过滤是唯一路径（明确说出来，不静默）。
-        finish({ items: [], error: t('resume.search.unavailable') });
+    const { revision, snapshotId, searchScope } = action;
+    if (!snapshot || state.disposed || !state.tuiReady || snapshotId !== snapshot.snapshotId
+        || revision !== snapshot.revision || typeof action.query !== 'string'
+        || !Array.isArray(searchScope?.includeSessionIds))
         return;
-    }
-    try {
-        // 自动翻页：把 `nextCursor` 翻完（或到上限），结果始终是一帧完整结果。
-        const items = [];
-        let cursor;
-        let pages = 0;
-        do {
-            const page = await queryService.searchSessions({ query, limit: RESUME_SEARCH_LIMIT, ...(cursor === undefined ? {} : { cursor }) }, { signal });
-            items.push(...toResumeSearchItems(page?.items ?? []));
-            cursor = typeof page?.nextCursor === 'string' && page.nextCursor.length > 0 ? page.nextCursor : undefined;
-            pages += 1;
-        } while (cursor !== undefined && items.length < RESUME_SEARCH_MAX_ITEMS);
-        // Official pages are complete here. Only this successful path may merge
-        // the local Shell supplement; an official failure/abort stays an empty
-        // error frame and is never masked by local hits.
-        if (target && pending && shellFacts === target) {
-            for (const id of pending) {
-                signal.throwIfAborted();
-                try {
-                    const { log } = await readValidatedLog(ctx, SessionId(id), signal);
-                    signal.throwIfAborted();
-                    target.set(id, shellSearchFactsOf(log.events));
-                    pending.delete(id);
-                }
-                catch {
-                    signal.throwIfAborted();
-                    // A vanished or unreadable shell row cannot discard the official hits.
-                }
-            }
-        }
-        const merged = mergeShellSearchHits(items, shellFacts, query);
-        finish({ items: merged });
-        logger.info(`[dsh-build-tui] resume search "${query}" → ${merged.length} hit(s) in ${pages} page(s)${cursor !== undefined ? ' (capped)' : ''}`);
-    }
-    catch (error) {
-        if (signal.aborted)
+    const { queryRevision, scopeRevision, sourceFrameRevision } = searchScope;
+    if (![queryRevision, scopeRevision, sourceFrameRevision].every(n => Number.isSafeInteger(n) && n >= 0)
+        || sourceFrameRevision > snapshot.frameRevision)
+        return;
+    const previous = state.resumeSearch;
+    const query = action.query.trim();
+    const { followUp } = searchScope;
+    if (previous && (queryRevision < previous.queryRevision || scopeRevision < previous.scopeRevision
+        || sourceFrameRevision < previous.sourceFrameRevision))
+        return;
+    if (followUp !== undefined) {
+        const { resultFrameRevision } = searchScope;
+        if ((followUp !== 'more' && followUp !== 'retry') || resultFrameRevision === undefined
+            || !Number.isSafeInteger(resultFrameRevision) || resultFrameRevision < 1)
             return;
-        logger.warn(`[dsh-build-tui] resume search failed: ${error instanceof Error ? error.message : String(error)}`);
-        finish({ items: [], error: t('resume.search.failed') });
+        if (!previous?.search || previous.controller.signal.aborted
+            || queryRevision !== previous.queryRevision || scopeRevision !== previous.scopeRevision
+            || sourceFrameRevision !== previous.sourceFrameRevision || searchScope.waitingForScope
+            || resultFrameRevision !== previous.resultFrameRevision
+            || !previous.search.matches(query, searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds), followUp)) {
+            pushControlNew(state, {
+                seq: RESYNC_CONTROL_SEQ, kind: 'resume_search_results', control: true,
+                payload: { query, revision, snapshotId, queryRevision, scopeRevision, sourceFrameRevision,
+                    resultFrameRevision, followUpExpired: true },
+            });
+            return;
+        }
+        return previous.search.read(followUp);
     }
+    if (previous && queryRevision === previous.queryRevision && scopeRevision === previous.scopeRevision)
+        return;
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const read = {
+        queryRevision, scopeRevision, sourceFrameRevision, resultFrameRevision: 0, controller,
+    };
+    state.resumeSearch = read;
+    const publish = (result) => {
+        if (state.disposed || !state.tuiReady || controller.signal.aborted || state.resumeSearch !== read
+            || snapshot !== liveResumeSnapshot(state) || snapshot.revision !== revision)
+            return;
+        pushControlNew(state, {
+            seq: RESYNC_CONTROL_SEQ, kind: 'resume_search_results', control: true,
+            payload: { query, revision, snapshotId, queryRevision, scopeRevision, sourceFrameRevision,
+                resultFrameRevision: ++read.resultFrameRevision, ...result },
+        });
+    };
+    if (!query)
+        return publish({ items: [] });
+    if (searchScope.waitingForScope)
+        return publish({ items: [], scopeIncomplete: true });
+    const includeSessionIds = searchSessionIds(snapshot.lastRows, searchScope.includeSessionIds);
+    read.search = new ResumeSearch(ctx, { query, includeSessionIds }, snapshot.searchIncomplete || !!searchScope.scopeIncomplete, controller.signal, publish);
+    await read.search.read();
 }
 /** The host activity families a `WorkspaceActiveSessionError` carries. */
 function activityKindsOf(error) {
@@ -1055,9 +1097,9 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     if (state.disposed || typeof id !== 'string' || !id)
         return;
     const life = resumeSnapshots.get(state);
-    if (life?.destroyed || (snapshotId !== undefined && snapshotId !== life?.snapshotId))
+    if (!life || life !== liveResumeSnapshot(state) || snapshotId !== life.snapshotId)
         return;
-    const openedRevision = life?.revision;
+    const openedRevision = life.revision;
     const repush = (notice, outcome = 'error') => pushResumePicker(ctx, state, logger, notice, { life, outcome });
     const archive = action.type === 'resume-archive';
     const restore = action.type === 'resume-unarchive';
@@ -1065,11 +1107,11 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     const refuseDraft = () => repush(t(archive ? 'resume.archive_refused_draft' : 'resume.stale_refused'));
     const unreadable = () => repush(t('resume.state_unreadable', { id }));
     function admitted() {
-        if (state.disposed || life?.destroyed || resumeSnapshots.get(state) !== life)
+        if (state.disposed || life?.destroyed || liveResumeSnapshot(state) !== life)
             return false;
         const row = life?.lastRows.find(item => item.sessionId === id);
         if (life?.revision !== openedRevision || (revision !== undefined && revision !== openedRevision)
-            || (life && !row) || (restore && row && !row.archived)) {
+            || !row || (restore && !row.archived)) {
             repush(t('resume.stale_refused'));
         }
         else if (archive && currentSessionIdOf(state) === id) {
@@ -1127,6 +1169,11 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
         const registry = ctx.get('workspaceRegistry');
         if (typeof registry?.[method] !== 'function')
             return repush(t(`resume.${kind}_unavailable`));
+        if (action.type === 'resume-archive' || action.type === 'resume-unarchive') {
+            const decision = inspectLeave(ctx, state, archive ? 'archive' : 'restore', id, action.values);
+            if (decision.kind === 'block')
+                return repush(decision.hint);
+        }
         // No stopActivity. Archive drops a pin atomically and unarchive never restores it.
         await registry[method](sessionId);
     }
@@ -1145,59 +1192,8 @@ export async function mutateSessionFromPicker(ctx, state, logger, action) {
     logger.info(`[dsh-build-tui] ${success[kind]} session ${id}`);
     repush(t(`resume.${success[kind]}`, { id }), 'success');
 }
-/**
- * resume 守卫的 live 接线。把 RuntimeState/ctx 折成纯数据
- * 交给 `evaluateResumeGuard`（合同见 src/runtime/resume-guard.ts）；返回
- * null = 可恢复，否则为第一条未满足守卫的中性提示文案。jobs 读取失败按
- * fail-open 处理（与 status_snapshot 的 runningTasks 降级一致，不因读面
- * 缺失永久锁死 /resume）。
- *
- * 忙态臂（running/durable/jobs/approval/question）已退役 —— 下面
- * 的忙态输入仍照算（接口字段完整 + 冷恢复判据 `durableTurnBlocksSwitch`
- * 仍被切换/队列读面复用），但守卫不再据它们拒绝；拒绝臂只剩
- * transition/shell/queue。`/new`（`newSessionFromCommand` →
- * `switchIntoSession(undefined)`）走同一条守卫，同批放开（规格 §9 推定
- * 读法，只列不选）。
- */
-export function resumeGuardHint(ctx, state) {
-    // 输入改由活会话表折算 —— 当前窗口条目在场时读条目（水位
-    // 是**首次 bind** 的条目水位：保活期间无冷加载，开放 tail 恒按本进程
-    // live 算）；表内无登记（旧夹具/降级组合）按平面字段折算，行为与既有
-    // 完全等价。
-    const entry = currentLiveEntryOf(state);
-    const agent = entry?.handle.agent ?? null;
-    let runningBackgroundJobs = 0;
-    try {
-        const jobs = ctx.get('jobs');
-        if (jobs !== undefined) {
-            // 0.1.7-rc.2: `jobs.list` takes the caller's SESSION id (owned + unowned
-            // jobs); with no live agent the caller is omitted (unowned jobs only).
-            const callerId = agent === null ? undefined : agent.session.id;
-            runningBackgroundJobs = jobs
-                .list(callerId)
-                .filter((job) => RUNNING_JOB_STATUSES.has(job.status ?? '')).length;
-        }
-    }
-    catch {
-        runningBackgroundJobs = 0;
-    }
-    return evaluateResumeGuard({
-        agentRunning: agent !== null && agent.status === 'running',
-        // status 的 live 读数在「step 已 end、回合关闭
-        // 尚未落盘」窗口可观测为 idle，而 durable 回合边界仍开放。 勘注：
-        // 当初据它拒绝的根因（切换 quiesce 会 cancel 源回合）已被 保活
-        // 切换拆除（切走零 cancel），该臂退役； 冷恢复闭合规则（seq ≥ 加载
-        // 水位 = 本进程开启/live 关闭窗口；低于水位 = 冷崩溃痕迹豁免）的判据
-        // 函数 `durableTurnBlocksSwitch` 仍被切换/队列读面消费，输入照折。
-        durableTurnOpen: durableTurnBlocksSwitch(entry?.session.snapshotEvents() ?? [], entry?.durableTurnLoadWatermark ?? 0),
-        runningBackgroundJobs,
-        // （修正）：queueSize 是切换守卫的
-        // fail-safe 输入，不是显示字段——必须按快照全量计数。
-        // held-only 口径只用于 Rust「队列 N」chip（显示面）。
-        queueSize: projectionFor(state).snapshot(agent, state.submitLane).length,
-        pendingApprovals: entry?.approvalAnswerer?.pendingCount() ?? 0,
-        pendingQuestions: entry?.questionBridge?.pendingCount() ?? 0,
-        transitionInProgress: state.transitionCoordinator.inProgress,
-    });
+export function resumeGuardHint(ctx, state, local) {
+    const decision = inspectLeave(ctx, state, 'switch', undefined, local);
+    return decision.kind === 'block' ? decision.hint : null;
 }
 //# sourceMappingURL=resume-picker-runtime.js.map
