@@ -102,7 +102,13 @@ def native_literals():
     return set(re.findall(r'"([^"]+)"', entries.decode()))
 
 
-def native_separator(match):
+@cache
+def aux_edit_declared():
+    source = git('show', 'HEAD:' + CRATE + 'src/i18n.rs')
+    return re.search(rb'(?m)^[ \t]*\(AUX_EDIT, "aux\.edit",', source) is not None
+
+
+def native_separator(match, raw):
     text, start = match.string, match.end()
     if text.startswith(('@', '%40'), start):
         return ''  # Keep the next separator attached to the one-character local part.
@@ -110,10 +116,20 @@ def native_separator(match):
     if not run or '.' not in run[0]:
         return '@'
     words = native_literals()
-    return '\0' if all(text[i:i + 8] in words for i in range(start, run.end(), 8)) else '@'
+    for i in range(start, run.end(), 8):
+        word = text[i:i + 8]
+        if word in words:
+            continue
+        if not (word == 'aux.edit' and i > start and text[i + 8:run.end()] == 'sc.other'
+                and raw is not None and raw.end() % 8 == 0
+                and raw.string[raw.end() - 8:raw.end()] == struct.pack('<d', 100.0)
+                and aux_edit_declared()):
+            return '@'
+    return '\0'
 
 
-def sensitive(text, name):
+def sensitive(data, name):
+    text = data.decode(errors='replace') if isinstance(data, bytes) else data
     decoded = unquote(text)
     compact = re.sub(r'["\x27]\s*\+\s*["\x27]|\\n|\\?\r?\n[ \t]*', '', decoded)
     if (PRIVATE.search(decoded) or PRIVATE.search(compact)
@@ -123,8 +139,10 @@ def sensitive(text, name):
             re.sub(r'(?<=[\w-])/(?=[\w-])', '', compact)):
         yield 'secret'
     if name in BINDINGS:
+        # UTF-8 replacement changes offsets but preserves the order of these ASCII markers.
+        raw = re.finditer(FLOAT_AT.pattern.encode(), data) if isinstance(data, bytes) else iter(())
         # Split only the float boundary so the whole literal run can start another address.
-        separated = FLOAT_AT.sub(native_separator, text)
+        separated = FLOAT_AT.sub(lambda match: native_separator(match, next(raw, None)), text)
         if EMAIL.search(unquote(separated) if separated != text else decoded):
             yield 'email'
         return
@@ -454,7 +472,7 @@ def expected_files(files, values):
         if path in bindings:
             key = bindings[path]
             native(result[path], key, digests[key])
-        require(not any(sensitive(result[path].decode(errors='replace'), path)), 'private-build-data')
+        require(not any(sensitive(result[path], path)), 'private-build-data')
     return {'package/' + key: data for key, data in result.items()}
 
 
