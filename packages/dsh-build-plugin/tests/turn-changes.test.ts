@@ -233,6 +233,8 @@ test('capture previews retain the issued identity across an async read and expla
     [{ kind: 'binary', path: 'a', display: 'label' }, 'binary'],
     [{ kind: 'oversized', path: 'a', display: 'label' }, 'oversized'],
     [{ ...complete, hunks: [...complete.hunks, { ...complete.hunks[0]!, lines: ['+SECRET_TOKEN=private'] }] }, 'restricted'],
+    [{ ...complete, hunks: [...complete.hunks, { ...complete.hunks[0]!, lines: ['a'.repeat(30000)] }] }, 'restricted'],
+    [{ ...complete, hunks: Array(20).fill({ ...complete.hunks[0]!, lines: ['x'.repeat(4000)] }) }, 'restricted'],
     [undefined, 'released'],
   ] as [WorkspaceFileDiff | undefined, string][]) {
     diff = value;

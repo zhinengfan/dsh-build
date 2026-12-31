@@ -12,7 +12,7 @@ declare module '@deepseek-ai/dsh-session/types' {
     }
 }
 export interface OwnedSide {
-    parent: Agent;
+    parentId: string;
     handle: AgentHandle;
     pane?: RuntimeState;
     opening: string;
@@ -20,6 +20,7 @@ export interface OwnedSide {
         pane?: RuntimeState;
         failures: unknown[];
     } | undefined>;
+    released(): void;
 }
 export { sideBoundary };
 export declare class SideChats {
@@ -30,8 +31,14 @@ export declare class SideChats {
     private bindPane;
     private readonly sides;
     owned(): Generator<OwnedSide>;
-    constructor(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, bindPane: (handle: AgentHandle, publish: (events: PresentationEvent[]) => void) => Promise<RuntimeState>);
+    constructor(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, bindPane: (handle: AgentHandle, publish: (events: PresentationEvent[]) => void, existing?: RuntimeState) => Promise<RuntimeState>);
+    private observed;
     private side;
+    /** A stop names writers. Removing a parent only detaches its drawer. */
+    detachParent(parent: Agent, stopped: ReadonlySet<string>): boolean;
+    creating(stopped: ReadonlySet<string>): Generator<Promise<void>, void, unknown>;
+    private conflict;
+    private warn;
     private window;
     accepts(parent: Agent, address: NonNullable<TuiAction['sideWindow']>): boolean;
     private push;
@@ -42,9 +49,12 @@ export declare class SideChats {
     private challenge;
     decide(parent: Agent, id: string, choice: 'apply' | 'cancel' | 'confirmed'): void;
     private snapshot;
+    private closedChildren;
     private existingChild;
+    private reconnect;
     private restore;
     private mount;
+    private publish;
     private preparePane;
     recipient(parent: Agent, opening: string): import("./state.js").LiveSessionEntry | null | undefined;
     /** A main draft sent with /btw must change the receiving model, never

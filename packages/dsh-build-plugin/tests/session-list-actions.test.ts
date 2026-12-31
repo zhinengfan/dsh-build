@@ -598,7 +598,7 @@ test('resume-apply 结束寿命：之后迟到的动作被拒（提交/拒绝都
   const before = pickerCount(harness);
   // 缺 id 的畸形 apply（既有拒绝路径 + resume_complete），寿命同样被释放。
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-apply',
+    type: 'resume-apply', requestId: 'resume-1',
   } as TuiAction);
   await settle();
   assert.ok(

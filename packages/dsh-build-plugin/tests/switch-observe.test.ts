@@ -13,6 +13,8 @@
  *
  * 使用可控制的宿主事件和真实切换协调器验证重绑期间的归属。
  */
+import { loadAddon } from './helpers/native.js';
+import { bindSessionRelease } from '../src/runtime/session-release.js';
 import { projectionRead } from './helpers/projections.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1487,9 +1489,19 @@ test('resume action scopes recovery to the accepted window and returns a receipt
     if (receipt !== undefined) resolveReceipt?.(receipt);
   };
 
+  const source = origin();
+  h.state.restartBusy = true;
+  const busy = nextReceipt();
+  onAction({ type: 'resume-apply', requestId: 'busy', origin: source, sessionId: 'session-b' });
+  assert.deepEqual((await busy).payload, {
+    requestId: 'busy', rejected: true, sourceInstance: source.instance, sourceGeneration: source.generation,
+  });
+  h.state.restartBusy = false;
   const rolledBack = nextReceipt();
-  onAction({ type: 'resume-apply', origin: origin(), sessionId: 'session-b' });
-  assert.deepEqual((await rolledBack).payload, {});
+  onAction({ type: 'resume-apply', requestId: 'resume-1', origin: origin(), sessionId: 'session-b' });
+  assert.deepEqual((await rolledBack).payload, {
+    requestId: 'resume-1', rejected: true, sourceInstance: source.instance, sourceGeneration: source.generation,
+  });
   assert.deepEqual(attemptedBindReplies, ['session-a'],
     'the preparing target cannot claim the delivered source window');
   assert.equal(h.state.session?.id, 'session-a');
@@ -1503,10 +1515,10 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   assert.equal(resyncs().length, before + 1);
 
   const succeeded = nextReceipt();
-  onAction({ type: 'resume-apply', origin: origin(), sessionId: 'session-b' });
-  assert.deepEqual((await succeeded).payload, { sessionId: 'session-b', generation: 3 });
+  onAction({ type: 'resume-apply', requestId: 'resume-2', origin: origin(), sessionId: 'session-b' });
+  assert.deepEqual((await succeeded).payload, { requestId: 'resume-2', ...h.state.deliveredWindow });
   const recent = h.pushed.filter((event) => event.kind === 'session_reset' && event.sessionId === 'session-b').at(-1);
-  assert.equal((recent?.payload as Record<string, unknown>)?.awaitResumeCommit, true);
+  assert.equal((recent?.payload as Record<string, unknown>)?.resumeRequestId, 'resume-2');
 
   const session = h.agents.get('session-b')!.session;
   session.append({ type: 'user/message' }); // A missed host firehose notification.
@@ -1520,7 +1532,95 @@ test('resume action scopes recovery to the accepted window and returns a receipt
   assert.equal((hostSnapshot?.payload as Record<string, unknown>).lastSeq, 2);
 
   const rejected = nextReceipt();
-  onAction({ type: 'resume-apply', origin: origin(), sessionId: '' });
-  assert.deepEqual((await rejected).payload, {});
+  onAction({ type: 'resume-apply', requestId: 'resume-3', origin: origin(), sessionId: '' });
+  assert.deepEqual((await rejected).payload, {
+    requestId: 'resume-3', rejected: true, sourceInstance: origin().instance, sourceGeneration: 3,
+  });
   await teardown(h.state, { kind: 'disposed' }, h.logger);
 });
+
+for (const source of ['live', 'released', 'releasing'] as const) {
+  for (const failure of ['direct', 'begin', 'chunk', 'seal', 'throw', 'retry'] as const) {
+    const count = failure === 'direct' ? 2048 : 2049;
+    test(`native rollback: ${source} source, ${count} rows, ${failure}`, async (t) => {
+      const h = makeHarness();
+      const native = loadAddon();
+      native.startTui({ initialEvents: [], onAction: () => {} });
+      t.after(() => teardown(h.state, { kind: 'disposed' }, h.logger).then(() => {}));
+      h.agents.get('session-a')!.session.events[0]!.data = { content: 'source' };
+      const target = h.agents.get('session-b')!.session;
+      target.seq = count;
+      target.events = Array.from({ length: count }, (_, seq) => ({ seq, type: 'user/message', data: { content: String(seq) } }));
+      bindSessionRelease(h.ctx, h.state, h.logger);
+      h.state.sessions!.flush = async () => true;
+      const stop = () => h.listeners('workspace/session-stop')[0]!({ sessionIds: ['session-a'] });
+      let stopping: unknown;
+      let resets = 0;
+      let begun = 0;
+      let aborted = 0;
+      let direct = 0;
+      h.state.native = {
+        ...native,
+        pushEvents(batch) {
+          if (batch[0]?.kind === 'session_reset' && batch[0].sessionId === target.id) {
+            resets++;
+            if (source === 'releasing' && resets === 1) stopping = stop();
+            if (failure === 'direct') {
+              direct = batch.filter(event => !event.control).length;
+              throw new Error('direct push refused');
+            }
+          }
+          native.pushEvents(batch);
+          h.pushed.push(...batch);
+        },
+        beginHistoryBatch(...args) {
+          begun++;
+          if (failure === 'begin') return 'stale';
+          return native.beginHistoryBatch!(...args);
+        },
+        pushHistoryChunk(...args) {
+          if (failure === 'throw') throw new Error('chunk send failed');
+          if (failure === 'chunk' || (failure === 'retry' && begun === 1)) return 'foreign-frame';
+          return native.pushHistoryChunk!(...args);
+        },
+        sealHistoryBatch(...args) {
+          if (failure === 'seal') return 'superseded';
+          return native.sealHistoryBatch!(...args);
+        },
+        cancelHistoryBatch() {
+          if (begun > 0) aborted++;
+          return native.cancelHistoryBatch!();
+        },
+      };
+      await bindInitial(h);
+      if (source === 'released') await stop();
+      h.pushed.length = 0;
+      const receipt = await switchIntoSession(h.ctx, h.config, h.state, h.logger, target.id);
+      await stopping;
+      const committed = failure === 'retry';
+      const id = committed ? target.id : 'session-a';
+      const generation = committed ? 1 : source === 'released' && failure === 'direct' ? 0 : 2;
+      assert.equal(direct, failure === 'direct' ? count : 0, h.errors.join('\n'));
+      assert.equal(resets, failure === 'throw' || failure === 'direct' ? 1 : 2, h.errors.join('\n'));
+      assert.equal(aborted, committed || failure === 'throw' ? 1 : failure === 'direct' ? 0 : 2);
+      assert.equal(receipt?.targetSessionId, committed ? id : undefined);
+      assert.equal(sessionWatermark(h.state, target.id), committed ? count - 1 : -1);
+      assert.equal(h.state.deliveredWindow?.sessionId, id, h.errors.join('\n'));
+      assert.equal(h.state.deliveredWindow?.generation, generation, h.errors.join('\n'));
+      assert.equal(h.state.activeSessionId, source === 'live' || committed ? id : null);
+      assert.equal(h.state.releasedWindow?.sessionId, source === 'live' || committed ? undefined : id);
+      const unlock = h.pushed.filter(event => event.kind === 'input_unlock');
+      assert.deepEqual(unlock.map(event => event.sessionId), [id]);
+      if (source !== 'live' && !committed && generation !== 0) {
+        assert.ok(h.pushed.some(event => event.kind === 'session_released' && event.sessionId === id
+          && h.pushed.indexOf(event) < h.pushed.indexOf(unlock[0]!)));
+      }
+      await t.waitFor(() => {
+        const stats = native.debugStats!();
+        assert.equal(stats.tuiSessionId, id);
+        assert.equal(stats.tuiGeneration, generation);
+        if (committed) assert.equal(stats.tuiAppliedSeq, count - 1);
+      });
+    });
+  }
+}

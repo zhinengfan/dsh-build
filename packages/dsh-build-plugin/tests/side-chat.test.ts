@@ -1,14 +1,17 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Context, type Logger } from '@deepseek-ai/cordis';
 import { testSession } from './helpers/session.js';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent';
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session';
 import { pickerProjections } from './helpers/resume-picker.js';
+import { bindSessionRelease } from '../src/runtime/session-release.js';
+import { releaseResumeSnapshot } from '../src/runtime/resume-picker-runtime.js';
+import { teardown } from '../src/runtime/teardown.js';
 import { handleAction } from '../src/index.js';
 import { SideChats, sideBoundary } from '../src/runtime/side-chat.js';
 import type { RuntimeState } from '../src/runtime/state.js';
-import type { PresentationEvent, TuiAction } from '../src/types.js';
+import { SIDE_CLOSED_RECORD, type PresentationEvent, type TuiAction } from '../src/types.js';
 import { bindTestWindow, clearTestWindow, windowOf } from './helpers/window.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { claimSubmission, flushSubmissionReceipts } from '../src/runtime/submission-receipt.js';
@@ -243,6 +246,7 @@ test('side delegation reserves the root through child settlement and refuses A a
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
     return pane;
   });
+  chats.open(parent);
   const address = { parent: id, generation: 1 };
   const send = (submissionId: string, attempt = 1) =>
     chats.interact(parent, { type: 'submit', submissionId, attempt, text: 'side' }, address);
@@ -458,9 +462,16 @@ function sideImageFixture(logger = {} as Logger) {
       return true;
     } },
   } as unknown as RuntimeState;
-  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, logger, async handle => {
+  const publishers: Array<(batch: PresentationEvent[]) => void> = [];
+  const chats = new SideChats(withForkHost(ctx, parent), { batchDelayMs: 0 }, state, logger, async (handle, publish, existing) => {
+    publishers.push(publish);
     const { sessionId, instance } = bindTestWindow(pane, { handle })!;
     pane.deliveredWindow = { sessionId, instance, generation: 1 };
+    if (existing) {
+      assert.equal(existing, pane);
+      pane.tuiReady = true;
+      publish([{ kind: 'user_message', seq: 1, sessionId, payload: { content: 'while detached' } }]);
+    }
     return pane;
   });
   state.sideChats = chats;
@@ -470,7 +481,7 @@ function sideImageFixture(logger = {} as Logger) {
       ...(attempt > 1 ? { scope: 'text-only' } : {}) };
     return chats.submitFromMain(parent, action, claimSubmission(state, action)!);
   };
-  return { parent, id, root, state, pane, chats, events, commands, delivered, send };
+  return { parent, id, root, state, pane, chats, events, commands, delivered, send, ctx, publishers };
 }
 
 test('a bound /copy refuses an earlier ID when either ledger is full without retiring the later copy', async () => {
@@ -643,12 +654,15 @@ test('before child binding, only the owning opening can cancel preparation of th
   let release!: () => void;
   const waiting = new Promise<void>(resolve => { release = resolve; });
   let forks = 0;
+  let opened = false;
   const ctx = {
-    get: (name: string) => name === 'sessionQuery' ? { listSessions: async () => { await waiting; return []; } } : undefined,
+    get: (name: string) => name === 'sessionQuery' ? { listSessions: async () => { if (opened) await waiting; return []; } } : undefined,
     sessions: { flush() { forks++; throw Error('must not start a child'); } },
   } as unknown as Context;
   const chats = new SideChats(ctx, { batchDelayMs: 0 }, state, {} as Logger, async () => { throw Error('unexpected pane'); });
   chats.open(parent);
+  await new Promise(resolve => setImmediate(resolve));
+  opened = true;
   const { opening } = events[0]!.payload as { opening: string };
   const address = { parent: id, generation: 1, opening };
   const cancel = { type: 'submission-cancel', attempt: 1, submissionId: 'B' } as const;
@@ -664,4 +678,290 @@ test('before child binding, only the owning opening can cancel preparation of th
   const receipt = events.filter(e => e.kind === 'side_receipt').at(-1)!;
   assert.partialDeepStrictEqual(receipt.payload, { submissionId: 'B', attempt: 1, opening, accepted: false });
   assert.match((receipt.payload as { reason: string }).reason, /取消|cancel/i);
+});
+
+function barrier() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+function heldSide(t: TestContext, pauseCreation = false) {
+  const logger = { info() {}, warn() {}, error() {} } as unknown as Logger;
+  const h = sideImageFixture(logger);
+  const { ctx, state, parent, root, id } = h;
+  const bus = new Context();
+  Object.assign(state.native!, { dispose() {} });
+  bindSessionRelease(bus, state, logger);
+  t.after(async () => {
+    releaseResumeSnapshot(state);
+    await bus.fiber.dispose();
+  });
+  const calls: string[] = [];
+  const entered = barrier();
+  const gate = barrier();
+  let child!: AgentHandle;
+  let conflict = '';
+  const original = ctx.get.bind(ctx);
+  const agents = original('agents')!;
+  const nextTurn = [{ id: 'unsent' }];
+  Object.assign(parent, { cancel() { calls.push('stop P'); }, whenIdle: async () => {} });
+  Object.assign(root.handle, { dispose: async () => { calls.push('release P'); } });
+  const sessions = Object.assign(ctx.sessions, {
+    get: (key: string) => key === id ? state.activeSessionId === id ? windowOf(state)!.session : parent.session
+      : key === child?.agent.id ? child.agent.session : undefined,
+    list: () => child ? [child.agent.session] : [],
+  });
+  Object.assign(state, { sessions, transitionCoordinator: new AgentTransitionCoordinator() });
+  const service = {
+    async createFromData(...args: Parameters<typeof agents.createFromData>) {
+      calls.push('create');
+      child = await agents.createFromData(...args);
+      Object.assign(child.agent, {
+        status: 'running', inbox: { nextTurn, nextStep: [] },
+        cancel() { calls.push('stop C'); }, whenIdle: async () => {},
+      });
+      Object.assign(child, { dispose: async () => { calls.push('release C'); } });
+      entered.release();
+      if (pauseCreation) await gate.wait;
+      return child;
+    },
+    get: (key: string) => key === child?.agent.id ? conflict === 'writer' ? parent : child.agent : undefined,
+    resume: () => { calls.push('resume'); throw new Error('second writer'); },
+  };
+  Object.assign(ctx, { get(name: string) {
+    if (name === 'sessions') return sessions;
+    if (name === 'agents') return service;
+    if (name === 'workspaceRegistry') return {
+      archivedSessionIds: conflict === 'unknown' ? undefined : conflict === 'archived' ? [child.agent.id] : [],
+      resolveBySession: () => undefined,
+    };
+    if (name === 'sessionQuery') return { async listSessions() {
+      if (!child || conflict === 'missing') return [];
+      const header = child.agent.session.header;
+      const row = { header, live: true };
+      if (conflict === 'duplicate') return [row, { header: { ...header, id: 'other' }, live: false }];
+      return [row];
+    } };
+    return original(name);
+  } });
+  const reopen = () => {
+    const fresh = { ...parent, session: { ...parent.session, header: { ...parent.session.header, id } } } as Agent;
+    Object.assign(fresh.session, { snapshotEvents() {
+      if (conflict !== 'closed' && conflict !== 'malformed') return prefix;
+      const data = { child: conflict === 'closed' ? child.agent.id : 1 };
+      return [...prefix, { type: SIDE_CLOSED_RECORD, ignorable: true, data }];
+    } });
+    const entry = bindTestWindow(state, { handle: { agent: fresh } })!;
+    state.deliveredWindow = { sessionId: id, instance: entry.instance, generation: 5 };
+    delete state.releasedWindow;
+    return fresh;
+  };
+  const stop = (...sessionIds: string[]) => bus.parallel('workspace/session-stop', { sessionIds: sessionIds.map(key => SessionId(key)) });
+  return { ...h, calls, entered, gate, child: () => child, nextTurn, reopen, stop, logger, bus, conflict: (value: string) => { conflict = value; } };
+}
+
+test('stopping a parent detaches only its observer and a fresh opening recovers the same writer', async t => {
+  const h = heldSide(t);
+  await h.send('start');
+  const [owner] = [...h.chats.owned()];
+  const handle = h.child();
+  const address = { parent: h.id, opening: owner!.opening, child: handle.agent.id, generation: 2 };
+  await h.stop(h.id);
+  assert.deepEqual(h.calls, ['create', 'stop P', 'release P']);
+  assert.equal(h.chats.accepts(h.parent, address), false);
+  assert.ok(h.events.some(event => event.kind === 'session_released' && JSON.stringify(event.payload).includes('/btw')));
+  const fresh = h.reopen();
+  await assert.rejects(h.chats.submitFromMain(fresh, { type: 'submit', text: 'preserve' }), /btw/);
+  for (const reason of ['writer', 'duplicate', 'missing', 'archived', 'unknown', 'closed', 'malformed']) {
+    h.conflict(reason);
+    h.chats.open(fresh);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.events.at(-1)?.kind, 'command_result');
+    assert.equal(windowOf(h.state)?.handle.agent, fresh);
+    assert.equal(h.publishers.length, 1);
+  }
+  h.conflict('');
+  const previous = { ...handle };
+  h.state.releases!.set(previous, Promise.resolve());
+  h.chats.open(fresh);
+  await assert.rejects(h.chats.submitFromMain(fresh, { type: 'submit', text: 'keep' }), /释放|released/);
+  assert.equal(h.publishers.length, 1);
+  h.state.releases!.delete(previous);
+  h.chats.open(fresh);
+  await new Promise(resolve => setImmediate(resolve));
+  const [next] = [...h.chats.owned()];
+  assert.equal(next?.handle, handle);
+  assert.notEqual(next?.opening, address.opening);
+  assert.equal(h.chats.accepts(fresh, { ...address, generation: 5 }), false);
+  assert.equal(h.chats.accepts(fresh, { ...address, generation: 5, opening: next!.opening }), true);
+  assert.match(JSON.stringify(h.events.at(-1)?.payload), /while detached/);
+  const count = h.events.length;
+  h.publishers[0]!([{ kind: 'submission-receipt', seq: 2, payload: { submissionId: 'old' } }]);
+  h.chats.interact(h.parent, { type: 'cancel' }, address);
+  assert.equal(h.events.length, count);
+  assert.deepEqual(h.commands, []);
+  assert.deepEqual(h.delivered, []);
+  assert.deepEqual(h.nextTurn, [{ id: 'unsent' }]);
+  assert.deepEqual(h.calls, ['create', 'stop P', 'release P']);
+  await h.stop(handle.agent.id);
+  assert.deepEqual(h.calls.slice(3), ['stop C', 'release C']);
+});
+
+for (const together of [false, true]) {
+  test(together ? 'a group stop joins a child still being created' : 'a late child is retained without replaying the interrupted send', async t => {
+    const h = heldSide(t, true);
+    const first = assert.rejects(h.send('start'));
+    await h.entered.wait;
+    const stopped = h.stop(h.id, ...(together ? [h.child().agent.id] : []));
+    if (!together) {
+      await stopped;
+      const parent = h.reopen();
+      h.chats.open(parent);
+      assert.equal(h.events.at(-1)?.kind, 'command_result');
+    }
+    h.gate.release();
+    await Promise.all([first, stopped]);
+    if (!together) {
+      h.chats.open(windowOf(h.state)!.handle.agent);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(h.publishers.length, 1);
+      assert.equal(windowOf(h.pane)?.handle, h.child());
+      await h.stop(h.child().agent.id);
+    }
+    assert.deepEqual(h.delivered, []);
+    assert.deepEqual(h.calls.slice().sort(), ['create', 'release C', 'release P', 'stop C', 'stop P']);
+  });
+}
+
+test('a previously detached side still names its parent when another released window is visible', async t => {
+  const h = heldSide(t);
+  await h.send('start');
+  await h.stop(h.id);
+  h.reopen();
+  Object.assign(windowOf(h.state)!.handle, { dispose: async () => { h.calls.push('release P'); } });
+  h.state.activeSessionId = null;
+  const visible = { sessionId: 'visible', instance: 'read-only', generation: 6 };
+  h.state.deliveredWindow = visible;
+  h.state.releasedWindow = { ...visible, deleted: false };
+  const before = h.events.length;
+  await h.stop(h.id);
+  assert.ok(h.events.slice(before).some(event => event.sessionId === 'visible' && event.kind === 'command_result'
+    && JSON.stringify(event.payload).includes('/btw') && JSON.stringify(event.payload).includes(h.id)));
+  assert.deepEqual(h.calls, ['create', 'stop P', 'release P', 'stop P', 'release P']);
+  await h.stop(h.child().agent.id);
+  assert.deepEqual(h.calls.slice(-2), ['stop C', 'release C']);
+});
+
+for (const exit of ['delete', 'exit', 'group', 'background']) {
+  test('a retained side writer is released once on ' + exit, async t => {
+    const h = heldSide(t);
+    await h.send('start');
+    const child = h.child().agent.id;
+    if (exit === 'background') {
+      const other = bindTestWindow(h.state, { sessionId: 'visible' })!;
+      h.state.deliveredWindow = { sessionId: 'visible', instance: other.instance, generation: 3 };
+    }
+    await h.stop(h.id, ...(exit === 'group' ? [child] : []));
+    if (exit === 'background') {
+      assert.ok(h.events.some(event => event.sessionId === 'visible' && event.kind === 'command_result'
+        && JSON.stringify(event.payload).includes('/btw') && JSON.stringify(event.payload).includes(h.id)));
+    }
+    if (exit === 'exit') await teardown(h.state, { kind: 'user' }, h.logger);
+    else {
+      await Promise.all([h.stop(h.id, child), h.stop(child)]);
+      await h.bus.parallel('workspace/session-deleted', { sessionIds: [h.id, child] });
+    }
+    assert.deepEqual([...h.chats.owned()], []);
+    assert.deepEqual(h.calls.slice().sort(), ['create', 'release C', 'release P', 'stop C', 'stop P']);
+  });
+}
+
+test('a close prompt blocks the current drawer but cannot reserve the next window', async t => {
+  const h = heldSide(t);
+  await h.send('start');
+  h.chats.command(h.parent, 'close', false);
+  await new Promise(resolve => setImmediate(resolve));
+  const old = h.events.find(event => event.kind === 'side_decision')?.payload as { id: string; opening: string };
+  assert.ok(old?.id);
+  h.chats.open(h.parent);
+  assert.equal(h.events.at(-1)?.kind, 'command_result');
+  await assert.rejects(h.chats.submitFromMain(h.parent, { type: 'submit', text: 'keep' }), /关闭|closing/);
+  h.state.deliveredWindow = { sessionId: h.id, instance: h.root.instance, generation: 3 };
+  h.chats.open(h.parent);
+  await new Promise(resolve => setImmediate(resolve));
+  h.chats.decide(h.parent, old.id, 'confirmed');
+  h.chats.interact(h.parent, { type: 'command-submit', line: '/copy 1', attempt: 1, submissionId: 'fresh' },
+    { parent: h.id, generation: 3, child: h.child().agent.id, opening: old.opening });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.commands.length, 1);
+  assert.deepEqual(h.calls, ['create']);
+  await h.stop(h.id, h.child().agent.id);
+});
+
+for (const failure of ['throw', 'false', 'before']) {
+  test('side close distinguishes an unconfirmed record from pre-append failure: ' + failure, async t => {
+    const h = heldSide(t);
+    await h.send('start');
+    const session = await testSession(h.bus, h.id);
+    Object.assign(h.parent, { session });
+    Object.assign(h.root, { session });
+    const gate = barrier();
+    const entered = barrier();
+    Object.assign(h.ctx.sessions, { async flush(value: Agent['session']) {
+      if (value !== session) return failure !== 'before';
+      entered.release();
+      await gate.wait;
+      if (failure === 'throw') throw new Error('host flush failed');
+      return false;
+    } });
+    h.chats.command(h.parent, 'close', false);
+    await new Promise(resolve => setImmediate(resolve));
+    const id = (h.events.find(event => event.kind === 'side_decision')?.payload as { id: string }).id;
+    h.chats.decide(h.parent, id, 'confirmed');
+    if (failure !== 'before') {
+      await entered.wait;
+      const [owner] = [...h.chats.owned()];
+      h.chats.interact(h.parent, { type: 'submit', submissionId: 'during', text: 'keep', attempt: 1 },
+        { parent: h.id, child: h.child().agent.id, opening: owner!.opening, generation: 2 });
+      assert.equal(h.root.submissions.hasSettled('during', 1), true);
+      assert.partialDeepStrictEqual(h.events.at(-1)?.payload, { submissionId: 'during', accepted: false });
+      h.state.activeSessionId = null;
+      gate.release();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(!!h.pane.inputStopped, failure !== 'before');
+    assert.equal(h.events.some(event => event.kind === 'side_closed'), false);
+    assert.equal(h.calls.includes('release C'), false);
+    assert.equal(session.snapshotEvents().length > 0, failure !== 'before');
+    assert.deepEqual(h.commands, []);
+  });
+}
+
+test('exit joining a confirmed close does not dispose the same writer twice', async t => {
+  const h = heldSide(t);
+  await h.send('start');
+  const session = await testSession(h.bus, h.id);
+  Object.assign(h.parent, { session });
+  Object.assign(h.root, { session });
+  const entered = barrier();
+  const gate = barrier();
+  Object.assign(h.ctx.sessions, { async flush(value: Agent['session']) {
+    if (value === session) {
+      entered.release();
+      await gate.wait;
+    }
+    return true;
+  } });
+  h.chats.command(h.parent, 'close', false);
+  await new Promise(resolve => setImmediate(resolve));
+  const id = (h.events.find(event => event.kind === 'side_decision')?.payload as { id: string }).id;
+  h.chats.decide(h.parent, id, 'confirmed');
+  await entered.wait;
+  const handles = new Set<AgentHandle>();
+  const draining = h.chats.stopForExit({ kind: 'user' }, handles);
+  gate.release();
+  await draining;
+  assert.ok(!handles.has(h.child()));
+  assert.deepEqual(h.calls, ['create', 'stop C', 'release C']);
 });

@@ -63,7 +63,10 @@ export declare class ToolPresenter {
     /** The completed-call view DTO for one `tool/result`. Never returns null. */
     presentResult(name: string, callId: string | undefined, result: ToolResultLike): JsonValue;
     resultPresentation(name: string, callId: string | undefined, result: ToolResultLike, historyProgram?: boolean): {
+        kind: "failure";
         view: JsonValue;
-        redacted: boolean;
+    } | {
+        kind: "ordinary" | "success";
+        view: JsonValue;
     };
 }

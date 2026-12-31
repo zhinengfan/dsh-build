@@ -13,6 +13,7 @@ import { SNAPSHOT_PUSH_INTERVAL_MS, pushQueueSnapshot, queuePayload, startWorkSu
 
 import { buildResumePickerControlEvent, chatStartEvent, claimOrCreateAgent, createOrResumeAgent, gitInfoCache, liveSessionsStatusOf, newSessionFromCommand, noteResumePickerActivity, planStartupSession, pushControlNew, recordSessionSeen, releaseResumeSnapshot, resolveSessionLineage, resolveStartupScreenModePayload, resolveStartupSessionAtBoot, resumeGuardHint, sessionResetEvent } from './runtime/session-startup.js';
 import { recordSessionOpened } from './runtime/session-startup.js';
+import type { WindowDelivery } from './runtime/agent-transition.js';
 import { observeViewportIdentity, refreshViewportCheckpoint } from './runtime/resume-viewport-runtime.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { diagnosticText } from './runtime/model-diagnostics.js';
@@ -158,7 +159,7 @@ function configControlEvents(
  */
 
 function pushConfigs(state: RuntimeState): void {
-  if (state.native === null || !state.tuiReady || state.deliveredWindow?.instance !== currentLiveEntryOf(state)?.instance) return;
+  if (state.native === null || !state.tuiReady || !state.deliveredWindow || state.deliveredWindow.instance !== currentLiveEntryOf(state)?.instance) return;
   const events = configControlEvents(state, currentSessionIdOf(state));
   if (events.length === 0) return;
   state.native.pushEvents(events);
@@ -244,7 +245,8 @@ export async function enterChat(
   tuiAlreadyStarted: boolean,
   opts?: {
     sessionSwitch?: boolean;
-    awaitResumeCommit?: boolean;
+    resumeRequestId?: string;
+    delivery?: WindowDelivery;
     draftPrefill?: string;
     branchSource?: { id: string; title?: string };
     restoreSettings?: ConfigStore;
@@ -913,7 +915,6 @@ export async function enterChat(
     state.deliveredWindow = candidate;
     delete state.releasedWindow;
     entry.projector = replayProjector;
-    advanceSessionWatermark(state, chatSessionId, replayMaxSeq);
   };
   // 整卷投影的 delivered 回执 —— native 接受调用即成立
   // （startTui 的同源边界：接受 ≠ 用户看到，不升级）；抛错/降级路径不产生
@@ -1264,7 +1265,6 @@ export async function enterChat(
     const presets = buildPermissionPresetsEvent(ctx, state);
     if (presets !== null) pushControlNew(state, presets);
     logger.info(logLine);
-    recordReplayDelivery();
     if (firstBind) {
       const deliveries = shellDeliveries(replaySourceEvents, agent.session.inheritedEventCount, agent.inbox);
       if (deliveries.size) {
@@ -1278,6 +1278,9 @@ export async function enterChat(
     reconcileWindow(state, entry, replaySourceEvents);
     void pushAgentPreset(ctx, state, agent);
     startWorkSurfaces(state, entry, agent, logger, ctx);
+    advanceSessionWatermark(state, chatSessionId, replayMaxSeq);
+    recordReplayDelivery();
+    if (opts?.delivery) opts.delivery.stage = 'published';
     // Unit 5B: this bind just produced the settled replay frames for the
     // session's current physical revision, which is exactly what a later cold
     // open of that revision should paint first. Refresh the disposable tail
@@ -1316,7 +1319,7 @@ export async function enterChat(
             liveInstances: [...liveTableOf(state).values()].map(live => live.instance),
             sessionSwitch: opts?.sessionSwitch === true,
             draftPrefill: opts?.draftPrefill,
-            awaitResumeCommit: opts?.awaitResumeCommit,
+            resumeRequestId: opts?.resumeRequestId,
           }),
           // resolved display/status config FIRST, before the durable replay.
           // The control tier drains before durable events, so every replay/live
@@ -1340,6 +1343,7 @@ export async function enterChat(
         ],
         initialEvents,
         logger,
+        opts?.delivery,
       );
       publishWindow();
       finishBind(`[dsh-build-tui] chat started with ${initialEvents.length} initial events (session_reset g${generation})`);
@@ -1455,6 +1459,7 @@ export function deliverReplayBatch(
   controls: PresentationEvent[],
   replay: readonly PresentationEvent[],
   logger: Logger,
+  delivery?: WindowDelivery,
 ): ReplayTransport {
   const native = state.native!;
   const history = historyBatchTransport(native);
@@ -1464,6 +1469,7 @@ export function deliverReplayBatch(
   );
   if (replay.length <= HISTORY_BATCH_THRESHOLD || endSeq === 0) {
     native.pushEvents([...controls, ...replay]);
+    if (delivery) delivery.stage = 'sealed';
     return 'direct';
   }
   if (history === null) {
@@ -1482,12 +1488,13 @@ export function deliverReplayBatch(
     ? replay
     : replay.filter((event) => event.seq === RESYNC_CONTROL_SEQ || event.seq > checkpoint);
   const baseDigest = checkpoint === undefined ? fullDigest : prefixDigest(replay, checkpoint);
-  const first = deliverHistoryBatch(native, history, window, controls, endSeq, delta, checkpoint, baseDigest, fullDigest);
+  history.cancel();
+  const first = deliverHistoryBatch(native, history, window, controls, endSeq, delta, checkpoint, baseDigest, fullDigest, delivery);
   if (first === 'sealed') {
     return checkpoint === undefined ? 'history-batch' : 'history-batch-delta';
   }
   logger.warn(`[dsh-build-tui] history batch refused (${first}); retrying the full replay through the same transport`);
-  const retry = deliverHistoryBatch(native, history, window, controls, endSeq, replay, undefined, fullDigest, fullDigest);
+  const retry = deliverHistoryBatch(native, history, window, controls, endSeq, replay, undefined, fullDigest, fullDigest, delivery);
   if (retry === 'sealed') return 'history-batch';
   throw new Error(`history replay delivery failed after a full-replay retry (${retry})`);
 }
@@ -1506,29 +1513,26 @@ function deliverHistoryBatch(
   deltaFrom: number | undefined,
   verifyDigest: string,
   storedDigest: string,
+  delivery?: WindowDelivery,
 ): string {
-  history.cancel();
-  // Controls are pushed for every attempt so the window's reset/chat_start is
-  // the last accepted transition before its batch (addressing).
   native.pushEvents(controls);
-  const begun = history.begin(
-    window,
-    endSeq,
-    deltaFrom,
-    verifyDigest,
-    HISTORY_PROJECTION_VERSION,
-    storedDigest,
-  );
-  if (begun !== 'begun') return begun;
-  for (let offset = 0; offset < frames.length; offset += HISTORY_BATCH_CHUNK) {
-    const chunk = frames.slice(offset, offset + HISTORY_BATCH_CHUNK);
-    const chunkOutcome = history.pushChunk(window, chunk as PresentationEvent[]);
-    if (chunkOutcome !== 'chunk-accepted') {
-      history.cancel();
-      return chunkOutcome;
+  if (delivery) delivery.stage = 'bound';
+  let sealed = false;
+  try {
+    const begun = history.begin(window, endSeq, deltaFrom, verifyDigest, HISTORY_PROJECTION_VERSION, storedDigest);
+    if (begun !== 'begun') return begun;
+    for (let offset = 0; offset < frames.length; offset += HISTORY_BATCH_CHUNK) {
+      const chunk = frames.slice(offset, offset + HISTORY_BATCH_CHUNK);
+      const outcome = history.pushChunk(window, chunk);
+      if (outcome !== 'chunk-accepted') return outcome;
     }
+    const result = history.seal(window);
+    sealed = result === 'sealed';
+    if (sealed && delivery) delivery.stage = 'sealed';
+    return result;
+  } finally {
+    if (!sealed) history.cancel();
   }
-  return history.seal(window);
 }
 
 /**

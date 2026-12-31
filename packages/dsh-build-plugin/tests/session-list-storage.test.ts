@@ -609,7 +609,7 @@ test('rejected, failed, rolled-back and failed startup entrances perform zero op
 test('resume_complete after a refused action is not an opened receipt; stale committed receipt is ignored', async () => {
   const h = runtimeHarness();
   try {
-    handleAction(h.ctx, h.prefs.config, h.state, h.prefs.logger, { type: 'resume-apply' });
+    handleAction(h.ctx, h.prefs.config, h.state, h.prefs.logger, { type: 'resume-apply', requestId: 'resume-1' });
     await settle();
     assert.ok(h.pushed.some((e) => e.kind === 'resume_complete'));
     assert.deepEqual(h.prefs.calls, []);

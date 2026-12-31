@@ -32,6 +32,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { dshCachePath } from '@deepseek-ai/dsh-home-paths';
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write';
+import { HISTORY_PROJECTION_VERSION } from '../history-prefix.js';
 import type { PresentationEvent } from '../types.js';
 
 /** Cache directory under the DSH cache root. */
@@ -46,13 +47,6 @@ const STORE_DIR = 'resume-viewport-v1';
  * older build can never match, even when their identity and presenter hold.
  */
 const CHECKPOINT_VERSION = 2;
-
-/**
- * Stable presenter contract version. Bump when a presenter view's meaning
- * changes shape for the same log, so checkpoints written under the old
- * contract cannot paint the new build's cards.
- */
-const PRESENTER_CONTRACT_VERSION = 2;
 
 /** Bounded store: at most this many sessions, and at most this many bytes. */
 const MAX_ENTRIES = 24;
@@ -116,7 +110,7 @@ interface CheckpointFile {
  */
 export function presenterFingerprint(names: readonly string[]): string {
   const hash = createHash('sha256');
-  hash.update(`contract:${PRESENTER_CONTRACT_VERSION}\u0000`);
+  hash.update(`contract:${HISTORY_PROJECTION_VERSION}\u0000`);
   for (const name of [...new Set(names)].sort()) hash.update(name).update('\u0000');
   return hash.digest('hex').slice(0, 16);
 }

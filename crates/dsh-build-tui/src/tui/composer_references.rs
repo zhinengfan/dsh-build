@@ -253,7 +253,7 @@ impl TimelineModel {
         self.session_id().is_some_and(|id| !id.is_empty())
             && self.generation.is_some()
             && !self.input_lock_alive()
-            && !self.resume_pending
+            && !self.resume_wait.active()
             && self.preview_window.is_none()
             && self.pending_input_ownership.is_none()
             && self.pending_draft_prefill.is_none()
@@ -796,7 +796,17 @@ mod tests {
                 }
                 "reopen" => model = draft().0,
                 "lock" => model.arm_input_lock(Some("transition".into()), None),
-                "switch" => model.resume_pending = true,
+                "switch" => {
+                    super::super::input::emit_resume_actions(
+                        vec![TuiAction::resume_apply(Some("other".into()))],
+                        &mut model,
+                        &editor,
+                        &shared,
+                    );
+                    let actions = shared.sink.lock().unwrap().drain();
+                    assert_eq!(actions.len(), 1);
+                    assert_eq!(actions[0].r#type, "resume-apply");
+                }
                 "queue" => {
                     model.queue_editing = Some(QueueEditState {
                         id: "a".into(),

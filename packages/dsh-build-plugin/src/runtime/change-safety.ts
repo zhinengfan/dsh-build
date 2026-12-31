@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { access, lstat, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { sensitiveDiagnostic } from './model-diagnostics.js';
+import { diagnosticLimit, sensitiveDiagnostic } from './model-diagnostics.js';
 import { sanitizedGitEnv } from './repo-identity.js';
 
 export const maxDiffBytes = 2 * 1024 * 1024;
@@ -79,11 +79,24 @@ export function cleanDisplayText(value: string) {
 
 export function previewIssue(file: { path: string; binary?: boolean; oversized?: boolean }): PreviewIssue | undefined {
   if (file.binary) return 'binary';
-  if (file.oversized) return 'oversized';
-  if (/(^|\/)(\.env.*|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa|dsa)|\.?credentials(?:\.(?:json|ya?ml))?|.*\.(pem|key|p12|pfx))$/iu.test(file.path)
-    || /(^|\/)(?:\.git|\.ssh)(\/|$)/iu.test(file.path)) return 'restricted';
+  if (file.oversized || file.path.length > diagnosticLimit) return 'oversized';
+  if (/(?:^|\/)(?:\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)|\.?credentials(?:\.(?:json|ya?ml))?)$/iu.test(file.path)
+    || /\.(?:pem|key|p12|pfx)$/iu.test(file.path)
+    || /(?:^|\/)(?:\.env|(?:\.git|\.ssh)(?:\/|$))/iu.test(file.path)) return 'restricted';
 }
 
-export function isSensitivePreviewLine(line: string) {
-  return sensitiveDiagnostic.test(line);
+export const previewBudget = 64 * 1024;
+export const isSensitivePreviewLine = sensitiveDiagnostic;
+
+export function previewAllowed(hunks: readonly { lines: readonly string[] }[]): boolean {
+  let remaining = previewBudget;
+  for (const { lines } of hunks) {
+    remaining -= lines.length + 1;
+    if (remaining < 0) return false;
+    for (const line of lines) {
+      remaining -= line.length;
+      if (remaining < 0 || line.length > diagnosticLimit) return false;
+    }
+  }
+  return !hunks.some(hunk => hunk.lines.some(isSensitivePreviewLine));
 }

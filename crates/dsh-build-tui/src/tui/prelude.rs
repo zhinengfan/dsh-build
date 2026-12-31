@@ -5,7 +5,7 @@ pub(crate) use std::collections::{HashMap, HashSet};
 
 pub(crate) use std::io;
 
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) use std::sync::{Arc, Mutex};
 

@@ -5,7 +5,7 @@ import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ, type PresentationEvent, type TuiAction } from '../types.js';
 import {
   type ChangePreview, type PreviewIssue, cleanDisplayText, gitChanges as git, inside, inspectChangeFile,
-  isSensitivePreviewLine, maxDiffBytes, previewIssue, unavailable,
+  maxDiffBytes, previewAllowed, previewBudget, previewIssue, unavailable,
 } from './change-safety.js';
 import { parseOrcaFile, runOrcaFile } from './orca-file.js';
 import { RepoIdentityResolver } from './repo-identity.js';
@@ -54,6 +54,7 @@ async function untrackedPreview(target: string): Promise<ChangePreview> {
     const info = await file.stat();
     if (!info.isFile() || await realpath(target) !== target) return unavailable('restricted');
     if (info.size > untrackedLimit) return unavailable('oversized');
+    if (info.size > previewBudget) return unavailable('restricted');
     const buffer = Buffer.alloc(info.size);
     const { bytesRead } = await file.read(buffer);
     if (bytesRead !== info.size) return unavailable('incomplete');
@@ -62,7 +63,7 @@ async function untrackedPreview(target: string): Promise<ChangePreview> {
     if (text.includes('\0')) return unavailable('binary');
     const lines = text.split(/\r?\n/);
     if (lines.at(-1) === '') lines.pop();
-    if (lines.some(isSensitivePreviewLine)) return unavailable('restricted');
+    if (!previewAllowed([{ lines }])) return unavailable('restricted');
     const body = lines.slice(0, 11).map(line => '+' + line);
     return { lines: [`A  @@ -0,0 +1,${lines.length} @@`, ...body].map(previewLine) };
   } finally {
@@ -162,9 +163,10 @@ export async function readDiffPreview(cwd: string, path: string, staged: boolean
       const other = await git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', name], signal);
       if (other === name + '\0') return await untrackedPreview(target);
     }
+    if (diff.length > previewBudget) return unavailable('restricted');
     const lines = diff.split('\n');
     if (diff.includes('\0') || lines.some(line => line.startsWith('Binary files '))) return unavailable('binary');
-    if (lines.some(isSensitivePreviewLine)) return unavailable('restricted');
+    if (!previewAllowed([{ lines }])) return unavailable('restricted');
     const start = lines.findIndex(line => line.startsWith('@@ '));
     if (start < 0) return unavailable('no-text');
     const preview = lines.slice(start, start + 12);

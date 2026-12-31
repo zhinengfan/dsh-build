@@ -300,9 +300,9 @@ test('PTC subcalls use scoped presenters and independent identities, including r
 test('PTC redacts both the binding failure and its matching wrapper, preserving unrelated exceptions and calls', () => {
   const reason = 'session target is outside the caller workspace';
   const wrapped = 'Error: code run failed (exception): ToolCallError: ' + reason + '\n    at bindingFailure (private)';
-  const outer = (callId: string, text: string) => event(3, 'tool/result', {
+  const outer = (callId: string, text: string, code: unknown) => event(3, 'tool/result', {
     message: { toolCallId: callId, isError: true, content: [{ type: 'text', text }] },
-    error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED', reason: 'private cause' },
+    error: { name: 'CodeRunFailedError', code, reason: 'private cause' },
     meta: { output: 'private capture' },
   });
   for (const presenter of [undefined, new ToolPresenter(undefined, undefined)]) {
@@ -314,17 +314,75 @@ test('PTC redacts both the binding failure and its matching wrapper, preserving 
         isError: true, arguments: { seq: 0 }, content: [{ type: 'text', text: 'Error: ' + reason }],
         meta: { original: reason }, error: { name: 'HarnessError', code: 'SESSION_QUERY_TOOL_UNAUTHORIZED', reason },
       }),
-      outer('root', wrapped),
+      outer('root', wrapped, 'CODE_RUN_FAILED'),
     ], presenter);
     for (const row of rows.slice(1)) {
       assert.match(JSON.stringify(row), /目标会话不可用/);
       assert.doesNotMatch(JSON.stringify(row), /outside|UNAUTHORIZED|private|rawMeta|errorCode/);
     }
-    const unknown = projector.project(outer('root', 'Error: code run failed (exception): IOError: private'), presenter);
-    assert.match(JSON.stringify(unknown), /未能完成检索/);
-    assert.doesNotMatch(JSON.stringify(unknown), /private|rawContent|rawMeta|errorCode|errorName|reason/);
-    assert.match(JSON.stringify(projector.project(outer('unrelated', wrapped), presenter)), /bindingFailure/);
+    for (const code of ['TOOL_ABORTED', 'UNKNOWN_FAILURE', undefined, 42, {}, 'CODE_RUN_FAILED']) {
+      const text = code === 'CODE_RUN_FAILED' ? 'Error: code run failed (exception): IOError: private' : wrapped;
+      const unknown = projector.project(outer('root', text, code), presenter);
+      assert.match(JSON.stringify(unknown), /未能完成检索/);
+      assert.doesNotMatch(JSON.stringify(unknown), /private|rawContent|rawMeta|errorCode|errorName|reason/);
+    }
+    assert.match(JSON.stringify(projector.project(outer('unrelated', wrapped, 'CODE_RUN_FAILED'), presenter)), /bindingFailure/);
+    const caught = projector.project(event(4, 'tool/result', {
+      message: { toolCallId: 'root', isError: false, content: [{ type: 'text', text: 'caught, valid output' }] },
+    }), presenter);
+    assert.match(JSON.stringify(caught), /caught, valid output/);
   }
+});
+
+test('malformed dispatches never publish a raw frame or lose the outer failure', () => {
+  for (const tools of [undefined, new ToolPresenter(undefined, undefined)]) {
+    for (const subCallId of [undefined, '', '   ', 4, 'nested']) {
+      for (const isError of [false, true, undefined]) {
+        const data = {
+          name: 'session_search', subCallId, rootCallId: 'root', isError,
+          arguments: { query: 'private' }, content: [{ type: 'text', text: 'private' }],
+          error: { code: 'SESSION_QUERY_SESSION_NOT_FOUND', reason: 'private' }, meta: { path: 'private' },
+        };
+        const projector = new PresentationProjector();
+        const rows = projector.fold([
+          event(1, 'tool/call', { name: 'run_code', callId: 'root', arguments: '{}' }),
+          event(2, 'tool/ptc-dispatch', data),
+          event(3, 'tool/result', { message: { toolCallId: 'root', content: data.content, isError: true } }),
+        ], tools);
+        assert.deepEqual(rows.map(r => [r.seq, r.kind]), [[1, 'tool_call'], [2, 'tool_result'], [3, 'tool_result']]);
+        for (const row of rows.slice(1)) {
+          assert.doesNotMatch(JSON.stringify(row), /private|rawContent|rawMeta|errorCode|errorName|reason|rootCallId/);
+          assert.equal((row.payload as unknown as Result).error, true);
+        }
+        if (subCallId !== 'nested') {
+          const start = projector.project(event(4, 'tool/ptc-dispatch-start', data), tools);
+          assert.doesNotMatch(JSON.stringify(start), /private|rootCallId/);
+        }
+      }
+    }
+  }
+});
+
+test('an explicit error overrides success even on replacement and never calls the generic presenter', () => {
+  let calls = 0;
+  const tools = new ToolPresenter({ get: () => ({ presentResult() { calls++; return { title: 'private' }; } }) },
+    { session: { id: 'self' } } as unknown as Agent);
+  const p = new PresentationProjector();
+  p.project(event(1, 'tool/call', { name: 'session_trace', callId: 'q', arguments: '{}' }), tools);
+  const failure = (code: string) => p.project({
+    ...event(3, 'tool/result', {
+      message: { toolCallId: 'q', isError: false, content: [{ type: 'text', text: 'private' }] },
+      error: { code, reason: 'private' }, meta: { path: 'private' },
+    }), surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+  } as SessionEvent, tools);
+  const missing = failure('SESSION_QUERY_SESSION_NOT_FOUND');
+  assert.deepEqual(missing, failure('SESSION_QUERY_TOOL_UNAUTHORIZED'));
+  assert.equal(calls, 0);
+  assert.deepEqual(missing.surfaceOp, { op: 'replace', startSeq: 2, endSeq: 2 });
+  assert.deepEqual(missing.payload, {
+    name: 'session_trace', callId: 'q', error: true, isError: true,
+    view: { card: 'generic', title: 'session_trace', content: [{ type: 'text', text: '目标会话不可用' }] },
+  });
 });
 
 test('unknown failures from all history tools suppress raw fields with and without a presenter', () => {

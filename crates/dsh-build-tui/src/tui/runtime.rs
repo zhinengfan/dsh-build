@@ -652,8 +652,8 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 // and references. A refused fork leaves the editor untouched.
                 if ev.kind == kind::SESSION_RESET
                     && ev.payload["sessionSwitch"] == true
-                    && ev.payload["awaitResumeCommit"] != true
-                    && !model.resume_pending
+                    && ev.payload["resumeRequestId"].as_str().is_none()
+                    && !model.resume_wait.active()
                 {
                     model.capture_session_draft(&textarea);
                 }
@@ -968,6 +968,9 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         // clears itself if the session changes first.
         if let TuiMode::Chat(model) = &mut mode {
             model.flush_branch_notice();
+            if model.resume_wait.overdue() && model.transient_notice_text().is_none() {
+                model.set_transient_notice(tr(k::RESUME_WAIT_UNKNOWN));
+            }
             if replay_batch || snapshot_cutoff.is_some() {
                 model.check_pending_submissions(shared);
                 team.check_pending_submissions(model, shared);
@@ -1299,6 +1302,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                 Event::FocusLost => {
                     if let TuiMode::Chat(model) = &mut mode {
                         model.sheet.runtime.transition_key = None;
+                        model.side_chat.focus_lost();
                         if let Some((member, _, _)) = team.render_parts() {
                             member.sheet.runtime.transition_key = None;
                         }
@@ -1357,7 +1361,7 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
                             }
                             continue;
                         }
-                        if model.resume_pending || team.mouse(&mouse, model, shared) {
+                        if model.resume_wait.active() || team.mouse(&mouse, model, shared) {
                             continue;
                         }
                         dispatch_chat_mouse(model, mouse, &mut textarea, &textarea_state, shared);
@@ -1390,11 +1394,6 @@ fn run_loop<B: Backend<Error = io::Error> + std::io::Write>(
         let _ = terminal.flush();
     }
     drop(_guard);
-    // 退出时归还终端默认 caret 形态（bar 是进程级
-    // DECSCUSR 写入，guard 的 cursor::Show 只管可见性）。
-    if !headless {
-        let _ = execute!(io::stdout(), cursor::SetCursorStyle::DefaultUserShape);
-    }
     if let Some(text) = exit_summary {
         let _ = writeln!(io::stdout(), "{text}");
     }
@@ -1738,7 +1737,7 @@ pub(crate) fn composer_owns_text_input(model: &TimelineModel) -> bool {
     if model.side_chat.is_open()
         || model.user_terminal.is_open()
         || model.presentation().viewer().is_some()
-        || model.resume_pending
+        || model.resume_wait.active()
         || model.keyboard_sheet().is_some()
     {
         return false;
@@ -1769,7 +1768,7 @@ pub(crate) fn composer_error_shortcut_available(
 pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
     !model.side_chat.is_open()
         && !model.user_terminal.is_open()
-        && !model.resume_pending
+        && !model.resume_wait.active()
         && model.keyboard_sheet().is_none()
         && model.screen_mode() == ScreenMode::Fullscreen
         && model.fullscreen_focus() == FullscreenFocus::Timeline
@@ -1791,13 +1790,12 @@ pub(crate) fn timeline_reflow_open(model: &TimelineModel) -> bool {
 /// 支持面保持终端默认 caret。形态只在变化时写（进程内 LAST 缓存），
 /// 无周期重绘；headless 驱动不写。
 pub(crate) fn sync_cursor_shape(composer_focused: bool, headless: bool) {
-    static LAST: AtomicU8 = AtomicU8::new(0); // 0=默认/隐藏，1=bar
-    let want =
-        u8::from(composer_focused && crate::terminal_env::TerminalEnv::current().cursor_shape);
-    if LAST.swap(want, Ordering::SeqCst) == want {
+    if headless {
         return;
     }
-    if headless {
+    let want =
+        u8::from(composer_focused && crate::terminal_env::TerminalEnv::current().cursor_shape);
+    if crate::terminal::kitty::CURSOR_SHAPE.swap(want, Ordering::SeqCst) == want {
         return;
     }
     let style = if want == 1 {

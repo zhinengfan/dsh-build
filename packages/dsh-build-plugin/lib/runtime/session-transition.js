@@ -10,19 +10,13 @@ import { resumeGuardHint } from './resume-picker-runtime.js';
 import { dropViewportCheckpoint, readViewportPreview } from './resume-viewport-runtime.js';
 import { recordSessionOpened } from './session-badges.js';
 import { attachForkWorkspace, canFork, createAgentFork, ForkRefused } from './session-fork.js';
-import { createOrResumeAgent, resolveStartupScreenModePayload } from './session-startup.js';
+import { releasingSession, showReleasedWindow } from './session-release.js';
+import { createOrResumeAgent, resolveStartupScreenModePayload, sessionResetEvent } from './session-startup.js';
 import { activeSessionOf, clearSessionWatermark, currentLiveEntryOf, liveTableOf, } from './state.js';
-import { teardown } from './teardown.js';
+import { handleTuiFatal } from './teardown.js';
 import { inputLockSeq, pushControlNew } from './window-control.js';
 import { SessionCreationError } from './workspace.js';
 class SessionReleasing extends Error {
-}
-function releasingSession(state, sessionId) {
-    for (const handle of state.releases?.keys() ?? []) {
-        if (String(handle.agent.session.id) === String(sessionId))
-            return true;
-    }
-    return false;
 }
 /**
  * 按已送达的窗口核对来源。日志在选择后可以继续增长，选择时的序号
@@ -189,7 +183,9 @@ function logSwitchCleanupFailures(logger, label, failures) {
  * 目标若已在表内就重绑，冷目标交给宿主打开。窗口控制事件和重放交付后
  * 才提交代次。失败时恢复原实例，或回到原来的只读列表。
  */
-export async function switchIntoSession(ctx, config, state, logger, targetSessionId, createNew, local, branch) {
+export async function switchIntoSession(ctx, config, state, logger, targetSessionId, createNew, local, intent) {
+    const branch = intent?.entry === 'resume' ? undefined : intent;
+    const sourceWindow = state.deliveredWindow;
     const sourceEntry = currentLiveEntryOf(state);
     const source = sourceEntry?.session ?? null;
     const released = state.releasedWindow;
@@ -410,7 +406,7 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 }
                 logSwitchCleanupFailures(logger, 'source cleanup failed during switch', sourceCleanupFailures);
             },
-            rebindTarget: async () => {
+            rebindTarget: async (_generation, delivery) => {
                 if (sourceCleanupFailures.length > 0) {
                     // Throwing here (before target create/bind) lets the coordinator
                     // take its post-register rollback: rebind the living source. If
@@ -451,13 +447,18 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 // stash (auto-stash at resume-apply, restored on switch-back).
                 try {
                     if (!await enterChat(ctx, config, state, logger, targetHandle, true, {
-                        sessionSwitch: true, awaitResumeCommit: targetSessionId !== undefined,
+                        sessionSwitch: true, delivery,
+                        resumeRequestId: intent?.entry === 'resume' ? intent.requestId : undefined,
                         draftPrefill: branch?.draftPrefill, branchSource: branch?.branchSource,
-                    })) {
+                    }) || delivery.stage !== 'published') {
                         throw new Error('resume target did not enter the TUI');
                     }
                 }
                 catch (error) {
+                    // A bound, incomplete replay has already invalidated the old address.
+                    // No observer can publish again until recovery installs a new one.
+                    if (delivery.stage === 'bound' || delivery.stage === 'sealed')
+                        state.deliveredWindow = null;
                     // `cleanupTarget` never runs for a phase-local throw, so the
                     // speculative paint is cleared here. The checkpoint itself stays:
                     // the log and its revision are untouched by a bind failure.
@@ -564,18 +565,25 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                     logger.error(`[dsh-build-tui] cold target handle cleanup failed during switch: ${describeTransitionError(cleanupError)}`);
                 }
             },
-            // 回滚只能重绑原实例。只读窗口没有可重绑的源句柄。
-            rebindSource: async () => {
-                if (!sourceEntry) {
+            rebindSource: async (generation, delivery) => {
+                if (!sourceEntry || state.releases?.has(sourceEntry.handle)) {
+                    if (!sourceWindow || !state.native || state.disposed)
+                        throw new Error('Missing source window');
                     state.activeSessionId = null;
+                    if (delivery.stage === 'unbound' && released && state.releasedWindow === released)
+                        return;
+                    const { sessionId, instance } = sourceWindow;
+                    state.native.pushEvents([sessionResetEvent(sessionId, generation, { instance, sessionSwitch: true })]);
+                    state.deliveredWindow = { sessionId, instance, generation };
+                    state.releasedWindow = { ...state.deliveredWindow, deleted: state.releasedWindow?.deleted ?? released?.deleted ?? false };
+                    showReleasedWindow(ctx, state, logger);
                     return;
                 }
                 if (liveTableOf(state).get(sourceEntry.sessionId) !== sourceEntry)
                     throw new Error('live source entry missing for rollback rebind');
-                // The stop listener owns the published source once the transition is idle.
-                if (state.releases?.has(sourceEntry.handle))
-                    return;
-                if (!await enterChat(ctx, config, state, logger, sourceEntry.handle, true, { sessionSwitch: true, restoreSettings: sourceEntry.configStore ?? undefined })) {
+                if (!await enterChat(ctx, config, state, logger, sourceEntry.handle, true, {
+                    sessionSwitch: true, restoreSettings: sourceEntry.configStore ?? undefined,
+                }) || state.deliveredWindow?.instance !== sourceEntry.instance || state.deliveredWindow.generation !== generation) {
                     throw new Error('live source window could not be restored');
                 }
                 return sourceEntry.handle;
@@ -592,7 +600,9 @@ export async function switchIntoSession(ctx, config, state, logger, targetSessio
                 // it here would deadlock. Hand off and let the transition reach finally.
                 if (state.disposed)
                     return;
-                void teardown(state, { kind: 'disposed' }, logger);
+                void handleTuiFatal(ctx, state, logger, {
+                    type: 'fatal', text: t('resume.crashed'), values: { stage: 'session-switch', kind: 'rollback' },
+                });
             },
             onPhase: (phase, generation) => logger.info(`[dsh-build-tui] switch g${generation}: ${phase}`),
         });
@@ -750,14 +760,6 @@ function acquireInputLock(state, reason) {
     });
     return requestId;
 }
-/**
- * Push the matching `input_unlock` (idempotent: no held lock → no-op). The
- * Rust side additionally self-heals on `session_reset` / `chat_start` /
- * `resume_complete` — those only ever arrive from the transition's own
- * rebind batch or a fresh boot, so a lock can never outlive every release
- * path even when TS dies mid-transition (an in-process host crash takes the
- * whole process down; a rebooted TUI starts unlocked).
- */
 function releaseInputLock(state) {
     const requestId = state.inputLockRequestId;
     if (requestId === null)
@@ -766,6 +768,7 @@ function releaseInputLock(state) {
     pushControlNew(state, {
         seq: RESYNC_CONTROL_SEQ,
         kind: 'input_unlock',
+        sessionId: state.deliveredWindow?.sessionId,
         payload: { requestId },
         control: true,
     });

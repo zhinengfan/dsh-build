@@ -3,7 +3,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { basename, relative, resolve } from 'node:path';
 import { t } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
-import { cleanDisplayText, gitChanges as git, inside, inspectChangeFile, isSensitivePreviewLine, maxDiffBytes, previewIssue, unavailable, } from './change-safety.js';
+import { cleanDisplayText, gitChanges as git, inside, inspectChangeFile, maxDiffBytes, previewAllowed, previewBudget, previewIssue, unavailable, } from './change-safety.js';
 import { parseOrcaFile, runOrcaFile } from './orca-file.js';
 import { RepoIdentityResolver } from './repo-identity.js';
 function diffArgs(staged) {
@@ -39,6 +39,8 @@ async function untrackedPreview(target) {
             return unavailable('restricted');
         if (info.size > untrackedLimit)
             return unavailable('oversized');
+        if (info.size > previewBudget)
+            return unavailable('restricted');
         const buffer = Buffer.alloc(info.size);
         const { bytesRead } = await file.read(buffer);
         if (bytesRead !== info.size)
@@ -51,7 +53,7 @@ async function untrackedPreview(target) {
         const lines = text.split(/\r?\n/);
         if (lines.at(-1) === '')
             lines.pop();
-        if (lines.some(isSensitivePreviewLine))
+        if (!previewAllowed([{ lines }]))
             return unavailable('restricted');
         const body = lines.slice(0, 11).map(line => '+' + line);
         return { lines: [`A  @@ -0,0 +1,${lines.length} @@`, ...body].map(previewLine) };
@@ -167,10 +169,12 @@ export async function readDiffPreview(cwd, path, staged, signal) {
             if (other === name + '\0')
                 return await untrackedPreview(target);
         }
+        if (diff.length > previewBudget)
+            return unavailable('restricted');
         const lines = diff.split('\n');
         if (diff.includes('\0') || lines.some(line => line.startsWith('Binary files ')))
             return unavailable('binary');
-        if (lines.some(isSensitivePreviewLine))
+        if (!previewAllowed([{ lines }]))
             return unavailable('restricted');
         const start = lines.findIndex(line => line.startsWith('@@ '));
         if (start < 0)

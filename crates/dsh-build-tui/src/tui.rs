@@ -137,11 +137,6 @@ impl<B: Backend + std::io::Write> std::io::Write for FixedSizeBackend<B> {
     }
 }
 
-
-
-
-
-
 /// Replay accepted startup typeahead before the terminal has drawn its first frame.
 pub fn handle_key(
     key: &KeyEvent,
@@ -232,7 +227,7 @@ fn handle_routed_key(
     if !is_quit_key(key) {
         model.quit_confirm_armed = None;
     }
-    if model.resume_pending && !is_quit_key(key) {
+    if model.resume_wait.active() && !is_quit_key(key) {
         return;
     }
     // between the Enter on a `takesOverInput` command
@@ -290,7 +285,6 @@ fn handle_routed_key(
         shared.sink.lock().unwrap().push(action);
     }
 }
-
 
 mod composer_references;
 mod input;

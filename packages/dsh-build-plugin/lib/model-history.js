@@ -12,35 +12,32 @@ function resultText(content) {
     if (block?.type === 'text' && typeof block.text === 'string')
         return block.text;
 }
-// Redact at the presentation boundary so copy, debug and the reader cannot
-// distinguish a missing session from one outside the caller's scope.
-export function historyFailureView(name, result, historyProgram = false) {
-    if (!result.isError)
-        return;
-    let message;
-    if (isModelHistoryTool(name)) {
-        message = historyFailureMessage(result.error?.code)
-            ?? historyFailureMessage(resultText(result.content)?.replace(/^Error: /, ''))
-            ?? t('history.search_failed');
+export function historyAdmission(name, result, historyProgram = false) {
+    const historyTool = isModelHistoryTool(name);
+    if (!result.isError && !result.error) {
+        return { kind: historyTool || historyProgram ? 'success' : 'ordinary' };
     }
-    else if (historyProgram && result.error?.code === 'CODE_RUN_FAILED') {
-        // An unhandled PTC binding rejection also appears in the outer result,
-        // with a stack and optional captured output below the exception header.
+    let message;
+    if (historyProgram) {
         const first = Array.isArray(result.content) ? result.content[0] : undefined;
-        if (first?.type === 'text' && typeof first.text === 'string') {
+        if (result.error?.code === 'CODE_RUN_FAILED' && first?.type === 'text' && typeof first.text === 'string') {
             const reason = /^Error: code run failed \(exception\): ToolCallError: ([^\r\n]+)/.exec(first.text)?.[1];
             message = historyFailureMessage(reason);
         }
-        message ??= t('history.search_failed');
     }
-    else if (name === undefined) {
-        // A detached result can identify the history service by code alone.
-        // Never classify an unpaired tool by its free-form output.
-        message = historyFailureMessage(result.error?.code);
+    else if (historyTool) {
+        message = historyFailureMessage(result.error?.code)
+            ?? historyFailureMessage(resultText(result.content)?.replace(/^Error: /, ''));
     }
-    if (!message)
-        return;
-    return { card: 'generic', title: name ?? 'tool', content: [{ type: 'text', text: message }] };
+    else {
+        // Detached results need structured evidence, never a guess from their text.
+        if (name === undefined)
+            message = historyFailureMessage(result.error?.code);
+        if (!message)
+            return { kind: 'ordinary' };
+    }
+    const text = message ?? t('history.search_failed');
+    return { kind: 'failure', view: { card: 'generic', title: name ?? 'tool', content: [{ type: 'text', text }] } };
 }
 function historyFailureMessage(reason) {
     switch (reason) {

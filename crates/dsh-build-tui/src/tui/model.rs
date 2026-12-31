@@ -3,6 +3,43 @@
 use super::submission_recovery::SubmissionRecovery;
 use super::*;
 
+#[derive(Default)]
+pub(crate) enum ResumeWait {
+    #[default]
+    Idle,
+    AwaitingAck {
+        op_id: String,
+        source_instance: Option<String>,
+        generation: Option<u64>,
+        target_id: String,
+        since: Instant,
+    },
+    InstallingDraft {
+        op_id: String,
+        target: crate::bridge::BoundWindow,
+        since: Instant,
+    },
+}
+
+impl ResumeWait {
+    pub(crate) fn active(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub(crate) fn installing(&self) -> bool {
+        matches!(self, Self::InstallingDraft { .. })
+    }
+
+    pub(crate) fn overdue(&self) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::AwaitingAck { since, .. } | Self::InstallingDraft { since, .. } => {
+                since.elapsed() >= Duration::from_secs(5)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResultHelpSource {
     Sheet(super::modal_sheet::ModalLayer),
@@ -791,8 +828,7 @@ pub struct TimelineModel {
     /// 其私有子模块修改；`TimelineModel` 只声明这一个状态字段，其它模块通过
     /// 模块的小准入/回执/消费方法协作。
     pub(crate) recovery: SubmissionRecovery,
-    pub(crate) resume_pending: bool,
-    pub(crate) resume_target: Option<crate::bridge::DisplayWindow>,
+    pub(crate) resume_wait: ResumeWait,
     /// Unit 5B: the window whose optimistic viewport is on screen, while the
     /// real resume + full hydration run behind it. `Some` means "the visible
     /// timeline is a checkpoint preview": the durable watermark is NOT
@@ -822,15 +858,8 @@ pub struct TimelineModel {
     /// (`request_id: Some`) is released only by the matching `input_unlock`
     /// control — never by a foreign id. A LOCAL latch (`request_id: None`,
     /// armed at a fork/rewind action emit to close the action round-trip
-    /// window) self-heals at its short deadline. Additionally every natural
-    /// "the surface state this lock was protecting has been replaced wholesale"
-    /// control — `session_reset`, `chat_start`, `resume_complete` — clears ANY
-    /// lock unconditionally: those only ever arrive from the transition's own
-    /// rebind batch (settle: the lock's purpose is fulfilled) or a fresh
-    /// process/boot (an in-process napi host crash kills the whole process, so
-    /// a live lock can never survive into a rebooted TUI). Together with
-    /// `unlock` + deadline there is no path where a lock outlives every
-    /// possible release control.
+    /// window) self-heals at its short deadline. Rebinding with session_reset
+    /// or chat_start retires the old lock. Picker replies have separate ids.
     pub(crate) input_lock: Option<InputLockState>,
     /// pending input ship after
     /// Enter on a registry command whose DTO declares `takesOverInput`

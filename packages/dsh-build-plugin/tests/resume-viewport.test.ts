@@ -27,6 +27,8 @@ import type { Context, Logger } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 
 import { composeRuntimeCallbacks, switchIntoSession } from '../src/index.js';
+import { PresentationProjector } from '../src/projection.js';
+import { prefixDigest } from '../src/history-prefix.js';
 import { enterChat } from '../src/lifecycle.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import { ResumePrewarm } from '../src/runtime/resume-prewarm.js';
@@ -195,6 +197,30 @@ function frame(seq: number, body = 'x'): PresentationEvent {
 }
 
 const storeName = (id: string): string => `${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
+
+test('history cards from an older presenter miss both caches, current cards match cold replay', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-viewport-card-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await ViewportCheckpointStore.open(dir);
+  const events = [
+    { seq: 1, time: 1, type: 'tool/call', data: { name: 'session_trace', callId: 'q', arguments: '{}' } },
+    { seq: 2, time: 2, type: 'tool/result', data: {
+      message: { toolCallId: 'q', isError: false, content: [{ type: 'text', text: 'private' }] },
+      error: { code: 'SESSION_QUERY_SESSION_NOT_FOUND' },
+    } },
+  ] as unknown as Parameters<PresentationProjector['fold']>[0];
+  const cold = () => new PresentationProjector('a').fold(events);
+  const frames = cold();
+  assert.doesNotMatch(JSON.stringify(frames), /private/);
+  assert.notEqual(prefixDigest(frames, 2, 6), prefixDigest(frames, 2));
+  const previous = createHash('sha256').update('contract:2\u0000session_trace\u0000').digest('hex').slice(0, 16);
+  const current = presenterFingerprint(['session_trace']);
+  await store.write('a', 'key', previous, [{ ...frames[1]!, payload: { rawContent: 'private' } }]);
+  assert.ok(await store.read('a', 'key', previous));
+  assert.equal(await store.read('a', 'key', current), undefined);
+  await store.write('a', 'key', current, frames);
+  assert.deepEqual((await store.read('a', 'key', current))?.frames, cold());
+});
 
 test('5B: a checkpoint round-trips only under its exact identity and presenter', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-build-viewport-store-'));

@@ -12,11 +12,15 @@ import { diagnosticText } from './model-diagnostics.js';
 import { disposeChatBindings } from './live-entry.js';
 import { RESYNC_CONTROL_SEQ, SIDE_CLOSED_RECORD } from '../types.js';
 import { attachForkWorkspace, createAgentFork, sideBoundary } from './session-fork.js';
-import { createOrResumeAgent } from './session-startup.js';
+import { archivedSessionIdsOf, createOrResumeAgent } from './session-startup.js';
+import { releasingSession } from './session-release.js';
 import { SessionCreationError } from './workspace.js';
 import { currentLiveEntryOf, liveTableOf } from './state.js';
 import { pushControlNew } from './window-control.js';
 import { ownsSubmission } from './submission-receipt.js';
+function sideId(side) {
+    return side.handle?.agent.id ?? side.target?.id ?? side.restoring;
+}
 export { sideBoundary };
 export class SideChats {
     ctx;
@@ -26,12 +30,16 @@ export class SideChats {
     bindPane;
     sides = new Map();
     *owned() {
-        for (const [parent, side] of this.sides) {
+        for (const [parentId, side] of this.sides) {
             const handle = side.handle;
             if (!handle)
                 continue;
             yield {
-                parent, handle, pane: side.pane, opening: side.opening,
+                parentId, handle, pane: side.pane, opening: side.opening,
+                released: () => {
+                    if (this.sides.get(parentId) === side && side.handle === handle)
+                        this.sides.delete(parentId);
+                },
                 detach: async () => {
                     const failures = [];
                     try {
@@ -40,9 +48,9 @@ export class SideChats {
                     catch (error) {
                         failures.push(error);
                     }
-                    if (this.sides.get(parent) !== side || side.handle !== handle)
+                    if (this.sides.get(parentId) !== side || side.handle !== handle)
                         return;
-                    this.sides.delete(parent);
+                    side.settling = true;
                     try {
                         side.draftQuery?.abort();
                     }
@@ -63,18 +71,79 @@ export class SideChats {
         this.logger = logger;
         this.bindPane = bindPane;
     }
+    observed(parent) {
+        const side = this.sides.get(parent.id);
+        return side?.observer === parent ? side : undefined;
+    }
     side(parent) {
-        let side = this.sides.get(parent);
-        if (!side) {
-            side = { opening: randomUUID(), lane: Promise.resolve() };
-            this.sides.set(parent, side);
+        const previous = this.sides.get(parent.id);
+        if (previous) {
+            if (previous.observer !== parent)
+                throw new Error(t('side.conflict'));
+            return previous;
         }
+        const side = { observer: parent, opening: randomUUID(), lane: Promise.resolve() };
+        this.sides.set(parent.id, side);
         return side;
+    }
+    /** A stop names writers. Removing a parent only detaches its drawer. */
+    detachParent(parent, stopped) {
+        const side = this.sides.get(parent.id);
+        if (!side || (side.observer && side.observer !== parent))
+            return false;
+        const id = sideId(side);
+        const retained = id !== undefined && !stopped.has(id);
+        if (!side.observer)
+            return retained;
+        side.observer = undefined;
+        side.pending = undefined;
+        side.draftQuery?.abort();
+        if (side.pane)
+            side.pane.tuiReady = false;
+        side.settling = true;
+        const settled = () => {
+            if (side.pane)
+                side.pane.tuiReady = false;
+            side.settling = false;
+            if (!side.handle && !side.target && this.sides.get(parent.id) === side)
+                this.sides.delete(parent.id);
+        };
+        void side.lane.then(settled, settled);
+        return retained;
+    }
+    *creating(stopped) {
+        for (const side of this.sides.values()) {
+            const id = sideId(side);
+            if (!side.handle && id && stopped.has(id))
+                yield side.lane;
+        }
+    }
+    conflict(parent, opening = false) {
+        const side = this.sides.get(parent.id);
+        if (!side)
+            return;
+        if (side.closeRecorded)
+            return t('side.close_unknown');
+        const child = sideId(side);
+        if (side.settling || side.pane?.inputStopped || (child && releasingSession(this.state, child))
+            || (side.pending && side.pending.generation === this.state.deliveredWindow?.generation))
+            return t('side.busy');
+        if (side.observer && side.observer !== parent)
+            return t('side.conflict');
+        if (!side.observer && !opening)
+            return t('side.reopen');
+    }
+    warn(parent, text) {
+        if (currentLiveEntryOf(this.state)?.handle.agent === parent)
+            pushControlNew(this.state, {
+                seq: RESYNC_CONTROL_SEQ, sessionId: parent.id, control: true, kind: 'command_result',
+                payload: { text, outcome: 'warning', toast: true },
+            });
     }
     window(parent) {
         const window = this.state.deliveredWindow;
         const entry = currentLiveEntryOf(this.state);
-        const child = this.sides.get(parent)?.handle;
+        const child = this.observed(parent)?.handle;
         if (child && this.state.releases?.has(child))
             return;
         return !this.state.disposed && !this.state.inputStopped && window?.sessionId === parent.id
@@ -82,14 +151,14 @@ export class SideChats {
             && entry.instance === window.instance ? window : undefined;
     }
     accepts(parent, address) {
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         return !!side && side.opening === address.opening && address.parent === parent.id
             && this.window(parent)?.generation === address.generation
             && (address.child == null || side.handle?.agent.id === address.child);
     }
     push(parent, kind, payload = {}) {
         const window = this.window(parent);
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         if (window && side)
             pushControlNew(this.state, {
                 seq: RESYNC_CONTROL_SEQ, control: true, sessionId: parent.id, kind,
@@ -106,34 +175,56 @@ export class SideChats {
         this.push(parent, 'side_open', { commands, unavailable, fresh });
     }
     open(parent) {
+        const reason = this.conflict(parent, true);
+        if (reason)
+            return this.warn(parent, reason);
         const window = this.window(parent);
         if (!window)
             return;
+        const held = this.sides.get(parent.id);
+        if (held && !held.observer) {
+            held.settling = true;
+            held.lane = this.reconnect(parent, held, () => this.window(parent) === window)
+                .catch(error => {
+                if (this.observed(parent) === held)
+                    held.observer = undefined;
+                if (held.pane)
+                    held.pane.tuiReady = false;
+                if (this.window(parent) === window)
+                    this.warn(parent, diagnosticText(error instanceof Error ? error.message : String(error)));
+            }).finally(() => { held.settling = false; });
+            return;
+        }
         const side = this.side(parent);
-        this.show(parent, side);
         side.lane = side.lane.then(async () => {
-            if (this.window(parent) !== window || this.sides.get(parent) !== side)
+            if (this.window(parent) !== window || this.observed(parent) !== side)
                 return;
+            if (side.pending && side.pending.generation !== window.generation)
+                side.pending = undefined;
             await this.restore(parent, side);
-            if (this.window(parent) !== window)
+            if (this.window(parent) !== window || this.observed(parent) !== side)
                 return;
+            this.show(parent, side);
             if (side.handle && !side.pane) {
-                await this.preparePane(parent, side, [], () => this.window(parent) === window && this.sides.get(parent) === side);
+                await this.preparePane(parent, side, [], () => this.window(parent) === window && this.observed(parent) === side);
             }
             else {
                 this.snapshot(parent, side);
             }
         }).catch(error => {
             if (this.window(parent) === window)
-                this.push(parent, 'side_notice', { message: String(error) });
+                this.warn(parent, diagnosticText(String(error)));
         });
     }
     command(parent, input, fromSide, line = '/btw ' + input) {
+        if (!input && !fromSide)
+            return this.open(parent);
+        const reason = this.conflict(parent);
+        if (reason)
+            return this.warn(parent, reason);
         const window = this.window(parent);
         if (!window)
             return;
-        if (!input && !fromSide)
-            return this.open(parent);
         const side = this.side(parent);
         if (!input && fromSide) {
             this.push(parent, 'side_hide');
@@ -145,7 +236,7 @@ export class SideChats {
             if (this.window(parent) !== window)
                 return;
             await this.restore(parent, side);
-            if (this.window(parent) !== window || this.sides.get(parent) !== side)
+            if (this.window(parent) !== window || this.observed(parent) !== side)
                 return;
             if (!side.opened && !side.handle) {
                 if (input === 'new')
@@ -171,7 +262,7 @@ export class SideChats {
     }
     decide(parent, id, choice) {
         const window = this.window(parent);
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         if (!window || !side)
             return;
         side.lane = side.lane.then(async () => {
@@ -197,9 +288,12 @@ export class SideChats {
                 }
                 handle.agent.cancel({ kind: 'user' });
                 await handle.agent.whenIdle();
-                await this.ctx.sessions.flush(handle.agent.session);
+                if (!await this.ctx.sessions.flush(handle.agent.session))
+                    throw new Error(t('side.unavailable'));
                 appendPluginRecord(parent.session, SIDE_CLOSED_RECORD, { child: handle.agent.id });
-                await this.ctx.sessions.flush(parent.session);
+                side.closeRecorded = true;
+                if (!await this.ctx.sessions.flush(parent.session))
+                    throw new Error(t('side.close_unknown'));
                 if (side.pane) {
                     side.pane.disposed = true;
                     const failures = disposeChatBindings(side.pane);
@@ -215,14 +309,16 @@ export class SideChats {
             }
             side.draftQuery?.abort();
             this.push(parent, 'side_closed');
-            this.sides.delete(parent);
+            this.sides.delete(parent.id);
             if (request.mode === 'new' && this.window(parent) === window)
                 this.open(parent);
         }).catch(error => {
             side.pending = undefined;
-            if (side.pane && !side.pane.disposed)
+            if (!side.closeRecorded && side.pane && !side.pane.disposed)
                 side.pane.inputStopped = false;
-            this.push(parent, 'side_decision_failed', { message: String(error) });
+            const message = side.closeRecorded ? t('side.close_unknown') : diagnosticText(String(error));
+            this.push(parent, 'side_decision_failed', { message });
+            this.warn(parent, message);
         });
     }
     snapshot(parent, side) {
@@ -231,33 +327,97 @@ export class SideChats {
             child: session?.id ?? null, receipt: side.lastLocalReceipt ?? null,
         });
     }
+    closedChildren(parent) {
+        const closed = new Set();
+        for (const event of parent.session.snapshotEvents().slice(parent.session.inheritedEventCount)) {
+            const record = pluginRecordOf(event);
+            if (record?.type !== SIDE_CLOSED_RECORD)
+                continue;
+            const data = record.data;
+            if (typeof data?.child !== 'string' || !data.child.trim())
+                throw new Error(t('side.conflict'));
+            closed.add(data.child);
+        }
+        return closed;
+    }
     async existingChild(parent) {
         const query = this.ctx.get('sessionQuery');
         if (!query)
             throw new Error(t('side.unavailable'));
-        const closed = new Set(parent.session.snapshotEvents().slice(parent.session.inheritedEventCount)
-            .flatMap(event => {
-            const record = pluginRecordOf(event);
-            if (record?.type !== SIDE_CLOSED_RECORD)
-                return [];
-            const data = record.data;
-            return typeof data?.child === 'string' ? [data.child] : [];
-        }));
-        return (await query.listSessions())
-            .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id))
-            .sort((a, b) => b.header.createdAt - a.header.createdAt)[0]?.header.id;
+        const rows = await query.listSessions();
+        const closed = this.closedChildren(parent);
+        const matches = rows
+            .filter(row => row.header.origin === 'side' && row.header.parentSession === parent.id && !closed.has(row.header.id));
+        if (matches.length > 1)
+            throw new Error(t('side.conflict'));
+        const row = matches[0];
+        if (row && (archivedSessionIdsOf(this.ctx)?.has(row.header.id) !== false || releasingSession(this.state, row.header.id))) {
+            throw new Error(t('side.conflict'));
+        }
+        return row;
+    }
+    async reconnect(parent, side, current) {
+        const row = await this.existingChild(parent);
+        const id = side.target?.id ?? side.handle?.agent.id;
+        const checkedThrough = parent.session.seq;
+        const valid = () => {
+            const archived = archivedSessionIdsOf(this.ctx);
+            if (!current() || !id || row?.header.id !== id || this.sides.get(parent.id) !== side
+                || parent.id !== parent.session.id || parent.session.header.id !== parent.id
+                || this.ctx.sessions.get(parent.id) !== parent.session || !archived || archived.has(parent.id) || archived.has(id)
+                || releasingSession(this.state, id) || liveTableOf(this.state).has(id)
+                || (parent.session.seq !== checkedThrough && this.closedChildren(parent).has(id)))
+                return false;
+            const child = side.handle?.agent;
+            if (!child)
+                return !row.live && !this.ctx.get('agents')?.get(id) && !this.ctx.sessions.get(id);
+            const header = child.session.header;
+            return child.id === id && child.session.id === id && header.id === id && header.origin === 'side'
+                && header.parentSession === parent.id && this.ctx.get('agents')?.get(id) === child
+                && this.ctx.sessions.get(id) === child.session
+                && (!side.pane || (!side.pane.disposed && !side.pane.inputStopped && currentLiveEntryOf(side.pane)?.handle === side.handle));
+        };
+        if (!valid() || (side.handle && !row?.live))
+            throw new Error(t('side.conflict'));
+        if (!side.handle)
+            await this.restore(parent, side);
+        if (!valid() || !side.handle)
+            throw new Error(t('side.conflict'));
+        if (side.target && !side.attached) {
+            await attachForkWorkspace(this.ctx, parent.session, side.target, valid);
+            side.attached = true;
+        }
+        if (!valid())
+            throw new Error(t('side.conflict'));
+        side.opening = randomUUID();
+        side.lastLocalReceipt = undefined;
+        side.observer = parent;
+        const buffered = [];
+        await this.mount(side, buffered);
+        if (!valid() || side.observer !== parent)
+            throw new Error(t('side.conflict'));
+        this.show(parent, side);
+        this.snapshot(parent, side);
+        for (const events of buffered)
+            this.publish(side, events);
     }
     async restore(parent, side) {
         if (side.handle)
             return;
         // A failed handoff may not be listed yet. Resume only its exact ID.
-        const id = side.target?.id ?? await this.existingChild(parent);
+        const row = side.target ? undefined : await this.existingChild(parent);
+        if (row?.live)
+            throw new Error(t('side.conflict'));
+        const id = side.target?.id ?? row?.header.id;
         if (!id)
             return;
+        if (side.observer !== parent && !side.target)
+            throw new Error(t('submit.expired'));
+        side.restoring = id;
         try {
             const handle = await createOrResumeAgent(this.ctx, this.config, this.logger, id);
             const header = handle.agent.session.header;
-            if (header.origin !== 'side' || header.parentSession !== parent.id) {
+            if (handle.agent.id !== id || handle.agent.session.id !== id || header.id !== id || header.origin !== 'side' || header.parentSession !== parent.id) {
                 await handle.dispose();
                 throw new Error(t('fork.stale_identity'));
             }
@@ -268,33 +428,45 @@ export class SideChats {
                 throw new SessionCreationError(this.ctx, id, cause);
             throw cause;
         }
+        finally {
+            side.restoring = undefined;
+        }
     }
-    async mount(parent, side) {
-        const handle = side.handle;
-        if (!handle || side.pane)
+    async mount(side, buffered) {
+        const { handle, opening } = side;
+        if (!handle)
             return;
         side.draftQuery?.abort();
         side.draftQuery = undefined;
         side.pane = await this.bindPane(handle, events => {
-            if (this.sides.get(parent) !== side || side.pane?.disposed
-                || liveTableOf(this.state).get(parent.id)?.handle.agent !== parent)
+            if (side.opening !== opening || !side.observer)
                 return;
-            // Keep the original view up to date even while a different parent owns the terminal.
-            const current = this.state.deliveredWindow;
-            if (!current || this.state.disposed)
-                return;
-            const local = events.filter(event => event.kind !== 'screen_mode');
-            for (const event of events) {
-                if (event.kind === 'screen_mode' && current.sessionId === parent.id) {
-                    pushControlNew(this.state, { ...event, sessionId: current.sessionId });
-                }
+            if (buffered)
+                buffered.push(events);
+            else
+                this.publish(side, events);
+        }, side.pane);
+        buffered = undefined;
+    }
+    publish(side, events) {
+        const { observer: parent, handle } = side;
+        if (!parent || !handle || this.observed(parent) !== side || side.pane?.disposed
+            || liveTableOf(this.state).get(parent.id)?.handle.agent !== parent || this.state.releases?.has(handle))
+            return;
+        const current = this.state.deliveredWindow;
+        if (!current || this.state.disposed)
+            return;
+        const local = events.filter(event => event.kind !== 'screen_mode');
+        for (const event of events) {
+            if (event.kind === 'screen_mode' && current.sessionId === parent.id) {
+                pushControlNew(this.state, { ...event, sessionId: current.sessionId });
             }
-            if (!local.length)
-                return;
-            pushControlNew(this.state, {
-                seq: RESYNC_CONTROL_SEQ, control: true, sessionId: current.sessionId, kind: 'side_update',
-                payload: { parent: parent.id, opening: side.opening, child: handle.agent.id, generation: current.generation, events: local },
-            });
+        }
+        if (!local.length)
+            return;
+        pushControlNew(this.state, {
+            seq: RESYNC_CONTROL_SEQ, control: true, sessionId: current.sessionId, kind: 'side_update',
+            payload: { parent: parent.id, opening: side.opening, child: handle.agent.id, generation: current.generation, events: local },
         });
     }
     async preparePane(parent, side, prefix, current) {
@@ -324,7 +496,7 @@ export class SideChats {
                 throw new Error(t('submit.expired'));
             if (!side.pane) {
                 this.snapshot(parent, side);
-                await this.mount(parent, side);
+                await this.mount(side);
             }
             if (!current())
                 throw new Error(t('submit.expired'));
@@ -338,14 +510,14 @@ export class SideChats {
         }
     }
     recipient(parent, opening) {
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         return side?.opening === opening && side.pane && !side.pane.disposed ? currentLiveEntryOf(side.pane) : undefined;
     }
     /** A main draft sent with /btw must change the receiving model, never
      * the main one. Reuse the ordinary side command and its claim chain. */
     openRecipientModel(parent, action) {
         const window = this.window(parent);
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         const owner = currentLiveEntryOf(this.state);
         const cursor = owner?.submissions.lookup(action.submissionId);
         const address = cursor?.side;
@@ -364,12 +536,15 @@ export class SideChats {
     submitFromMain(parent, action, receipt) {
         const window = this.window(parent);
         const { submissionId, attempt } = action;
+        const reason = this.conflict(parent);
+        if (reason)
+            return Promise.reject(new Error(reason));
         const owner = currentLiveEntryOf(this.state);
         if (!owner || !window)
             return Promise.reject(new Error(t('submit.expired')));
         const ledger = owner.submissions;
         const previous = submissionId ? ledger.lookup(submissionId)?.side : undefined;
-        if (previous && previous.opening !== this.sides.get(parent)?.opening) {
+        if (previous && previous.opening !== this.observed(parent)?.opening) {
             return Promise.reject(new Error(t('submit.expired')));
         }
         const side = this.side(parent);
@@ -379,16 +554,18 @@ export class SideChats {
             return Promise.reject(new Error(t('submit.expired')));
         let cancelled = false;
         receipt?.preparing?.(() => { cancelled = true; return true; });
-        const current = () => !cancelled && this.window(parent) === window && this.sides.get(parent) === side
+        const current = () => !cancelled && this.window(parent) === window && this.observed(parent) === side
             && side.pending?.generation !== window.generation && !side.pane?.inputStopped && !side.pane?.disposed;
         if (!current())
             return Promise.reject(new Error(t('submit.expired')));
         const prefix = side.handle ? [] : parent.session.snapshotEvents();
-        this.show(parent, side);
         const ready = side.lane.then(async () => {
             if (!current())
                 throw new Error(t('submit.expired'));
             await this.restore(parent, side);
+            if (!current())
+                throw new Error(t('submit.expired'));
+            this.show(parent, side);
             const child = await this.preparePane(parent, side, prefix, current);
             const pane = side.pane;
             if (!pane)
@@ -398,7 +575,7 @@ export class SideChats {
                 throw new Error(t('submit.expired'));
             // Only admission needs a visible drawer. Once both participants are
             // bound the child lane can finish for this pair behind another parent.
-            const retained = () => !cancelled && this.sides.get(parent) === side && side.pane === pane
+            const retained = () => !cancelled && this.observed(parent) === side && side.pane === pane
                 && ownsSubmission(this.state, owner, parent, window);
             submitOrdinaryUserMessage(this.ctx, pane, this.logger, child, action.text, action.images ?? [], action.submissionId, action.scope === 'text-only' ? 'text-only' : 'queue', action.files, { state: this.state, agent: parent, current: retained }, undefined, receipt);
         });
@@ -409,9 +586,9 @@ export class SideChats {
         return ready;
     }
     quotePane(parent, address) {
-        if (address.parent !== parent.id || this.window(parent)?.generation !== address.generation)
+        if (!this.accepts(parent, address))
             return;
-        const side = this.sides.get(parent);
+        const side = this.observed(parent);
         if (!address.child || side?.handle?.agent.id !== address.child || side.pending)
             return;
         return side.pane;
@@ -431,8 +608,8 @@ export class SideChats {
         const window = this.window(parent);
         if (!window || window.generation !== address.generation)
             return;
-        const side = this.side(parent);
-        if ((address.child && side.handle?.agent.id !== address.child)
+        const side = this.observed(parent);
+        if (!side || (address.child && side.handle?.agent.id !== address.child)
             || (address.opening && address.opening !== side.opening))
             return;
         const bound = address.child && side.pane ? currentLiveEntryOf(side.pane) : undefined;
@@ -443,7 +620,7 @@ export class SideChats {
             side.draftQuery?.abort();
             side.draftQuery = new AbortController();
             queryFileReferences(this.ctx, this.logger, parent, inner.text, inner.revision, true, side.draftQuery.signal, event => {
-                if (this.window(parent) === window && this.sides.get(parent) === side && !side.pane) {
+                if (this.window(parent) === window && this.observed(parent) === side && !side.pane) {
                     this.push(parent, 'side_update', { child: null, events: [event] });
                 }
             });
@@ -472,6 +649,9 @@ export class SideChats {
             }
             return;
         }
+        const submits = inner.type === 'command-submit' || inner.type === 'shell-execute' || inner.type === 'submit';
+        if (!submits && (side.pending || side.closeRecorded || side.pane?.inputStopped))
+            return;
         if (inner.type === 'cancel' || inner.type === 'copy') {
             if (side.pane?.callbacks)
                 side.pane.callbacks.onAction(this.childAction(side.pane, inner));
@@ -485,7 +665,6 @@ export class SideChats {
             this.push(parent, 'side_notice', { message: t('side.main_action') });
             return;
         }
-        const submits = inner.type === 'command-submit' || inner.type === 'shell-execute' || inner.type === 'submit';
         if (!side.handle && !submits)
             return;
         const id = submits ? inner.submissionId : undefined;
@@ -497,6 +676,16 @@ export class SideChats {
         const receiptKind = inner.type === 'shell-execute' ? 'shell-submit-rejected'
             : (inner.type === 'command-submit' || inner.type === 'submit') && (inner.files?.length || inner.images?.length)
                 ? 'image-submit-rejected' : 'submission-receipt';
+        const opening = side.opening;
+        const reply = (result) => {
+            const current = this.state.deliveredWindow;
+            if (!current)
+                return;
+            pushControlNew(this.state, {
+                seq: RESYNC_CONTROL_SEQ, control: true, sessionId: current.sessionId, kind: 'side_receipt',
+                payload: { ...result, opening, parent: parent.id, generation: window.generation },
+            });
+        };
         const admission = operation && owner.submissions.begin(operation.submissionId, operation.attempt);
         const finish = admission?.finish;
         if (operation && !finish) {
@@ -509,7 +698,7 @@ export class SideChats {
             }
             // Serialize the reply with a local command that may still be opening the drawer.
             side.lane = side.lane.then(() => {
-                if (this.sides.get(parent) !== side)
+                if (this.observed(parent) !== side)
                     return;
                 const last = side.lastLocalReceipt;
                 if (last?.submissionId === operation.submissionId && last.attempt === operation.attempt) {
@@ -525,6 +714,19 @@ export class SideChats {
                     }
                 }
             });
+            return;
+        }
+        const settleLocal = (result) => {
+            if (!operation || !finish?.({ acceptance: result.accepted ? 'accepted' : 'not-accepted' }))
+                return;
+            const instance = side.pane?.deliveredWindow?.instance;
+            const receipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
+            if (side.opening === opening)
+                side.lastLocalReceipt = receipt;
+            reply(receipt);
+        };
+        if (side.pending || side.closeRecorded || side.pane?.inputStopped) {
+            settleLocal({ accepted: false, reason: t(side.closeRecorded ? 'side.close_unknown' : 'side.busy'), receiptKind });
             return;
         }
         let delegated = false;
@@ -568,19 +770,8 @@ export class SideChats {
             && !inner.images?.length && !inner.files?.length && parseCommand(inner.line)?.name === 'copy';
         const prefix = side.handle ? [] : parent.session.snapshotEvents();
         const admit = async () => {
-            if (this.sides.get(parent) !== side) {
-                finish?.({ acceptance: 'not-accepted' });
-                return;
-            }
-            const settleLocal = (result) => {
-                if (!operation || !finish?.({ acceptance: result.accepted ? 'accepted' : 'not-accepted' }))
-                    return;
-                const instance = side.pane?.deliveredWindow?.instance;
-                side.lastLocalReceipt = { ...operation, ...result, ...(instance ? { instance } : {}) };
-                if (this.sides.get(parent) === side)
-                    this.push(parent, 'side_receipt', side.lastLocalReceipt);
-            };
-            const current = () => !cancelled && this.window(parent) === window && this.sides.get(parent) === side
+            const current = () => !cancelled && !side.pending && !side.closeRecorded && !side.pane?.inputStopped
+                && this.window(parent) === window && this.observed(parent) === side && side.opening === opening
                 && (!bound || (!!side.pane && currentLiveEntryOf(side.pane) === bound));
             try {
                 if (!current())
@@ -657,9 +848,11 @@ export class SideChats {
                 failures.push(error);
             }
         };
-        await Promise.all([...this.sides.values()].map(async (side) => {
+        await Promise.all([...this.sides].map(async ([parentId, side]) => {
             await attempt(() => side.draftQuery?.abort());
             await attempt(() => side.lane);
+            if (this.sides.get(parentId) !== side)
+                return;
             const { pane, handle } = side;
             if (handle)
                 handles.add(handle);

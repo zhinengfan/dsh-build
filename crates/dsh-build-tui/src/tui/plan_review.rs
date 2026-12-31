@@ -57,6 +57,7 @@ pub(crate) struct SavedFeedback {
     feedback: TextArea,
     previous: Option<String>,
     parked: bool,
+    sent: bool,
 }
 
 pub(crate) enum ReviewKey {
@@ -634,6 +635,12 @@ impl TimelineModel {
         let question = self.questions.last_mut()?;
         let review = question.review.as_mut()?;
         if question.sent {
+            if key.kind == KeyEventKind::Press
+                && ((key.code == KeyCode::Esc && key.modifiers.is_empty())
+                    || super::input::is_ctrl_c(key))
+            {
+                self.park_blocking_card();
+            }
             return None;
         }
         let before = review.focus;
@@ -701,6 +708,7 @@ impl TimelineModel {
             feedback: review.feedback,
             previous: review.previous,
             parked: question.parked,
+            sent: question.sent,
         });
     }
 
@@ -739,6 +747,7 @@ impl TimelineModel {
         let saved = self.parked_plan_reviews.remove(index).unwrap();
         if saved.binding.as_ref() == Some(&question.binding) {
             question.parked = saved.parked;
+            question.sent = saved.sent;
             review.feedback = saved.feedback;
             review.previous = saved.previous;
         } else if saved.feedback.text().trim().is_empty() {

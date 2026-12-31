@@ -50,7 +50,7 @@ fn apply_composer_paste(text: &str, textarea: &mut TextArea, model: &mut Timelin
     if model.input_actions_open() {
         return model.input_action_paste(text);
     }
-    if model.resume_pending {
+    if model.resume_wait.active() {
         return false;
     }
     if model.pending_ownership_alive() {

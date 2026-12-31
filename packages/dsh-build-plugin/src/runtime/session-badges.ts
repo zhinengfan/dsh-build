@@ -228,8 +228,8 @@ export function sessionWaitingSessionIds(state: RuntimeState): ReadonlySet<strin
     }
   };
   collect(state);
-  for (const { parent, pane } of state.sideChats?.owned?.() ?? []) {
-    if (pane) collect(pane, parent.id);
+  for (const { parentId, pane } of state.sideChats?.owned?.() ?? []) {
+    if (pane) collect(pane, parentId);
   }
   return waiting;
 }

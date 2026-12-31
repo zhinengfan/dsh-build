@@ -121,11 +121,16 @@ export type AgentTransitionOutcome =
   | { readonly status: 'rolled-back'; readonly generation: number; readonly error: unknown }
   | { readonly status: 'fatal'; readonly generation: number; readonly error: unknown; readonly recoveryError: unknown };
 
+/** Native accepts the window address before it accepts a large history. */
+export interface WindowDelivery {
+  stage: 'unbound' | 'bound' | 'sealed' | 'published';
+}
+
 export interface SwitchObserveDependencies<Target, Binding> {
   freezeInput(): void | Promise<void>;
   flushSource(): void | Promise<void>;
   registerSource(): void | Promise<void>;
-  rebindTarget(generation: number): Target | Promise<Target>;
+  rebindTarget(generation: number, delivery: WindowDelivery): Target | Promise<Target>;
   commitTarget(binding: Target, generation: number): void | Promise<void>;
   /** Best-effort undo of a partially bound target. Live-table targets are
    * intact by construction (nothing was disposed) and clean up to a no-op;
@@ -134,7 +139,7 @@ export interface SwitchObserveDependencies<Target, Binding> {
   /** Rebind the LIVING source (still in the live table — never disposed). The
    * implementation resolves the source entry itself; there is nothing to
    * re-resume from persistence. */
-  rebindSource(generation: number): Binding | Promise<Binding>;
+  rebindSource(generation: number, delivery: Readonly<WindowDelivery>): Binding | Promise<Binding>;
   commitSource(binding: Binding, generation: number): void | Promise<void>;
   restoreInput(): void | Promise<void>;
   failClosed(error: unknown): void | Promise<void>;
@@ -194,6 +199,7 @@ export class AgentTransitionCoordinator {
     let target: SwitchTarget | undefined;
     let targetCleaned = false;
     let sourceRegistered = false;
+    const delivery: WindowDelivery = { stage: 'unbound' };
 
     const phase = async <T>(name: SwitchObservePhase, operation: () => T | Promise<T>): Promise<T> => {
       deps.onPhase?.(name, this.generationValue);
@@ -210,7 +216,7 @@ export class AgentTransitionCoordinator {
       await phase('flush-source', () => deps.flushSource());
       await phase('register-source', () => deps.registerSource());
       sourceRegistered = true;
-      target = await phase('rebind-target', () => deps.rebindTarget(generation));
+      target = await phase('rebind-target', () => deps.rebindTarget(generation, delivery));
       await phase('commit-target', () => deps.commitTarget(target!, generation));
       await phase('restore-input', () => deps.restoreInput());
       return { status: 'committed', generation };
@@ -231,7 +237,7 @@ export class AgentTransitionCoordinator {
       // there is nothing to re-resume from persistence).
       const recoveryGeneration = ++this.generationValue;
       try {
-        const binding = await deps.rebindSource(recoveryGeneration);
+        const binding = await deps.rebindSource(recoveryGeneration, delivery);
         await deps.commitSource(binding, recoveryGeneration);
         await deps.restoreInput();
         return { status: 'rolled-back', generation: recoveryGeneration, error };

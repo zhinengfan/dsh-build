@@ -156,8 +156,17 @@ impl TimelineModel {
             return;
         };
         let current = self.session_id() == Some(id);
-        if current && self.instance.as_deref() != Some(instance) {
+        if current
+            && (self.instance.as_deref() != Some(instance)
+                || data["generation"]
+                    .as_u64()
+                    .is_some_and(|gen_id| self.generation != Some(gen_id)))
+        {
             return;
+        }
+        if current {
+            self.resume_wait = Default::default();
+            self.clear_input_lock();
         }
         if current && self.released_notice().is_some() {
             if let Some(notice) = data["notice"].as_str() {

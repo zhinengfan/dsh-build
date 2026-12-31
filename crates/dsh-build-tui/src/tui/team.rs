@@ -129,7 +129,7 @@ impl TeamWorkspace {
     ) -> Option<(&'a mut TimelineModel, &'a mut TextArea)> {
         if self.opening.is_some()
             || root.input_lock_alive()
-            || root.resume_pending
+            || root.resume_wait.active()
             || root.preview_window.is_some()
         {
             return None;
@@ -2049,6 +2049,11 @@ mod tests {
                 .find(|line| line.contains("CMD_j1"))
                 .expect("revealed first row");
             assert!(selected.contains('▎'), "{rows:?}");
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let tail = KeyEvent { kind, ..first_key };
+                super::super::handle_live_key(&tail, &shared, &mut editor, &mut root);
+            }
+            assert!(shared.sink.lock().unwrap().drain().is_empty());
             super::super::handle_key(&first_key, &shared, &mut editor, &mut root);
             if detail_with_enter {
                 render_for_mouse(&mut root, 44, 7);

@@ -68,7 +68,7 @@ import { toPresentationEvent } from './event-fold.js';
 import { classifyDisplayHint } from './display-classification.js';
 import { validateShellEvent } from './shell.js';
 import { ToolPresenter } from './tools.js';
-import { historyFailureView, isModelHistoryTool } from './model-history.js';
+import { historyAdmission, isModelHistoryTool } from './model-history.js';
 import { RESYNC_CONTROL_SEQ } from './types.js';
 /** Join the visible text of an LLM message content block array (text blocks only). */
 export function textFromContentBlocks(content) {
@@ -221,6 +221,9 @@ function offloadTargetsOf(event) {
     }
     return targets.length > 0 ? targets : null;
 }
+function hasReliableError(error) {
+    return error !== undefined && error !== null && error !== false;
+}
 /**
  * Extract the ToolResultProjection from the real DSH event shape
  * (0.1.7-rc.2). The `tool/result` event carries a role-`'tool'`
@@ -230,8 +233,8 @@ function offloadTargetsOf(event) {
  * `message.d.ts:22`) mirrors the answered call. The failure identity may
  * additionally ride the EVENT-level `error?: { name, code, reason? }`, but
  * the host documents it as OPTIONAL even when `message.isError === true`
- * (dsh-session `types.d.ts:374`) — so `isError` is read from the message
- * first and only falls back to the event-level error. The synthetic
+ * (dsh-session `types.d.ts:374`). A recorded error takes precedence over
+ * contradictory success flags. The synthetic
  * crash-recovery closers the host appends on resume (dsh-session
  * `repair.ts`) set ONLY `message.isError`, so the message field is the sole
  * reliable source for them. The presenter payload rides the EVENT-level
@@ -250,12 +253,8 @@ function toolResultProjection(payload) {
         : typeof message?.toolCallId === 'string'
             ? message.toolCallId
             : undefined;
-    const hasReliableError = data.error !== undefined && data.error !== null && data.error !== false;
-    const rawIsError = typeof message?.isError === 'boolean'
-        ? message.isError
-        : hasReliableError
-            ? true
-            : undefined;
+    const rawIsError = hasReliableError(data.error) ? true
+        : typeof message?.isError === 'boolean' ? message.isError : undefined;
     const isError = rawIsError === true;
     // Host-facts: defensive extraction of `{ name, code, reason }` — string
     // fields only, so a future numeric/structured member never leaks into the
@@ -1006,19 +1005,25 @@ export class PresentationProjector {
             case 'tool/ptc-dispatch': {
                 const data = base.payload;
                 if (!data || typeof data !== 'object' || Array.isArray(data)
-                    || !isModelHistoryTool(data.name) || typeof data.subCallId !== 'string' || !data.subCallId)
+                    || !isModelHistoryTool(data.name))
                     return base;
+                const callId = typeof data.subCallId === 'string' && data.subCallId.trim() ? data.subCallId : undefined;
+                const failed = data.isError === true || hasReliableError(data.error);
+                if (!callId || failed || (base.kind === 'tool/ptc-dispatch' && data.isError !== false)) {
+                    if (typeof data.rootCallId === 'string' && data.rootCallId.trim()) {
+                        this.failedHistoryPrograms.add(data.rootCallId);
+                    }
+                    return this.projectToolResult(base, {
+                        callId, message: { content: data.content, isError: true }, error: data.error,
+                    }, undefined, data.name);
+                }
                 // Each settlement is self-contained, including when replay starts
                 // after its start event. Never pair nested calls with the outer call.
                 const program = tools?.forProgram() ?? new ToolPresenter(undefined, undefined);
-                const callId = data.subCallId;
                 const args = JSON.stringify(data.arguments);
                 if (base.kind === 'tool/ptc-dispatch-start') {
                     const view = program.presentCall(data.name, callId, args);
                     return { ...base, kind: 'tool_call', payload: { name: data.name, callId, arguments: args, view } };
-                }
-                if (data.isError === true && typeof data.rootCallId === 'string') {
-                    this.failedHistoryPrograms.add(data.rootCallId);
                 }
                 program.rememberCall(data.name, callId, args);
                 return this.projectToolResult(base, {
@@ -1066,7 +1071,7 @@ export class PresentationProjector {
                 return base;
         }
     }
-    projectToolResult(base, data, tools) {
+    projectToolResult(base, data, tools, binding) {
         const extracted = toolResultProjection(data);
         const { callId: resultCallId, rawIsError, ...result } = extracted;
         const envelope = data && typeof data === 'object' ? data : {};
@@ -1085,24 +1090,25 @@ export class PresentationProjector {
         // A child transcript never borrows the parent's presenter or invents a
         // name for a result without a matching call.
         const historyProgram = callId !== undefined && this.failedHistoryPrograms.has(callId);
-        if (!tools && isModelHistoryTool(this.readOnlyHistory?.nameForCall(callId)))
+        if (!binding && !tools && isModelHistoryTool(this.readOnlyHistory?.nameForCall(callId)))
             tools = this.readOnlyHistory;
-        if (tools) {
-            const name = tools.nameForCall(callId);
-            const { view, redacted } = tools.resultPresentation(name, callId, result, historyProgram);
+        const name = tools?.nameForCall(callId) ?? binding;
+        if (rawIsError === undefined && (historyProgram || isModelHistoryTool(name))) {
+            result.isError = true;
+            payload.isError = payload.error = true;
+        }
+        const presentation = tools
+            ? tools.resultPresentation(name ?? 'tool', callId, result, historyProgram)
+            : historyAdmission(name, result, historyProgram);
+        if (name !== undefined)
             payload.name = name;
-            payload.view = view;
-            const args = tools.argumentsForCall(callId);
-            if (args !== undefined)
-                payload.arguments = args;
-            if (redacted)
-                return { ...base, kind: 'tool_result', payload };
-        }
-        else {
-            const view = historyFailureView(undefined, result, historyProgram);
-            if (view)
-                return { ...base, kind: 'tool_result', payload: { ...payload, view } };
-        }
+        if ('view' in presentation)
+            payload.view = presentation.view;
+        if (presentation.kind === 'failure')
+            return { ...base, kind: 'tool_result', payload };
+        const args = tools?.argumentsForCall(callId);
+        if (args !== undefined)
+            payload.arguments = args;
         if (result.content !== undefined)
             payload.rawContent = result.content;
         if (result.meta !== undefined)

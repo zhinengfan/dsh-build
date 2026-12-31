@@ -30,11 +30,15 @@ export type AgentTransitionOutcome = {
     readonly error: unknown;
     readonly recoveryError: unknown;
 };
+/** Native accepts the window address before it accepts a large history. */
+export interface WindowDelivery {
+    stage: 'unbound' | 'bound' | 'sealed' | 'published';
+}
 export interface SwitchObserveDependencies<Target, Binding> {
     freezeInput(): void | Promise<void>;
     flushSource(): void | Promise<void>;
     registerSource(): void | Promise<void>;
-    rebindTarget(generation: number): Target | Promise<Target>;
+    rebindTarget(generation: number, delivery: WindowDelivery): Target | Promise<Target>;
     commitTarget(binding: Target, generation: number): void | Promise<void>;
     /** Best-effort undo of a partially bound target. Live-table targets are
      * intact by construction (nothing was disposed) and clean up to a no-op;
@@ -43,7 +47,7 @@ export interface SwitchObserveDependencies<Target, Binding> {
     /** Rebind the LIVING source (still in the live table — never disposed). The
      * implementation resolves the source entry itself; there is nothing to
      * re-resume from persistence. */
-    rebindSource(generation: number): Binding | Promise<Binding>;
+    rebindSource(generation: number, delivery: Readonly<WindowDelivery>): Binding | Promise<Binding>;
     commitSource(binding: Binding, generation: number): void | Promise<void>;
     restoreInput(): void | Promise<void>;
     failClosed(error: unknown): void | Promise<void>;

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type Manager from '@deepseek-ai/dsh-mcp-manager';
 import type { McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager';
-import { sensitiveDiagnostic } from './model-diagnostics.js';
+import { diagnosticLimit, sensitiveDiagnostic } from './model-diagnostics.js';
 import { uiLocale } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ, type TuiAction } from '../types.js';
 import type { RuntimeState } from './state.js';
@@ -16,16 +16,20 @@ const say = (zh: string, en: string) => (uiLocale() === 'zh' ? zh : en);
 // Extract known causes without copying the untrusted surrounding text.
 function cause(raw: unknown): string {
   const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : '';
-  const rules: Array<[RegExp, string, string]> = [
+  if (text.length > diagnosticLimit) return say('宿主返回错误', 'Host reported an error');
+  const lower = text.toLowerCase();
+  const after = (part: string) => {
+    const at = lower.indexOf(part);
+    return at < 0 ? '' : lower.slice(at + part.length);
+  };
+  const rules: Array<[RegExp, string, string, string?]> = [
     [/ECONNREFUSED|connection refused/i, '服务拒绝连接', 'Connection refused'],
-    [/ENOENT|not found.*command/i, '找不到可执行文件', 'Executable not found'],
+    [/ENOENT/i, '找不到可执行文件', 'Executable not found'],
+    [/command/, '找不到可执行文件', 'Executable not found', after('not found')],
     [/ENOTFOUND|EAI_AGAIN/i, '无法解析主机名', 'DNS lookup failed'],
     [/time.?out|timed out|deadline/i, '超时', 'Timed out'],
-    [
-      /credential.*(missing|not configured|not found|unavailable)|missing credential/i,
-      '缺少凭据',
-      'Missing credential',
-    ],
+    [/missing credential/i, '缺少凭据', 'Missing credential'],
+    [/missing|not configured|not found|unavailable/, '缺少凭据', 'Missing credential', after('credential')],
     [/expired|invalid_grant/i, '授权已过期', 'Authorization expired'],
     [/scope/i, '授权范围不足', 'Insufficient authorization scope'],
     [/rejected|401|403|unauthori|forbidden/i, '授权被拒绝', 'Authorization rejected'],
@@ -33,7 +37,7 @@ function cause(raw: unknown): string {
     [/fetch failed|network/i, '网络请求失败', 'Network request failed'],
     [/cleanup|unclosed/i, '清理未完成', 'Incomplete cleanup'],
   ];
-  for (const [rx, zh, en] of rules) if (rx.test(text)) return say(zh, en);
+  for (const [rx, zh, en, source = text] of rules) if (rx.test(source)) return say(zh, en);
   const code = text.match(
     /\b(?:MCP_(?:CONNECTION_CLOSED|TIMEOUT|CREDENTIALS_UNAVAILABLE|CREDENTIAL_NOT_FOUND|INSTRUCTIONS_TOO_LARGE|TOOL_REGISTRATION_FAILED|AUTHORIZATION_REQUIRED|OAUTH_FAILED)|HTTP [1-5]\d{2}|JSON-RPC error -?\d{1,6})\b/,
   )?.[0];
@@ -41,8 +45,8 @@ function cause(raw: unknown): string {
 }
 
 function identifier(value: string): string {
-  if (sensitiveDiagnostic.test(value)) return '[…]';
-  return /^[\p{L}\p{N}_./-]{1,128}$/u.test(value) && !value.includes('//') ? value : '[…]';
+  return value.length <= 128 && /^[\p{L}\p{N}_./-]{1,128}$/u.test(value)
+    && !value.includes('//') && !sensitiveDiagnostic(value) ? value : '[…]';
 }
 
 function presentResult(result: Result) {
@@ -153,7 +157,7 @@ function describe({ status, configured, authorization }: McpManagedServerView, p
   let next = '';
   if (blocked) next = say('清理未完成。请重启 DSH 宿主。', 'Cleanup incomplete. Restart the DSH host.');
   else if (status.state === 'waiting-credentials') {
-    const ref = status.lastError.match(/credential "([A-Za-z_][A-Za-z0-9_]{0,100})" is not configured/)?.[1];
+    const ref = status.lastError.length <= diagnosticLimit && status.lastError.match(/credential "([A-Za-z_][A-Za-z0-9_]{0,100})" is not configured/)?.[1];
     next =
       say(
         '补齐该凭据后复测。默认本地提供方使用 $DSH_HOME/.credentials.yaml；自定义提供方见配置档。',

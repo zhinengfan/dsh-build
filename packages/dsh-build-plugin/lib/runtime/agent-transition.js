@@ -151,6 +151,7 @@ export class AgentTransitionCoordinator {
         let target;
         let targetCleaned = false;
         let sourceRegistered = false;
+        const delivery = { stage: 'unbound' };
         const phase = async (name, operation) => {
             deps.onPhase?.(name, this.generationValue);
             return await operation();
@@ -166,7 +167,7 @@ export class AgentTransitionCoordinator {
             await phase('flush-source', () => deps.flushSource());
             await phase('register-source', () => deps.registerSource());
             sourceRegistered = true;
-            target = await phase('rebind-target', () => deps.rebindTarget(generation));
+            target = await phase('rebind-target', () => deps.rebindTarget(generation, delivery));
             await phase('commit-target', () => deps.commitTarget(target, generation));
             await phase('restore-input', () => deps.restoreInput());
             return { status: 'committed', generation };
@@ -188,7 +189,7 @@ export class AgentTransitionCoordinator {
             // there is nothing to re-resume from persistence).
             const recoveryGeneration = ++this.generationValue;
             try {
-                const binding = await deps.rebindSource(recoveryGeneration);
+                const binding = await deps.rebindSource(recoveryGeneration, delivery);
                 await deps.commitSource(binding, recoveryGeneration);
                 await deps.restoreInput();
                 return { status: 'rolled-back', generation: recoveryGeneration, error };

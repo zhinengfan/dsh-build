@@ -67,7 +67,7 @@ pub(crate) struct BoundWindow {
 }
 
 impl BoundWindow {
-    fn from_payload(value: &crate::dto::JsonValue) -> Option<Self> {
+    pub(crate) fn from_payload(value: &crate::dto::JsonValue) -> Option<Self> {
         let window = DisplayWindow::from_payload(value)?;
         let instance = value.get("instance")?.as_str()?.to_owned();
         (!instance.is_empty() && window.generation <= 9_007_199_254_740_991)
@@ -1425,7 +1425,6 @@ mod unit_tests {
             }
         }
     }
-
 
     /// 4（stale 地址丢弃，单会话形式）：携带非当前会话址的 durable/delta
     /// 不改当前投影 —— 不入 durable 队、不驱逐 delta 槽、不动水位账；丢弃

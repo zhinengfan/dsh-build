@@ -98,7 +98,7 @@ function configControlEvents(state, sessionId) {
  * 升级只推新 kind)。
  */
 function pushConfigs(state) {
-    if (state.native === null || !state.tuiReady || state.deliveredWindow?.instance !== currentLiveEntryOf(state)?.instance)
+    if (state.native === null || !state.tuiReady || !state.deliveredWindow || state.deliveredWindow.instance !== currentLiveEntryOf(state)?.instance)
         return;
     const events = configControlEvents(state, currentSessionIdOf(state));
     if (events.length === 0)
@@ -816,7 +816,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         state.deliveredWindow = candidate;
         delete state.releasedWindow;
         entry.projector = replayProjector;
-        advanceSessionWatermark(state, chatSessionId, replayMaxSeq);
     };
     // 整卷投影的 delivered 回执 —— native 接受调用即成立
     // （startTui 的同源边界：接受 ≠ 用户看到，不升级）；抛错/降级路径不产生
@@ -1170,7 +1169,6 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         if (presets !== null)
             pushControlNew(state, presets);
         logger.info(logLine);
-        recordReplayDelivery();
         if (firstBind) {
             const deliveries = shellDeliveries(replaySourceEvents, agent.session.inheritedEventCount, agent.inbox);
             if (deliveries.size) {
@@ -1185,6 +1183,10 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
         reconcileWindow(state, entry, replaySourceEvents);
         void pushAgentPreset(ctx, state, agent);
         startWorkSurfaces(state, entry, agent, logger, ctx);
+        advanceSessionWatermark(state, chatSessionId, replayMaxSeq);
+        recordReplayDelivery();
+        if (opts?.delivery)
+            opts.delivery.stage = 'published';
         // Unit 5B: this bind just produced the settled replay frames for the
         // session's current physical revision, which is exactly what a later cold
         // open of that revision should paint first. Refresh the disposable tail
@@ -1219,7 +1221,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                     liveInstances: [...liveTableOf(state).values()].map(live => live.instance),
                     sessionSwitch: opts?.sessionSwitch === true,
                     draftPrefill: opts?.draftPrefill,
-                    awaitResumeCommit: opts?.awaitResumeCommit,
+                    resumeRequestId: opts?.resumeRequestId,
                 }),
                 // resolved display/status config FIRST, before the durable replay.
                 // The control tier drains before durable events, so every replay/live
@@ -1229,7 +1231,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                 chatStartEvent(chatSessionId, agent.session.header.cwd, attachmentImageLimits(ctx.get('attachments')), lineage, resolveStartupScreenModePayload(state),
                 // 当前会话标题（退出摘要面）。
                 latestSessionTitle(agent.session.snapshotEvents()), opts?.branchSource, replayThroughSeq, generation, entry.instance, !state.sideParent && canFork(ctx, entry.session.id)),
-            ], initialEvents, logger);
+            ], initialEvents, logger, opts?.delivery);
             publishWindow();
             finishBind(`[dsh-build-tui] chat started with ${initialEvents.length} initial events (session_reset g${generation})`);
             if (transport !== 'direct') {
@@ -1314,12 +1316,14 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
  *
  * @returns the transport used, for the binding's log line and receipts.
  */
-export function deliverReplayBatch(state, window, controls, replay, logger) {
+export function deliverReplayBatch(state, window, controls, replay, logger, delivery) {
     const native = state.native;
     const history = historyBatchTransport(native);
     const endSeq = replay.reduce((max, event) => (event.seq !== RESYNC_CONTROL_SEQ && event.seq > max ? event.seq : max), 0);
     if (replay.length <= HISTORY_BATCH_THRESHOLD || endSeq === 0) {
         native.pushEvents([...controls, ...replay]);
+        if (delivery)
+            delivery.stage = 'sealed';
         return 'direct';
     }
     if (history === null) {
@@ -1336,12 +1340,13 @@ export function deliverReplayBatch(state, window, controls, replay, logger) {
         ? replay
         : replay.filter((event) => event.seq === RESYNC_CONTROL_SEQ || event.seq > checkpoint);
     const baseDigest = checkpoint === undefined ? fullDigest : prefixDigest(replay, checkpoint);
-    const first = deliverHistoryBatch(native, history, window, controls, endSeq, delta, checkpoint, baseDigest, fullDigest);
+    history.cancel();
+    const first = deliverHistoryBatch(native, history, window, controls, endSeq, delta, checkpoint, baseDigest, fullDigest, delivery);
     if (first === 'sealed') {
         return checkpoint === undefined ? 'history-batch' : 'history-batch-delta';
     }
     logger.warn(`[dsh-build-tui] history batch refused (${first}); retrying the full replay through the same transport`);
-    const retry = deliverHistoryBatch(native, history, window, controls, endSeq, replay, undefined, fullDigest, fullDigest);
+    const retry = deliverHistoryBatch(native, history, window, controls, endSeq, replay, undefined, fullDigest, fullDigest, delivery);
     if (retry === 'sealed')
         return 'history-batch';
     throw new Error(`history replay delivery failed after a full-replay retry (${retry})`);
@@ -1350,23 +1355,31 @@ export function deliverReplayBatch(state, window, controls, replay, logger) {
  * Drive one begin → chunks → seal attempt. Any refusal cancels the open batch
  * so a partial replay can never seal.
  */
-function deliverHistoryBatch(native, history, window, controls, endSeq, frames, deltaFrom, verifyDigest, storedDigest) {
-    history.cancel();
-    // Controls are pushed for every attempt so the window's reset/chat_start is
-    // the last accepted transition before its batch (addressing).
+function deliverHistoryBatch(native, history, window, controls, endSeq, frames, deltaFrom, verifyDigest, storedDigest, delivery) {
     native.pushEvents(controls);
-    const begun = history.begin(window, endSeq, deltaFrom, verifyDigest, HISTORY_PROJECTION_VERSION, storedDigest);
-    if (begun !== 'begun')
-        return begun;
-    for (let offset = 0; offset < frames.length; offset += HISTORY_BATCH_CHUNK) {
-        const chunk = frames.slice(offset, offset + HISTORY_BATCH_CHUNK);
-        const chunkOutcome = history.pushChunk(window, chunk);
-        if (chunkOutcome !== 'chunk-accepted') {
-            history.cancel();
-            return chunkOutcome;
+    if (delivery)
+        delivery.stage = 'bound';
+    let sealed = false;
+    try {
+        const begun = history.begin(window, endSeq, deltaFrom, verifyDigest, HISTORY_PROJECTION_VERSION, storedDigest);
+        if (begun !== 'begun')
+            return begun;
+        for (let offset = 0; offset < frames.length; offset += HISTORY_BATCH_CHUNK) {
+            const chunk = frames.slice(offset, offset + HISTORY_BATCH_CHUNK);
+            const outcome = history.pushChunk(window, chunk);
+            if (outcome !== 'chunk-accepted')
+                return outcome;
         }
+        const result = history.seal(window);
+        sealed = result === 'sealed';
+        if (sealed && delivery)
+            delivery.stage = 'sealed';
+        return result;
     }
-    return history.seal(window);
+    finally {
+        if (!sealed)
+            history.cancel();
+    }
 }
 /**
  * The proven warm prefix for this exact replay, or `undefined`.

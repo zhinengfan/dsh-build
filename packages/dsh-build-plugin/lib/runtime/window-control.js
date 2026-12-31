@@ -113,6 +113,8 @@ export function pushControlNew(state, event) {
     if (!state.disposed && state.native !== null && state.tuiReady) {
         const entry = currentLiveEntryOf(state);
         const window = state.deliveredWindow;
+        if (!window && state.transitionCoordinator?.inProgress)
+            return;
         if (window && ((entry && window.instance !== entry.instance)
             || (event.sessionId !== undefined && event.sessionId !== window.sessionId)))
             return;

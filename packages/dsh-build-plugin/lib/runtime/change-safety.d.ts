@@ -1,3 +1,4 @@
+import { sensitiveDiagnostic } from './model-diagnostics.js';
 export declare const maxDiffBytes: number;
 export declare function gitChanges(cwd: string, args: string[], signal?: AbortSignal): Promise<string>;
 export declare function missing(error: unknown): boolean;
@@ -45,4 +46,8 @@ export declare function previewIssue(file: {
     binary?: boolean;
     oversized?: boolean;
 }): PreviewIssue | undefined;
-export declare function isSensitivePreviewLine(line: string): boolean;
+export declare const previewBudget: number;
+export declare const isSensitivePreviewLine: typeof sensitiveDiagnostic;
+export declare function previewAllowed(hunks: readonly {
+    lines: readonly string[];
+}[]): boolean;

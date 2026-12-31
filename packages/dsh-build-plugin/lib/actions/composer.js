@@ -433,6 +433,25 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
             }
             const entry = currentLiveEntryOf(state);
             const agent = entry?.handle.agent;
+            const cursor = action.submissionId && entry ? entry.submissions.lookup(action.submissionId) : undefined;
+            if (action.scope === 'text-only') {
+                if (!cursor?.result?.canSendText || !images.length || files.length) {
+                    settle('not-accepted', t('submit.expired'));
+                    return true;
+                }
+                if (!cursor.side) {
+                    // The first attempt classified this line as a message. A command
+                    // registered since then must never intercept its text-only retry.
+                    if (!entry || !agent || cursor.result.recipient !== entry.sessionId
+                        || (action.sessionId !== undefined && action.sessionId !== entry.sessionId)) {
+                        settle('not-accepted', t('submit.expired'));
+                    }
+                    else {
+                        submitOrdinaryUserMessage(ctx, state, logger, agent, action.line, images, action.submissionId, 'text-only', files, undefined, undefined, receipt);
+                    }
+                    return true;
+                }
+            }
             const bridge = entry?.commandBridge;
             const scope = agent?.ctx ?? ctx;
             const commands = scope.get('commands');
@@ -456,11 +475,6 @@ export function handleCommandSubmissionAction(ctx, state, logger, action) {
             const sideChats = state.sideChats;
             const question = sideChats && bridge.sideOperation(commands, agent, action.line);
             const body = question && stripSubmittedImageAnchors(question, images).trim();
-            const cursor = action.submissionId ? entry.submissions.lookup(action.submissionId) : undefined;
-            if (action.scope === 'text-only' && (!cursor?.result?.canSendText || !images.length)) {
-                settle('not-accepted', t('submit.expired'));
-                return true;
-            }
             if (sideChats && question && body && !SIDE_OPERATIONS.some(operation => operation === body)) {
                 void sideChats.submitFromMain(agent, {
                     type: 'submit', text: question, images, files, submissionId: action.submissionId, attempt: action.attempt, scope: action.scope,

@@ -5,7 +5,7 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { WorkspaceChanges, WorkspaceChangesSummary } from '@deepseek-ai/dsh-workspace-changes';
 import type { TuiAction } from '../types.js';
 import {
-  canonicalDiff, type ChangePreview, cleanDisplayText, isSensitivePreviewLine, previewIssue, unavailable,
+  canonicalDiff, type ChangePreview, cleanDisplayText, previewAllowed, previewIssue, unavailable,
 } from './change-safety.js';
 
 type Marker = {
@@ -147,7 +147,7 @@ async function readCapture(session: Session, values: PreviewAction['values'], si
   if (diff.coarse) return unavailable('incomplete');
   const hunk = diff.hunks[0];
   if (!hunk?.lines.length) return unavailable('no-text');
-  if (diff.hunks.some(part => part.lines.some(isSensitivePreviewLine))) return unavailable('restricted');
+  if (!previewAllowed(diff.hunks)) return unavailable('restricted');
   const status = !diff.before ? 'A' : !diff.after ? 'D' : 'M';
   return { lines: [`${status}  @@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
     ...hunk.lines.slice(0, 8).map(line => cleanDisplayText(line.slice(0, 160)).replace(/[\ud800-\udbff]$/u, '�'))] };

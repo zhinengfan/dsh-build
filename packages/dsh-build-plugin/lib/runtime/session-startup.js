@@ -409,8 +409,8 @@ export function sessionResetEvent(sessionId, generation, options) {
         payload.liveInstances = options.liveInstances;
     if (options?.sessionSwitch === true)
         payload.sessionSwitch = true;
-    if (options?.awaitResumeCommit === true)
-        payload.awaitResumeCommit = true;
+    if (options?.resumeRequestId)
+        payload.resumeRequestId = options.resumeRequestId;
     if (options?.draftPrefill !== undefined && options.draftPrefill.length > 0) {
         payload.draftPrefill = options.draftPrefill;
     }

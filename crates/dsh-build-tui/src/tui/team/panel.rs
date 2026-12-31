@@ -1460,7 +1460,7 @@ impl TeamPanel {
                     }
                     None => {}
                 },
-                KeyCode::Char('x') => {
+                KeyCode::Char('x') if key.kind == KeyEventKind::Press => {
                     if !self.detail && self.reveal_selection() {
                         return Navigation::Stay;
                     }

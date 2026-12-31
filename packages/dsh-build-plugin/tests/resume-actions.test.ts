@@ -163,7 +163,7 @@ const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 
 test('resume-apply 缺 sessionId：拒绝 + 可见反馈 + 释放模态闩锁，绝不创建会话', async () => {
   const harness = makeHarness();
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-apply',
+    type: 'resume-apply', requestId: 'resume-1',
   } as TuiAction);
   await flush();
   assert.deepEqual(harness.agentCalls, [], '既不 resume 也不 create');
@@ -183,7 +183,7 @@ test('resume-apply 缺 sessionId：拒绝 + 可见反馈 + 释放模态闩锁，
 test('resume-apply 空串 sessionId：同样按畸形载荷拒绝', async () => {
   const harness = makeHarness();
   handleAction(harness.ctx, harness.config, harness.state, harness.logger, {
-    type: 'resume-apply',
+    type: 'resume-apply', requestId: 'resume-1',
     sessionId: '',
   } as TuiAction);
   await flush();

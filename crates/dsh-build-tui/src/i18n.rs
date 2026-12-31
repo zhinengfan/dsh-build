@@ -472,7 +472,8 @@ strings! {
     (AUX_HELP_AUTO, "aux.help_auto", "自动候选默认顺序", "Default order"),
     (AUX_LOGIN, "aux.login", "未授权，检查 /login", "Check /login"),
     (AUX_REREAD, "aux.reread", "Ctrl+R 重读", "Ctrl+R refresh"),
-    (AUX_LEAVE_PENDING, "aux.leave_pending", "! 再按 Esc 放弃草案退出。写入仍会继续。", "! Esc again discards edits and exits. The write can still finish."),
+    (AUX_LEAVE_PENDING, "aux.leave_pending", "! 结果未确认。再按 Esc 退出，写入仍可能完成。", "! Outcome unknown. Esc again to exit. The write may still finish."),
+    (AUX_LEFT_UNKNOWN, "aux.left_unknown", "保存结果未确认，重开 /aux-model 查看现值。", "Save unconfirmed. Reopen /aux-model to read current settings."),
     (MODEL_NOW_SHORT, "model.now_short", "当前", "Now"),
     (MODEL_NOW, "model.now", "当前", "Current"),
     (MODEL_DEFAULT, "model.default", "默认", "Default"),
@@ -1335,6 +1336,7 @@ strings! {
     (TRANSCRIPT_HINT, "transcript.hint", "Esc 返回 Team 工作台 · ↑↓/PgUp/PgDn", "Esc back to Team · ↑↓/PgUp/PgDn"),
     // transcript 全量转写逃逸面（Minimal；Grok 形态是
     // $PAGER 悬停，dsh 以 print-once + 回滚提示等价实现）。
+    (RESUME_WAIT_UNKNOWN, "resume.wait_unknown", "切换结果尚未确认 · Ctrl+Q 两次退出", "Switch outcome unknown · Ctrl+Q twice to quit"),
     (MINIMAL_RESUMED, "resume.minimal_separator", "── 已切换会话 ──", "── Switched session ──"),
     (TRANSCRIPT_TITLE, "transcript.title", "── 会话转写（/transcript 全量投影）──", "── Session transcript (/transcript full projection) ──"),
     (TRANSCRIPT_DONE, "transcript.done", "完整转写已打印 —— 向上滚动查看", "Full transcript printed — scroll up to review"),

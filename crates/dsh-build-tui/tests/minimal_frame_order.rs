@@ -649,7 +649,7 @@ fn resume_reset(id: &str, generation: u32, pending: bool) -> PresentationEvent {
         "session_reset",
         json!({
             "sessionId": id, "generation": generation, "sessionSwitch": true,
-            "awaitResumeCommit": pending
+            "instance": id, "resumeRequestId": pending.then(|| format!("open-{generation}"))
         }),
     )
     .with_control(true)
@@ -659,7 +659,7 @@ fn resume_committed(id: &str, generation: u32) -> PresentationEvent {
     ev(
         u32::MAX,
         "resume_complete",
-        json!({ "sessionId": id, "generation": generation }),
+        json!({ "sessionId": id, "generation": generation, "instance": id, "requestId": format!("open-{generation}") }),
     )
     .with_control(true)
 }

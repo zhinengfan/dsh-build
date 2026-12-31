@@ -8034,7 +8034,11 @@ mod session_resume_drafts {
             kind::SESSION_RESET,
             json!({
                 "sessionId": id, "generation": generation, "sessionSwitch": true,
-                "awaitResumeCommit": tentative
+                "instance": format!("writer-{id}"),
+                "resumeRequestId": match &model.resume_wait {
+                    ResumeWait::AwaitingAck { op_id, .. } if tentative => Some(op_id),
+                    _ => None,
+                }
             }),
         ));
     }
@@ -8258,10 +8262,16 @@ mod session_resume_drafts {
                 assert_eq!(actions.len(), 1);
                 assert_eq!(actions[0].r#type, "resume-apply");
                 assert_eq!(actions[0].session_id.as_deref(), Some("target"));
+                actions[0].request_id.clone().unwrap()
             };
 
-            confirm(&mut model, &mut textarea);
+            let refused = confirm(&mut model, &mut textarea);
             model.apply(&control(kind::RESUME_COMPLETE, json!({})));
+            assert!(model.resume_wait.active());
+            model.apply(&control(kind::RESUME_COMPLETE, json!({
+                "requestId": refused, "sourceInstance": "writer-source", "sourceGeneration": 1, "rejected": true
+            })));
+            assert!(!model.resume_wait.active());
             assert_eq!(textarea.text(), original_text);
             assert_eq!(model.image_chips()[0].data_b64, chip);
 
@@ -8280,12 +8290,23 @@ mod session_resume_drafts {
             assert_eq!(model.image_chips()[0].data_b64, chip);
             assert!(shared.sink.lock().unwrap().drain().is_empty());
 
-            confirm(&mut model, &mut textarea);
+            let opened = confirm(&mut model, &mut textarea);
             reset(&mut model, "target", 4, true);
+            assert!(model.resume_wait.installing());
+            for (request, generation, instance) in [
+                (&refused, 4, "writer-target"),
+                (&opened, 2, "writer-target"),
+                (&opened, 4, "writer-old"),
+            ] {
+                model.apply(&control(kind::RESUME_COMPLETE,
+                    json!({"requestId":request,"instance":instance,"sessionId":"target","generation":generation})));
+                assert!(model.resume_wait.installing());
+            }
             model.apply(&control(
                 kind::RESUME_COMPLETE,
-                json!({"sessionId":"target","generation":4}),
+                json!({"requestId":opened,"instance":"writer-target","sessionId":"target","generation":4}),
             ));
+            assert!(!model.resume_wait.active());
             assert!(model.consume_switch_draft_restore(&mut textarea));
             assert!(textarea.text().is_empty());
             assert!(model.image_chips().is_empty());
@@ -8294,6 +8315,97 @@ mod session_resume_drafts {
             assert_eq!(textarea.text(), original_text);
             assert_eq!(model.image_chips()[0].data_b64, chip);
         }
+    }
+
+    #[test]
+    fn resume_wait_retires_only_the_addressed_operation_and_restores_before_the_first_key() {
+        let shared = SharedState::new();
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        reset(&mut model, "target", 0, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.insert_str("target draft");
+        model.capture_session_draft(&editor);
+        reset(&mut model, "source", 1, false);
+        model.consume_switch_draft_restore(&mut editor);
+        editor.set_text("original");
+        let start = |model: &mut TimelineModel, editor: &TextArea| {
+            emit_resume_actions(
+                vec![TuiAction::resume_apply(Some("target".into()))],
+                model,
+                editor,
+                &shared,
+            );
+            shared
+                .sink
+                .lock()
+                .unwrap()
+                .drain()
+                .pop()
+                .unwrap()
+                .request_id
+                .unwrap()
+        };
+        let first = start(&mut model, &editor);
+        let refuse = |op: &str, owner: &str, generation: u32| {
+            control(
+                kind::RESUME_COMPLETE,
+                json!({"requestId":op,"rejected":true,"sourceInstance":owner,"sourceGeneration":generation}),
+            )
+        };
+        model.apply(&refuse(&first, "writer-source", 1));
+        let next = start(&mut model, &editor);
+        assert_ne!(first, next);
+        for event in [
+            refuse(&first, "writer-source", 1),
+            refuse(&next, "writer-retired", 1),
+            refuse(&next, "writer-source", 0),
+            control(kind::RESUME_COMPLETE, json!({})),
+        ] {
+            model.apply(&event);
+            assert!(model.resume_wait.active());
+        }
+        let ResumeWait::AwaitingAck { since, .. } = &mut model.resume_wait else {
+            panic!()
+        };
+        *since -= Duration::from_secs(6);
+        assert!(model.resume_wait.overdue());
+        assert_eq!(editor.text(), "original");
+        reset(&mut model, "target", 2, true);
+        let key = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
+        handle_key(&key, &shared, &mut editor, &mut model);
+        assert!(editor.text().is_empty());
+        let ack = control(
+            kind::RESUME_COMPLETE,
+            json!({
+                "requestId":next,"sessionId":"target","generation":2,"instance":"writer-target"
+            }),
+        );
+        model.apply(&ack);
+        handle_key(&key, &shared, &mut editor, &mut model);
+        model.apply(&ack);
+        assert_eq!(editor.text(), "target draft!");
+        start(&mut model, &editor);
+        reset(&mut model, "source", 3, false);
+        assert!(!model.resume_wait.active());
+        model.consume_switch_draft_restore(&mut editor);
+        assert_eq!(editor.text(), "original");
+        start(&mut model, &editor);
+        let mut team = team::TeamWorkspace::default();
+        for generation in [1, 3] {
+            model.release_window(
+                &control(
+                    kind::SESSION_RELEASED,
+                    json!({
+                        "sessionId":"source","generation":generation,"instance":"writer-source"
+                    }),
+                ),
+                &mut editor,
+                &mut team,
+            );
+            assert_eq!(model.resume_wait.active(), generation != 3);
+        }
+        assert!(model.released_notice().is_some());
     }
 
     #[test]

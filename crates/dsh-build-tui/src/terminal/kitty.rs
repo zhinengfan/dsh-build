@@ -44,6 +44,8 @@ impl Drop for TerminalGuard {
 /// （kitty pop 是栈操作，非幂等开关）。
 pub const KITTY_SCREEN_PRIMARY: u8 = 1;
 pub const KITTY_SCREEN_ALT: u8 = 2;
+pub(crate) static CURSOR_SHAPE: AtomicU8 = AtomicU8::new(0);
+
 static KITTY_PUSHED_SCREENS: AtomicU8 = AtomicU8::new(0);
 
 /// KKP 序列出口可注入。生产路径（未安装 capture）字节
@@ -201,13 +203,15 @@ pub fn restore_terminal() {
     kitty_emit(|out| {
         execute!(
             out,
-            cursor::Show,
             crossterm::event::DisableBracketedPaste,
             crossterm::event::DisableFocusChange,
             DisableMouseCapture,
-            LeaveAlternateScreen
+            LeaveAlternateScreen,
+            cursor::Show,
+            cursor::SetCursorStyle::DefaultUserShape
         )
     });
+    CURSOR_SHAPE.store(0, Ordering::SeqCst);
     if kitty_bitmap_load(KITTY_SCREEN_PRIMARY) {
         kitty_pop_screen(KITTY_SCREEN_PRIMARY);
     }

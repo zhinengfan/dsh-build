@@ -81,7 +81,8 @@ impl TimelineModel {
     /// Explicitly move a refused copy. The frame loop only consumes controls
     /// from the host and can never pick a failed operation on the user's behalf.
     fn take_for_edit(&mut self, editor: &mut TextArea, attachments: bool) -> bool {
-        if self.input_lock_alive() || self.resume_target.is_some() || self.queue_editing.is_some() {
+        if self.input_lock_alive() || self.resume_wait.installing() || self.queue_editing.is_some()
+        {
             return false;
         }
         let Some(i) = self.recovery.text_submit_restore.iter().position(|draft| {
@@ -184,7 +185,7 @@ impl TimelineModel {
         // A transition freeze owns the composer: restoring into it now would
         // put the draft on a surface the switch is about to replace, losing
         // it before the source session can take it back.
-        if self.input_lock_alive() || self.resume_target.is_some() {
+        if self.input_lock_alive() || self.resume_wait.installing() {
             return false;
         }
         // keep async draft/recovery copies out of a live

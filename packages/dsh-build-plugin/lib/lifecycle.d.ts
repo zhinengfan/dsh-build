@@ -1,3 +1,4 @@
+import type { WindowDelivery } from './runtime/agent-transition.js';
 import type { Context, Logger } from '@deepseek-ai/cordis';
 import { type SessionEvent } from '@deepseek-ai/dsh-session';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
@@ -42,7 +43,8 @@ export declare function copyTextAndReport(state: RuntimeState, action: Extract<T
 export declare function reconcileWindow(state: RuntimeState, entry: LiveSessionEntry, log: readonly SessionEvent[]): void;
 export declare function enterChat(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, handle: AgentHandle, tuiAlreadyStarted: boolean, opts?: {
     sessionSwitch?: boolean;
-    awaitResumeCommit?: boolean;
+    resumeRequestId?: string;
+    delivery?: WindowDelivery;
     draftPrefill?: string;
     branchSource?: {
         id: string;
@@ -72,7 +74,7 @@ export type ReplayTransport = 'direct' | 'history-batch' | 'history-batch-delta'
 export declare function deliverReplayBatch(state: RuntimeState, window: {
     sessionId: string;
     generation: number;
-}, controls: PresentationEvent[], replay: readonly PresentationEvent[], logger: Logger): ReplayTransport;
+}, controls: PresentationEvent[], replay: readonly PresentationEvent[], logger: Logger, delivery?: WindowDelivery): ReplayTransport;
 /**
  * Replay events above this count travel through the dedicated history-batch
  * transport. Below it the single `pushEvents` call is already comfortably

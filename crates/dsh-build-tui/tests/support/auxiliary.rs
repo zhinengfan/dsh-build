@@ -299,6 +299,24 @@ fn conflict_refusal_unknown_and_absent_fields_keep_the_edit_without_a_resubmit()
 }
 
 #[test]
+fn double_escape_leaves_an_unacknowledged_save_without_resubmitting() {
+    let mut h = Harness::new(view(1));
+    let request = h.edit();
+    h.review(&request, view(2));
+    h.local(&[Right]);
+    h.action(Enter, "auxiliary-apply");
+    h.local(&[Esc]);
+    h.see(&["再按Esc", "结果未确认"]);
+    h.action(Esc, "auxiliary-close");
+    assert!(
+        h.model
+            .transient_notice_text()
+            .unwrap()
+            .contains("/aux-model")
+    );
+}
+
+#[test]
 fn a_pending_receipt_keeps_the_draft_and_never_accepts_another_write() {
     let mut h = Harness::new(view(1));
     let request = h.edit();
@@ -312,7 +330,7 @@ fn a_pending_receipt_keeps_the_draft_and_never_accepts_another_write() {
     h.local(&[Right, Enter, Char('r')]);
     h.see(&["本地编辑", "回执未确认", "remote/mini"]);
     h.local(&[Esc]);
-    h.see(&["再按Esc", "写入仍会继续"]);
+    h.see(&["再按Esc", "结果未确认"]);
     receipt["revision"] = json!(4);
     receipt["rows"][1]["entry"]["user"] = change();
     receipt["rows"][1]["entry"]["value"] = change();

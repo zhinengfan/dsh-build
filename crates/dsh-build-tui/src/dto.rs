@@ -215,7 +215,7 @@ pub mod kind {
     /// the Rust composer stays EDITABLE but submit-class Enter keeps the draft
     /// (no clear, no action) and re-arms the localized "switching" hint.
     /// Release contract: only the matching `input_unlock`, or a natural
-    /// self-heal control (`session_reset` / `chat_start` / `resume_complete`
+    /// self-heal control (`session_reset` / `chat_start`
     /// — see the TimelineModel lock field for why those are deadlock-free).
     pub const INPUT_LOCK: &str = "input_lock";
     /// Control-only kind: releases the input lock.

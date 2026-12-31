@@ -320,18 +320,29 @@ impl TimelineModel {
                 self.pending_branch_notice = None;
                 // Each window owns its draft. A fresh branch starts empty
                 // unless its command supplied an explicit prefill.
-                if ev.payload.get("sessionSwitch").and_then(|v| v.as_bool()) == Some(true) {
-                    if ev
-                        .payload
-                        .get("awaitResumeCommit")
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
+                let previous = std::mem::take(&mut self.resume_wait);
+                if ev.payload["sessionSwitch"] == true {
+                    if let Some(id) = ev.payload["resumeRequestId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        && let Some(target) = crate::bridge::BoundWindow::from_payload(&ev.payload)
+                        && match &previous {
+                            ResumeWait::AwaitingAck {
+                                op_id, target_id, ..
+                            } => id == op_id && *target_id == target.window.session_id,
+                            ResumeWait::InstallingDraft {
+                                op_id, target: old, ..
+                            } => id == op_id && old == &target,
+                            ResumeWait::Idle => true,
+                        }
                     {
-                        self.resume_target =
-                            crate::bridge::DisplayWindow::from_payload(&ev.payload);
+                        self.resume_wait = ResumeWait::InstallingDraft {
+                            op_id: id.to_owned(),
+                            target,
+                            since: Instant::now(),
+                        };
                         self.recovery.schedule_switch(SwitchDraft::Hold);
-                        if self.resume_target.is_some()
-                            && previous_session != self.session_id
+                        if previous_session != self.session_id
                             && self.screen_mode == ScreenMode::Minimal
                         {
                             self.queue_commit(PendingCommit::Marker(tr(k::MINIMAL_RESUMED).into()));
@@ -339,6 +350,12 @@ impl TimelineModel {
                     } else {
                         self.recovery.schedule_switch(SwitchDraft::Restore);
                     }
+                } else if previous.active() {
+                    self.recovery.schedule_switch(SwitchDraft::Restore);
+                }
+                if previous.active() && !self.resume_wait.active() {
+                    self.recovery
+                        .settle_resume(self.session_id.as_deref(), false);
                 }
                 // `/fork <指令>` 成功进入子会话
                 // 后，指令直接成为输入框里真实、可编辑、未发送的草稿 —— 不再
@@ -363,6 +380,7 @@ impl TimelineModel {
                 let chat = ChatStart::from_payload(&ev.payload);
                 self.presentation.fork_allowed = ev.payload["forkAllowed"].as_bool() == Some(true);
                 let previous_session_id = self.session_id.clone();
+                let previous_instance = self.instance.clone();
                 let previous_generation = self.generation;
                 // the chat-start control carries the session cwd as an
                 // optional presentation string (never a Context
@@ -385,8 +403,16 @@ impl TimelineModel {
                 if let Some(value) = chat.generation {
                     self.generation = Some(value);
                 }
-                if previous_session_id != self.session_id || previous_generation != self.generation
+                if previous_session_id != self.session_id
+                    || previous_generation != self.generation
+                    || previous_instance != self.instance
                 {
+                    if self.resume_wait.active() {
+                        self.resume_wait = ResumeWait::Idle;
+                        self.recovery.schedule_switch(SwitchDraft::Restore);
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), false);
+                    }
                     self.config_saves = Default::default();
                 }
                 if (previous_session_id != self.session_id
@@ -566,21 +592,48 @@ impl TimelineModel {
                 true
             }
             None if ev.kind == kind::RESUME_COMPLETE => {
-                let committed = crate::bridge::DisplayWindow::from_payload(&ev.payload);
-                if let Some(target) = &self.resume_target {
-                    if committed.as_ref() != Some(target) {
-                        return true;
+                let data = &ev.payload;
+                let Some(id) = data["requestId"].as_str() else {
+                    return true;
+                };
+                match &self.resume_wait {
+                    ResumeWait::AwaitingAck {
+                        op_id,
+                        source_instance,
+                        generation,
+                        ..
+                    } if id == op_id
+                        && data["rejected"] == true
+                        && source_instance.is_some()
+                        && generation.is_some()
+                        && data["sourceInstance"].as_str() == source_instance.as_deref()
+                        && data["sourceGeneration"].as_u64() == *generation
+                        && self.instance == *source_instance
+                        && self.generation == *generation =>
+                    {
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), false);
                     }
-                    self.resume_target = None;
-                    self.recovery.schedule_switch(SwitchDraft::Restore);
+                    ResumeWait::InstallingDraft { op_id, target, .. }
+                        if id == op_id
+                            && data["rejected"] != true
+                            && self.instance.as_ref() == Some(&target.instance)
+                            && self.session_id.as_ref() == Some(&target.window.session_id)
+                            && self.generation == u64::try_from(target.window.generation).ok()
+                            && crate::bridge::BoundWindow::from_payload(data).as_ref()
+                                == Some(target) =>
+                    {
+                        self.recovery.schedule_switch(SwitchDraft::Restore);
+                        self.recovery
+                            .settle_resume(self.session_id.as_deref(), true);
+                    }
+                    _ => return true,
                 }
-                self.recovery
-                    .settle_resume(self.session_id.as_deref(), committed.is_some());
-                self.resume_pending = false;
-                // natural release — resume admission has
-                // settled (committed OR rejected), so a switch lock's purpose
-                // is fulfilled either way (self-heal, see field doc).
-                self.clear_input_lock();
+                self.resume_wait = ResumeWait::Idle;
+                if self.transient_notice_text() == Some(tr(k::RESUME_WAIT_UNKNOWN)) {
+                    self.transient_notice = None;
+                }
+                self.dirty = true;
                 true
             }
             None if ev.kind == kind::INPUT_LOCK => {
@@ -821,7 +874,6 @@ impl TimelineModel {
 
         // Pending commits and frontier.
         self.pending.clear();
-        self.resume_target = None;
         self.preview_window = None;
         self.brand_replay_through = None;
         self.frontier_barrier = None;

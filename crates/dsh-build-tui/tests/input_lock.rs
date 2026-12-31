@@ -7,7 +7,7 @@
 //!   the draft and emits NO action (normal / `!shell` / command-shaped);
 //! - a host lock is released only by the matching `input_unlock` (request-ID
 //!   discipline); a Rust-local latch yields to any unlock;
-//! - `session_reset` / `chat_start` / `resume_complete` clear ANY lock
+//! - `session_reset` / `chat_start` clear ANY lock
 //!   (anti-deadlock self-heal — no path leaves the input locked forever);
 //! - `draft_restore` re-queues dropped-input text through the frame-top
 //!   restore family;
@@ -67,7 +67,6 @@ fn model_with_commands() -> TimelineModel {
     ));
     model
 }
-
 
 #[test]
 fn lock_blocks_submit_and_keeps_the_draft() {
@@ -142,6 +141,16 @@ fn host_lock_is_released_only_by_the_matching_request_id() {
 }
 
 #[test]
+fn empty_or_foreign_picker_completions_cannot_unlock_a_host_operation() {
+    let mut model = TimelineModel::new();
+    model.apply(&lock("L1"));
+    for data in [json!({}), json!({"requestId":"L1", "rejected":true})] {
+        model.apply(&control("resume_complete", data));
+        assert!(model.input_lock_alive());
+    }
+}
+
+#[test]
 fn natural_controls_self_heal_any_lock() {
     let mut model = TimelineModel::new();
     for event in [
@@ -150,7 +159,6 @@ fn natural_controls_self_heal_any_lock() {
             json!({ "sessionId": "s2", "generation": 2 }),
         ),
         control("chat_start", json!({ "sessionId": "s2" })),
-        control("resume_complete", json!({})),
     ] {
         model.apply(&lock("L1"));
         assert!(model.input_lock_alive());
@@ -185,7 +193,6 @@ fn draft_restore_requeues_the_text_through_the_restore_family() {
     assert!(model.consume_draft_restore(&mut textarea));
     assert_eq!(textarea.text(), "lost mid-switch");
 }
-
 
 #[test]
 fn takes_over_input_command_buffers_burst_keys_into_the_picker_search() {
@@ -487,7 +494,6 @@ fn session_reset_and_generation_change_reject_old_picker_handoff() {
     assert!(model.consume_pending_input_ownership(&mut settled_textarea));
     assert_eq!(settled_textarea.text(), "x");
 }
-
 
 /// the 5s backstop deadline must be VOID while a host lock is
 /// held (`flush_on_unlock` adopted) — a slow transition (resume gather takes

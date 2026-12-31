@@ -1,8 +1,8 @@
 import { bootstrap, copyTextAndReport, enterChat } from './lifecycle.js';
 import { startupDiagnostic } from './runtime/model-diagnostics.js';
 import { NativeLoadError } from './native.js';
-import { inWindowLocale } from './i18n.js';
-import { disposeChatWindowForSwitch } from './runtime/live-entry.js';
+import { inWindowLocale, t } from './i18n.js';
+import { disposeChatWindowForSwitch, unbindChatWindow } from './runtime/live-entry.js';
 import { installCommandFileReceipts } from './runtime/command-attachments.js';
 import { name } from './identity.js';
 import { clipboard } from './runtime/clipboard.js';
@@ -332,8 +332,14 @@ export function apply(ctx: Context, config: PluginConfig): void {
     agent => !state.disposed && !state.inputStopped && state.tuiReady
       && currentLiveEntryOf(state)?.handle.agent === agent,
   );
-  state.sideChats = new SideChats(ctx, config, state, logger, async (handle, publish) => {
-    const pane = makeWindowState(thinkingSetting);
+  state.sideChats = new SideChats(ctx, config, state, logger, async (handle, publish, existing) => {
+    const pane = existing ?? makeWindowState(thinkingSetting);
+    const current = currentLiveEntryOf(pane);
+    if (current) {
+      const failures = unbindChatWindow(pane, current);
+      if (failures.length) logger.warn('[dsh-build-tui] side observer cleanup failed');
+      pane.deliveredWindow = null;
+    }
     pane.sideParent = state;
     pane.accountBalance = state.accountBalance;
     pane.tuiReady = true;
@@ -344,10 +350,15 @@ export function apply(ctx: Context, config: PluginConfig): void {
     };
     pane.callbacks = composeRuntimeCallbacks(ctx, config, pane, logger);
     try {
-      await inWindowLocale(pane, () => enterChat(ctx, config, pane, logger, handle, true));
+      if (!await inWindowLocale(pane, () => enterChat(ctx, config, pane, logger, handle, true))) {
+        throw new Error(t('side.unavailable'));
+      }
       return pane;
     } catch (error) {
-      disposeChatWindowForSwitch(pane);
+      if (current) {
+        pane.tuiReady = false;
+        pane.activeSessionId = current.sessionId;
+      } else disposeChatWindowForSwitch(pane);
       throw error;
     }
   });

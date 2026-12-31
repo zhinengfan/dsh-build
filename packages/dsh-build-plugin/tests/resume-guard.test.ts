@@ -417,7 +417,7 @@ test('resume-apply keeps admitted prompts and steers, but protects a volatile ed
     Object.assign(owner.handle.agent, { inbox });
     assert.equal(resumeGuardHint(h.ctx, h.state), null);
     handleAction(h.ctx, h.config, h.state, h.logger, {
-      type: 'resume-apply', sessionId: 'session-target',
+      type: 'resume-apply', requestId: 'resume-1', sessionId: 'session-target',
       values: { formSessions: [owner.sessionId] },
     });
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -709,7 +709,7 @@ test('resume admission freezes immediately and rechecks work that started during
 test('an unreadable Inbox acknowledges the input latch without replacing the source', async () => {
   const h = makeHarness({ agentStatus: 'running' });
   Object.defineProperty(h.state.handle!.agent, 'inbox', { get() { throw new Error('unavailable'); } });
-  handleAction(h.ctx,h.config,h.state,h.logger,{type:'resume-apply',sessionId:'target'});
+  handleAction(h.ctx,h.config,h.state,h.logger,{type:'resume-apply', requestId: 'resume-1',sessionId:'target'});
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.ok(h.pushed.some(e => e.kind === 'resume_complete'));
   assert.ok(!h.pushed.some(e => e.kind === 'session_reset'));

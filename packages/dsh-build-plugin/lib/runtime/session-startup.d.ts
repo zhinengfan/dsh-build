@@ -126,7 +126,7 @@ export declare function chatStartEvent(agentId: string, cwd: string | undefined,
 export declare function sessionResetEvent(sessionId: string, generation?: number, options?: {
     sessionSwitch?: boolean;
     draftPrefill?: string;
-    awaitResumeCommit?: boolean;
+    resumeRequestId?: string;
     instance?: string;
     liveInstances?: string[];
 }): PresentationEvent;

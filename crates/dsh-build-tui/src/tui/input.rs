@@ -683,10 +683,21 @@ pub(crate) fn emit_resume_actions(
     shared: &SharedState,
 ) {
     let mut sink = shared.sink.lock().unwrap();
-    for action in actions {
+    for mut action in actions {
         if action.r#type == "resume-apply" {
+            if model.resume_wait.active() {
+                continue;
+            }
             model.capture_session_draft_for_switch(textarea);
-            model.resume_pending = true;
+            let op_id = format!("resume-{}", super::composer_references::next_instance());
+            model.resume_wait = ResumeWait::AwaitingAck {
+                op_id: op_id.clone(),
+                source_instance: model.instance.clone(),
+                generation: model.generation,
+                target_id: action.session_id.clone().unwrap_or_default(),
+                since: Instant::now(),
+            };
+            action.request_id = Some(op_id);
         }
         sink.push(action);
     }

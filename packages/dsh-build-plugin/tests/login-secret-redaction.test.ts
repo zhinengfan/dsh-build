@@ -623,3 +623,25 @@ test('启动凭据错误识别 cause，不打印凭据或尚未加载的交互�
   assert.equal(isSensitivePreviewLine('ordinary revised line'), false);
   assert.equal(diagnosticText('\u001b[31mHTTP 429\u001b[0m'), 'HTTP 429');
 });
+
+test('diagnostics and previews reject ambiguous escapes, hidden separators and over-budget text as a whole', async () => {
+  const { diagnosticText, diagnosticLimit } = await import('../src/runtime/model-diagnostics.js');
+  const { previewAllowed, previewIssue } = await import('../src/runtime/change-safety.js');
+  for (const path of ['nested/.env/private', '/.ssh/key', '/a/b/id_rsa', '/a/secret.pem']) {
+    assert.equal(previewIssue({ path }), 'restricted');
+  }
+  for (const value of [
+    'a'.repeat(30000), '?'.repeat(30000), 'eyJ'.repeat(15000), '-----BEGIN '.repeat(10000),
+    'api\x1b[0m_key: secret123456', 'api\u200b_key: sk1234567890', 'ap\u2060i\x9b31m_key=fixture',
+    'private\x1b]incomplete', 'b'.repeat(diagnosticLimit) + ' token=fixture',
+    ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' '), 'x?foo?=value', 'x??=value',
+  ]) {
+    assert.match(diagnosticText(value), /已隐藏|Diagnostic hidden/);
+    assert.equal(previewAllowed([{ lines: ['ok', value] }]), false);
+  }
+  for (const value of ['can retry later', 'HTTP 429', 'a'.repeat(diagnosticLimit), 'eyJ'.repeat(4000)]) {
+    assert.equal(diagnosticText(value), value.length > 2048 ? value.slice(0, 2048) + '…' : value);
+    assert.equal(previewAllowed([{ lines: [value] }]), true);
+  }
+  assert.equal(previewAllowed([{ lines: ['first'] }, { lines: Array(65536).fill('') }]), false);
+});

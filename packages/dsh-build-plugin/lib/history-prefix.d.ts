@@ -1,6 +1,5 @@
 import type { PresentationEvent } from './types.js';
-/** Bump when the projector's prefix-frame shape OR the digest encoding changes. */
-export declare const HISTORY_PROJECTION_VERSION = 6;
+export declare const HISTORY_PROJECTION_VERSION = 7;
 /**
  * Digest of every durable prefix frame (`seq <= upToSeq`, excluding the
  * resync/control sentinel) plus the projection version. Stable for a given

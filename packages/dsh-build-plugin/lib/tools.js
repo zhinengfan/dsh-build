@@ -1,5 +1,5 @@
 import { parsePatch } from '@deepseek-ai/dsh-fs-patch';
-import { historyFailureView, historyResultView, isModelHistoryTool } from './model-history.js';
+import { historyAdmission, historyResultView, isModelHistoryTool } from './model-history.js';
 /** Extract visible text from a ContentBlock[] (text blocks; images noted). */
 function textFromContentBlocks(content) {
     if (!Array.isArray(content))
@@ -148,9 +148,9 @@ export class ToolPresenter {
         const call = callId !== undefined ? this.calls.get(callId) : undefined;
         const resolvedName = call?.name ?? name;
         const argsRaw = call?.argsRaw;
-        const failure = historyFailureView(call?.name ?? (name === 'tool' ? undefined : name), result, historyProgram);
-        if (failure)
-            return { view: failure, redacted: true };
+        const admission = historyAdmission(call?.name ?? (name === 'tool' ? undefined : name), result, historyProgram);
+        if (admission.kind === 'failure')
+            return admission;
         // Keep the pairing record for `surfaceOp: replace` replays. A replacement
         // result may reuse the original callId after the first result settled, so
         // deleting here would silently fall back to the generic `tool` presenter.
@@ -171,7 +171,7 @@ export class ToolPresenter {
         if (view === null && isModelHistoryTool(resolvedName)) {
             view = historyResultView(resolvedName, result, this.agent?.session?.id) ?? null;
         }
-        return { view: view ?? genericResultView(resolvedName, argsRaw, result), redacted: false };
+        return { kind: admission.kind, view: view ?? genericResultView(resolvedName, argsRaw, result) };
     }
 }
 //# sourceMappingURL=tools.js.map

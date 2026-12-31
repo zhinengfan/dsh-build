@@ -79,36 +79,39 @@ export function handleResumeOrRewindAction(ctx, config, state, logger, action) {
             break;
         }
         case 'resume-apply': {
-            // Always acknowledge the Rust modal admission latch, including rejected
-            // targets and pre-transition failures. The reset alone does not unlock
-            // input: its draft must be installed before the next key is consumed.
-            if (state.restartBusy)
-                return true;
-            // apply 结束该次打开寿命 —— Enter 已关模态，提交与拒绝都
-            // 走到这里释放（in-flight 搜索随之 abort，迟到回推自此被拒）。
             releaseResumeSnapshot(state);
-            const targetSessionId = action.sessionId;
-            // （四）: the picker has no "new session" row any
-            // more, so a missing/empty id is a malformed (or stale-binary) payload.
-            // It is REJECTED — never re-interpreted as "create a session", which is
-            // how an old action could still conjure an artifact behind the UI's back.
-            if (typeof targetSessionId !== 'string' || targetSessionId.length === 0) {
-                logger.warn('[dsh-build-tui] resume-apply without a sessionId rejected (the new-session row is retired; /new owns session creation)');
-                pushCommandResult(state, t('resume.missing_id'), 'error');
-                pushControlNew(state, {
-                    seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', payload: {}, control: true,
-                });
+            const { requestId, origin, sessionId } = action;
+            const reject = () => pushControlNew(state, {
+                seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', control: true,
+                sessionId: origin?.sessionId,
+                payload: {
+                    requestId, rejected: true,
+                    ...(origin && { sourceInstance: origin.instance, sourceGeneration: origin.generation }),
+                },
+            });
+            if (state.restartBusy || state.inputStopped) {
+                pushCommandResult(state, t('fork.switch_in_progress'), 'warning');
+                reject();
                 return true;
             }
-            void switchIntoSession(ctx, config, state, logger, targetSessionId, undefined, action.values)
+            if (typeof sessionId !== 'string' || !sessionId) {
+                logger.warn('[dsh-build-tui] resume-apply without a sessionId rejected');
+                pushCommandResult(state, t('resume.missing_id'), 'error');
+                reject();
+                return true;
+            }
+            void switchIntoSession(ctx, config, state, logger, sessionId, undefined, action.values, { entry: 'resume', requestId })
                 .catch((error) => logger.error(`[dsh-build-tui] resume switch crashed: ${String(error)}`))
-                .then((receipt) => pushControlNew(state, {
-                seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete',
-                payload: receipt === undefined ? {} : {
-                    sessionId: receipt.targetSessionId, generation: receipt.generation,
-                },
-                control: true,
-            }));
+                .then((receipt) => {
+                const window = state.deliveredWindow;
+                if (!receipt || !window || window.sessionId !== receipt.targetSessionId
+                    || window.generation !== receipt.generation)
+                    return reject();
+                pushControlNew(state, {
+                    seq: RESYNC_CONTROL_SEQ, kind: 'resume_complete', sessionId: window.sessionId, control: true,
+                    payload: { requestId, ...window },
+                });
+            });
             break;
         }
         case 'resume-search':

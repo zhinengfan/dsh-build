@@ -26,8 +26,8 @@
 import { createHash } from 'node:crypto';
 import type { PresentationEvent } from './types.js';
 
-/** Bump when the projector's prefix-frame shape OR the digest encoding changes. */
-export const HISTORY_PROJECTION_VERSION = 6;
+// Shared by warm history and disk previews of the same presentation frames.
+export const HISTORY_PROJECTION_VERSION = 7;
 
 /**
  * The complete canonical form of one prefix frame: every field that can change

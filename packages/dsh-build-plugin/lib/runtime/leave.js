@@ -118,8 +118,8 @@ export function inspectLeave(ctx, state, reason, id = state.activeSessionId ?? '
             visit(entry.handle.agent, entry);
     }
     inspectPane(state, id);
-    for (const { parent, handle, pane } of state.sideChats?.owned?.() ?? []) {
-        if ((!affected(parent.id) || reason === 'preset') && !affected(handle.agent.id))
+    for (const { parentId, handle, pane } of state.sideChats?.owned?.() ?? []) {
+        if ((!affected(parentId) || reason === 'preset') && !affected(handle.agent.id))
             continue;
         visit(handle.agent, pane && currentLiveEntryOf(pane) || undefined);
         if (pane)

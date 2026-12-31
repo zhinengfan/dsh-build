@@ -362,6 +362,39 @@ test('missing storage retains the draft until explicit text-only delivery on a n
   assert.ok(pushed.some(e => e.kind === 'command_result' && /图片仍在原记录/.test((e.payload as { text: string }).text)));
 });
 
+for (const kind of ['skill', 'not-a-command']) {
+  test(`Only text preserves ordinary ${kind} input without a second command lookup`, async () => {
+    const followups: unknown[] = [];
+    const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
+    const entry = bindTestWindow(state, {
+      handle: { agent: { followup: (m: unknown) => followups.push(m), id: 'agent-1' } },
+      commandBridge: { execute: async () => ({ kind }) },
+    })!;
+    Object.assign(entry.handle.agent, { session: entry.session });
+    const ctx = llmCtx({ commands: {} });
+    const action = {
+      type: 'command-submit' as const, line: '/task text[Image #1]',
+      images: [{ mediaType: 'image/png', data: 'aGk=', displayNumber: 1, tokenOrdinal: 0 }],
+      attempt: 1, submissionId: 'cmd-' + kind, sessionId: entry.sessionId,
+    };
+    handleAction(ctx, {} as never, state, loggerStub(), action);
+    await new Promise(resolve => setImmediate(resolve));
+    await entry.submitLane.whenIdle();
+    assert.equal(entry.submissions.lookup(action.submissionId)?.result?.canSendText, true);
+    assert.equal(followups.length, 0);
+    entry.commandBridge = null;
+    for (let i = 0; i < 2; i++) {
+      handleAction(ctx, {} as never, state, loggerStub(), { ...action, attempt: 2, scope: 'text-only' });
+    }
+    await entry.submitLane.whenIdle();
+    assert.equal(followups.length, 1);
+    assert.partialDeepStrictEqual(followups[0], { content: [{ type: 'text', text: '/task text' }] });
+    const accepted = pushed.filter(event => event.kind === 'image-submit-accepted');
+    assert.equal(accepted.length, 1);
+    assert.partialDeepStrictEqual(accepted[0]!.payload, { attempt: 2, retainedImages: true });
+  });
+}
+
 test('missing attachment storage restores the whole side question without sending its text', async () => {
   const parent = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });
   const { state, pushed } = makeState({ ref: { current: IMAGE_MODEL, assembled: undefined } });

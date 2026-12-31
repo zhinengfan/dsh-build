@@ -8,11 +8,18 @@ import { dropViewportCheckpoint } from './resume-viewport-runtime.js';
 import { clearSessionWatermark, currentLiveEntryOf, liveTableOf } from './state.js';
 import { pushControlNew } from './window-control.js';
 import { releaseWorkspace } from './workspace-panel.js';
-export function showReleasedWindow(ctx, state, logger) {
+export function releasingSession(state, sessionId) {
+    for (const handle of state.releases?.keys() ?? []) {
+        if (String(handle.agent.session.id) === String(sessionId))
+            return true;
+    }
+    return false;
+}
+export function showReleasedWindow(ctx, state, logger, background) {
     const released = state.releasedWindow;
     if (!released || state.disposed)
         return;
-    const notice = t(released.deleted ? 'resume.deleted' : 'resume.released', { id: released.sessionId });
+    const notice = background ?? t(released.deleted ? 'resume.deleted' : 'resume.released', { id: released.sessionId });
     pushControlNew(state, {
         seq: RESYNC_CONTROL_SEQ, kind: 'session_released', control: true,
         payload: { ...released, notice },
@@ -27,7 +34,7 @@ export function showReleasedWindow(ctx, state, logger) {
 }
 /** Capture the handle, never just its reusable session ID. A transition
  * which has already disposed this exact handle owns its cleanup. */
-async function releaseOne(ctx, state, logger, owner) {
+async function releaseOne(ctx, state, logger, owner, stopped) {
     const { handle } = owner;
     const { agent } = handle;
     const sessionId = String(agent.session.id);
@@ -42,8 +49,11 @@ async function releaseOne(ctx, state, logger, owner) {
     if (!side && entry !== owner)
         return;
     // A failed switch can leave its still-published source unbound during rollback.
-    const selected = !!entry && pane === state && (currentLiveEntryOf(state) === entry || state.activeSessionId === null);
+    const selected = !!entry && pane === state && state.deliveredWindow?.instance === entry.instance
+        && (currentLiveEntryOf(state) === entry || state.activeSessionId === null);
     const failures = detached?.failures ?? [];
+    const background = !side && state.sideChats?.detachParent(agent, stopped)
+        ? t(selected ? 'side.background' : 'side.background_parent', { id: sessionId }) : undefined;
     const attempt = async (fn) => {
         try {
             await fn();
@@ -64,8 +74,10 @@ async function releaseOne(ctx, state, logger, owner) {
         if (side)
             pane.disposed = true;
     }
-    if (selected && state.deliveredWindow?.instance === entry?.instance && state.deliveredWindow) {
-        state.releasedWindow = { ...state.deliveredWindow, deleted: false };
+    if (selected && state.deliveredWindow) {
+        const alreadyReleased = state.releasedWindow?.instance === entry?.instance;
+        if (!alreadyReleased)
+            state.releasedWindow = { ...state.deliveredWindow, deleted: false };
         releaseWorkspace(state);
         try {
             releaseResumeSnapshot(state);
@@ -73,14 +85,20 @@ async function releaseOne(ctx, state, logger, owner) {
         catch (error) {
             failures.push(error);
         }
-        await attempt(() => showReleasedWindow(ctx, state, logger));
+        if (!alreadyReleased || background)
+            await attempt(() => showReleasedWindow(ctx, state, logger, background));
     }
     else if (!state.disposed && state.deliveredWindow) {
         await attempt(() => pushControlNew(state, {
             seq: RESYNC_CONTROL_SEQ, kind: 'session_released', control: true,
             payload: { sessionId, instance: entry?.instance ?? null, deleted: false,
-                ...(side ? { parent: side.parent.id, opening: side.opening } : {}) },
+                ...(side ? { parent: side.parentId, opening: side.opening } : {}) },
         }));
+        if (background)
+            await attempt(() => pushControlNew(state, {
+                seq: RESYNC_CONTROL_SEQ, kind: 'command_result', control: true,
+                payload: { text: background, toast: true, outcome: 'warning' },
+            }));
     }
     // Complete every step even if an earlier cleanup failed. In particular,
     // losing the terminal or the flush proof must not leave a writer behind.
@@ -106,7 +124,8 @@ async function releaseOne(ctx, state, logger, owner) {
 export function bindSessionRelease(ctx, state, logger) {
     const releases = state.releases ??= new Map();
     ctx.on('workspace/session-stop', async ({ sessionIds }) => {
-        const named = new Set(sessionIds);
+        const stopped = new Set(sessionIds);
+        const named = new Set(stopped);
         const tasks = new Set();
         // Repeated broadcasts during the same release join its captured
         // handle. They must not pick up a replacement with the same ID.
@@ -114,23 +133,44 @@ export function bindSessionRelease(ctx, state, logger) {
             if (named.delete(handle.agent.session.id))
                 tasks.add(task);
         }
-        const owners = [...liveTableOf(state).values(), ...state.sideChats?.owned() ?? []];
-        for (const owner of owners) {
+        const release = (owner) => {
             const { handle } = owner;
-            if (!named.has(handle.agent.session.id) || releases.has(handle))
-                continue;
+            if (!named.has(handle.agent.session.id))
+                return;
+            const previous = releases.get(handle);
+            if (previous) {
+                tasks.add(previous);
+                return;
+            }
             if (state.disposed) {
                 if (state.teardownRun)
                     tasks.add(state.teardownRun.then(result => {
                         if (!result.ok)
                             throw new Error('Shutdown could not prove session durability');
                     }));
-                continue;
+                return;
             }
-            const task = Promise.resolve().then(() => releaseOne(ctx, state, logger, owner))
-                .finally(() => releases.delete(handle));
+            const task = Promise.resolve().then(() => releaseOne(ctx, state, logger, owner, stopped))
+                .finally(() => {
+                if ('detach' in owner)
+                    owner.released();
+                releases.delete(handle);
+            });
             releases.set(handle, task);
             tasks.add(task);
+        };
+        for (const owner of liveTableOf(state).values())
+            release(owner);
+        for (const owner of state.sideChats?.owned() ?? [])
+            release(owner);
+        const creating = [...state.sideChats?.creating(named) ?? []];
+        if (creating.length) {
+            tasks.add(Promise.all(creating).then(async () => {
+                const late = [...state.sideChats?.owned() ?? []].filter(side => named.has(side.handle.agent.id));
+                for (const side of late)
+                    release(side);
+                await Promise.all(late.map(side => releases.get(side.handle)));
+            }));
         }
         const failures = (await Promise.allSettled(tasks)).filter(result => result.status === 'rejected');
         if (failures.length)

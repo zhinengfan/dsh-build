@@ -137,7 +137,7 @@ test('a host deadline leaves the current window read-only until a separate delet
   assert.equal(acceptsNativeAction(state, { type: 'submit', text: 'must stay local', origin, submissionId: 'X', attempt: 1 }), false);
   assert.equal(acceptsNativeAction(state, { type: 'copy', text: 'draft', origin }), true);
   assert.equal(acceptsNativeAction(state, { type: 'quit', origin }), true);
-  assert.equal(acceptsNativeAction(state, { type: 'resume-apply', origin, sessionId: 'other' }), true);
+  assert.equal(acceptsNativeAction(state, { type: 'resume-apply', requestId: 'resume-1', origin, sessionId: 'other' }), true);
   assert.equal(acceptsNativeAction(state, { type: 'resume-archive', origin, sessionId: 'other' }), false);
   const deletion = { type: 'resume-delete', origin, sessionId: 'main', requestId: 'request' } as const;
   assert.equal(acceptsNativeAction(state, { ...deletion, scope: 'refresh' }), true);
@@ -209,13 +209,14 @@ test('a named drawer releases its own handle, leaving the parent and another dra
   const sibling = add('other-side', { activeSessionId: null } as RuntimeState);
   const sides = new Set([child, sibling]);
   state.sideChats = {
+    *creating(): Generator<Promise<void>> {}, detachParent() { return false; },
     *owned() {
       for (const entry of sides) yield {
-        parent: active.handle.agent, handle: entry.handle, opening: entry.instance, pane,
+        parentId: active.sessionId, handle: entry.handle, opening: entry.instance, pane, released() {},
         async detach() { sides.delete(entry); return { pane, failures: [] }; },
       };
     },
-  } as RuntimeState['sideChats'];
+  } as unknown as RuntimeState['sideChats'];
   await stop('foreign', 'side');
   assert.equal(liveTableOf(state).get('main'), active);
   assert.deepEqual([...sides], [sibling]);

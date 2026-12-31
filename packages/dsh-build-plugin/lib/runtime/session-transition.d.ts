@@ -51,7 +51,10 @@ export declare function logTransitionRollback(logger: Logger, outcome: {
  * 目标若已在表内就重绑，冷目标交给宿主打开。窗口控制事件和重放交付后
  * 才提交代次。失败时恢复原实例，或回到原来的只读列表。
  */
-export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined, createNew?: () => Promise<AgentHandle>, local?: ExitDrafts, branch?: {
+export declare function switchIntoSession(ctx: Context, config: PluginConfig, state: RuntimeState, logger: Logger, targetSessionId: string | undefined, createNew?: () => Promise<AgentHandle>, local?: ExitDrafts, intent?: {
+    entry: 'resume';
+    requestId: string;
+} | {
     entry: 'fork' | 'rewind';
     current: () => boolean;
     branchSource: {

@@ -322,7 +322,12 @@ impl SideDrawer {
         let Some(id) = ev.payload["parent"].as_str() else {
             return true;
         };
+        let addressed_receipt = ev.kind == "side_receipt"
+            && ev.payload["opening"]
+                .as_str()
+                .is_some_and(|opening| !opening.is_empty());
         if ev.kind != "side_update"
+            && !addressed_receipt
             && (Some(id) != parent || ev.payload["generation"].as_u64() != generation)
         {
             return true;
@@ -524,11 +529,33 @@ impl SideDrawer {
         }
     }
 
+    fn observe_inputs(&mut self, mut visit: impl FnMut(&mut TimelineModel)) {
+        if let Some(view) = self.parent.as_ref().and_then(|id| self.views.get_mut(id)) {
+            visit(&mut view.model);
+            if let Some((member, _, _)) = view.team.render_parts() {
+                visit(member);
+            }
+        }
+    }
+
+    pub(super) fn focus_lost(&mut self) {
+        self.observe_inputs(|model| model.sheet.runtime.transition_key = None);
+    }
+
     pub(crate) fn key(&mut self, key: &KeyEvent, generation: u64, shared: &SharedState) {
-        if self.ending || key.kind == crossterm::event::KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release {
+            self.observe_inputs(|model| {
+                model.sheet.runtime.key(*key);
+            });
+            return;
+        }
+        if self.ending {
             return;
         }
         if let Some(d) = self.decision.as_mut() {
+            if key.kind != KeyEventKind::Press {
+                return;
+            }
             match key.code {
                 KeyCode::Esc => self.settle_decision(false, shared),
                 KeyCode::Enter => {
@@ -717,6 +744,68 @@ mod tests {
     }
 
     #[test]
+    fn decision_observes_releases_but_never_repeats_a_choice() {
+        let shared = SharedState::new();
+        for confirm in [true, false] {
+            let mut drawer = SideDrawer::default();
+            let show = PresentationEvent::new(u32::MAX, "side_decision", serde_json::json!({
+                "id":"stop","mode":"close","parent":"p","generation":3,"opening":"opening","busy":true
+            })).with_control(true);
+            drawer.apply(&show, Some("p"), Some(3), &[]);
+            let key = |code, kind| KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            let view = drawer.views.get_mut("p").unwrap();
+            let board = PresentationEvent::new(u32::MAX, kind::WORK_SURFACE_SNAPSHOT, serde_json::json!({
+                "sessionId":"side","generation":3,"revision":1,"initial":false,"jobs":[],
+                "subagents":[{"kind":"child","id":"member","parentId":"side","depth":1,
+                    "label":"member","mode":"continuable","activity":"idle","canSend":true,"canStop":false}],
+                "team":{"enabled":true,"available":true,"saving":false,"tasks":[]}
+            })).with_control(true);
+            view.team.apply(&board, &mut view.model);
+            let mut open = action("subagent-transcript-open", "side", 3);
+            open.child_session_id = Some("member".into());
+            view.team.note_opening(&mut open, &view.model);
+            let transcript = PresentationEvent::new(u32::MAX, kind::SUBAGENT_TRANSCRIPT, serde_json::json!({
+                "parentSessionId":"side","childSessionId":"member","generation":3,"revision":1,
+                "mode":"continuable","label":"member","activity":"idle","interactive":true,"events":[]
+            })).with_control(true);
+            view.team.apply(&transcript, &mut view.model);
+            for release in [true, false] {
+                drawer.observe_inputs(|model| model.sheet.runtime.guard_transition(KeyCode::Enter));
+                if release {
+                    drawer.key(&key(KeyCode::Enter, KeyEventKind::Release), 3, &shared);
+                } else {
+                    drawer.focus_lost();
+                }
+                let mut observed = 0;
+                drawer.observe_inputs(|model| {
+                    observed += 1;
+                    assert!(model.sheet.runtime.transition_key.is_none());
+                });
+                assert_eq!(observed, 2);
+            }
+            for code in [KeyCode::Tab, KeyCode::Enter, KeyCode::Esc] {
+                drawer.key(&key(code, KeyEventKind::Repeat), 3, &shared);
+            }
+            assert!(!drawer.decision.as_ref().unwrap().confirm);
+            assert!(shared.sink.lock().unwrap().drain().is_empty());
+            drawer.key(&key(KeyCode::Tab, KeyEventKind::Press), 3, &shared);
+            drawer.key(&key(KeyCode::Tab, KeyEventKind::Repeat), 3, &shared);
+            let code = if confirm {
+                KeyCode::Enter
+            } else {
+                KeyCode::Esc
+            };
+            drawer.key(&key(code, KeyEventKind::Press), 3, &shared);
+            let actions = shared.sink.lock().unwrap().drain();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(
+                actions[0].scope.as_deref(),
+                Some(if confirm { "confirmed" } else { "cancel" })
+            );
+        }
+    }
+
+    #[test]
     fn unbound_hidden_side_submission_belongs_to_its_opening_and_blocks_silent_close() {
         let mut root = TimelineModel::new();
         let mut view = SideView::new();
@@ -819,12 +908,14 @@ mod tests {
             root.side_chat.apply(&delayed, Some("parent"), Some(1), &[]);
             assert!(!quit_values(&root).is_null());
         }
+        root.side_chat.hide();
         root.side_chat.apply(
             &receipt("current", "bound", 1),
-            Some("parent"),
-            Some(1),
+            Some("elsewhere"),
+            Some(2),
             &[],
         );
+        assert!(!root.side_chat.is_open());
         assert!(quit_values(&root).is_null());
     }
 

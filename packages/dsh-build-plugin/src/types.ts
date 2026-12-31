@@ -385,7 +385,7 @@ export type PresentationKind =
    * keeps the composer EDITABLE but submit-class Enter preserves the draft
    * (no clear, no action) with a visible hint. Release contract: only the
    * matching `input_unlock`, or a natural self-heal control
-   * (`session_reset` / `chat_start` / `resume_complete`) — no deadlock path.
+   * (`session_reset` / `chat_start`) — no deadlock path.
    */
   | 'input_lock'
   /**
@@ -802,6 +802,7 @@ type PaneAction =
    */
   | {
       type: 'resume-apply';
+      requestId: string;
       values?: ExitDrafts;
       sessionId?: string;
       /** open-life tokens: the producing modal's snapshot/revision. */

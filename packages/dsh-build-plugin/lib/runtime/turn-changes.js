@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { canonicalDiff, cleanDisplayText, isSensitivePreviewLine, previewIssue, unavailable, } from './change-safety.js';
+import { canonicalDiff, cleanDisplayText, previewAllowed, previewIssue, unavailable, } from './change-safety.js';
 // Restored sessions can reuse both the id and sequence of a disposed session.
 const live = new WeakMap();
 const previews = new WeakMap();
@@ -150,7 +150,7 @@ async function readCapture(session, values, signal) {
     const hunk = diff.hunks[0];
     if (!hunk?.lines.length)
         return unavailable('no-text');
-    if (diff.hunks.some(part => part.lines.some(isSensitivePreviewLine)))
+    if (!previewAllowed(diff.hunks))
         return unavailable('restricted');
     const status = !diff.before ? 'A' : !diff.after ? 'D' : 'M';
     return { lines: [`${status}  @@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,

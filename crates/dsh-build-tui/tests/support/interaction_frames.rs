@@ -515,6 +515,33 @@ fn plan_review_read_approve_close_and_interrupt_are_distinct() {
 }
 
 #[test]
+fn submitted_review_can_be_parked_without_deciding_twice() {
+    for interrupt in [false, true] {
+        let mut chat = Chat::new();
+        chat.review("held");
+        chat.press(KeyCode::Tab);
+        chat.press(KeyCode::Enter);
+        assert_eq!(chat.action().value.as_deref(), Some("approve"));
+        if interrupt {
+            chat.ctrl('c');
+        } else {
+            chat.press(KeyCode::Esc);
+        }
+        assert!(!chat.model.card_keyboard());
+        assert!(chat.model.has_pending_questions());
+        chat.frame("held-plan", &["计划评审已暂放", "Tab 返回"]);
+        chat.settle_plan("other", "closed");
+        chat.press(KeyCode::Tab);
+        assert!(chat.model.card_keyboard());
+        chat.press(KeyCode::Enter);
+        chat.press(KeyCode::Char('c'));
+        chat.none();
+        chat.settle_plan("held", "approved");
+        assert!(!chat.model.has_pending_questions());
+    }
+}
+
+#[test]
 fn plan_review_replacement_keeps_parked_feedback_read_only_until_explicit_insert_and_preview() {
     let mut chat = Chat::new();
     chat.review("old");

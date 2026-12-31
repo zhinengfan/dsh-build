@@ -193,9 +193,9 @@ export function sessionWaitingSessionIds(state) {
         }
     };
     collect(state);
-    for (const { parent, pane } of state.sideChats?.owned?.() ?? []) {
+    for (const { parentId, pane } of state.sideChats?.owned?.() ?? []) {
         if (pane)
-            collect(pane, parent.id);
+            collect(pane, parentId);
     }
     return waiting;
 }

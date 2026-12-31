@@ -592,7 +592,7 @@ impl Panel {
         let input = ListSheetController::handle_key(key, false);
         let press = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if self.saving {
-            if press && self.view.result.as_ref().is_some_and(|r| r.pending) {
+            if press {
                 if input == Back && self.leaving {
                     return Some(self.action("close"));
                 }
@@ -734,8 +734,12 @@ impl TimelineModel {
             .as_ref()
             .is_some_and(|a| a.r#type == "auxiliary-close")
         {
+            let pending = panel.saving;
             self.sheet.auxiliary = None;
             self.command_hint = None;
+            if pending {
+                self.set_transient_notice(tr(k::AUX_LEFT_UNKNOWN));
+            }
             self.sheet.runtime.guard_transition(key.code);
         } else if panel.page != before || action.is_some() {
             self.sheet.runtime.guard_transition(key.code);

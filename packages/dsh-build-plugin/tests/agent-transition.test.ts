@@ -103,8 +103,8 @@ test('switch-observe source 重绑自身失败 → fatal（fail closed，不恢�
   const coordinator = new AgentTransitionCoordinator();
   const f = observeFixture('rebind-target');
   const original = f.deps.rebindSource;
-  f.deps.rebindSource = async (generation) => {
-    await original(generation);
+  f.deps.rebindSource = async (generation, delivery) => {
+    await original(generation, delivery);
     throw new Error('rebind-source');
   };
   const outcome = await coordinator.transitionObserve(f.deps);

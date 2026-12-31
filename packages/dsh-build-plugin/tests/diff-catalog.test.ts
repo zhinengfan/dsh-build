@@ -269,3 +269,13 @@ test('a delivered file without a live capture never reads a staged or unstaged G
   await switching;
   assert.deepEqual(replies, []);
 });
+
+test('both Git and untracked previews withhold the entire patch when one line or the total exceeds budget', async t => {
+  const { cwd, write } = fixture(t);
+  for (const text of ['a'.repeat(30000), 'small\n'.repeat(12000), 'api\x1b[0m_key: fixture']) {
+    for (const name of ['a.txt', 'added']) {
+      write(name, 'ordinary first line\n' + text);
+      assert.deepEqual(await readDiffPreview(cwd, name, false), { lines: [], unavailable: 'restricted' });
+    }
+  }
+});

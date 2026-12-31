@@ -454,7 +454,7 @@ impl TimelineModel {
     }
 
     fn visible_commit_len(&self) -> usize {
-        if self.resume_target.is_some() {
+        if self.resume_wait.installing() {
             return 0;
         }
         self.frontier_barrier
