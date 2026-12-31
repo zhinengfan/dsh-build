@@ -17,6 +17,6 @@ mise exec python@3.12.13 -- python3 -B tools/repo-check.py
 mise exec python@3.12.13 -- python3 -B tools/test-repo-check.py
 ```
 
-检查器读取当前提交，并要求工作树和暂存区干净。过程注释检查没有基线豁免，当前提交必须零命中才能通过。代码规则的单行例外仅适用于 `unsafe-workspace-write` 与 `inherited-environment` 两项代码安全规则，须在本行写明 `repo-check: allow YYYY-MM-DD 具体原因`（日期须严格晚于当天，原因不少于 4 个字符），到期即失效。凭据、来源和全文件豁免不能用此方式跳过。检查无法替代对第三方授权和实际终端表现的人工复核。
+检查器读取当前提交，并要求工作树和暂存区干净。过程注释检查没有基线豁免，当前提交必须零命中才能通过。代码规则的单行例外仅适用于 `unsafe-workspace-write` 与 `inherited-environment` 两项代码安全规则，须在本行写明 `repo-check: allow YYYY-MM-DD 具体原因`（日期须严格晚于当天，原因不少于 4 个字符），到期即失效；但目前普通 `20xx` 未来日期注释仍会被过程注释规则中的日期检查拦截，若未来确需启用单行例外，再另行统一两条规则配合。凭据、来源和全文件豁免不能用此方式跳过。检查无法替代对第三方授权和实际终端表现的人工复核。
 
 升级 DSH 宿主版本、锁文件、数据备份与跨会话回归步骤见[宿主升级手册](docs/host-upgrade.md)。

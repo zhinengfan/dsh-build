@@ -273,7 +273,7 @@ def metadata(files):
     nvmrc_version = None
     if nvmrc is not None:
         try:
-            text = nvmrc.decode().strip()
+            text = nvmrc.decode().rstrip('\n')
         except UnicodeDecodeError:
             text = ''
         if SEMVER.fullmatch(text):

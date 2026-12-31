@@ -56,6 +56,7 @@ git clone https://github.com/zhinengfan/dsh-build.git && cd dsh-build
 
 将可信的 CI 产物 `dsh-build-tui` 解压到空目录 `.artifacts/release/`。在该目录运行 `shasum -a 256 -c SHA256SUMS`（macOS）或 `sha256sum -c SHA256SUMS`（Linux），确认 `.tgz` 和 `manifest.json` 的摘要匹配。回到仓库根目录，用独立的 `DSH_HOME` 试装。启动前先看[安全说明](../SECURITY.md)和[安全与隐私](../README.md#安全与隐私)。
 
+- 开发者核对文件权限可对照[安装回归测试](../tools/test-installed-file-modes.mjs)：`writeText` 与文本工具一样遵循 `umask`；三种测试掩码下新建字节文件均为 `0600`，替换或移动 `0751` 文件后仍保持 `0751`，插件复制临时文件与恢复预览缓存均使用 `0600` 文件和 `0700` 目录（Git 差异只反映可执行位，核对完整权限须查看实际文件）。
 - 发送消息可能把内容传给模型服务并产生费用。首次检查只用 `/display` 打开**消息显示**面板，无需登录。
 - `DSH_HOME` 隔离配置和数据。工具仍能按你的权限读写文件和执行命令。不要在仓库根目录试跑有写入权限的任务。
 

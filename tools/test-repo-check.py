@@ -279,7 +279,7 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
     def test_public_package(self):
         path = gate['PLUGIN'] + 'package.json'
         plugin = json.loads((CHECK.parents[1] / path).read_bytes())
-        nvmrc = (CHECK.parents[1] / '.nvmrc').read_bytes()
+        nvmrc = (plugin['engines']['node'] + '\n').encode()
 
         def rules(manifest, name=path, node_version=nvmrc):
             files = {name: json.dumps(manifest).encode()}
@@ -332,7 +332,7 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
                 files['.nvmrc'] = node_version
             return list(gate['metadata'](files))
 
-        for raw in (b'26.1.0', b'26.1.0\n', b' 26.1.0 \r\n'):
+        for raw in (b'26.1.0', b'26.1.0\n', b'26.1.0\n\n'):
             with self.subTest(raw=raw):
                 self.assertEqual(rules({**plugin, 'engines': {'node': '26.1.0'}}, raw), [])
         for engines in ({'node': '26.1.1'}, {'node': '>=26'}, {'node': '26.1.0', 'npm': '12'}, {}, None):
@@ -341,10 +341,16 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
                 manifest['engines'] = engines
             with self.subTest(engines=engines):
                 self.assertEqual(rules(manifest, b'26.1.0\n'), [(path, 'node-version')])
-        for raw in (None, b'', b'  \t\r\n', b'v26.1.0\n', b'>=26\n', b'26.1.0\n26.1.1\n', b'\xff'):
+        for raw in (None, b'', b'\n', b'  \t\r\n', b'26.1.0\r\n', b' 26.1.0\n', b'26.1.0 \n',
+                    b' 26.1.0 \r\n', b'\n26.1.0\n', b'\xef\xbb\xbf26.1.0\n', b'v26.1.0\n',
+                    b'>=26\n', b'26.1.0\n26.1.1\n', b'\xff'):
             with self.subTest(invalid=raw):
                 self.assertEqual(rules(plugin, raw), [('.nvmrc', 'node-version')])
         self.assertEqual(list(gate['metadata']({'.nvmrc': b' \n'})), [('.nvmrc', 'node-version')])
+        with patch.dict(gate['tree'].__globals__,
+                        git=lambda *args, **_: b'120000 blob ' + b'0' * 40 + b'\t.nvmrc\0'):
+            with self.assertRaisesRegex(ValueError, '^unsafe tree entry$'):
+                gate['tree']('HEAD')
         with tempfile.TemporaryDirectory() as tmp:
             def git(*args):
                 subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture.invalid',
@@ -380,6 +386,12 @@ let route = "https://example.invalid"; // 批次、交接、复核、计划评�
             missing = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
             self.assertEqual(missing.returncode, 1)
             self.assertIn(b'node-version', missing.stdout)
+            (Path(tmp) / 'version.txt').write_text('26.1.0\n')
+            nvmrc.symlink_to('version.txt')
+            git('add', '.')
+            git('commit', '-qm', 'symlink')
+            linked = subprocess.run([sys.executable, '-B', str(CHECK)], cwd=tmp, capture_output=True)
+            self.assertEqual(linked.returncode, 1)
 
     def test_native_targets(self):
         self.assertEqual(TARGETS, {
