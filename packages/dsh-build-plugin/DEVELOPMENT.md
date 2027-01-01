@@ -8,15 +8,7 @@ Cordis 在 DSH 进程内加载此插件。插件从会话日志（Session Log）
 
 ## 构建与启动
 
-在[支持的目标平台](README.md#支持环境)上[准备工具链](../../docs/development.md#编译与打包)。构建会更新 Git 跟踪的 `lib/`。先保存需要保留的改动。
-
-在仓库内构建，让 Cargo 读取 `.cargo/config.toml`。若设置了 `RUSTC_WRAPPER`，须确保仍执行 `scripts/remap-rustc.sh`。切换构建环境后用新的构建目录，避免复用带本机路径的旧依赖。
-
-单独开发插件时，在本目录运行 `../../scripts/host/run pnpm install --frozen-lockfile` 和 `../../scripts/host/run pnpm link:host`。之后用同一 pnpm 入口运行 `typecheck`、`test` 和 `build`。可选 peer 链接到本工作树 DSH 加载的同一模块实例。版本以[依赖声明](package.json)和[来源台账](../../docs/Reference/01-source-ledger.md)为准。`pnpm-workspace.yaml` 关闭 peer 自动安装，避免引入第二份宿主包。
-
-[原生构建脚本](scripts/build-native.sh)每次只构建本机目标。`pnpm test` 调用 `scripts/build-native.sh debug`。要构建本机 release 模块，运行 `../../scripts/host/run scripts/build-native.sh release`。脚本在 macOS 上自动签名。
-
-完整包由 [CI 合包](../../docs/development.md#ci-合包)任务生成。它汇集四份模块，通过 `DSH_NATIVE_GRAPHS` 把对应的依赖图目录交给 [prepack 脚本](scripts/pack-notices.py)，只运行一次 `pnpm pack`。单机产物不足以打包。
+在[支持的目标平台](README.md#支持环境)上按[编译与打包](../../docs/development.md#编译与打包)准备工具链，按[构建本机模块](../../docs/development.md#构建本机模块)安装依赖、链接宿主、运行测试并构建本机原生模块。构建会更新 Git 跟踪的 `lib/`，先保存需要保留的改动。依赖版本以[依赖声明](package.json)和[来源台账](../../docs/Reference/01-source-ledger.md)为准；完整合包流程见 [CI 合包](../../docs/development.md#ci-合包)。
 
 ## Node-API 边界
 
