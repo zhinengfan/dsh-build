@@ -3,6 +3,7 @@ import type { Agent, AgentSetup } from '@deepseek-ai/dsh-agent';
 import { isBuiltInPreset, presetDisplayText } from '@deepseek-ai/dsh-agent-preset-registry/display';
 import { t } from '../i18n.js';
 import { pushCommandResult } from '../lifecycle.js';
+import { cleanDisplayText } from './change-safety.js';
 import { diagnosticText } from './model-diagnostics.js';
 import { liveBlank } from './resume-summary.js';
 import { inspectLeave } from './leave.js';
@@ -37,6 +38,16 @@ function started(ctx: Context, agent: Agent): boolean {
 
 function publish(state: RuntimeState, kind: string, payload: JsonValue): void {
   pushControlNew(state, { seq: RESYNC_CONTROL_SEQ, kind, payload, control: true });
+}
+
+function presetText(row: Parameters<typeof presetDisplayText>[0]) {
+  const { name, description } = presetDisplayText(row, t);
+  return { name: cleanDisplayText(name), description: cleanDisplayText(description ?? '') };
+}
+
+// IDs travel back as write targets. Never substitute a sanitized alias.
+function presetId(id?: string) {
+  return id && cleanDisplayText(id) === id ? id : null;
 }
 
 type PresetSurface = 'badge' | 'picker' | { settingsRequest: string };
@@ -75,14 +86,14 @@ export async function pushAgentPreset(
     if (!live()) return;
     const id = presets.presetForSession(agent.session) ?? presets.composedPreset(agent.ctx);
     const current = rows.find(row => row.id === id);
-    const name = current === undefined ? id : presetDisplayText(current, t).name;
+    const name = current === undefined ? id && cleanDisplayText(id) : presetText(current).name;
     const locked = started(ctx, agent);
     const defaultId = presets.defaultId;
     const defaultRow = rows.find(row => row.id === defaultId);
     publish(state, 'agent_preset_default', {
-      id: defaultId ?? null,
-      explicit: presets.config.selectedDefault.get() ?? null,
-      name: defaultRow === undefined ? null : presetDisplayText(defaultRow, t).name,
+      id: presetId(defaultId),
+      explicit: presetId(presets.config.selectedDefault.get()),
+      name: defaultRow === undefined ? null : presetText(defaultRow).name,
       canOpen: true,
     });
     publish(state, 'agent_preset', {
@@ -93,15 +104,14 @@ export async function pushAgentPreset(
     });
     if (surface === 'badge') return;
     publish(state, 'agent_preset_picker', {
-      current: id ?? null,
-      defaultId: defaultId ?? null,
+      current: presetId(id),
+      defaultId: presetId(defaultId),
       defaultOnly: locked || settingsRequest !== undefined,
       ...(settingsRequest === undefined ? {} : { settingsRequest }),
       window: { sessionId: window.sessionId, generation: window.generation },
-      rows: rows.map(row => ({
+      rows: rows.filter(row => presetId(row.id)).map(row => ({
         id: row.id,
-        name: presetDisplayText(row, t).name,
-        description: presetDisplayText(row, t).description ?? '',
+        ...presetText(row),
         ...(isBuiltInPreset(row) ? { summary: t(`preset.summary.${row.id}`) } : {}),
         ...(row.broken === undefined ? {} : { error: diagnosticText(row.broken) }),
       })),
@@ -145,7 +155,7 @@ export function bindDefaultPresetSave(ctx: Context, state: RuntimeState) {
     if (row.broken !== undefined) throw new Error(diagnosticText(row.broken));
     await persistDefaultPreset(settings, presets, id, baseline);
     if (live()) {
-      publish(state, 'agent_preset_default', { id, explicit: id, name: presetDisplayText(row, t).name, canOpen: true });
+      publish(state, 'agent_preset_default', { id, explicit: id, name: presetText(row).name, canOpen: true });
     }
   };
 }
@@ -187,7 +197,7 @@ export function applyAgentPreset(
     const row = rows.find(candidate => candidate.id === action.preset);
     if (row === undefined) throw new Error(t('preset.missing', { id: action.preset }));
     if (row.broken !== undefined) throw new Error(diagnosticText(row.broken));
-    const name = presetDisplayText(row, t).name;
+    const name = presetText(row).name;
     if (action.scope !== 'default') {
       if (started(ctx, agent)) throw new Error(t('preset.started'));
       const decision = inspectLeave(ctx, state, 'preset', agent.id, action.values);

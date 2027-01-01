@@ -17,7 +17,7 @@ import { resumeGuardHint } from '../src/runtime/session-startup.js';
 import { liveTableOf } from '../src/runtime/state.js';
 import { composeRuntimeCallbacks, handleAction, switchIntoSession } from '../src/index.js';
 import type { RuntimeState } from '../src/index.js';
-import { setUiLocale } from '../src/i18n.js';
+import { setUiLocale, t } from '../src/i18n.js';
 import { AgentTransitionCoordinator } from '../src/runtime/agent-transition.js';
 import type { NativeBinding, PresentationEvent, TuiAction } from '../src/types.js';
 import { testAgentModel, adoptLegacyWindow, bindTestWindow, windowOf } from './helpers/window.js';
@@ -1017,6 +1017,41 @@ test('M4 direct-start shared tail: work surfaces install, first status snapshot 
       0,
       'a direct start is not a rebind: no session_reset is emitted',
     );
+  } finally {
+    await teardown(h.state, { kind: 'disposed' }, h.logger);
+  }
+});
+
+test('a switching window refuses /fork before admission and /reload hides untrusted errors', async testContext => {
+  const h = makeHarness();
+  const commands = fakeRuntime();
+  const ctx = { ...h.ctx, get: (name: string) => name === 'commands' ? commands : undefined } as unknown as Context;
+  h.state.callbacks = composeRuntimeCallbacks(ctx, h.config, h.state, h.logger);
+  h.state.consoleCapture = { buffered: () => 0, pendingChars: () => 0, release: () => {} };
+  try {
+    assert.ok(await enterChat(ctx, h.config, h.state, h.logger, h.state.handle!, false));
+    const entry = windowOf(h.state)!;
+    const run = (line: string) => entry.commandBridge!.execute({ commands }, entry.handle.agent, line);
+    testContext.mock.method(entry.configStore!, 'adoptLatest', () => {
+      throw new Error('token=hidden-fixture\u202e\x9d');
+    });
+    const failure = await run('/reload');
+    assert.equal(failure.kind, 'executed');
+    assert.ok('outcome' in failure && failure.outcome === 'error');
+    assert.doesNotMatch(JSON.stringify(failure), /[\u202e\x9d]|hidden-fixture/);
+    for (const flag of ['inputStopped', 'restartBusy', 'disposed'] as const) {
+      h.state[flag] = true;
+      try {
+        const before = h.pushed.length;
+        assert.deepEqual(await run('/fork a directive'), { kind: 'executed' });
+        const results = h.pushed.slice(before).filter(e => e.kind === 'command_result');
+        assert.deepEqual(results.map(e => e.payload), flag === 'disposed' ? [] : [
+          { text: t('fork.switch_in_progress'), outcome: 'error' },
+        ], flag);
+      } finally {
+        h.state[flag] = false;
+      }
+    }
   } finally {
     await teardown(h.state, { kind: 'disposed' }, h.logger);
   }

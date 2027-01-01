@@ -1,3 +1,5 @@
+import { diagnosticText } from './model-diagnostics.js';
+import { cleanDisplayText } from './change-safety.js';
 import { packageVersion, readOrcaHooks, type ProbeOptions } from './orca-hooks.js';
 import { MODEL_HISTORY_TOOLS } from '../model-history.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -111,14 +113,22 @@ export async function readDoctorReport({
   const items: DiagnosticItem[] = [];
   type Display = Partial<Omit<DiagnosticItem, 'label' | 'section'>> & { section?: 'orca' | 'host' };
   const add = (label: string, value: string, display: Display = {}) => {
+    label = diagnosticText(label);
+    value = diagnosticText(value);
     host.push({ label, value });
-    items.push({ label, section: 'host', tone: 'muted', detail: value, ...display,
-      summary: (display.summary ?? value).replace(/\s+/g, ' ').trim() });
+    items.push({ label, section: 'host', tone: 'muted', ...display,
+      detail: display.detail === undefined ? value : diagnosticText(display.detail),
+      ...(display.badge && { badge: diagnosticText(display.badge) }),
+      summary: diagnosticText(display.summary ?? value).replace(/\s+/g, ' ').trim() });
   };
   const problem = (label: string, value: string, summary: string,
     options: Pick<DiagnosticItem, 'copyCommand' | 'mcpServer'> & { tone?: 'warn' | 'error'; detail?: string } = {}) => {
+    label = diagnosticText(label);
+    value = diagnosticText(value);
     attention.push({ label, value });
-    items.push({ label, section: 'attention', tone: 'warn', summary: summary.replace(/\s+/g, ' ').trim(), detail: value, ...options });
+    items.push({ label, section: 'attention', tone: 'warn', ...options,
+      detail: options.detail === undefined ? value : diagnosticText(options.detail),
+      summary: diagnosticText(summary).replace(/\s+/g, ' ').trim() });
   };
   const profile = ctx.get('profileContext') as { name?: string; installAnchor?: string } | undefined;
   const presets = ctx.get('agentPresets');
@@ -267,10 +277,10 @@ export async function readDoctorReport({
   } else {
     for (const { name, status } of servers.value) {
       const issue = ['failed', 'reconnecting', 'waiting-authorization', 'waiting-credentials'].includes(status.state);
-      add(`MCP · ${name}`, status.state, { mcpServer: name, tone: issue ? 'warn' : status.state === 'connected' ? 'ok' : 'muted' });
+      add(`MCP · ${name}`, status.state, { mcpServer: cleanDisplayText(name), tone: issue ? 'warn' : status.state === 'connected' ? 'ok' : 'muted' });
       if (issue) {
         problem(`MCP · ${name}`, text('打开 MCP 连接查看原因并复测。', 'Open MCP connections to diagnose and test.'),
-          status.state, { mcpServer: name, tone: status.state === 'failed' ? 'error' : 'warn' });
+          status.state, { mcpServer: cleanDisplayText(name), tone: status.state === 'failed' ? 'error' : 'warn' });
       }
     }
   }

@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type Manager from '@deepseek-ai/dsh-mcp-manager';
 import type { McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager';
-import { diagnosticLimit, sensitiveDiagnostic } from './model-diagnostics.js';
+import { cleanDisplayText } from './change-safety.js';
+import { diagnosticLimit, diagnosticText, sensitiveDiagnostic } from './model-diagnostics.js';
 import { uiLocale } from '../i18n.js';
 import { RESYNC_CONTROL_SEQ, type TuiAction } from '../types.js';
 import type { RuntimeState } from './state.js';
@@ -226,13 +227,13 @@ export class McpDiagnostics {
     this.issue = '';
     const lifetime = (this.lifetime = new AbortController());
     const profile = this.ctx.get('profileContext') as { patchPath?: string } | undefined;
-    this.profile = profile?.patchPath ?? 'cordis.patch.yml';
+    this.profile = diagnosticText(profile?.patchPath ?? 'cordis.patch.yml');
     this.manager = this.ctx.get('mcpManager');
     pushControlNew(this.state, {
       seq: RESYNC_CONTROL_SEQ,
       kind: 'mcp_open',
       control: true,
-      payload: { selected: selected ?? '' },
+      payload: { selected: cleanDisplayText(selected ?? '') },
     });
     if (!this.manager) {
       this.issue =
@@ -311,7 +312,7 @@ export class McpDiagnostics {
   private publish() {
     const rows = [...this.slots.values()].map(
       ({ server, revision, job, receipt, cleanupBlocked, restartError }) => ({
-        name: server.name,
+        name: cleanDisplayText(server.name),
         revision,
         ...describe(server, this.profile),
         busy: !!job,
@@ -338,9 +339,10 @@ export class McpDiagnostics {
   action(action: Extract<TuiAction, { type: 'mcp' }>): void {
     if (action.scope === 'open') return this.open(action.text);
     if (action.scope === 'close') return this.close();
-    const slot = this.slots.get(action.text ?? '');
+    const slot = [...this.slots.values()].find(candidate =>
+      candidate.revision === action.revision && cleanDisplayText(candidate.server.name) === action.text);
     const manager = this.manager;
-    if (!slot || !manager || slot.job || slot.cleanupBlocked || slot.revision !== action.revision) return;
+    if (!slot || !manager || slot.job || slot.cleanupBlocked) return;
     let live: McpManagedServerView | undefined;
     try {
       live = manager.list().find((row) => row.name === slot.server.name);

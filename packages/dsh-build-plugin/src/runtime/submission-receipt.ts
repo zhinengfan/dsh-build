@@ -1,5 +1,6 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
+import { t } from '../i18n.js';
 import { messageId } from './submission-queue.js';
 import { foldDelivery, type Delivery } from './delivery.js';
 import { RESYNC_CONTROL_SEQ, type EntryAddress, type PresentationEvent, type TuiAction } from '../types.js';
@@ -57,11 +58,15 @@ export class SubmissionLedger {
     const n = sequence(id);
     if (n !== undefined && n <= this.retiredThrough) return false;
     if (this.attempts.size < 512) return true;
+    // An opaque arrival establishes no safe retirement boundary for native IDs.
+    if (n === undefined) return false;
     for (const [old, cursor] of this.attempts) {
       const at = sequence(old);
-      if (at === undefined || (n !== undefined && at >= n) || cursor.pending || cursor.parent || cursor.check
-        || cursor.result?.acceptance === 'unknown' || cursor.result?.retainedImages
-        || cursor.result?.canSendText || cursor.result?.acceptance === 'not-accepted' && cursor.side
+      const result = cursor.result;
+      const retryable = result?.acceptance === 'not-accepted'
+        && (cursor.side || (result.restore !== false && result.restoreText !== false));
+      if (at === undefined || at >= n || cursor.pending || cursor.parent || cursor.check
+        || result?.acceptance === 'unknown' || result?.retainedImages || result?.canSendText || retryable
         || this.deferred.has(old)) continue;
       this.retiredThrough = Math.max(this.retiredThrough, at);
       this.attempts.delete(old);
@@ -198,7 +203,7 @@ export function claimSubmission(
     if (pending && attempt > pending && Number.isSafeInteger(attempt)) {
       status(state, entry, submissionId, attempt, { acceptance: 'pending', pendingAttempt: pending });
     } else if ((reason === 'full' || reason === 'retired') && Number.isSafeInteger(attempt) && attempt > 0) {
-      status(state, entry, submissionId, attempt, { acceptance: 'not-accepted' });
+      status(state, entry, submissionId, attempt, { acceptance: 'not-accepted', reason: t('submit.' + reason) });
     }
     return;
   }
@@ -270,7 +275,7 @@ export function flushSubmissionReceipts(state: RuntimeState, entry: LiveSessionE
 
 function status(
   state: RuntimeState, entry: LiveSessionEntry, submissionId: string, attempt: number,
-  data: { acceptance: SubmissionAcceptance | 'pending'; pendingAttempt?: number; evidence?: string; recipient?: string },
+  data: { acceptance: SubmissionAcceptance | 'pending'; reason?: string; pendingAttempt?: number; evidence?: string; recipient?: string },
 ) {
   if (!canPublish(state, entry)) return;
   pushControlNew(state, {

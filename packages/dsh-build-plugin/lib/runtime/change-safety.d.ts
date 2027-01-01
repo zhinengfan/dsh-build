@@ -16,7 +16,7 @@ export interface FileChecks {
 }
 export declare function canonicalDiff(path: string, fs?: Pick<FileChecks, 'lstat' | 'realpath'>): Promise<string>;
 /** Only a deleted Git entry may have no current file. Verify actual read access, not a mode guess. */
-export declare function inspectChangeFile(path: string, root: string | undefined, allowDeleted: boolean, fs?: FileChecks): Promise<{
+export declare function inspectChangeFile(path: string, root: string, allowDeleted: boolean, fs?: FileChecks): Promise<{
     issue: "outside";
     target?: undefined;
     info?: undefined;

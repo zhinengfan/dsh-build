@@ -286,3 +286,16 @@ test('reopening reads the original shell message and never replays the command o
   assert.equal(h.specs.length, 1);
   assert.equal(h.injected.length, 1);
 });
+
+test('shell failures sanitize control characters and suppress sensitive diagnostics in both receipts', async () => {
+  for (const message of ['bad\u202emessage\u200b\x9d', 'token=hidden-fixture', 'a'.repeat(17000)]) {
+    const h = makeHarness();
+    h.services.shell.resolve = () => { throw new Error(message); };
+    await h.run('failed');
+    assert.equal(h.records().at(-1)?.state, 'dropped');
+    const reason = h.records().at(-1)?.errorMessage;
+    assert.ok(reason && reason.length < 128);
+    assert.deepEqual(h.pushed.at(-1)?.payload, { submissionId: 'failed', reason });
+    assert.doesNotMatch(JSON.stringify([h.pushed, h.warnings]), /[\x9d\u202e\u200b]|hidden-fixture/);
+  }
+});

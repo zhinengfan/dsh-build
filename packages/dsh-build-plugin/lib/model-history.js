@@ -1,3 +1,4 @@
+import { diagnosticText } from './runtime/model-diagnostics.js';
 import { t } from './i18n.js';
 export const MODEL_HISTORY_TOOLS = [
     'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
@@ -66,7 +67,7 @@ function historyFailureMessage(reason) {
 const incomplete = '\n\nThe search index covers only part of the stored history. Some matches may be missing.';
 const capped = '\n\nResult cap reached. Narrow the query or add filters to find additional matches.';
 function shortId(id) {
-    return Array.from(id.replace(/^session-/, '')).slice(0, 8).join('');
+    return Array.from(diagnosticText(id.replace(/^session-/, ''))).slice(0, 8).join('');
 }
 function searchSummary(name, text) {
     const partial = text.endsWith(incomplete);
@@ -134,7 +135,7 @@ export function historyResultView(name, result, callerId) {
         if (search.target) {
             title += ' · ' + (search.target === callerId ? t('history.before_step') : shortId(search.target));
         }
-        sessionHistory = { preview: search.preview, notice: search.notice };
+        sessionHistory = { preview: search.preview.map(diagnosticText), notice: search.notice };
     }
     else {
         const frame = {

@@ -6,6 +6,7 @@ import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox';
 import type { ShellExecSpec, ShellExecutor, ShellRunResult } from '@deepseek-ai/dsh-shell';
 import type { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env';
 import type {} from '@deepseek-ai/dsh-working-directory';
+import { diagnosticText } from './model-diagnostics.js';
 import { t } from '../i18n.js';
 import { pushControlNew } from './window-control.js';
 import type { ReceiptSink } from './submission-receipt.js';
@@ -72,7 +73,7 @@ function reject(receipt: ReceiptSink, sessionId: string, submissionId: string, r
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return diagnosticText(error instanceof Error ? error.message : String(error));
 }
 
 async function prepare(

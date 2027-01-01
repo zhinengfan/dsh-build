@@ -6,8 +6,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PreviewFile {
@@ -111,17 +112,27 @@ impl PreviewFile {
             }
             cmd
         };
-        let mut child = viewer
+        let child = viewer
             .arg(&file.path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            drop(file);
-        });
+        // qlmanage blocks until the window closes. xdg-open may exit before
+        // the desktop viewer has even opened the private file.
+        let grace = if cfg!(target_os = "macos") {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(60)
+        };
+        std::thread::spawn(move || file.wait_for_viewer(child, grace));
         Ok(())
+    }
+
+    fn wait_for_viewer(self: Arc<Self>, mut child: Child, grace: Duration) {
+        if child.wait().is_ok_and(|status| status.success()) && !grace.is_zero() {
+            std::thread::sleep(grace);
+        }
     }
 }
 
@@ -135,6 +146,18 @@ mod tests {
         let mut model = TimelineModel::new();
         paste::insert_image_chip_preflighted(&mut TextArea::new(), &mut model, "image/gif", GIF);
         model.image_chips.pop().unwrap()
+    }
+
+    #[test]
+    fn successful_launcher_keeps_its_lease_after_the_chip_is_gone() {
+        let file = PreviewFile::acquire(&mut chip()).unwrap();
+        let path = file.path.clone();
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let grace = Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        file.wait_for_viewer(child, grace);
+        assert!(start.elapsed() >= grace);
+        assert!(!path.exists());
     }
 
     #[test]

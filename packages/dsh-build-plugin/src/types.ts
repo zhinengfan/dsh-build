@@ -1300,8 +1300,8 @@ export interface LoginAttemptPayload {
     placeholder?: string;
     options?: Array<{ id: string; label: string; description?: string }>;
   };
-  browser?: { message: string; url?: string; code?: string; expiresAt?: number };
-  completing?: { message: string; canCancel?: boolean };
+  browser?: { message: string; canCancel: boolean; url?: string; code?: string; expiresAt?: number };
+  completing?: { message: string; canCancel: boolean };
   settled?: {
     outcome: 'authorized' | 'cancelled' | 'failed';
     /** States only verifiable facts — never "you are logged in". */

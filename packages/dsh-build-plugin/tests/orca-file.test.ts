@@ -47,7 +47,7 @@ test('open resolves one quoted path from the session and uses the same local CLI
   const { calls, probes, run } = fixture({ env: { ...env, ORCA_CLI_COMMAND: '/my tools/orca', ORCA_TOKEN: 'fixture' } });
   assert.equal((await run('open', ' "../a b;$(cmd)" ')).kind, 'success');
   assert.deepEqual(probes, [['/my tools/orca', ['worktree', 'current', '--json'], { cwd, env, timeout: 5000, signal }]]);
-  assert.deepEqual(calls, [['/my tools/orca', ['file', 'open', '--path', 'a b;$(cmd)', '--worktree', local.address.worktree, '--focus'],
+  assert.deepEqual(calls, [['/my tools/orca', ['file', 'open', '--path=a b;$(cmd)', '--worktree=' + local.address.worktree, '--focus'],
     { cwd, env, timeout: 5000, signal }]]);
 });
 
@@ -56,10 +56,10 @@ test('diff always focuses, accepts explicit focus and preserves staged', async (
   for (const input of ["--focus 'a b' --staged", "--staged --focus 'a b'", "'a b' --staged --focus"]) {
     assert.equal((await run('diff', input)).kind, 'success');
     assert.deepEqual(calls.pop()?.slice(0, 2), ['orca',
-      ['file', 'diff', '--path', 'src/a b', '--worktree', local.address.worktree, '--staged', '--focus']]);
+      ['file', 'diff', '--path=src/a b', '--worktree=' + local.address.worktree, '--staged', '--focus']]);
   }
   await run('diff', 'a');
-  assert.deepEqual(calls[0]?.[1], ['file', 'diff', '--path', 'src/a', '--worktree', local.address.worktree, '--focus']);
+  assert.deepEqual(calls[0]?.[1], ['file', 'diff', '--path=src/a', '--worktree=' + local.address.worktree, '--focus']);
 });
 
 test('timeline paths infer staged-only changes but never override an explicit picker side', async () => {
@@ -120,7 +120,7 @@ test('local repo and folder selectors reach Orca unchanged', async () => {
         : { dirStatus: 'dir', repoStatus },
     }, { ...local, id: worktree.replace(/^id:/, ''), repoId: 'abc', address: { ...local.address, worktree } });
     assert.equal((await run('open', 'a')).kind, 'success', worktree);
-    assert.deepEqual(calls[0]?.[1], ['file', 'open', '--path', 'src/a', '--worktree', worktree, '--focus']);
+    assert.deepEqual(calls[0]?.[1], ['file', 'open', '--path=src/a', '--worktree=' + worktree, '--focus']);
   }
 });
 
@@ -131,7 +131,7 @@ test('verified non-Git folders focus the original file for both actions without 
   }, { ...local, path: cwd, address: { environment: 'local', worktree: 'folder:123' } });
   assert.equal((await run('open', 'a --focus')).kind, 'success');
   assert.deepEqual(await run('diff', 'a --staged'), { kind: 'success', text: 'Opened a in Orca' });
-  assert.deepEqual(calls.map(call => call[1]), Array(2).fill(['file', 'open', '--path', 'a', '--worktree', 'folder:123', '--focus']));
+  assert.deepEqual(calls.map(call => call[1]), Array(2).fill(['file', 'open', '--path=a', '--worktree=folder:123', '--focus']));
 });
 
 const absent = Object.assign(new Error('missing'), { code: 'ENOENT' });
@@ -167,6 +167,42 @@ test('non-Git fallback is an ordinary open with all local workspace and path che
   assert.deepEqual(wrongDirectory.calls, []);
 });
 
+test('folder discovery precedes file reads and rejects outside paths without probing them', async () => {
+  const touched: string[] = [];
+  const deps: Partial<Dependencies> = {
+    probe: async () => ({ dirStatus: 'dir', repoStatus: 'not-git' }),
+    realpath: async path => { touched.push(path); return path; },
+    stat: async path => { touched.push(path); return { isFile: () => true }; },
+    access: async path => { touched.push(path); },
+  };
+  assert.equal((await fixture(deps, {}).run('open', 'file')).kind, 'error');
+  assert.deepEqual(touched, []);
+  assert.equal((await fixture(deps).run('diff', '/other/file')).kind, 'error');
+  assert.deepEqual(touched, ['/repo', cwd]);
+});
+
+test('a symlink cannot trigger stat or access outside a nested workspace', async () => {
+  const touched: string[] = [];
+  const { run, calls } = fixture({
+    realpath: async path => path === cwd + '/link' ? '/repo/private' : path,
+    stat: async path => { touched.push(path); return { isFile: () => true }; },
+    access: async path => { touched.push(path); },
+  }, { ...local, path: cwd });
+  assert.equal((await run('open', 'link')).kind, 'error');
+  assert.deepEqual(touched, []);
+  assert.deepEqual(calls, []);
+});
+
+test('a root file named --staged is one path argument and a missing CLI has a clean label', async () => {
+  const { run, calls } = fixture();
+  assert.equal((await run('diff', { path: '../--staged' })).kind, 'success');
+  assert.deepEqual(calls[0]?.[1], ['file', 'diff', '--path=--staged', '--worktree=' + local.address.worktree, '--focus']);
+  const cli = fixture({ env: { TERM_PROGRAM: 'orca', ORCA_CLI_COMMAND: '/test\x1b[0m\u202e/orca' } }, absent);
+  const result = await cli.run('open', 'file');
+  assert.match(result.text, /ORCA_CLI_COMMAND/);
+  assert.doesNotMatch(result.text, /[\x1b\u202e]/);
+});
+
 test('reject sibling worktrees and symlink escapes even for deleted diffs', async () => {
   const { calls, run } = fixture({
     realpath: async (path) => path.replace('/repo/src/link', '/repo-other'),
@@ -184,7 +220,7 @@ test('reject sibling worktrees and symlink escapes even for deleted diffs', asyn
   }
   assert.equal(calls.length, 0);
   await run('diff', 'gone');
-  assert.deepEqual(calls.at(0)?.[1], ['file', 'diff', '--path', 'src/gone', '--worktree', local.address.worktree, '--focus']);
+  assert.deepEqual(calls.at(0)?.[1], ['file', 'diff', '--path=src/gone', '--worktree=' + local.address.worktree, '--focus']);
 });
 
 test('open requires an existing regular file', async () => {
@@ -217,8 +253,7 @@ test('quoted flags and paths after -- are literal filenames', async () => {
   const { calls, run } = fixture();
   for (const input of ['"--focus"', "'--staged'", '-- -notes.md', '"-notes.md"']) {
     assert.equal((await run('diff', input)).kind, 'success');
-    assert.deepEqual(calls.pop()?.[1], ['file', 'diff', '--path',
-      'src/' + input.replace(/^-- |['"]/g, ''), '--worktree', local.address.worktree, '--focus']);
+    assert.deepEqual(calls.pop()?.[1], ['file', 'diff', '--path=src/' + input.replace(/^-- |['"]/g, ''), '--worktree=' + local.address.worktree, '--focus']);
   }
 });
 
@@ -247,7 +282,7 @@ test('unverified workspaces never open a same-named file or diff', async () => {
 test('verified aliases use the real root and CLI path errors are translated', async () => {
   const { calls, run } = fixture({ realpath: async p => p === '/alias' ? '/repo' : p }, { ...local, path: '/alias' });
   await run('open', 'a');
-  assert.equal(calls[0]?.[1][3], 'src/a');
+  assert.equal(calls[0]?.[1][2], '--path=src/a');
   for (const code of ['invalid_relative_path', 'selector_not_found']) {
     const cli = fixture({ execFile: async () => { throw new Error(code); } });
     assert.match((await cli.run('open', 'a')).text, /Outside the current Orca worktree/);
@@ -260,8 +295,8 @@ test('picker actions preserve literal file names and apply staged only to diffs'
   assert.match((await run('open', args)).text, /Opened .* in Orca/);
   await run('diff', args);
   assert.deepEqual(calls.map(call => call[1]), [
-    ['file', 'open', '--path', 'src/' + args.path, '--worktree', local.address.worktree, '--focus'],
-    ['file', 'diff', '--path', 'src/' + args.path, '--worktree', local.address.worktree, '--staged', '--focus'],
+    ['file', 'open', '--path=src/' + args.path, '--worktree=' + local.address.worktree, '--focus'],
+    ['file', 'diff', '--path=src/' + args.path, '--worktree=' + local.address.worktree, '--staged', '--focus'],
   ]);
 });
 
@@ -315,7 +350,7 @@ test('opening rechecks read permission and identity after resolving the Orca wor
         },
       });
       assert.equal((await run(action, 'file')).kind, 'error', failure);
-      assert.equal(probes.length, failure === 'denied' ? 0 : 1);
+      assert.equal(probes.length, 1);
       assert.equal(calls.length, 0);
     }
   }

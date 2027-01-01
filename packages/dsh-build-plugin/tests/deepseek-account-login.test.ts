@@ -225,7 +225,7 @@ function makeAccountHarness(overrides: {
 
 interface FrameView {
   phase?: string;
-  browser?: { message?: string; url?: string; expiresAt?: number };
+  browser?: { message?: string; canCancel?: boolean; url?: string; expiresAt?: number };
   completing?: { message?: string; canCancel?: boolean };
   settled?: { outcome: string; message: string; tone: string };
 }
@@ -292,6 +292,7 @@ test('相位折帧：initializing、浏览器、exchange、提交凭据与成功
   h.account.emit(accountView({ phase: 'initializing' }));
   await waitFor(() => h.frames.length >= 1);
   const init = frameAt(h, 'completing');
+  assert.equal(init.completing?.canCancel, true);
   assert.equal(init.completing?.message, t('login.account.initializing'), 'initializing：无 URL 等待的过渡相');
   h.account.emit(
     accountView({ phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/authorize?x=1', expiresAt: 1728000000 }),
@@ -300,10 +301,12 @@ test('相位折帧：initializing、浏览器、exchange、提交凭据与成功
   const browser = frameAt(h, 'waiting_browser');
   assert.equal(browser.browser?.url, 'https://platform.deepseek.com/authorize?x=1', 'URL 钉住');
   assert.equal(browser.browser?.expiresAt, 1728000000, 'expiresAt 透传');
+  assert.equal(browser.browser?.canCancel, true);
   assert.equal(browser.browser?.message, t('login.account.browser'));
   h.account.emit(accountView({ phase: 'exchanging' }));
   await waitFor(() => h.frames.filter((frame) => frame.phase === 'completing').length >= 2);
   const completing = h.frames.filter((frame) => frame.phase === 'completing').at(-1) as FrameView;
+  assert.equal(completing.completing?.canCancel, true);
   assert.equal(completing.completing?.message, t('login.account.completing'), 'exchanging → completing 过渡相');
   // 凭据提交单独呈现，按钮不能再取消。
   h.account.emit(accountView({ phase: 'committing' }));

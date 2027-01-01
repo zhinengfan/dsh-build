@@ -187,6 +187,10 @@ impl WorkspacePanel {
         self.pending.is_some()
     }
 
+    pub(crate) fn saving(&self) -> bool {
+        self.pending == Some("save")
+    }
+
     pub(crate) fn can_open_help(&self) -> bool {
         self.pending.is_none() && (self.page != WorkspacePage::Add || self.input.is_empty())
     }
@@ -278,7 +282,7 @@ impl WorkspacePanel {
         self.discard = false;
     }
 
-    pub(crate) fn invoke(&mut self, command: PageCommand) {
+    pub(crate) fn invoke(&mut self, command: PageCommand, reverse: bool) {
         if !self.commands().contains(&command) {
             return;
         }
@@ -289,11 +293,14 @@ impl WorkspacePanel {
             PageCommand::TrySave if self.connected() => self.request("save", None, None),
             PageCommand::TrySave => self.notice = Some(k::WS_BLOCKED),
             PageCommand::NextWorkspace => {
-                let index = self
-                    .choices
-                    .iter()
-                    .position(|id| id == &self.actual.id)
-                    .map_or(0, |index| (index + 1) % self.choices.len());
+                let count = self.choices.len();
+                let current = self.choices.iter().position(|id| id == &self.actual.id);
+                let index = match current {
+                    Some(i) if reverse => (i + count - 1) % count,
+                    Some(i) => (i + 1) % count,
+                    None if reverse => count - 1,
+                    None => 0,
+                };
                 let id = self.choices[index].clone();
                 self.scope_revision += 1;
                 self.request("read", Some(&id), None);
@@ -416,15 +423,18 @@ impl WorkspacePanel {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if self.saving() {
+            if let ListSheetAction::Move(delta) | ListSheetAction::ControlMove(delta) = action {
+                self.scroll_by(delta);
+            } else if key.kind == KeyEventKind::Press {
+                self.notice = Some(k::WS_SAVE_WAIT);
+            }
+            return false;
+        }
         if self.pending.is_some() {
             if action != ListSheetAction::Back || key.kind != KeyEventKind::Press {
                 return false;
             }
-            if self.page != Directories {
-                self.show(Directories);
-                return false;
-            }
-            // Stop waiting for the reply. A dirty draft still needs explicit discard.
             self.pending = None;
             self.outbox = None;
             self.target = None;
@@ -453,8 +463,8 @@ impl WorkspacePanel {
             (Directories, ListSheetAction::Back) => self.show(Discard),
             (_, ListSheetAction::Back) => self.show(Directories),
             (Directories, ListSheetAction::Confirm) if !self.draft.is_empty() => self.show(Details),
-            (Add, ListSheetAction::Confirm) => self.invoke(PageCommand::Stage),
-            (Preview, ListSheetAction::Confirm) => self.invoke(PageCommand::TrySave),
+            (Add, ListSheetAction::Confirm) => self.invoke(PageCommand::Stage, false),
+            (Preview, ListSheetAction::Confirm) => self.invoke(PageCommand::TrySave, false),
             (Discard, ListSheetAction::Move(delta) | ListSheetAction::Step(delta)) => {
                 self.discard = delta > 0
             }

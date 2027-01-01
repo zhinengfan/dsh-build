@@ -146,7 +146,11 @@ impl FormSheetSource for SettingsPicker {
         } else {
             self.browse_hint().unwrap_or(k::SHEET_SETTINGS_KEYS_SHORT)
         };
-        Some(format!("{} · {}", tr(hint), tr(k::SHEET_HELP)))
+        Some(if self.filter.is_empty() {
+            format!("{} · {}", tr(hint), tr(k::SHEET_HELP))
+        } else {
+            tr(hint).to_owned()
+        })
     }
 }
 
@@ -633,7 +637,6 @@ impl SettingsPicker {
         }
     }
 
-
     /// 行是否通过当前过滤（大小写不敏感子串匹配 `label` 与 `id`）。
     fn field_matches(&self, field: &SettingsField) -> bool {
         let query = self.filter.text().trim().to_lowercase();
@@ -890,7 +893,6 @@ impl SettingsPicker {
             self.change_page(page, previous.as_deref());
         }
     }
-
 
     /// 处理一个按键。关闭键（Ctrl+, / Cmd）先于模式路由截获；详情
     /// 视图是列表之上的只读层（`Esc`/`v` 返回，其余键吞掉）；其余键由局部
@@ -1196,7 +1198,6 @@ impl SettingsPicker {
         true
     }
 
-
     /// 命中行单击：搜索行聚焦查询输入；字段行**只选中**，同一行 500 ms 内的
     pub(crate) fn handle_click(&mut self, row: Option<SettingsHitRow>) -> Option<SettingsAction> {
         if self.details.is_some() {
@@ -1266,7 +1267,6 @@ impl SettingsPicker {
         }
         false
     }
-
 
     /// 光标行在 `render_tracked_lines()` 输出里的索引（兼容读面；渲染层用
     /// `render_sections()` 的三段结构）。
@@ -1900,6 +1900,19 @@ mod tests {
     }
 
     #[test]
+    fn help_hint_only_appears_when_question_mark_opens_help() {
+        let mut picker = SettingsPicker::from_payload(&payload()).unwrap();
+        assert!(picker.footer().unwrap().contains('?'));
+        for c in "la?".chars() {
+            picker.handle_key(&key(KeyCode::Char(c)));
+        }
+        assert_eq!(picker.filter.text(), "la?");
+        assert!(!picker.footer().unwrap().contains('?'));
+        picker.handle_key(&key(KeyCode::Esc));
+        assert!(picker.footer().unwrap().contains('?'));
+    }
+
+    #[test]
     fn filter_line_esc_layers_and_query_matching_is_case_insensitive() {
         let mut picker = SettingsPicker::from_payload(&payload()).unwrap();
         picker.handle_key(&key(KeyCode::Char('/')));
@@ -1926,7 +1939,6 @@ mod tests {
         picker.handle_key(&key(KeyCode::Esc));
         assert!(picker.closed, "Browse 态 Esc 关闭面板");
     }
-
 
     #[test]
     fn escape_closes_after_emitting_an_edit() {

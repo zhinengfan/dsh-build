@@ -51,7 +51,7 @@ impl TimelineModel {
         }
     }
 
-    fn invoke_page_command(&mut self, sheet: ModalLayer, command: PageCommand) {
+    fn invoke_page_command(&mut self, sheet: ModalLayer, command: PageCommand, reverse: bool) {
         self.close_sheet_help();
         self.sheet.action_row = None;
         match sheet {
@@ -67,7 +67,7 @@ impl TimelineModel {
             }
             ModalLayer::Workspace => {
                 if let Some(panel) = &mut self.sheet.workspace {
-                    panel.invoke(command);
+                    panel.invoke(command, reverse);
                 }
             }
             _ => {}
@@ -116,7 +116,9 @@ impl TimelineModel {
                 .into_iter()
                 .find(|c| c.matches(key))
         {
-            self.invoke_page_command(sheet, command);
+            let reverse =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            self.invoke_page_command(sheet, command, reverse);
             return true;
         }
         if menu {
@@ -128,7 +130,7 @@ impl TimelineModel {
                 ListSheetAction::Confirm if key.modifiers.is_empty() => {
                     self.sheet.runtime.guard_transition(key.code);
                     if let Some(&cmd) = commands.get(self.sheet.action_index) {
-                        self.invoke_page_command(sheet, cmd);
+                        self.invoke_page_command(sheet, cmd, false);
                     } else {
                         self.toggle_page_actions(sheet);
                     }
@@ -198,7 +200,7 @@ impl TimelineModel {
                         .page_click
                         .click(PageClick::Action(sheet, command))
                     {
-                        self.invoke_page_command(sheet, command);
+                        self.invoke_page_command(sheet, command, false);
                     }
                 }
             }

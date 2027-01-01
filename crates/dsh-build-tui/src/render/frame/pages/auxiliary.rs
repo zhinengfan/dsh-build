@@ -1,26 +1,13 @@
 use super::*;
-use crate::tui::auxiliary::{Page, Panel, Preference, Resolution, Route, Source, Target, Task};
+use crate::tui::auxiliary::{
+    Page, Panel, Preference, Resolution, Route, Target, Task, mode, source,
+};
 
 fn task_name(id: &str) -> &str {
     if id == "shared" {
         tr(k::AUX_SHARED)
     } else {
         id
-    }
-}
-
-fn mode(name: &str) -> &str {
-    match name {
-        "primary" => tr(k::AUX_PRIMARY),
-        "auxiliary" => tr(k::AUX_FOLLOW),
-        _ => name,
-    }
-}
-
-fn source(item: &Source) -> String {
-    match item {
-        Source::Mode(name) => mode(name).to_owned(),
-        Source::Fixed(route) => route.name(),
     }
 }
 
@@ -385,18 +372,7 @@ impl Rows {
             }
         } else {
             self.lines.push(rule(self.width));
-            for (choice, disabled) in panel.route_options() {
-                let name = if let Some(source_id) = &choice {
-                    source(source_id)
-                } else {
-                    let inherited = panel
-                        .row()
-                        .sources
-                        .iter()
-                        .find(|m| m.model.is_none())
-                        .map_or_else(|| "?".into(), |m| source(&m.source));
-                    format!("{} · {inherited}", tr(k::SETTINGS_INHERITED))
-                };
+            for (choice, disabled, name) in panel.route_options() {
                 let (name, style) = if disabled {
                     (format!("! {name}"), theme::page_warning())
                 } else {

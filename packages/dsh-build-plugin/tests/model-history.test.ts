@@ -459,6 +459,11 @@ test('a replaced result presenter wins, missing frames stay literal and snippets
   const event = generic.presentResult('session_event_search', undefined, literal(raw)) as unknown as Result['view'];
   assert.equal(event.sessionHistory?.notice, '');
   assert.equal(event.content[0].text, raw);
+  const unsafe = raw.replace('self', 'se\u202elf').replace('Result cap', 'token=hidden-fixture\u200b\x9d');
+  const sanitized = generic.presentResult('session_event_search', undefined, literal(unsafe)) as unknown as Result['view'];
+  assert.ok(sanitized.sessionHistory?.preview?.length);
+  assert.doesNotMatch(JSON.stringify([sanitized.title, sanitized.sessionHistory]), /[\u202e\u200b\x9d]|hidden-fixture/);
+  assert.equal(sanitized.content[0].text, unsafe);
   assert.doesNotMatch(JSON.stringify(event), /cursor|跳转|\/resume/);
 });
 

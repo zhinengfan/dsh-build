@@ -342,7 +342,7 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
                     changed = store.adoptLatest();
                 }
                 catch (error) {
-                    return { outcome: 'error', text: t('cmd.reload.failed', { reason: error instanceof Error ? error.message : String(error) }) };
+                    return { outcome: 'error', text: t('cmd.reload.failed', { reason: diagnosticText(error instanceof Error ? error.message : String(error)) }) };
                 }
                 if (changed) {
                     recomputeSettings();
@@ -425,6 +425,10 @@ export async function enterChat(ctx, config, state, logger, handle, tuiAlreadySt
             // `/fork` 只折取一次日志。先同步核对最后一个 turn/end，
             // 避免成功提示覆盖拒绝原因。显式指令只预填到子会话草稿。
             forkNow: (directive) => {
+                if (state.disposed || state.inputStopped || state.restartBusy) {
+                    pushCommandResult(state, t('fork.switch_in_progress'), 'error');
+                    return 'rejected';
+                }
                 const admission = admitForkBoundary(state, undefined);
                 if (admission === null)
                     return 'rejected';

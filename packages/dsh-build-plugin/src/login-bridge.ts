@@ -296,7 +296,7 @@ export class LoginBridge {
    */
   pushCompleting(message: string): void {
     if (this.muted || this.done) return;
-    this.pushFrame({ phase: 'completing', completing: { message: this.#redact(message) } });
+    this.pushFrame({ phase: 'completing', completing: { message: this.#redact(message), canCancel: true } });
   }
 
   /**
@@ -755,6 +755,7 @@ export class LoginBridge {
       phase: 'waiting_browser',
       browser: {
         message: this.#redact(notice.message),
+        canCancel: true,
         ...(notice.url === undefined ? {} : { url: this.#redact(notice.url) }),
         ...(notice.code === undefined ? {} : { code: this.#redact(notice.code) }),
       },

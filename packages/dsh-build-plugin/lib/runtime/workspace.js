@@ -4,7 +4,6 @@ import { isAbsolute, parse } from 'node:path';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { t } from '../i18n.js';
 import { currentProjection } from './projection-read.js';
-import { currentLiveEntryOf } from './state.js';
 /** An absent membership is meaningful only after a successful lookup. */
 export function directWorkspace(ctx, id) {
     const registry = ctx.get('workspaceRegistry');
@@ -113,17 +112,25 @@ export class WorkspaceHost {
     /** Resolve only direct membership. Cold locations are read on demand,
      * without opening a writable session or scanning every picker row. */
     async describeSession(id, start, signal) {
+        return (await this.inspectSession(id, start, signal)).session;
+    }
+    async inspectSession(id, start, signal) {
         const result = { sessionId: id, binding: 'unknown' };
+        // An unverified file policy must never imply write access. Registry edits
+        // are governed independently by the workspace service.
+        let mode;
+        const snapshot = () => ({ session: result, readOnly: mode !== 'workspace-write' && mode !== 'danger-full-access' });
         if (start)
             result.startDirectory = start;
         if (!id)
-            return result;
+            return snapshot();
         const sessionId = SessionId(id);
         try {
             const live = this.state.liveSessions?.get(id)?.session ?? this.ctx.get('sessions')?.get(sessionId);
             if (live?.id === sessionId) {
                 result.startDirectory = live.header.cwd;
                 result.workingDirectory = this.ctx.get('workingDirectory')?.get(live);
+                mode = this.ctx.get('sandboxPolicy')?.resolve({ session: live }).mode;
             }
             else {
                 const observed = await this.ctx.get('sessionQuery')?.observeSession(sessionId, { signal });
@@ -133,8 +140,12 @@ export class WorkspaceHost {
                             result.startDirectory = observed.header.cwd;
                             const cut = observed.projections;
                             const cwd = currentProjection(cut, 'workingDirectory');
-                            if (cut?.asOfSeq === observed.cursor && typeof cwd === 'string')
-                                result.workingDirectory = cwd;
+                            if (cut?.asOfSeq === observed.cursor) {
+                                if (typeof cwd === 'string')
+                                    result.workingDirectory = cwd;
+                                const override = currentProjection(cut, 'sandboxMode');
+                                mode = override === null ? this.ctx.get('sandboxPolicy')?.defaultMode : override;
+                            }
                         }
                     }
                     finally {
@@ -149,7 +160,7 @@ export class WorkspaceHost {
         try {
             const registry = this.ctx.get('workspaceRegistry');
             if (!registry)
-                return result;
+                return snapshot();
             const workspace = registry.resolveBySession(sessionId);
             if (workspace === undefined) {
                 result.binding = 'unbound';
@@ -167,7 +178,7 @@ export class WorkspaceHost {
         catch {
             // Preserve a verified binding if only its environment was unavailable.
         }
-        return result;
+        return snapshot();
     }
     read(id) {
         const row = {
@@ -205,7 +216,7 @@ export class WorkspaceHost {
     }
     /** Enumerate identities, but inspect the filesystem for the selected one only. */
     async listWorkspaces(selectedId) {
-        const session = await this.describeSession(this.options.sessionId ?? this.state.activeSessionId ?? '');
+        const { session, readOnly } = await this.inspectSession(this.options.sessionId ?? this.state.activeSessionId ?? '');
         const choices = [];
         let failed = false;
         try {
@@ -220,14 +231,7 @@ export class WorkspaceHost {
         if (failed)
             actual.unavailableReason = 'registry';
         actual.directories = await Promise.all(actual.directories.map(dir => inspect(dir.path)));
-        const snapshot = { ...actual, session, processes: [], terminalsUnknown: false, readOnly: false };
-        try {
-            const current = currentLiveEntryOf(this.state)?.session;
-            snapshot.readOnly = !!current && this.ctx.get('sandboxPolicy')?.resolve({ session: current }).mode === 'read-only';
-        }
-        catch {
-            // A file sandbox is independent of the registry's metadata API.
-        }
+        const snapshot = { ...actual, session, processes: [], terminalsUnknown: false, readOnly };
         // Retained terminals include other clients' shells. Listing them does
         // not activate a cold session or grant control of a terminal.
         try {

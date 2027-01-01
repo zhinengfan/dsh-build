@@ -358,3 +358,20 @@ test('/new 与 /clear 各自注册、共享同一 handler（DSH 注册表无 ali
   assert.deepEqual(await bridge.execute({ commands: runtime }, agent, '/clear'), { kind: 'executed' });
   assert.equal(invoked, 2, '两个别名命中同一 handler');
 });
+
+test('preset copy removes controls and never turns a malformed id into another write target', async () => {
+  const presets = {
+    list: async () => [
+      { id: 'fixture', name: 'a\u202eb', description: 'c\u200bd', broken: 'token=hidden-fixture' },
+      { id: 'fix\x9dture', name: 'other' },
+    ],
+    presetForSession: () => 'fixture', config: { selectedDefault: { get: () => undefined } },
+  };
+  const h = makeHarness({ blank: true, presets });
+  const entry = windowOf(h.state)!;
+  h.state.deliveredWindow = { sessionId: entry.handle.agent.id, instance: entry.instance, generation: h.state.transitionCoordinator.generation };
+  await pushAgentPreset(h.ctx, h.state, entry.handle.agent, 'picker');
+  const picker = h.pushed.find(event => event.kind === 'agent_preset_picker')!.payload as { rows: { id: string }[] };
+  assert.deepEqual(picker.rows.map(row => row.id), ['fixture']);
+  assert.doesNotMatch(JSON.stringify(h.pushed), /[\u202e\u200b\x9d]|hidden-fixture/);
+});

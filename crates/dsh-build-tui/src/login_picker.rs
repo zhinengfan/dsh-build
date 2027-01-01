@@ -47,7 +47,7 @@
 //! 上键定位末项**（Grok 通用选择器），同时退出输入焦点、保留过滤词（之后
 //! 再按 `/`·`i` 可继续编辑）。`Enter` 直接选中高亮行；`Esc` 在有关键词时
 //! 清空过滤词与命名命中集并回到列表，空查询时只退回列表（选中位置与命中集
-//! 都不动）。列表浏览态上下到端停住，`gg` 跳首、`G` 跳尾，行数 >1 时 footer
+//! 都不动）。列表浏览态上下到端停住，`Ctrl+Home/End` 跳首尾，行数 >1 时 footer
 //! 如实提示；查询输入态 `g` 是文字，不抢搜索。全程没有「先 Enter 确认搜索、
 //! 再上下选」这一步，过滤行也只提示 `Esc`，不出现 Backspace/Enter 的提交
 //! 指导。
@@ -190,12 +190,12 @@ pub struct LoginModal {
     /// 焦点（过滤词保留，可再按 `/`·`i` 回来编辑）—— 通用选择器的
     /// 「搜索输入与候选列表共用一把光标」模型，不做常驻输入态。
     pub filter_focused: bool,
-    /// 光标（可见行索引）+ 浏览态 `gg`/`G` 手势；上下到端停住。
+    /// 光标（可见行索引）+ 浏览态 `Ctrl+Home/End` 手势；上下到端停住。
     pub cursor: ListCursor,
     /// 可见窗口：滚轮只滚视口、不改选中；选中被滚出屏幕时第一次 Enter 只
     /// 把它显露回来（再次 Enter 才执行）。
     pub viewport: ListViewport,
-    /// 详情视图目标（可见行 id）；`v` 打开、`Esc`/`v` 返回列表。只读，无
+    /// 详情视图目标（可见行 id）；`Ctrl+O` 打开、`Esc`/`v` 返回列表。只读，无
     /// 宿主动作 —— 完整 label/方式/状态在这里查看。
     pub details: Option<String>,
     /// 详情视图自己的阅读窗口（纯滚动，不跟随选中）。首次打开从正文起点。
@@ -217,7 +217,7 @@ pub struct LoginModal {
     pub browser: Option<LoginBrowser>,
     // completing
     pub completing_message: Option<String>,
-    pub can_cancel_completion: bool,
+    pub can_cancel: bool,
     // settled
     pub settled: Option<LoginSettled>,
     /// 关层标记：listing Esc（emit `login-close` 后）与 settled 帧置位，
@@ -331,7 +331,7 @@ impl LoginModal {
             option_cursor: 0,
             browser: None,
             completing_message: None,
-            can_cancel_completion: true,
+            can_cancel: false,
             settled: None,
             closed: false,
         };
@@ -356,14 +356,14 @@ impl LoginModal {
             "waiting_browser" => {
                 modal.phase = LoginPhase::WaitingBrowser;
                 modal.browser = parse_browser(obj);
+                modal.can_cancel =
+                    payload.pointer("/browser/canCancel") == Some(&Value::Bool(true));
             }
             "completing" => {
                 modal.phase = LoginPhase::Completing;
                 modal.completing_message = parse_completing(obj);
-                modal.can_cancel_completion = !matches!(
-                    payload.pointer("/completing/canCancel"),
-                    Some(Value::Bool(false))
-                );
+                modal.can_cancel =
+                    payload.pointer("/completing/canCancel") == Some(&Value::Bool(true));
             }
             _ => return None,
         }
@@ -457,6 +457,7 @@ impl LoginModal {
             Some("waiting_browser") => {
                 self.phase = LoginPhase::WaitingBrowser;
                 self.browser = parse_browser(obj);
+                self.can_cancel = payload.pointer("/browser/canCancel") == Some(&Value::Bool(true));
                 self.rows = Vec::new();
                 self.empty_hint = None;
                 self.prompt = None;
@@ -477,10 +478,8 @@ impl LoginModal {
             Some("completing") => {
                 self.phase = LoginPhase::Completing;
                 self.completing_message = parse_completing(obj);
-                self.can_cancel_completion = !matches!(
-                    payload.pointer("/completing/canCancel"),
-                    Some(Value::Bool(false))
-                );
+                self.can_cancel =
+                    payload.pointer("/completing/canCancel") == Some(&Value::Bool(true));
                 self.rows = Vec::new();
                 self.empty_hint = None;
                 self.prompt = None;
@@ -507,7 +506,6 @@ impl LoginModal {
         self.selection_pending = false;
         self.revision = Some(new_revision);
     }
-
 
     /// 可见性：先把按名命令的精确命中集当作唯一判据（`focusIds`，与搜索
     /// 的子串语义无关）；focus 集为空才走常规本地过滤（大小写不敏感子串：
@@ -597,7 +595,7 @@ impl LoginModal {
         self.viewport.follow();
     }
 
-    /// 浏览态跳首/尾（`gg` / `G`）；窗口重新跟随选中。
+    /// 浏览态跳首/尾（`Ctrl+Home/End`）；窗口重新跟随选中。
     fn jump_cursor(&mut self, edge: ListEdge) {
         self.cursor.jump_to(edge, self.visible_row_count());
         self.viewport.follow();
@@ -615,7 +613,6 @@ impl LoginModal {
         let last = options as isize - 1;
         self.option_cursor = (self.option_cursor as isize + delta).clamp(0, last) as usize;
     }
-
 
     /// 处理一个按键，返回要 emit 的 action 列表（每键至多一个动作 —— 模态
     /// 语义下绝无多发）。严格按合同 §4 键表；键表之外的键一律吞掉（模态
@@ -640,7 +637,7 @@ impl LoginModal {
             LoginPhase::Listing => self.handle_listing_key(key),
             LoginPhase::Prompting => self.handle_prompting_key(key),
             LoginPhase::WaitingBrowser => self.handle_waiting_key(key),
-            LoginPhase::Completing => self.handle_completing_key(key),
+            LoginPhase::Completing => self.handle_cancel_key(key),
             // settled 帧已关层（`closed`）；防御态下零动作。
             LoginPhase::Settled => Vec::new(),
         }
@@ -854,7 +851,7 @@ impl LoginModal {
     }
 
     /// waiting_browser：`c` 复制 URL（连同 device code —— 复制面只有
-    /// url/code，**永不**有 secret）；`Esc` / `Ctrl+C` 各 emit **恰好一个**
+    /// url/code，**永不**有 secret）；可取消时 `Esc` / `Ctrl+C` 各 emit **恰好一个**
     /// `login-cancel`，且都不退出进程（退出键是 Ctrl+Q×2 / Ctrl+D，归头部
     /// 全局闸）。浮层保持打开：结算帧到达后关层（合同 §1 不变量 4）。
     fn handle_waiting_key(&mut self, key: &KeyEvent) -> Vec<TuiAction> {
@@ -872,16 +869,11 @@ impl LoginModal {
                 tr(k::LOGIN_COPY_SCOPE).to_string(),
             )];
         }
-        if is_login_cancel_key(key) {
-            return vec![TuiAction::login_cancel(self.revision)];
-        }
-        Vec::new()
+        self.handle_cancel_key(key)
     }
 
-    /// completing：宿主对 `committing` 相拒绝中断、等结算；`Esc`/`Ctrl+C`
-    /// 仍 emit `login-cancel`（动作照发，呈现归宿主 —— 合同 §4）。
-    fn handle_completing_key(&mut self, key: &KeyEvent) -> Vec<TuiAction> {
-        if self.can_cancel_completion && is_login_cancel_key(key) {
+    fn handle_cancel_key(&mut self, key: &KeyEvent) -> Vec<TuiAction> {
+        if self.can_cancel && is_login_cancel_key(key) {
             return vec![TuiAction::login_cancel(self.revision)];
         }
         Vec::new()
@@ -916,7 +908,6 @@ impl LoginModal {
         }
         false
     }
-
 
     /// Enter / 双击的**唯一执行点**：空可见列表零动作；选中被滚轮滚出屏幕时
     /// 第一次只把窗口滚回选中行（显露），再次 Enter 才 emit `login-select`。
@@ -1013,7 +1004,6 @@ impl LoginModal {
         entries
     }
 
-
     /// 命中行单击：搜索行聚焦查询输入；目标行**只选中**；同一行在双击窗口
     /// 内的第二次单击才执行（等价 Enter）。非 listing / 详情视图 / 不可点击
     /// 行零消费（点击绝不顺手登录一行）。
@@ -1087,7 +1077,6 @@ impl LoginModal {
         self.viewport.wheel(delta, self.visible_row_count());
     }
 
-
     /// 掩码相位：`prompting` 且 `prompt.kind == secret`。
     pub fn masks_input(&self) -> bool {
         self.phase == LoginPhase::Prompting
@@ -1135,7 +1124,7 @@ impl LoginModal {
         }
     }
 
-    /// 三段 + 每行命中 id —— 渲染层写鼠标几何的事实源。详情视图（`v`）是
+    /// 三段 + 每行命中 id —— 渲染层写鼠标几何的事实源。详情视图（`Ctrl+O`）是
     /// 列表之上的只读层，复用同一份三段结构：页头 = 详情标题、列表 = 完整
     /// 字段、底栏 = 返回提示。
     pub fn render_sections_width(&self, available_width: Option<usize>) -> LoginPanelSections {
@@ -1245,11 +1234,15 @@ impl LoginModal {
                         ));
                     }
                 }
-                tail.push(muted_line(tr(if self.browser_url().is_some() {
-                    k::LOGIN_WAITING_FOOTER
-                } else {
-                    k::LOGIN_WAITING_NO_URL_FOOTER
-                })));
+                let hint = match (self.can_cancel, self.browser_url().is_some()) {
+                    (true, true) => Some(k::LOGIN_WAITING_FOOTER),
+                    (true, false) => Some(k::LOGIN_WAITING_NO_URL_FOOTER),
+                    (false, true) => Some(k::LOGIN_COPY_LINK),
+                    (false, false) => None,
+                };
+                if let Some(hint) = hint {
+                    tail.push(muted_line(tr(hint)));
+                }
             }
             LoginPhase::Completing => {
                 if let Some(message) = self
@@ -1259,7 +1252,11 @@ impl LoginModal {
                 {
                     list.push((LoginHitRow::None, message_line(message)));
                 }
-                tail.push(muted_line(tr(k::LOGIN_COMPLETING_FOOTER)));
+                tail.push(muted_line(tr(if self.can_cancel {
+                    k::LOGIN_COMPLETING_FOOTER
+                } else {
+                    k::LOGIN_COMMITTING_FOOTER
+                })));
             }
             // settled 帧立即关层（`closed`）；此防御渲染只陈述可确证事实
             // 文案（TS 已同时推 `command_result` 行 —— 本浮层不引第二条消
@@ -1362,12 +1359,6 @@ impl LoginModal {
         }
     }
 
-    /// 列表底部操作提示：浏览态 `↑/↓ 选择 / 过滤 Enter 登录 Esc 关闭`，行
-    /// 数 >1 时再补真实可用的 `gg/G 首/尾`（单行列表没有可跳的端，不显示）；
-    /// 过滤输入态按**真实可用**的键给提示 —— `↑/↓` 转入列表选行、`Enter`
-    /// 直接登录、`Esc` 清空过滤词回列表（空查询时只是返回），此态 `g` 是
-    /// 查询字符，故不提示 `gg/G`。`/logout` 复用 listing 时 `Enter` 的措辞
-    /// 跟着 `list.action` 走（登出语义不变）。
     fn listing_footer(&self) -> String {
         if self.filter_focused {
             return tw!(
@@ -1417,21 +1408,17 @@ impl LoginModal {
         let extras = self.listing_footer_extras();
         let mut compact = tr(compact_key).to_string();
         compact.push_str(&extras);
-        // 再窄一档：同一组核心键 + 短标签的 gg/G 与 v（不折行，44 列仍能
-        // 同时看到 Enter/Esc/gg/G/v）。
         let mut tight = tr(compact_key).to_string();
         if self.visible_row_count() > 1 {
-            tight.push_str(" · gg/G");
+            tight.push_str(" Ctrl+Home/End");
         }
         if self.visible_row_count() > 0 {
-            tight.push_str(" · v");
+            tight.push_str(" Ctrl+O");
         }
         let min = tr(min_key).to_string();
         fit_hint_line(&[self.listing_footer(), compact, tight, min], width)
     }
 
-    /// 列表 footer 的可选提示段（`gg/G` 只在多行列表有意义；`v 详情` 只在
-    /// 有选中行时可用）。
     fn listing_footer_extras(&self) -> String {
         let mut extras = String::new();
         if self.visible_row_count() > 1 {

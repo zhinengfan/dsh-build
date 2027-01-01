@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { AgentHandle } from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { EnvironmentId } from '@deepseek-ai/dsh-workspace';
-import { type RuntimeState } from './state.js';
+import type { RuntimeState } from './state.js';
 /** An absent membership is meaningful only after a successful lookup. */
 export declare function directWorkspace(ctx: Context, id: SessionId): import("@deepseek-ai/dsh-workspace").Workspace | undefined;
 export declare function sessionWasStored(ctx: Context, id: SessionId): Promise<boolean>;
@@ -73,6 +73,7 @@ export declare class WorkspaceHost {
     /** Resolve only direct membership. Cold locations are read on demand,
      * without opening a writable session or scanning every picker row. */
     describeSession(id: string, start?: string, signal?: AbortSignal): Promise<SessionLocation>;
+    private inspectSession;
     private read;
     /** Enumerate identities, but inspect the filesystem for the selected one only. */
     listWorkspaces(selectedId?: string): Promise<WorkspaceReview>;

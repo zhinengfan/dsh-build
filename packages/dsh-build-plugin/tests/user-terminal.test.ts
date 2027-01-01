@@ -259,3 +259,17 @@ test('a user terminal belongs only to its opening session and closes with its ag
     await f.ctx.fiber.dispose();
   }
 });
+
+test('terminal setup errors are sanitized before recording rejection', async t => {
+  const f = await fixture();
+  try {
+    t.mock.method(f.controller, 'environment', () => { throw new Error('token=hidden-fixture\u202e\x9d'); });
+    f.open(f.a, 'invalid-terminal');
+    const rejected = await findEvent(f.events, 'shell-submit-rejected', value => value.submissionId === 'invalid-terminal');
+    assert.ok(payload(rejected).reason);
+    assert.doesNotMatch(JSON.stringify(f.events), /[\x9d\u202e]|hidden-fixture/);
+  } finally {
+    await f.bridge.dispose();
+    await f.ctx.fiber.dispose();
+  }
+});

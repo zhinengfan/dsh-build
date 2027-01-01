@@ -191,7 +191,7 @@ export class LoginBridge {
     pushCompleting(message) {
         if (this.muted || this.done)
             return;
-        this.pushFrame({ phase: 'completing', completing: { message: this.#redact(message) } });
+        this.pushFrame({ phase: 'completing', completing: { message: this.#redact(message), canCancel: true } });
     }
     /**
      * 异 key 交接：新尝试接管呈现权，本桥静音（在飞则继续在 seam 里跑完，
@@ -644,6 +644,7 @@ export class LoginBridge {
             phase: 'waiting_browser',
             browser: {
                 message: this.#redact(notice.message),
+                canCancel: true,
                 ...(notice.url === undefined ? {} : { url: this.#redact(notice.url) }),
                 ...(notice.code === undefined ? {} : { code: this.#redact(notice.code) }),
             },

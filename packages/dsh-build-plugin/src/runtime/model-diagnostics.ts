@@ -21,7 +21,7 @@ function safeDiagnostic(text: string): string | undefined {
   if (/:\/\/[^\s/]+@|[?&][^\s=?&]+[?&]?=|[?&]{2}=/u.test(line)) return;
   if (/(?:^|[^\w-])(?=[\w-]*eyJ[\w-])[\w-]+\.[\w-]+\./iu.test(line)) return;
   if (/-----BEGIN /iu.test(line) && /PRIVATE KEY/iu.test(line)) return;
-  return visible === clean ? line : clean.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, ' ');
+  return visible === clean ? line : clean.replace(/[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/gu, ' ');
 }
 
 export function sensitiveDiagnostic(text: string): boolean {

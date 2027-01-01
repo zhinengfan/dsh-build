@@ -362,7 +362,7 @@ test('notify 折成 waiting_browser 帧（message/url/code 全量快照，revisi
   await waitFor(() => attempts(h).some((p) => p.phase === 'waiting_browser'));
   const frame = attempts(h).find((p) => p.phase === 'waiting_browser')!;
   assert.equal(frame.revision, 2, 'listing(rev 1) 之后第一帧 rev 2');
-  assert.deepEqual(frame.browser, { message: 'Continue in your browser', url: 'https://example.com/auth', code: 'ABCD-1234' });
+  assert.deepEqual(frame.browser, { canCancel: true, message: 'Continue in your browser', url: 'https://example.com/auth', code: 'ABCD-1234' });
   assert.equal(frame.prompt, undefined, 'phase 段互斥：非 prompting 无 prompt 段');
   await waitFor(() => attempts(h).some((p) => p.phase === 'closed'));
   const settled = attempts(h).find((p) => p.phase === 'closed')!.settled as { outcome: string; message: string; tone: string };

@@ -51,6 +51,7 @@ impl RowEditor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     CopyLocal,
+    CopyRecord,
     Retry,
     Edit,
     Discard,
@@ -73,6 +74,7 @@ impl Choice {
         use Choice::*;
         tr(match self {
             CopyLocal => k::INPUT_COPY_LOCAL,
+            CopyRecord => k::INPUT_COPY_RECORD,
             Retry => k::INPUT_RETRY,
             Edit => k::INPUT_EDIT,
             Discard => k::INPUT_DISCARD,
@@ -98,7 +100,7 @@ impl Choice {
             Retry => 'r',
             Edit => 'e',
             OnlyText => 't',
-            Check | Preview => 'v',
+            Check | Preview | CopyRecord => 'v',
             Cancel | Discard => 'x',
             Stash => 's',
             Queue => 'q',
@@ -165,7 +167,16 @@ impl InputActions {
                     }
                 }
                 Delivery::Unknown => choices.extend([Check, Discard]),
-                Delivery::Detached => choices.extend([CopyLocal, Discard]),
+                Delivery::Detached { unknown } => {
+                    choices.push(CopyLocal);
+                    if unknown {
+                        choices.push(CopyRecord);
+                    }
+                    if !p.draft.chips.is_empty() {
+                        choices.push(Images);
+                    }
+                    choices.push(Discard);
+                }
                 Delivery::Rejected { can_send_text } => {
                     choices.extend([Edit, Retry]);
                     if can_send_text {
@@ -217,7 +228,7 @@ impl TimelineModel {
             .chain(&slots.pending_image_submits)
             .chain(&slots.pending_text_submits)
             .filter(|p| {
-                p.phase == Delivery::Detached
+                p.phase.detached()
                     || (p.session_id == self.session_id && p.instance == self.instance)
             })
     }
@@ -235,8 +246,7 @@ impl TimelineModel {
             return None;
         };
         self.recovery.text_submit_restore.iter().position(|p| {
-            (p.phase == Delivery::Detached
-                || (p.session_id == self.session_id && p.instance == self.instance))
+            (p.phase.detached() || (p.session_id == self.session_id && p.instance == self.instance))
                 && p.submission_id == *id
                 && p.attempt == *attempt
         })
@@ -438,13 +448,21 @@ impl TimelineModel {
         menu.column = 0;
         menu.notice = None;
         match choice {
-            CopyLocal => {
+            CopyLocal | CopyRecord => {
                 if let Some(row) = self.operation(&menu.target) {
-                    shared
-                        .sink
-                        .lock()
-                        .unwrap()
-                        .push(TuiAction::copy(row.draft.text.clone()));
+                    let text = if choice == CopyRecord {
+                        format!(
+                            "submissionId={}\nattempt={}\nmessageId={}\nrecipient={}\nreason={}",
+                            row.submission_id,
+                            row.attempt,
+                            row.message_id.as_deref().unwrap_or_default(),
+                            row.recipient.as_deref().unwrap_or_default(),
+                            row.reason
+                        )
+                    } else {
+                        row.draft.text.clone()
+                    };
+                    shared.sink.lock().unwrap().push(TuiAction::copy(text));
                 }
                 return true;
             }

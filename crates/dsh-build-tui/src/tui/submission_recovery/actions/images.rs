@@ -49,9 +49,9 @@ impl TimelineModel {
                 )
                 .1
                 .is_empty();
-                if row.draft.text.trim().is_empty() {
+                if row.draft.text.trim().is_empty() && !row.phase.unknown() {
                     self.take_input_row(i);
-                } else if row.phase != Delivery::ImagesOnly {
+                } else if matches!(row.phase, Delivery::Rejected { .. }) {
                     row.phase = Delivery::Rejected {
                         can_send_text: false,
                     };

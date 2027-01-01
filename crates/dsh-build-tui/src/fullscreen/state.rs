@@ -13,6 +13,7 @@ impl PresentationModel {
             call_candidates: HashMap::new(),
             unsettled_tools: Vec::new(),
             seq_nodes: HashMap::new(),
+            pending_user_updates: HashMap::new(),
             history_fold_active: false,
             history_transient_touched: false,
             est_rows: Vec::new(),
@@ -265,6 +266,7 @@ impl PresentationModel {
         self.call_candidates.clear();
         self.unsettled_tools.clear();
         self.seq_nodes.clear();
+        self.pending_user_updates.clear();
         self.entries.clear();
         self.user_prompt_entries.clear();
         self.entry_index.clear();

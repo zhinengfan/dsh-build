@@ -587,6 +587,7 @@ pub fn render_login_overlay(
                 ("↑/↓", tr(k::SHEET_SELECT_ITEM)),
                 ("/", tr(k::MODEL_HELP_SEARCH)),
                 ("Ctrl+O", tr(k::MODEL_HELP_DETAILS)),
+                ("Ctrl+Home/End", tr(k::SHEET_SCROLL_ENDS)),
                 ("Enter", tr(k::MODEL_HELP_APPLY)),
             ],
         );

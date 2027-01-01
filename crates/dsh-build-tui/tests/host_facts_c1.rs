@@ -117,7 +117,6 @@ fn failed_card_renders_reason_row_when_present_and_none_when_absent() {
     );
 }
 
-
 #[test]
 fn promoted_result_renders_background_hint_from_the_durable_job_relation() {
     // Real durable content, verbatim from fact2-promote-model-path.json. The
@@ -373,6 +372,47 @@ fn deferred_user_message_update_rewrites_the_user_bubble_in_place() {
         vec!["look at these[Image 1 · 已卸载 · first.png][Image 2]".to_string()],
         "the update rewrites the existing bubble in place (still exactly one User node)"
     );
+}
+
+#[test]
+fn image_offload_control_can_arrive_before_its_user_message() {
+    let mut model = TimelineModel::new();
+    let update = ev(
+        u32::MAX,
+        "user_message_update",
+        json!({ "seq": 8, "content": "[Image #1 · offloaded] oo" }),
+    )
+    .with_control(true);
+    let user = ev(
+        8,
+        "user_message",
+        json!({
+            "content": "[Image #1] oo",
+            "raw": { "content": [
+                { "type": "image" },
+                { "type": "text", "text": "[Image #1] oo" },
+            ] },
+        }),
+    );
+    model.apply(&update);
+    assert_eq!(model.applied_seq(), None);
+    model.apply(&user);
+    let messages: Vec<_> = model
+        .presentation()
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == FullscreenNodeKind::User)
+        .map(|node| node.body.as_str())
+        .collect();
+    assert_eq!(messages, ["[Image #1 · offloaded] oo"]);
+    assert_eq!(model.prompt_history(), ["[Image #1] oo"]);
+    assert_eq!(model.applied_seq(), Some(8));
+
+    model.reset_session_projection_for_test();
+    model.apply(&update);
+    model.reset_session_projection_for_test();
+    model.apply(&user);
+    assert_eq!(model.presentation().nodes()[0].body, "[Image #1] oo");
 }
 
 #[test]

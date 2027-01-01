@@ -211,12 +211,22 @@ export async function runDiffCommand(session, cwd, input, push, signal, revision
     const success = { kind: 'success' };
     const query = args.path;
     try {
-        const info = query ? await stat(resolve(cwd, query)).catch(() => undefined) : undefined;
-        if (info?.isFile())
-            return await runOrcaFile('diff', args, cwd, active);
+        let directory = false;
+        if (query) {
+            const repo = await new RepoIdentityResolver().resolve(cwd, 'roots');
+            if (!repo.worktreeRoot)
+                return await runOrcaFile('diff', args, cwd, active);
+            const path = resolve(repo.dir ?? cwd, query);
+            if (inside(repo.worktreeRoot, path)) {
+                const info = await stat(path).catch(() => undefined);
+                if (info?.isFile())
+                    return await runOrcaFile('diff', args, cwd, active);
+                directory = !!info?.isDirectory();
+            }
+        }
         const catalog = await listDiffEntries(cwd, args.staged, active);
         active.throwIfAborted();
-        if (query && !info?.isDirectory()) {
+        if (query && !directory) {
             const matches = catalog.entries.filter(entry => entry.path.toLowerCase().includes(query.toLowerCase())
                 || entry.display.toLowerCase().includes(query.toLowerCase()));
             const exact = catalog.entries.find(entry => resolve(cwd, entry.path) === resolve(cwd, query));
@@ -224,7 +234,7 @@ export async function runDiffCommand(session, cwd, input, push, signal, revision
             if (match)
                 return await runOrcaFile('diff', { ...args, path: match.path, staged: match.staged }, cwd, active);
             if (!matches.length)
-                return { kind: 'error', text: t('orca.file.missing', { path: query }) };
+                return { kind: 'error', text: t('orca.file.missing', { path: cleanDisplayText(query) }) };
         }
         state.revision = revision || state.revision + 1;
         push({ kind: 'diff_picker', control: true, seq: RESYNC_CONTROL_SEQ,

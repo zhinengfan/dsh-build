@@ -21,7 +21,7 @@ function safeDiagnostic(text) {
         return;
     if (/-----BEGIN /iu.test(line) && /PRIVATE KEY/iu.test(line))
         return;
-    return visible === clean ? line : clean.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, ' ');
+    return visible === clean ? line : clean.replace(/[\p{Cc}\p{Cf}\p{Bidi_Control}\u2028\u2029]/gu, ' ');
 }
 export function sensitiveDiagnostic(text) {
     return safeDiagnostic(text) === undefined;

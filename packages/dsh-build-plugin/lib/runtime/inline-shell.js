@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { diagnosticText } from './model-diagnostics.js';
 import { t } from '../i18n.js';
 import { pushControlNew } from './window-control.js';
 import { currentLiveEntryOf } from './state.js';
@@ -46,7 +47,7 @@ function reject(receipt, sessionId, submissionId, reason) {
     });
 }
 function errorText(error) {
-    return error instanceof Error ? error.message : String(error);
+    return diagnosticText(error instanceof Error ? error.message : String(error));
 }
 async function prepare(ctx, shell, agent, command, signal) {
     signal.throwIfAborted();

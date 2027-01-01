@@ -1,3 +1,4 @@
+import { t } from '../i18n.js';
 import { messageId } from './submission-queue.js';
 import { foldDelivery } from './delivery.js';
 import { RESYNC_CONTROL_SEQ } from '../types.js';
@@ -28,11 +29,16 @@ export class SubmissionLedger {
             return false;
         if (this.attempts.size < 512)
             return true;
+        // An opaque arrival establishes no safe retirement boundary for native IDs.
+        if (n === undefined)
+            return false;
         for (const [old, cursor] of this.attempts) {
             const at = sequence(old);
-            if (at === undefined || (n !== undefined && at >= n) || cursor.pending || cursor.parent || cursor.check
-                || cursor.result?.acceptance === 'unknown' || cursor.result?.retainedImages
-                || cursor.result?.canSendText || cursor.result?.acceptance === 'not-accepted' && cursor.side
+            const result = cursor.result;
+            const retryable = result?.acceptance === 'not-accepted'
+                && (cursor.side || (result.restore !== false && result.restoreText !== false));
+            if (at === undefined || at >= n || cursor.pending || cursor.parent || cursor.check
+                || result?.acceptance === 'unknown' || result?.retainedImages || result?.canSendText || retryable
                 || this.deferred.has(old))
                 continue;
             this.retiredThrough = Math.max(this.retiredThrough, at);
@@ -176,7 +182,7 @@ export function claimSubmission(state, action) {
             status(state, entry, submissionId, attempt, { acceptance: 'pending', pendingAttempt: pending });
         }
         else if ((reason === 'full' || reason === 'retired') && Number.isSafeInteger(attempt) && attempt > 0) {
-            status(state, entry, submissionId, attempt, { acceptance: 'not-accepted' });
+            status(state, entry, submissionId, attempt, { acceptance: 'not-accepted', reason: t('submit.' + reason) });
         }
         return;
     }

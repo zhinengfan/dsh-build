@@ -10,7 +10,7 @@ import type { AuxiliaryTaskPreference } from '@deepseek-ai/dsh-auxiliary-model/t
 import { SettingsConflictError, type SettingsNamespace, type SettingsPathOp } from '@deepseek-ai/dsh-settings';
 import { handleAction } from '../src/index.js';
 import { buildSettingsPickerControlEvent } from '../src/pickers.js';
-import { previewAuxiliary, type AuxiliaryDraft, type AuxiliaryView } from '../src/config/auxiliary-model.js';
+import { auxiliaryForm, previewAuxiliary, type AuxiliaryDraft, type AuxiliaryView } from '../src/config/auxiliary-model.js';
 import { openAuxiliaryPanel, refreshAuxiliaryPanel } from '../src/runtime/auxiliary-panel.js';
 import { ModelCatalog } from '../src/runtime/model-catalog.js';
 import { watchModelCatalog } from '../src/runtime/model-panel.js';
@@ -521,4 +521,15 @@ test('host conflict needs a new preview. Ambiguous errors read back but do not r
   assert.equal(h.frame().result?.saved, true);
   assert.equal(h.frame().result?.effective, true);
   assert.deepEqual(h.row('translation').entry.user, pinned);
+});
+
+test('route and effort identifiers reject controls and invisible formatting', () => {
+  const { fields } = auxiliaryForm('session-title');
+  assert.equal(fields.model(main), true);
+  for (const c of ['\x1b', '\x9b', '\x9d', '\u202e', '\u200b', '\u2028', '\u2029']) {
+    const id = 'x' + c + 'name';
+    assert.equal(fields.model({ ...main, provider: id }), false);
+    assert.equal(fields.model({ ...main, model: id }), false);
+    assert.equal(fields.reasoningEffort(id), false);
+  }
 });

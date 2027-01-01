@@ -161,8 +161,8 @@ test('bare diff shows the picker, exact, deleted and unique matches focus their 
       assert.equal(result.kind, 'success');
       assert.ok('text' in result && result.text.includes(input === 'Z' ? 'z file.txt' : input.split(' ')[0]!));
       assert.deepEqual(readFileSync(join(cwd, 'args'), 'utf8').trim().split('\n'), [
-        'file', 'diff', '--path', input === 'Z' ? 'z file.txt' : input.split(' ')[0],
-        '--worktree', 'identity:wt2:local:test', ...(input.includes('--staged') ? ['--staged'] : []), '--focus',
+        'file', 'diff', '--path=' + (input === 'Z' ? 'z file.txt' : input.split(' ')[0]),
+        '--worktree=identity:wt2:local:test', ...(input.includes('--staged') ? ['--staged'] : []), '--focus',
       ]);
     }
     assert.equal((await run('no-match')).kind, 'error');
@@ -185,7 +185,7 @@ test('direct /diff opens an existing file only on confirmed non-Git, never on Gi
     assert.equal((await run()).kind, 'success');
     const args = join(cwd, 'args');
     assert.deepEqual(readFileSync(args, 'utf8').trim().split('\n'), [
-      'file', 'open', '--path', 'result.md', '--worktree', 'identity:wt2:local:test', '--focus',
+      'file', 'open', '--path=result.md', '--worktree=identity:wt2:local:test', '--focus',
     ]);
     rmSync(args);
     writeFileSync(join(cwd, '.git'), 'gitdir: missing-git-dir\n');

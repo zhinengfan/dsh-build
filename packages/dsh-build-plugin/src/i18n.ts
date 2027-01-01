@@ -179,6 +179,8 @@ const STRINGS: Record<string, [string, string]> = {
   'queue.clear_done': ["已撤回 {n} 项", "Withdrew {n} queued entries"],
   'submit.accepted': ['本次已接受；不会自动重发', 'Submission accepted; it will not be resent automatically'],
   'submit.not-accepted': ['本次未接受', 'Submission was not accepted'],
+  'submit.full': ['提交记录已满，本次未发送。请先核对待处理的提交。', 'Submission history is full. Nothing was sent. Check pending submissions first.'],
+  'submit.retired': ['提交编号已过期，本次未发送。请核对原记录。', 'This submission ID has expired. Nothing was sent. Check the original record.'],
   'submit.unknown': ['接受状态未知；勿盲目重发', 'Acceptance is unknown; do not resend blindly'],
   'submit.preparation_cancelled': ['已取消准备，未发送', 'Preparation cancelled. Nothing was sent.'],
   'submit.expired': ["提交已过期（会话已切换），未发送", "Submission expired after a session switch; nothing was sent"],

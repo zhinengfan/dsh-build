@@ -151,6 +151,35 @@ test('a same-title reorder and duplicate delivery submit the full frozen ID once
   assert.deepEqual(h.calls, [[root]]);
 });
 
+test('delete warns only for the selected live subagent tree and rechecks it on confirmation', async t => {
+  const h = await fixture(t);
+  const child = (id: string, parentSession: string, origin = 'subagent') => ({
+    id, status: 'running', session: { header: { id, origin, parentSession } },
+  });
+  const agents = [child('sibling', twin), child('fork', root, 'fork')];
+  h.ctx.provide('agents', { list: () => agents });
+  h.ctx.provide('subagents', { rootOf: (agent: { id: string }) => ({ id: agent.id === 'sibling' ? twin : root }) });
+  await h.action('prepare');
+  assert.doesNotMatch(h.response().message, /进行中的回合|无法核实/);
+  agents.push(child('nested', 'non-resident'));
+  await h.action('confirm');
+  assert.match(h.response().message, /已变化/);
+  await h.action('prepare', undefined, root, 'nested');
+  assert.match(h.response().message, /进行中的回合/);
+  agents.push(child('direct', root));
+  await h.action('confirm', undefined, root, 'nested');
+  assert.match(h.response().message, /已变化/);
+  assert.deepEqual(h.calls, []);
+});
+
+test('delete warns when the live agent list cannot be read', async t => {
+  const h = await fixture(t);
+  h.ctx.provide('agents', { list() { throw new Error('offline'); } });
+  await h.action('prepare');
+  assert.match(h.response().message, /无法核实待处理内容/);
+  assert.deepEqual(h.calls, []);
+});
+
 test('pending local edits are visible and must match the confirmed draft revision', async t => {
   const h = await fixture(t);
   const local = { draftRoots: [root], draftSessions: [related], draftSignature: 'first' };

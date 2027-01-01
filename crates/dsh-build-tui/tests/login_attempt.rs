@@ -117,7 +117,7 @@ fn waiting_payload(revision: u32) -> serde_json::Value {
     json!({
         "revision": revision,
         "phase": "waiting_browser",
-        "browser": { "message": "在浏览器完成登录", "url": "https://example.com/authorize",
+        "browser": { "canCancel": true, "message": "在浏览器完成登录", "url": "https://example.com/authorize",
                      "code": "WDJB-MJHT" }
     })
 }
@@ -368,7 +368,6 @@ fn listing_focus_ids_show_exactly_the_named_rows_until_the_search_is_edited_or_c
         "Enter after clearing keeps the selected row, not the full-list first row"
     );
 }
-
 
 #[test]
 fn status_column_marks_ready_and_unknown_and_names_not_enabled() {
@@ -892,7 +891,7 @@ fn waiting_browser_c_copies_url_with_code_never_secret() {
 fn completing_still_cancels() {
     let mut model = open_at(json!({
         "revision": 9, "phase": "completing",
-        "completing": { "message": "正在完成登录" }
+        "completing": { "canCancel": true, "message": "正在完成登录" }
     }));
     for k in [key(KeyCode::Esc), ctrl('c')] {
         let actions = handle_login_key(&k, &mut model);
@@ -1643,7 +1642,6 @@ fn listing_action_selects_footer_and_absence_restores_login_default() {
     assert_eq!(render(&model), login);
 }
 
-
 /// 真实 Fullscreen 帧的持久缓冲（同 `batch2_work_surfaces` 的 recording
 /// backend 做法：整屏重绘，最终缓冲即用户看到的屏面）。
 #[derive(Default)]
@@ -1914,15 +1912,56 @@ fn long_listing_keeps_legend_and_footer_visible_while_scrolling() {
 }
 
 #[test]
+fn listing_footer_matches_shortcuts_and_cancel_tracks_the_current_phase() {
+    let mut model = open_at(long_listing_payload(1, 24));
+    let screen = login_screen(&mut model, 80, 24);
+    let footer = screen
+        .lines
+        .iter()
+        .find(|line| line.contains("↑/↓"))
+        .unwrap();
+    assert!(
+        footer.contains("Ctrl+O") && footer.contains("Ctrl+Home/End"),
+        "{footer}"
+    );
+    for (code, row) in [(KeyCode::End, 23), (KeyCode::Home, 0)] {
+        handle_login_key(&KeyEvent::new(code, KeyModifiers::CONTROL), &mut model);
+        assert_eq!(model.login().unwrap().cursor.cursor(), row);
+    }
+    handle_login_key(&ctrl('o'), &mut model);
+    assert!(model.login().unwrap().details.is_some());
+
+    let mut model = open_at(waiting_payload(1));
+    assert!(
+        login_screen(&mut model, 80, 24)
+            .lines
+            .join("")
+            .contains("Esc")
+    );
+    for payload in [
+        json!({"revision":2,"phase":"completing","completing":{"message":"saving","canCancel":false}}),
+        json!({"revision":3,"phase":"waiting_browser","browser":{"url":"https://example.com","canCancel":false}}),
+        json!({"revision":4,"phase":"completing","completing":{"message":"pending"}}),
+    ] {
+        model.apply(&control(kind::LOGIN_ATTEMPT, payload));
+        let screen = login_screen(&mut model, 80, 24).lines.join("");
+        assert!(!screen.contains("Esc"), "{screen}");
+        for k in [key(KeyCode::Esc), ctrl('c')] {
+            assert!(handle_login_key(&k, &mut model).is_empty());
+        }
+    }
+}
+
+#[test]
 fn narrow_listing_fits_the_footer_on_one_line_above_the_legend() {
     let mut model = open_at(long_listing_payload(1, 24));
     let wide = login_screen(&mut model, 44, 24);
     // 44 列：footer 收成一条宽度适配的单行（不再折行后被物理行截断），
-    // 核心操作与 gg/G、v 都在同一行上。
+    // 保留核心操作。
     let footer_lines: Vec<&String> = wide
         .lines
         .iter()
-        .filter(|line| line.contains("↑/↓") || line.contains("gg/G"))
+        .filter(|line| line.contains("↑/↓"))
         .collect();
     assert_eq!(
         footer_lines.len(),

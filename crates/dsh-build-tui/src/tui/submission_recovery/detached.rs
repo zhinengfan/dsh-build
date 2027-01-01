@@ -41,35 +41,31 @@ impl TimelineModel {
         self.recovery.released = None;
     }
 
-    pub(crate) fn keep_local_copy(&mut self, owner: &str, draft: DraftStash) {
-        if draft.text.is_empty() && draft.chips.is_empty() {
+    pub(in crate::tui) fn local_draft(&self, owner: &str, draft: DraftStash) -> PendingDraft {
+        let mut row = self.pending_draft(crate::dto::next_submission_id("local"), draft);
+        row.session_id = Some(owner.to_owned());
+        row
+    }
+
+    pub(in crate::tui) fn keep_local_copy(&mut self, mut row: PendingDraft) {
+        if row.draft.text.is_empty() && row.draft.chips.is_empty() && !row.phase.unknown() {
             return;
         }
-        self.recovery.text_submit_restore.push(PendingDraft {
-            submission_id: crate::dto::next_submission_id("local"),
-            session_id: Some(owner.to_owned()),
-            instance: None,
-            attempt: crate::dto::INITIAL_ATTEMPT,
-            draft_instance: self.draft_instance,
-            submitted_at: self.recovery.draft_edit_revision,
-            command: false,
-            attachments: !draft.chips.is_empty(),
-            phase: Delivery::Detached,
-            reason: String::new(),
-            recipient: None,
-            message_id: None,
-            text_only: false,
-            draft,
-        });
+        row.instance = None;
+        row.phase = Delivery::Detached {
+            unknown: row.phase.unknown(),
+        };
+        row.submitted_at = self.recovery.draft_edit_revision;
+        self.recovery.text_submit_restore.push(row);
         self.dirty = true;
     }
 
-    pub(crate) fn take_local_copies(
+    pub(in crate::tui) fn take_local_copies(
         &mut self,
         owner: &str,
         instance: Option<&str>,
         editor: Option<&TextArea>,
-    ) -> Vec<DraftStash> {
+    ) -> Vec<PendingDraft> {
         let mut copies = Vec::new();
         let mut texts = self.take_review_text(owner, instance);
         if let Some(editor) = editor {
@@ -107,16 +103,17 @@ impl TimelineModel {
         {
             copies.push(draft);
         }
+        let mut originals = Vec::new();
         for rows in [
             &mut recovery.pending_text_submits,
             &mut recovery.pending_image_submits,
             &mut recovery.text_submit_restore,
         ] {
-            for row in rows.extract_if(.., |p| {
-                p.phase != Delivery::Detached
-                    && belongs(p.session_id.as_deref(), p.instance.as_deref())
+            for mut row in rows.extract_if(.., |p| {
+                !p.phase.detached() && belongs(p.session_id.as_deref(), p.instance.as_deref())
             }) {
-                copies.push(row.draft);
+                row.session_id = Some(owner.to_owned());
+                originals.push(row);
             }
         }
         for row in recovery.pending_shell_submits.extract_if(.., |p| {
@@ -134,6 +131,10 @@ impl TimelineModel {
             ..Default::default()
         }));
         copies
+            .into_iter()
+            .map(|draft| self.local_draft(owner, draft))
+            .chain(originals)
+            .collect()
     }
 
     pub(crate) fn release_window(
@@ -147,8 +148,8 @@ impl TimelineModel {
             return;
         };
         if let (Some(parent), Some(opening)) = (data["parent"].as_str(), data["opening"].as_str()) {
-            for (owner, draft) in self.side_chat.take_local_copies(parent, Some(opening)) {
-                self.keep_local_copy(&owner, draft);
+            for draft in self.side_chat.take_local_copies(parent, Some(opening)) {
+                self.keep_local_copy(draft);
             }
             return;
         }
@@ -175,14 +176,14 @@ impl TimelineModel {
             }
             return;
         }
-        for (owner, draft) in team.retire(|entry| entry == Some(instance)) {
-            self.keep_local_copy(&owner, draft);
+        for draft in team.retire(|entry| entry == Some(instance)) {
+            self.keep_local_copy(draft);
         }
-        for (owner, draft) in self.side_chat.take_local_copies(id, None) {
-            self.keep_local_copy(&owner, draft);
+        for draft in self.side_chat.take_local_copies(id, None) {
+            self.keep_local_copy(draft);
         }
         for draft in self.take_local_copies(id, Some(instance), current.then_some(editor)) {
-            self.keep_local_copy(id, draft);
+            self.keep_local_copy(draft);
         }
         if current {
             // The host can release this writer before its deletion settles.
@@ -277,7 +278,7 @@ mod tests {
             (&rows[2], "旧 ", "Ag=="),
             (&rows[3], "旧附件 ", "Aw=="),
         ] {
-            assert_eq!(row.phase, Delivery::Detached);
+            assert!(row.phase.detached());
             assert!(row.attachments);
             let draft = &row.draft;
             assert_eq!(draft.chips.len(), 1);
@@ -288,6 +289,75 @@ mod tests {
         assert_eq!(rows[4].draft.text, "read failed；missing attachment");
         assert_eq!(model.recovery.draft_restore.len(), 1);
         assert_eq!(model.recovery.draft_restore[0].text, "not ours");
+    }
+
+    #[test]
+    fn detached_unknown_keeps_the_original_receipt_and_images_without_retry_rights() {
+        let mut model = TimelineModel::new();
+        let mut editor = TextArea::new();
+        let shared = SharedState::new();
+        model.session_id = Some("root".into());
+        model.instance = Some("entry".into());
+        let mut draft = TextArea::new();
+        paste::insert_image_chip_preflighted(
+            &mut draft,
+            &mut model,
+            "image/gif",
+            b"GIF89a\x01\0\x01\0",
+        );
+        model.keep_unknown_member(
+            "member".into(),
+            "submit-original".into(),
+            3,
+            model.capture_editor_draft(&draft),
+            &json!({"messageId":"message-original","reason":"waiting for confirmation"}),
+        );
+        model.release_window(
+            &stopped("entry"),
+            &mut editor,
+            &mut team::TeamWorkspace::default(),
+        );
+        model.bind_side_submissions("root", "reopened");
+        model.check_submission_status(&json!({
+            "submissionId":"submit-original", "instance":"entry","attempt":3,
+            "recipient":"member","messageId":"message-original","acceptance":"accepted"
+        }));
+        let row = &model.recovery.text_submit_restore[0];
+        assert_eq!(row.phase, Delivery::Detached { unknown: true });
+        assert!(row.instance.is_none());
+        for c in ['l', 'r', 'e', 't', 'm', 'v'] {
+            key(&mut model, &mut editor, &shared, c);
+        }
+        let actions = shared.sink.lock().unwrap().drain();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].r#type, "copy");
+        assert_eq!(
+            actions[0].text.as_deref(),
+            Some(
+                "submissionId=submit-original\nattempt=3\nmessageId=message-original\nrecipient=member\nreason=waiting for confirmation"
+            )
+        );
+        for c in ['l', 'i'] {
+            key(&mut model, &mut editor, &shared, c);
+        }
+        let buttons = model.input_action_lines(140, 4)[3].to_string();
+        assert!(buttons.contains(tr(k::INPUT_PREVIEW)) && buttons.contains(tr(k::INPUT_REMOVE)));
+        key(&mut model, &mut editor, &shared, 'd');
+        for code in [KeyCode::Right, KeyCode::Enter] {
+            model.handle_input_actions(
+                &KeyEvent::new(code, KeyModifiers::NONE),
+                &shared,
+                &mut editor,
+            );
+        }
+        let row = &model.recovery.text_submit_restore[0];
+        assert!(row.draft.chips.is_empty());
+        assert_eq!(row.phase, Delivery::Detached { unknown: true });
+        for c in ['l', 'r', 'e', 't'] {
+            key(&mut model, &mut editor, &shared, c);
+        }
+        assert!(editor.text().is_empty());
+        assert!(shared.sink.lock().unwrap().drain().is_empty());
     }
 
     #[test]
@@ -320,7 +390,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["unsent", "first"]
         );
-        assert!(rows.iter().all(|p| p.phase == Delivery::Detached));
+        assert!(rows.iter().all(|p| p.phase.detached()));
         editor.set_text("cannot send");
         assert!(crate::tui::input::composer_submit_action(&mut editor, &mut model).is_none());
         editor.set_text("");
@@ -366,7 +436,7 @@ mod tests {
         }
         model.release_window(&stopped("entry"), &mut editor, &mut team);
         let rows = &model.recovery.text_submit_restore;
-        assert!(rows.iter().all(|p| p.phase == Delivery::Detached));
+        assert!(rows.iter().all(|p| p.phase.detached()));
         for text in ["another draft", "original", "originalx"] {
             assert!(rows.iter().any(|p| p.draft.text == text), "lost {text}");
         }

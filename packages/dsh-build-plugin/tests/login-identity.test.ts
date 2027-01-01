@@ -662,7 +662,7 @@ test('W20 3 github-copilot oauth/api-key: distinct rows/methods share the provid
     await flush();
     const waiting = h.pushed.find((event) => event.kind === 'login_attempt' &&
       (event.payload as { phase: string }).phase === 'waiting_browser')!.payload as { browser: { message: string; code: string } };
-    assert.deepEqual(waiting.browser, { message: `copilot ${method}`, code: method }, 'method-specific result did not cross rows');
+    assert.deepEqual(waiting.browser, { canCancel: true, message: `copilot ${method}`, code: method }, 'method-specific result did not cross rows');
     assert.equal(bridge.settled, false, 'selected arm remains pending until its own gate');
     assert.equal(h.pushed.filter((event) => event.kind === 'command_result').length, resultsBefore);
     release();

@@ -230,3 +230,16 @@ test('host cleanup blocks operations; expired and rejected grants and missing cr
   assert.match(f.snapshot().rows[5]!.summary, /Connect · Timed out · 10000 ms/);
   f.panel.close();
 });
+
+test('a sanitized server label still addresses only the original revision', async () => {
+  const original = 'service\u202e\x9d';
+  const f = setup([row(original), row('service��')]);
+  const [first, second] = f.snapshot().rows;
+  assert.ok(first && second);
+  assert.doesNotMatch(JSON.stringify(f.events), /[\u202e\x9d]/);
+  f.panel.action({ type: 'mcp', scope: 'probe', text: first.name, revision: first.revision });
+  assert.deepEqual(f.probes.map(p => p.name), [original]);
+  f.probes[0]!.resolve(ok);
+  await tick();
+  f.panel.close();
+});

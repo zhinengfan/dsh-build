@@ -201,7 +201,7 @@ impl SideDrawer {
         &mut self,
         parent: &str,
         opening: Option<&str>,
-    ) -> Vec<(String, DraftStash)> {
+    ) -> Vec<submission_recovery::PendingDraft> {
         if opening.is_some()
             && self
                 .views
@@ -223,7 +223,6 @@ impl SideDrawer {
         view.model
             .take_local_copies(&owner, instance.as_deref(), Some(&view.editor))
             .into_iter()
-            .map(|draft| (owner.clone(), draft))
             .chain(members)
             .collect()
     }
@@ -829,10 +828,18 @@ mod tests {
                 .is_empty()
         );
         let kept = root.side_chat.take_local_copies("parent", Some("drawer"));
-        assert!(
-            kept.iter()
-                .any(|(owner, draft)| owner == "parent" && draft.text == "private")
-        );
+        for draft in kept {
+            root.keep_local_copy(draft);
+        }
+        let mut editor = TextArea::new();
+        assert!(root.handle_input_actions(
+            &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            &SharedState::new(),
+            &mut editor
+        ));
+        let lines = root.input_action_lines(100, 4);
+        assert!(lines[0].to_string().contains("parent"));
+        assert_eq!(lines[1].to_string(), "private");
         assert!(!root.side_chat.is_open());
     }
 

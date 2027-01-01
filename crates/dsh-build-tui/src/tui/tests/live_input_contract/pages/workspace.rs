@@ -91,6 +91,35 @@ fn workspace_live_tab_and_close_reject_stale_scope_window_and_wrong_target() {
 }
 
 #[test]
+fn workspace_tabs_cycle_in_both_directions() {
+    let mut p = Panel::new();
+    let mut frame = snapshot();
+    frame["choices"] = json!([{"id":"ws-a"},{"id":"ws-b"},{"id":"ws-c"}]);
+    apply(&mut p, frame.clone());
+    p.draw();
+    for (i, (code, modifiers, id)) in [
+        (KeyCode::BackTab, KeyModifiers::SHIFT, "ws-c"),
+        (KeyCode::Tab, KeyModifiers::SHIFT, "ws-b"),
+        (KeyCode::Tab, KeyModifiers::NONE, "ws-c"),
+        (KeyCode::Tab, KeyModifiers::NONE, "ws-a"),
+        (KeyCode::BackTab, KeyModifiers::NONE, "ws-c"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.event(KeyEvent::new(code, modifiers));
+        assert_eq!(action(&mut p, "read").row_id.as_deref(), Some(id));
+        frame["scope"] = json!("read");
+        frame["status"] = json!("read");
+        frame["revision"] = json!(i + 1);
+        frame["scopeRevision"] = json!(i + 1);
+        frame["actual"]["id"] = json!(id);
+        apply(&mut p, frame.clone());
+        p.draw();
+    }
+}
+
+#[test]
 fn workspace_can_escape_a_missing_reply_without_discarding_a_dirty_draft() {
     use crate::shortcuts::PageCommand;
     for reason in ["readonly", "pending", "environment"] {
@@ -104,7 +133,7 @@ fn workspace_can_escape_a_missing_reply_without_discarding_a_dirty_draft() {
             assert!(!panel.commands().contains(&PageCommand::CreateInWorkspace));
             continue;
         }
-        panel.invoke(PageCommand::CreateInWorkspace);
+        panel.invoke(PageCommand::CreateInWorkspace, false);
         action(&mut p, "create");
         p.draw();
         p.keys(&[Esc]);
@@ -117,7 +146,18 @@ fn workspace_can_escape_a_missing_reply_without_discarding_a_dirty_draft() {
     p.draw();
     p.keys(&[Down, Char('p'), Char('v')]);
     action(&mut p, "preview");
-    p.keys(&[Esc, Esc]);
+    p.keys(&[Esc]);
+    assert!(!p.model.sheet.workspace.as_ref().unwrap().busy());
+    let mut late = snapshot();
+    late["scope"] = json!("preview");
+    late["revision"] = json!(1);
+    late["actual"]["name"] = json!("stale");
+    apply(&mut p, late);
+    assert_eq!(
+        p.model.sheet.workspace.as_ref().unwrap().actual.name,
+        "shop"
+    );
+    p.keys(&[Esc]);
     let panel = p.model.sheet.workspace.as_ref().unwrap();
     assert!(!panel.busy());
     assert_eq!(panel.page, WorkspacePage::Discard);
@@ -172,6 +212,13 @@ fn workspace_save_requires_review_and_keeps_both_values_after_rejection() {
     p.keys(&[Enter]);
     let save = action(&mut p, "save");
     assert_eq!(save.values.unwrap()["previewRevision"], 1);
+    let waiting = p.keys(&[Esc, Enter, Esc]);
+    assert!(
+        waiting.contains("正在等待确认") && !waiting.contains("Esc保留草案"),
+        "{waiting}"
+    );
+    assert!(p.model.sheet.workspace.as_ref().unwrap().busy());
+    assert!(p.model.take_workspace_action().is_none());
     frame["scope"] = json!("save");
     frame["revision"] = json!(2);
     frame["status"] = json!("failed");
@@ -220,6 +267,7 @@ fn workspace_marks_physical_nesting_and_preserves_an_unstaged_path_when_backing_
         .push(json!({"path":"/alias","physical":"/root/api/sub","state":"available"}));
     let mut reply = json!({"scope":"stage", "snapshotId":6, "revision":1, "scopeRevision":0, "status":"staged", "draft":draft});
     p.keys(&[Esc]);
+    assert!(!p.model.sheet.workspace.as_ref().unwrap().busy());
     apply(&mut p, reply.clone());
     let panel = p.model.sheet.workspace.as_ref().unwrap();
     assert_eq!(panel.input.text(), "/alias");
